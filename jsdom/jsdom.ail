@@ -2,6 +2,7 @@
 ## (js, docs/design/garlic-js.md) and replays every change
 ## they make to the tree into Garlic's `html.Doc`, so the page model shows
 ## what the scripts did.
+use std.time
 use html
 use garlicjs.vm
 
@@ -72,6 +73,27 @@ pub struct Session
     live Map[int, int]
     ## Whether the last `click` or `key` was cancelled by a listener.
     pub prevented bool
+    ## The page load in pieces (`load_some`): which part it is in
+    ## (`PHASE_*`), the script elements in document order and the held-back
+    ## ones, the next of either to run (`cursor`), the virtual time the
+    ## load's timers run to, and the timer tasks run so far.
+    phase int
+    order List[int]
+    held List[int]
+    cursor int
+    budget float
+    until float
+    tasks int
+
+## `Session.phase`: the parser's scripts; the held-back (`defer`, module)
+## scripts; the load's timers; done.
+PHASE_PARSER := 0
+PHASE_HELD := 1
+PHASE_TIMERS := 2
+PHASE_DONE := 3
+
+## The most timer tasks the load runs (as `Vm.load_page`).
+LOAD_TASKS := 10000
 
 ## Run the scripts of `d` (the page at `url`): inline ones, and external ones
 ## whose source is in `scripts` by resolved URL. `cookies` are the page's
@@ -103,6 +125,24 @@ pub fn start(
     max_steps int,
     pool Pool,
 )(Session, Outcome)
+    mut s := begin(d, url, scripts, cookies, now_ms, zone, budget_ms, max_steps, pool)
+    out := s.load_some(mut d, 0, 0)
+    (s, out)
+
+## `start` without running anything yet: the engine is set up for the page
+## and `load_some` runs its load, a slice at a time, in the order `start`
+## runs it whole (`Vm.load_page`).
+pub fn begin(
+    d html.Doc,
+    url str,
+    scripts Map[str, str],
+    cookies Map[str, str],
+    now_ms float,
+    zone str,
+    budget_ms float,
+    max_steps int,
+    pool Pool,
+) Session
     mut machine := vm.new_vm()
     machine.trace = true
     machine.step_limit = max_steps
@@ -118,8 +158,9 @@ pub fn start(
             if a.name.starts_with("on")
                 machine.handler_set(id, a.name)
     machine.external_scripts = scripts
-    machine.load_page(url, budget_ms)
-    mut s := Session(
+    machine.load_begin(url)
+    order := machine.descendants_by_tag(0, "script")
+    Session(
         machine: machine,
         changes: 0,
         requests: 0,
@@ -128,9 +169,90 @@ pub fn start(
         pool: pool,
         live: {},
         prevented: false,
+        phase: PHASE_PARSER,
+        order: order,
+        held: [],
+        cursor: 0,
+        budget: budget_ms,
+        until: 0.0,
+        tasks: 0,
     )
-    out := s.collect(mut d)
-    (s, out)
+
+## Whether the page's load (`begin`) still has pieces to run.
+pub fn Session.loading(self) bool
+    self.phase != PHASE_DONE
+
+## Runs the next pieces of the page's load (`begin`) and replays what they
+## changed into `d`: at least one piece, then more until `slice_ms` of wall
+## time has passed or `max_pieces` have run (0 for no limit on either). A
+## piece is one script, the end of parsing, the end of the load, or one
+## timer task with its microtasks; a single script is never cut, since the
+## interpreter walks its syntax tree and keeps no resumable state.
+pub fn Session.load_some(mut self, mut d html.Doc, slice_ms int, max_pieces int) Outcome
+    t0 := time.now_ms()
+    mut pieces := 0
+    while self.phase != PHASE_DONE
+        if pieces > 0 and slice_ms > 0 and time.now_ms() - t0 >= slice_ms
+            break
+        if max_pieces > 0 and pieces >= max_pieces
+            break
+        self.load_piece()
+        pieces += 1
+    self.collect(mut d)
+
+## One piece of the load, in `Vm.load_page`'s order.
+fn Session.load_piece(mut self)
+    if self.phase == PHASE_PARSER
+        if self.cursor >= self.order.len()
+            self.machine.load_parsed()
+            self.phase = PHASE_HELD
+            self.cursor = 0
+            return
+        if self.machine.stopped
+            self.phase = PHASE_DONE
+            return
+        s := self.order[self.cursor]
+        self.cursor += 1
+        if self.machine.load_script(s)
+            self.held.push(s)
+        return
+    if self.phase == PHASE_HELD
+        if self.cursor >= self.held.len()
+            self.machine.load_done()
+            ## `run_event_loop` begins with the microtasks `load` queued.
+            self.machine.run_microtasks()
+            self.until = self.machine.clock_ms + self.budget
+            self.phase = PHASE_TIMERS
+            return
+        if self.machine.stopped
+            self.phase = PHASE_DONE
+            return
+        h := self.held[self.cursor]
+        self.cursor += 1
+        self.machine.load_deferred(h)
+        return
+    if self.tasks >= LOAD_TASKS or not self.machine.timer_due(self.until)
+        self.phase = PHASE_DONE
+        return
+    self.machine.run_event_loop(self.until, 1)
+    self.tasks += 1
+
+## Adds what a later call reported to `self`, as one call reporting both
+## would have: lists in order, the first navigation kept.
+pub fn Outcome.absorb(mut self, more Outcome)
+    if self.url == ""
+        self.url = more.url
+        self.method = more.method
+        self.body = more.body
+    self.console.extend(more.console)
+    self.missing.extend(more.missing)
+    self.changes += more.changes
+    self.cookies.extend(more.cookies)
+    self.clips.extend(more.clips)
+    self.mods.extend(more.mods)
+    self.asks.extend(more.asks)
+    self.sockets.extend(more.sockets)
+    self.net.extend(more.net)
 
 ## What the engine did since the last call, replayed into `d`.
 fn Session.collect(mut self, mut d html.Doc) Outcome
