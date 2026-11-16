@@ -16,6 +16,7 @@ pub fn Vm.object(mut self, class str, proto Value) ref JsObject
         id: next_id,
         frozen: false,
         coll: none,
+        holey: false,
     )
 
 ## A plain object: `{}`.
@@ -27,6 +28,22 @@ pub fn Vm.array(mut self, items List[Value]) Value
     mut a := self.object("Array", self.proto_of("Array"))
     a.elems = items
     Obj(a)
+
+## An array of the values, which may hold holes when `holey`.
+pub fn Vm.holey_array(mut self, items List[Value], holey bool) Value
+    mut a := self.object("Array", self.proto_of("Array"))
+    a.elems = items
+    a.holey = holey
+    Obj(a)
+
+## An array's elements as a script reads them, holes as undefined.
+pub fn dense_elems(o ref JsObject) List[Value]
+    if not o.holey
+        return o.elems
+    mut out := List[Value]()
+    for x in o.elems
+        out.push(unhole(x))
+    out
 
 ## The built-in prototype for `name` ("Object", "Array", ...).
 pub fn Vm.proto_of(self, name str) Value
@@ -46,6 +63,8 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
+                if o.holey and is_hole(o.elems[i])
+                    return none
                 return Prop(
                     value: o.elems[i],
                     get: Undef,
@@ -224,8 +243,10 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
         handler_set(if o.class == "Node" then (node_id(Obj(o)) else -1) else -1, key)
     if is_array_like(o)
         if i := index_of_key(key)
+            if o.elems.len() < i
+                o.holey = true
             while o.elems.len() <= i
-                o.elems.push(Undef)
+                o.elems.push(hole())
             o.elems[i] = v
             return
         if key == "length"
@@ -233,8 +254,10 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
             len := as_index(n) else return range_error("Invalid array length")
             while o.elems.len() > len
                 o.elems.pop()
+            if o.elems.len() < len
+                o.holey = true
             while o.elems.len() < len
-                o.elems.push(Undef)
+                o.elems.push(hole())
             return
     if o.props.contains(key)
         if o.props[key].accessor or not o.props[key].writable
@@ -273,7 +296,8 @@ pub fn Vm.delete(mut self, o ref JsObject, key str) bool
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
-                o.elems[i] = Undef
+                o.elems[i] = hole()
+                o.holey = true
             return true
         if key == "length"
             return false
@@ -291,7 +315,8 @@ pub fn Vm.own_keys(self, o ref JsObject) List[str]
     mut out := view_keys(o)
     if is_array_like(o)
         for i in 0..o.elems.len()
-            out.push("{i}")
+            if not o.holey or not is_hole(o.elems[i])
+                out.push("{i}")
     if o.class == "String"
         s := match o.prim
             Str(t) => t
@@ -351,7 +376,7 @@ pub fn Vm.iterate(mut self, v Value) List[Value] ! Thrown
         Big | Sym => type_error("{self.describe(v)} is not iterable")
         Obj(o) =>
             if is_array_like(o)
-                return o.elems
+                return dense_elems(o)
             if o.class == "Set"
                 return o.elems
             if o.class == "Map"
