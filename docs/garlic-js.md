@@ -421,11 +421,8 @@ it comes later for speed, and these frames will move onto it).
   statement, tagged templates, optional chains, `delete`, `++`/`--`
   operands, logical assignment, or a compound assignment to a computed
   member; each of these is a clear SyntaxError.
-- Property attributes on array elements only as a whole
-  (`Object.freeze`). Holes are real: a sparse array keeps a hole value in
-  `elems` and sets `holey`, so dense arrays pay nothing; element reads,
-  `in`, keys, the skipping methods, `sort`, `console.log` and JSON see them
-  as the spec says (`testdata/run/holes.js`).
+- Holes in arrays are `undefined`; property attributes on array elements
+  only as a whole (`Object.freeze`).
 - Recursion is limited to 350 JavaScript calls: each one takes about 25
   frames of the bootstrap interpreter, whose limit is 10,000. A bytecode
   compiler for the whole interpreter will remove this.
