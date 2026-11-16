@@ -23,6 +23,9 @@ pub struct Vm
     pub step_limit int
     pub next_id int
     pub call_depth int
+    ## Past this many script calls in progress, a call throws RangeError
+    ## "Maximum call stack size exceeded", which scripts can catch.
+    pub max_depth int
     ## Closures and classes made so far: a loop whose turn made none can
     ## keep its turn's scope (`for_loop`, `for_in`).
     pub closures_made int
@@ -137,7 +140,13 @@ struct Callee
     f Value
     this_val Value
 
-MAX_DEPTH := 350
+## The default of `Vm.max_depth`, script calls in progress at once. Node
+## allows about 10,800 simple ones. What bounds it for real is the native
+## stack (8 MiB less a 1 MiB reserve, ADR 0535) over the native bytes one
+## script call takes (`eval`, `eval_call`, `call`, `run_body`, `exec_block`,
+## `exec_in`, ...): past that the program traps instead of throwing, so this
+## stays below it (`testdata/run/deep-recursion.js` checks 9,000).
+pub MAX_DEPTH := 10000
 
 ## The key prefix of private names (`#x`): no script can write a NUL then a
 ## `#` by accident, and keys with it are left out of every key list.
@@ -591,7 +600,7 @@ fn needs_scope(body List[syntax.Stmt]) bool
 pub fn Vm.exec_block(mut self, body List[syntax.Stmt], env ref Env) Flow ! Thrown
     self.declare_block(body, env)?
     for s in body
-        f := self.exec(s, env)?
+        f := self.exec_in(s, env, none)?
         if f != Normal
             return f
     Normal
@@ -635,17 +644,10 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
         FuncDecl(f) =>
             # Annex B.3.2.1: a sloppy block function is also copied to its `var`.
             if not env.is_function and not env.strict
-                if name := f.name
-                    v := self.lookup(name, env)?
-                    scope := var_scope(env)
-                    if scope == self.global_env
-                        put_obj(self.global_obj, name, v, Obj(global_obj))?
-                    else
-                        init_binding(scope, name, v, true)
+                self.block_function_var(f, env)?
             Normal
         ClassDecl(c) =>
-            v := self.make_class(c, env)?
-            init_binding(env, c.name else "", v, true)
+            init_binding(env, c.name else "", self.make_class(c, env)?, true)
             Normal
         Return(value, _) =>
             if v := value
@@ -653,15 +655,15 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
             Ret(Undef)
         If(test, yes, no, _) =>
             if truthy(self.eval(test, env)?)
-                return self.exec(yes, env)
+                return self.exec_in(yes, env, none)
             if n := no
-                return self.exec(n, env)
+                return self.exec_in(n, env, none)
             Normal
         Block(body, _) =>
             if needs_scope(body)
                 return self.exec_block(body, new_env(env, false))
             for st in body
-                f := self.exec(st, env)?
+                f := self.exec_in(st, env, none)?
                 if f != Normal
                     return f
             Normal
@@ -669,26 +671,8 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
         Debugger | Module => Normal
         For(init, test, update, body, _) => self.for_loop(init, test, update, body, env, labels)
         ForIn(left, right, body, of, _, _) => self.for_in(left, right, body, of, env, labels)
-        While(test, body, _) =>
-            while truthy(self.eval(test, env)?)
-                f := self.exec(body, env)?
-                act := loop_action(f, labels)
-                if act == "break"
-                    break
-                if act == "out"
-                    return f
-            Normal
-        DoWhile(body, test, _) =>
-            while true
-                f := self.exec(body, env)?
-                act := loop_action(f, labels)
-                if act == "break"
-                    break
-                if act == "out"
-                    return f
-                if not truthy(self.eval(test, env)?)
-                    break
-            Normal
+        While(test, body, _) => self.while_loop(test, body, false, env, labels)
+        DoWhile(body, test, _) => self.while_loop(test, body, true, env, labels)
         Break(label, _) => Brk(label else "")
         Continue(label, _) => Cont(label else "")
         Throw(value, _) => return self.thrown(self.eval(value, env)?)
@@ -700,21 +684,57 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
             env,
         )
         Switch(disc, cases, _) => self.switch_statement(disc, cases, env)
-        Labeled(label, body, _) =>
-            mut inner := labels else List[str]()
-            inner.push(label)
-            f := self.exec_in(body, env, inner)?
-            match f
-                Brk(l) =>
-                    if l == label
-                        return Normal
-                    f
-                Normal | Ret | Cont => f
+        Labeled(label, body, _) => self.labeled(label, body, env, labels)
         With(object, body, _) =>
-            o := self.to_object(self.eval(object, env)?)?
             w := new_env(env, false)
-            w.object = Obj(o)
-            self.exec(body, w)
+            w.object = Obj(self.to_object(self.eval(object, env)?)?)
+            self.exec_in(body, w, none)
+
+# The statements with loops or several steps run in functions of their own,
+# so that `exec_in`, which every nested call passes through, keeps a small
+# native frame.
+
+## Annex B.3.2.1: a sloppy block function is also copied to its `var`.
+fn Vm.block_function_var(mut self, f syntax.Func, env ref Env) ! Thrown
+    name := f.name else return
+    v := self.lookup(name, env)?
+    scope := var_scope(env)
+    if scope == self.global_env
+        put_obj(self.global_obj, name, v, Obj(global_obj))?
+    else
+        init_binding(scope, name, v, true)
+
+## `while` and, with `test_after`, `do-while` (§14.7.2, §14.7.3).
+fn Vm.while_loop(
+    mut self,
+    test syntax.Expr,
+    body syntax.Stmt,
+    test_after bool,
+    env ref Env,
+    labels List[str]?,
+) Flow ! Thrown
+    while test_after or truthy(self.eval(test, env)?)
+        f := self.exec_in(body, env, none)?
+        act := loop_action(f, labels)
+        if act == "break"
+            break
+        if act == "out"
+            return f
+        if test_after and not truthy(self.eval(test, env)?)
+            break
+    Normal
+
+## A labelled statement (§14.13.4).
+fn Vm.labeled(mut self, label str, body syntax.Stmt, env ref Env, labels List[str]?) Flow ! Thrown
+    mut inner := labels else List[str]()
+    inner.push(label)
+    f := self.exec_in(body, env, inner)?
+    match f
+        Brk(l) =>
+            if l == label
+                return Normal
+            f
+        Normal | Ret | Cont => f
 
 ## `var`, `let` and `const` declarations (§14.3.1.2, §14.3.2.1).
 fn Vm.var_decl(mut self, d syntax.VarDecl, env ref Env) ! Thrown
@@ -1097,66 +1117,16 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
                 return Undef
             self.lookup(name, env)
         This => self.this_value(env)
-        Template(quasis, exprs, _) =>
-            mut out := quasis[0].cooked else ""
-            for i in 0..exprs.len()
-                part := self.to_string(self.eval(exprs[i], env)?)?
-                rest := quasis[i + 1].cooked else ""
-                out = "{out}{part}{rest}"
-            Value.Str(out)
-        Tagged(tag, quasis, exprs, _) =>
-            target := self.callee_of(tag, env)?
-            if self.chain_shorted
-                return Undef
-            mut cooked := List[Value]()
-            mut raws := List[Value]()
-            for q in quasis
-                cooked.push(if c := q.cooked then Value.Str(c) else Undef)
-                raws.push(Value.Str(q.raw))
-            strings := array(cooked)
-            if so := obj_of(strings)
-                so.props["raw"] = hidden(array(raws))
-            mut args := [strings]
-            for x in exprs
-                args.push(self.eval(x, env)?)
-            self.call_named(target.f, target.this_val, args, tag)
+        Template(quasis, exprs, _) => self.eval_template(quasis, exprs, env)
+        Tagged(tag, quasis, exprs, _) => self.eval_tagged(tag, quasis, exprs, env)
         Regex(pattern, flags, _) => self.make_regexp(pattern, flags)
-        Array(items, _, _) =>
-            mut out := List[Value]()
-            mut holes := false
-            for item in items
-                if x := item
-                    if operand := spread_of(x)
-                        out.extend(iterate(self.eval(operand, env)?)?)
-                    else
-                        out.push(self.eval(x, env)?)
-                else
-                    # An elision is a hole (§13.2.4.1).
-                    out.push(hole())
-                    holes = true
-            holey_array(out, holes)
+        Array(items, _, _) => self.eval_array(items, env)
         Object(props, _) => self.object_literal(props, env)
-        Function(f) =>
-            if name := f.name
-                # A named function expression sees its own name (§15.2.5).
-                inner := new_env(env, false)
-                fv := self.make_function(f, inner, Undef, "normal")
-                init_binding(inner, name, fv, false)
-                return fv
-            self.make_function(f, env, Undef, "normal")
+        Function(f) => self.eval_function(f, env)
         Arrow(f) => self.make_function(f, env, Undef, "arrow")
         ClassExpr(c) => self.make_class(c, env)
         Unary(op, operand, _) => self.unary(op, operand, env)
-        Update(op, prefix, operand, _) =>
-            cur := self.eval(operand, env)?
-            if is_big_val(cur)
-                stepped := big_step(cur, op)
-                self.assign_to(operand, stepped, env)?
-                return if prefix then stepped else cur
-            old := self.to_number(cur)?
-            v := if op == "++" then old + 1.0 else old - 1.0
-            self.assign_to(operand, Num(v), env)?
-            Value.Num(if prefix then v else old)
+        Update(op, prefix, operand, _) => self.eval_update(op, prefix, operand, env)
         Binary(op, left, right, _) =>
             a := self.eval(left, env)?
             b := self.eval(right, env)?
@@ -1173,41 +1143,15 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
             if truthy(self.eval(test, env)?)
                 return self.eval(yes, env)
             self.eval(no, env)
-        Call(callee, args, optional, _) =>
-            if is_super(callee)
-                return self.super_call(args, env)
-            target := self.callee_of(callee, env)?
-            if self.chain_shorted
-                return Undef
-            if optional and is_nullish(target.f)
-                self.chain_shorted = true
-                return Undef
-            xs := self.eval_args(args, env)?
-            if is_direct_eval(callee, target.f)
-                return direct_eval(arg_at(xs, 0), env)
-            self.call_named(target.f, target.this_val, xs, callee)
-        New(callee, args, _) =>
-            f := self.eval(callee, env)?
-            xs := self.eval_args(args, env)?
-            if not self.is_constructor(f)
-                return self.type_error("{expr_text(callee)} is not a constructor")
-            self.construct(f, xs, f)
-        Member(object, prop, computed, optional, _) =>
-            base := self.member_base(object, env)?
-            if self.chain_shorted
-                return Undef
-            if optional and is_nullish(base)
-                self.chain_shorted = true
-                return Undef
-            if computed and is_indexed_value(base) and not is_super(object)
-                kv := self.eval(prop, env)?
-                if fast := array_fast_get(base, kv)
-                    return fast
-                return get(base, self.to_key(kv)?)
-            key := self.member_key(prop, computed, env)?
-            if is_super(object)
-                return self.get_super(key, env)
-            get(base, key)
+        Call(callee, args, optional, _) => self.eval_call(callee, args, optional, env)
+        New(callee, args, _) => self.eval_new(callee, args, env)
+        Member(object, prop, computed, optional, _) => self.eval_member(
+            object,
+            prop,
+            computed,
+            optional,
+            env,
+        )
         Seq(items, _) =>
             mut last := Value.Undef
             for x in items
@@ -1224,6 +1168,135 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
         PrivName(name, _) => Value.Str("{PRIVATE}{name}")
         Yield | Await => return self.syntax_error("yield and await run only in compiled code")
         Import(arg, opts, _) => import_expr(arg, opts, env)
+
+# The larger kinds of expression are evaluated by functions of their own, so
+# that `eval`, which every nested call passes through, keeps a small native
+# frame: a script's recursion depth is bounded by the native stack.
+
+fn Vm.eval_template(
+    mut self,
+    quasis List[syntax.Quasi],
+    exprs List[syntax.Expr],
+    env ref Env,
+) Value ! Thrown
+    mut out := quasis[0].cooked else ""
+    for i in 0..exprs.len()
+        part := self.to_string(self.eval(exprs[i], env)?)?
+        rest := quasis[i + 1].cooked else ""
+        out = "{out}{part}{rest}"
+    Value.Str(out)
+
+fn Vm.eval_tagged(
+    mut self,
+    tag syntax.Expr,
+    quasis List[syntax.Quasi],
+    exprs List[syntax.Expr],
+    env ref Env,
+) Value ! Thrown
+    target := self.callee_of(tag, env)?
+    if self.chain_shorted
+        return Undef
+    mut cooked := List[Value]()
+    mut raws := List[Value]()
+    for q in quasis
+        cooked.push(if c := q.cooked then Value.Str(c) else Undef)
+        raws.push(Value.Str(q.raw))
+    strings := array(cooked)
+    if so := obj_of(strings)
+        so.props["raw"] = hidden(array(raws))
+    mut args := [strings]
+    for x in exprs
+        args.push(self.eval(x, env)?)
+    self.call_named(target.f, target.this_val, args, tag)
+
+fn Vm.eval_array(mut self, items List[syntax.Expr?], env ref Env) Value ! Thrown
+    mut out := List[Value]()
+    mut holes := false
+    for item in items
+        if x := item
+            if operand := spread_of(x)
+                out.extend(iterate(self.eval(operand, env)?)?)
+            else
+                out.push(self.eval(x, env)?)
+        else
+            # An elision is a hole (§13.2.4.1).
+            out.push(hole())
+            holes = true
+    holey_array(out, holes)
+
+fn Vm.eval_function(mut self, f syntax.Func, env ref Env) Value
+    if name := f.name
+        # A named function expression sees its own name (§15.2.5).
+        inner := new_env(env, false)
+        fv := self.make_function(f, inner, Undef, "normal")
+        init_binding(inner, name, fv, false)
+        return fv
+    self.make_function(f, env, Undef, "normal")
+
+fn Vm.eval_update(mut self, op str, prefix bool, operand syntax.Expr, env ref Env) Value ! Thrown
+    cur := self.eval(operand, env)?
+    if is_big_val(cur)
+        stepped := big_step(cur, op)
+        self.assign_to(operand, stepped, env)?
+        return if prefix then stepped else cur
+    old := self.to_number(cur)?
+    v := if op == "++" then old + 1.0 else old - 1.0
+    self.assign_to(operand, Num(v), env)?
+    Value.Num(if prefix then v else old)
+
+fn Vm.eval_call(
+    mut self,
+    callee syntax.Expr,
+    args List[syntax.Expr],
+    optional bool,
+    env ref Env,
+) Value ! Thrown
+    if is_super(callee)
+        return self.super_call(args, env)
+    target := self.callee_of(callee, env)?
+    if self.chain_shorted
+        return Undef
+    if optional and is_nullish(target.f)
+        self.chain_shorted = true
+        return Undef
+    xs := self.eval_args(args, env)?
+    if is_direct_eval(callee, target.f)
+        return direct_eval(arg_at(xs, 0), env)
+    # `call_named`, written out: one native frame less per script call.
+    if not is_callable(target.f)
+        return self.type_error("{expr_text(callee)} is not a function")
+    self.call(target.f, target.this_val, xs)
+
+fn Vm.eval_new(mut self, callee syntax.Expr, args List[syntax.Expr], env ref Env) Value ! Thrown
+    f := self.eval(callee, env)?
+    xs := self.eval_args(args, env)?
+    if not self.is_constructor(f)
+        return self.type_error("{expr_text(callee)} is not a constructor")
+    self.construct(f, xs, f)
+
+fn Vm.eval_member(
+    mut self,
+    object syntax.Expr,
+    prop syntax.Expr,
+    computed bool,
+    optional bool,
+    env ref Env,
+) Value ! Thrown
+    base := self.member_base(object, env)?
+    if self.chain_shorted
+        return Undef
+    if optional and is_nullish(base)
+        self.chain_shorted = true
+        return Undef
+    if computed and is_indexed_value(base) and not is_super(object)
+        kv := self.eval(prop, env)?
+        if fast := array_fast_get(base, kv)
+            return fast
+        return get(base, self.to_key(kv)?)
+    key := self.member_key(prop, computed, env)?
+    if is_super(object)
+        return self.get_super(key, env)
+    get(base, key)
 
 ## The object a member expression reads from; `super.x` reads from the
 ## home object's prototype (§13.3.7.1).
@@ -1854,7 +1927,16 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
             env := self.function_env(o, fun, scope, home, this_val, Undef)
             if fun.is_gen or fun.is_async
-                return start_resumable(o, fun, env, args)
+                # An async function runs to its first `await` now: count it.
+                saved := self.call_depth
+                if saved >= self.max_depth
+                    return self.range_error("Maximum call stack size exceeded")
+                self.call_depth += 1
+                r := start_resumable(o, fun, env, args) else err
+                    self.call_depth = saved
+                    return err
+                self.call_depth = saved
+                return r
             self.run_body(fun, env, args)
 
 ## A function's scope for one call (§10.2.1.1 PrepareForOrdinaryCall,
@@ -1886,7 +1968,7 @@ fn Vm.function_env(
 ## Bind the parameters and run the body (§10.2.11 FunctionDeclarationInstantiation).
 fn Vm.run_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value ! Thrown
     saved := self.call_depth
-    if self.call_depth >= MAX_DEPTH
+    if self.call_depth >= self.max_depth
         return self.range_error("Maximum call stack size exceeded")
     self.call_depth += 1
     if v := self.run_params_and_body(fun, env, args)
