@@ -96,36 +96,66 @@ way the editor's screen does (ADR 0181).
   `fetch.sheets`, `css.parse` of linked sheets, `layout.cells`,
   `fetch.images` with their decoding, `layout.pixels` with the display list,
   `fetch.favicon`), then counters: `first.frame.ms` (from the start of the
-  load to the first frame, window only), `requests`, `bytes` (as received,
-  before decompression), `requests.failed`, `fetch.batches` (side-by-side
-  batches), `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
+  load to the update after which its first frame goes out, window only),
+  `requests`, `bytes` (as received, before decompression),
+  `requests.failed`, `fetch.batches` (side-by-side batches),
+  `net.connections` and `net.handshakes` (connections the lanes opened and
+  TLS handshakes they made, pictures included; a lone request through
+  std.net's pool is not counted, since the pool does not say whether it
+  reused one), `net.reused` (lane requests that went over a kept
+  connection), `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
   `scripts.inserted`, `modules`, `replies`, `dom.nodes.parsed`,
   `dom.mutations`, `js.steps`, `js.stopped` (the step limit ended the page's
-  scripts), `relayouts`, `relayouts.skipped`, `layouts.pixels`, `images`
-  (pictures taken by the window's steps). Image and favicon requests are
-  timed but not counted (they go through `images` and `favicon`). Clocks are
-  `time.now_ms`, so phases under a millisecond show as 0.
+  scripts), `script.slices` and `script.slice.max.ms` (the slices the
+  scripts ran in and the longest; headless, the run is one or two slices),
+  `repaints.during.load`, `relayouts`, `relayouts.skipped`,
+  `layouts.pixels`, `images` (pictures taken by the window's steps). Image
+  and favicon requests are timed but not counted as `requests` (they go
+  through `images` and `favicon`). Clocks are `time.now_ms`, so phases
+  under a millisecond show as 0.
 - **Loading in steps** (the window): a load is a few steps, and the window
   sends a frame after each, handling the clicks, scrolls and keys that came
   meanwhile before the next: (1) the document is fetched and parsed, its
   style sheets fetched, and it is laid out with `<noscript>` hidden: this
-  frame is the first paint; (2) its scripts and modules are fetched and run
-  and what they asked for answered; a refresh or a script navigation is
-  another (1) and (2); (3) the page as the scripts left it is laid out with
-  its sheets (the ones (1) fetched are not fetched again); then the favicon,
-  and the pictures, six per step, each step laying the page out again.
-  Until a picture arrives its `<img>` keeps the room its `width` and
+  frame is the first paint; (2) its scripts and modules are fetched and its
+  engine started; (3) its load runs in slices of about 40 ms
+  (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
+  XMLHttpRequest replies, inserted scripts, modules, sockets, workers) is
+  answered, in slices too; a refresh or a script navigation is another (1)
+  to (4); (5) the page as the scripts left it is laid out with its sheets
+  (the ones (1) fetched are not fetched again); then the favicon, and the
+  pictures near the window, six per step, each step laying the page out
+  again. Until a picture arrives its `<img>` keeps the room its `width` and
   `height` (or CSS) give, drawn as a light placeholder, and one with neither
   has no room. `Browser.step` runs a step; `Garlic.continue_load` asks a
   small task (`step_poster`) to post the next `load-step` event, because
   `update` itself must never post to the inbox it alone empties (a full
   inbox would wait for ever). An agent's call and a scheduled job finish
   the load first; headless runs and tests load in one call, as before, and
-  get the same page. Still one step each: a page's script run (up to its
-  5,000,000-statement cap) and the `fetch`/XMLHttpRequest replies it waits
-  for. Rejected: running the load in a task that hands frames to the
-  window, since the script engine holds `ref` cells a task can't share, so
-  scripts must run on the window's thread anyway.
+  get the same page. Rejected: running the load in a task that hands frames
+  to the window, since the script engine holds `ref` cells a task can't
+  share, so scripts must run on the window's thread anyway.
+- **Scripts in slices** (the window): YouTube's scripts held the window for
+  7.5 s and X's for 14 s in one step. The load (`Vm.load_page`) is now a
+  row of pieces the engine runs in the same order whether whole or sliced
+  (`jsdom.begin`, `Session.load_some`): each parser script, the end of
+  parsing, each `defer` or module script, the load events, then each timer
+  task with its microtasks; and `serve_page` answers one ask per turn
+  (`Serving.turn`). A slice runs pieces until 40 ms have passed, then the
+  window handles the events that came (input, resize, scroll), sends a
+  frame, and runs the next slice. Escape stops the load and keeps the page
+  as its scripts left it, with its engine; a link or a typed address leaves
+  it. Between slices the page is laid out again only when the scripts
+  changed it and at most every 250 ms (`REPAINT_MS`), with the first
+  frame's sheets. Not cut: one script or one timer callback that runs for
+  seconds, since the engine walks the syntax tree recursively and keeps no
+  state a slice could resume from; a step budget inside a script needs a
+  resumable interpreter (a bytecode loop or explicit frames). A canvas a
+  script draws on is published at each slice's end, so a sliced load may
+  show a canvas's intermediate drawings. Headless, a slice has no time
+  limit, so the load runs in one call. Rejected: a wall-clock check in the
+  engine's statement counter (`Vm.tick`) that throws out of a long script,
+  since the script could not be resumed and the page would break.
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at
   a time), its `<script src>`, its module graph (a level at a time, with its
   `<link rel=modulepreload>` addresses in the first) and its pictures go out
@@ -136,15 +166,45 @@ way the editor's screen does (ADR 0181).
   consulted before and updated after on the window's thread. Pictures are
   decoded in the lanes too. std.net's keep-alive pool is one table shared by
   every thread with no lock (`pool_take`/`pool_put` in ail's
-  `compiler/rt/native/net_http.ail`), so a lane never uses it: it asks with
-  `Connection: close` through `net.open` (never offered HTTP/2, whose
-  connections the pool also keeps) on a connection of its own, with a 3 s
-  connect and 10 s read limit (`images.fetch_alone`). That costs a TCP and
-  TLS handshake per lane request; a lone request still goes through the
-  pool. Module imports are found by a scan of the source
-  (`jsdom.import_specifiers`) instead of a parse, so each module is parsed
-  once, when it runs; an import the scan misses is still asked for by the
-  engine.
+  `compiler/rt/native/net_http.ail`), so a lane never uses it. Module
+  imports are found by a scan of the source (`jsdom.import_specifiers`)
+  instead of a parse, so each module is parsed once, when it runs; an
+  import the scan misses is still asked for by the engine.
+- **Connections** (`images/conns.ail`): each lane holds its own HTTP/1.1
+  keep-alive connection per origin for the length of a batch
+  (`images.Conns`), opened with `net.connect` or `net.connect_tls` and
+  closed when the batch ends; no other task sees it. A batch is dealt to
+  the lanes in runs by origin (`images.host_runs`): about four requests to
+  an origin per run, at most six runs per origin, listed by their first
+  request, so the first asked for goes first and requests to one host queue
+  on a few connections instead of each paying a TCP and TLS handshake. A
+  kept connection that fails before any response byte (the server closed
+  it while idle) is dropped and the request sent again once on a new one.
+  Before this every lane request asked with `Connection: close` through
+  `net.open`, and BBC (21.7 s) and X (20.2 s) loaded slower than serially.
+  What std.net lacks for this to be its own: a client connection a program
+  can hold and send several requests on (or a pool with a lock), and a
+  connect timeout on `connect` and `connect_tls`, so a lane's new
+  connection waits std.net's 30 s default where `fetch_alone` waited 3 s
+  (the 10 s read limit still holds). The exchange is written here: request
+  head, `1xx` skipped, a body framed by length, chunks or the end of the
+  connection, no HTTP/2. With a proxy set (`HTTPS_PROXY`, `HTTP_PROXY`), a
+  query map, a chunked upload, user info or an IPv6 literal in the
+  address, a lane falls back to `fetch_alone`; a lone request still goes
+  through the pool. Rejected: one connection per host handed between lanes
+  (a `Conn` is used from one task at a time, and handing it over through a
+  channel serialises the lanes), and keeping lane connections across
+  batches (the lanes are short tasks; a batch's connections close with
+  it).
+- **Priorities**: render-blocking sheets are fetched first (with the first
+  frame), then the scripts in document order, then, after the load, the
+  pictures. Before a scroll the window fetches only the pictures near what
+  it shows (from half a screen above the window to a screen below it, so
+  the first two screens of a page not yet scrolled, `near_view`); a
+  picture not laid out yet (no size known) takes the box of its element or
+  nearest drawn ancestor. The rest keep their placeholders until a scroll
+  of a quarter window or more brings them near (`Gui.picture_step`).
+  Headless, every picture is fetched as before.
 - **Speed**: the Go specification (290 KB of HTML) parses, cascades and
   lays out in 1.5 s on the bytecode tier (Linux x86-64; 1.1 s before CSS).
 
