@@ -2,6 +2,7 @@
 ## expressions (§13), functions (§10.2, §15.2) and classes (§15.7).
 use syntax
 use std.bigint
+use std.time
 
 pub struct Vm
     pub global_obj ref JsObject
@@ -21,6 +22,11 @@ pub struct Vm
     pub step_count int
     ## 0 for no limit.
     pub step_limit int
+    ## Wall-clock time (`time.now_ms()`) past which a statement stops the
+    ## page's scripts as the step limit does, checked every `DEADLINE_STEPS`
+    ## steps; 0 for none. `timed_out` says it fired.
+    pub deadline int
+    pub timed_out bool
     pub next_id int
     pub call_depth int
     ## Past this many script calls in progress, a call throws RangeError
@@ -126,6 +132,11 @@ pub struct Vm
     ## Each native name's dispatch group, found on its first call
     ## (builtins.ail `native_route`); shared by copies of the Vm.
     pub routes ref NativeRoutes
+    ## The UTF-16 units of the non-ASCII strings indexed last (string.ail
+    ## `unit_at`); shared by copies of the Vm.
+    pub ucache ref UnitCache
+    ## Compiled regular expressions (regexp.ail `regexp_parts`).
+    pub rx ref RegexCache
 
 ## How a statement ended (§6.2.4 Completion Records); a throw is the `Thrown` error.
 pub enum Flow
@@ -140,23 +151,58 @@ struct Callee
     f Value
     this_val Value
 
-## The default of `Vm.max_depth`, script calls in progress at once. Node
-## allows about 10,800 simple ones. What bounds it for real is the native
-## stack (8 MiB less a 1 MiB reserve, ADR 0535) over the native bytes one
-## script call takes (`eval`, `eval_call`, `call`, `run_body`, `exec_block`,
-## `exec_in`, ...): past that the program traps instead of throwing, so this
-## stays below it (`testdata/run/deep-recursion.js` checks 9,000).
-pub MAX_DEPTH := 10000
+## The default of `Vm.max_depth`: script calls in progress at once, with a
+## native call counting NATIVE_DEPTH. Node allows about 10,800 simple ones.
+## What bounds it for real is the native stack (8 MiB less a 1 MiB reserve,
+## ADR 0535) over the native bytes one level takes, measured on x86-64:
+## 550 to 630 for `f(n - 1)`, 1,000 to 1,500 with statements or expressions
+## nested around the call, and 1,000 to 1,900 more for a native between two
+## script calls (`[n].map(f)`, `sort`, an iterator, `call`). The sizes move
+## by about 15% from one build to the next. Past the stack the program
+## traps or crashes instead of throwing, so this stays below it with room
+## for the heavier levels (`testdata/run/deep-recursion.js`). An exact limit
+## needs the stack pointer, which AIL does not expose to programs.
+pub MAX_DEPTH := 4000
+
+## What one native call in progress counts toward `call_depth` (builtins.ail
+## `Vm.native`).
+pub NATIVE_DEPTH := 2
+
+## The longest string a script may make, in bytes: V8's limit in code
+## units (2^29 - 24). Longer throws RangeError "Invalid string length".
+pub MAX_STRING := 536870888
+
+## The most elements an array keeps (2^26): there are no sparse arrays yet,
+## so a longer `length` or a higher index throws RangeError "Invalid array
+## length" instead of allocating every hole.
+pub MAX_DENSE := 67108864
 
 ## The key prefix of private names (`#x`): no script can write a NUL then a
 ## `#` by accident, and keys with it are left out of every key list.
 pub PRIVATE := "\u{0}#"
+
+## How often, in steps, `tick` and `exec_in` read the clock for `deadline`.
+DEADLINE_STEPS := 4096
 
 ## Count a step, failing past the run limit.
 pub fn Vm.tick(mut self) ! Thrown
     self.step_count += 1
     if self.step_limit > 0 and self.step_count > self.step_limit
         return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
+    if self.deadline > 0 and self.step_count % DEADLINE_STEPS == 0 and self.past_deadline()
+        return self.time_limit()
+
+## Whether the wall clock is past `deadline`; it sets `timed_out` then.
+fn Vm.past_deadline(mut self) bool
+    if time.now_ms() >= self.deadline
+        self.timed_out = true
+        return true
+    false
+
+## The run limit `deadline` sets: it stops the page's scripts as the step
+## limit does.
+fn Vm.time_limit(self) Thrown
+    Thrown(value: Undef, text: "time limit reached", limit: true)
 
 # ---------------------------------------------------------------- errors
 
@@ -630,6 +676,8 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
     self.step_count += 1
     if self.step_count > self.step_limit and self.step_limit > 0
         return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
+    if self.deadline > 0 and self.step_count % DEADLINE_STEPS == 0 and self.past_deadline()
+        return self.time_limit()
     if self.trace
         # The statement itself (shared, not copied); `at_text` finds its
         # position only when an error is made.
@@ -1539,7 +1587,7 @@ pub fn Vm.binary(mut self, op str, a Value, b Value) Value ! Thrown
             match b
                 Str(y) =>
                     match op
-                        "+" => return Value.Str("{x}{y}")
+                        "+" => return self.concat(x, y)
                         "===" | "==" => return Value.Bool(x == y)
                         "!==" | "!=" => return Value.Bool(x != y)
                         "<" => return Value.Bool(x < y)
@@ -1553,6 +1601,13 @@ pub fn Vm.binary(mut self, op str, a Value, b Value) Value ! Thrown
                     return self.binary_slow(op, a, b)
                 Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
         Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
+
+## `x + y` on two strings, RangeError past MAX_STRING. Out of `binary`, so
+## its frame, which every nested expression takes, stays small.
+fn Vm.concat(mut self, x str, y str) Value ! Thrown
+    if x.byte_len() + y.byte_len() > MAX_STRING
+        return self.range_error("Invalid string length")
+    Value.Str("{x}{y}")
 
 fn Vm.binary_slow(mut self, op str, a Value, b Value) Value ! Thrown
     if (is_big_val(a) or is_big_val(b)) and big_op(op)
