@@ -741,6 +741,55 @@ PLATFORM_PRELUDE := r"""
     });
   }
 
+  // ---- Constructed style sheets (CSSOM §6.1.2) ---------------------------
+  // `new CSSStyleSheet()` with replace, replaceSync, insertRule and
+  // deleteRule. Such a sheet applies only through adoptedStyleSheets, which
+  // Garlic keeps but does not apply (below).
+  if (g.CSSStyleSheet && splitRules && makeRule) {
+    var SheetProto = g.CSSStyleSheet.prototype;
+    var CSSStyleSheet = function CSSStyleSheet(options) {
+      if (!new.target) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      var sheet = this, rules = [];
+      var list = Object.create(g.CSSRuleList ? g.CSSRuleList.prototype : Object.prototype);
+      Object.defineProperty(list, "length", { get: function () { return rules.length; } });
+      list.item = function (i) { return rules[i] || null; };
+      var proxyList = typeof Proxy === "function" ? new Proxy(list, {
+        get: function (t, k) { if (typeof k === "string" && /^\d+$/.test(k)) return rules[+k]; return t[k]; },
+        has: function (t, k) { if (typeof k === "string" && /^\d+$/.test(k)) return +k < rules.length; return k in t; }
+      }) : list;
+      Object.defineProperty(sheet, "cssRules", { get: function () { return proxyList; } });
+      Object.defineProperty(sheet, "rules", { get: function () { return proxyList; } });
+      options = options || {};
+      sheet.ownerNode = null;
+      sheet.href = null;
+      sheet.type = "text/css";
+      sheet.disabled = !!options.disabled;
+      sheet.media = { mediaText: typeof options.media === "string" ? options.media : "", length: 0 };
+      sheet.replaceSync = function (text) {
+        rules = splitRules(text).filter(function (t) { return !/^@import/i.test(t); }).map(function (t) { return makeRule(sheet, t); });
+      };
+      sheet.replace = function (text) {
+        try { sheet.replaceSync(text); return Promise.resolve(sheet); } catch (e) { return Promise.reject(e); }
+      };
+      sheet.insertRule = function (text, index) {
+        index = index === undefined ? 0 : index >>> 0;
+        if (index > rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + rules.length + ").", "IndexSizeError");
+        var parts = splitRules(text);
+        if (parts.length !== 1) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", "SyntaxError");
+        rules.splice(index, 0, makeRule(sheet, parts[0]));
+        return index;
+      };
+      sheet.deleteRule = function (index) {
+        index = index >>> 0;
+        if (index >= rules.length) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + (rules.length - 1) + ").", "IndexSizeError");
+        rules.splice(index, 1);
+      };
+    };
+    CSSStyleSheet.prototype = SheetProto;
+    Object.defineProperty(SheetProto, "constructor", { value: CSSStyleSheet, writable: true, configurable: true });
+    g.CSSStyleSheet = CSSStyleSheet;
+  }
+
   // ---- AbortSignal.abort, timeout and any (DOM §3.2) ----------------------
   if (typeof g.AbortSignal === "function" && typeof g.AbortController === "function" && !g.AbortSignal.timeout) {
     var signalStatic = function (name, fn) {
@@ -784,6 +833,560 @@ PLATFORM_PRELUDE := r"""
       enumerable: true,
       configurable: true
     });
+  }
+
+  // ---- Geometry: DOMPoint, DOMRect, DOMMatrix (Geometry Interfaces 1) ----
+  // State lives under symbols, so Object.keys of each is empty as in Chrome.
+  var GK = Symbol("geometry");
+  function num(v, d) { return v === undefined ? d : Number(v); }
+  function getset(proto, names, at, ro) {
+    names.forEach(function (n, i) {
+      var d = { get: function () { return this[GK][at(i)]; }, enumerable: true, configurable: true };
+      if (!ro) d.set = function (v) { this[GK][at(i)] = Number(v); };
+      Object.defineProperty(proto, n, d);
+    });
+  }
+  function same(i) { return i; }
+  function iface(C, name, parent) {
+    if (parent) Object.setPrototypeOf(C.prototype, parent.prototype);
+    tag(C.prototype, name);
+    g[name] = C;
+  }
+  function DOMPointReadOnly(x, y, z, w) { this[GK] = [num(x, 0), num(y, 0), num(z, 0), num(w, 1)]; }
+  getset(DOMPointReadOnly.prototype, ["x", "y", "z", "w"], same, true);
+  DOMPointReadOnly.prototype.toJSON = function () { return { x: this.x, y: this.y, z: this.z, w: this.w }; };
+  DOMPointReadOnly.prototype.matrixTransform = function (m) { return new DOMMatrixReadOnly(m).transformPoint(this); };
+  DOMPointReadOnly.fromPoint = function (p) { p = p || {}; return new this(p.x, p.y, p.z, p.w); };
+  function DOMPoint(x, y, z, w) { DOMPointReadOnly.call(this, x, y, z, w); }
+  iface(DOMPointReadOnly, "DOMPointReadOnly");
+  iface(DOMPoint, "DOMPoint", DOMPointReadOnly);
+  getset(DOMPoint.prototype, ["x", "y", "z", "w"], same, false);
+  DOMPoint.fromPoint = DOMPointReadOnly.fromPoint;
+
+  function DOMRectReadOnly(x, y, w, h) { this[GK] = [num(x, 0), num(y, 0), num(w, 0), num(h, 0)]; }
+  getset(DOMRectReadOnly.prototype, ["x", "y", "width", "height"], same, true);
+  var edges = {
+    top: function (r) { return Math.min(r.y, r.y + r.height); },
+    bottom: function (r) { return Math.max(r.y, r.y + r.height); },
+    left: function (r) { return Math.min(r.x, r.x + r.width); },
+    right: function (r) { return Math.max(r.x, r.x + r.width); }
+  };
+  Object.keys(edges).forEach(function (k) {
+    Object.defineProperty(DOMRectReadOnly.prototype, k, { get: function () { return edges[k](this); }, enumerable: true, configurable: true });
+  });
+  // Layout rects (getBoundingClientRect) carry their numbers as own fields.
+  DOMRectReadOnly.prototype.toJSON = function () {
+    return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+  };
+  DOMRectReadOnly.fromRect = function (r) { r = r || {}; return new this(r.x, r.y, r.width, r.height); };
+  function DOMRect(x, y, w, h) { DOMRectReadOnly.call(this, x, y, w, h); }
+  iface(DOMRectReadOnly, "DOMRectReadOnly");
+  iface(DOMRect, "DOMRect", DOMRectReadOnly);
+  getset(DOMRect.prototype, ["x", "y", "width", "height"], same, false);
+  DOMRect.fromRect = DOMRectReadOnly.fromRect;
+
+  // A matrix is 16 numbers, m11 m12 m13 m14 m21 ... m44 (column-major).
+  var IDENT = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  function mul(a, b) {
+    var o = new Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) {
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    }
+    return o;
+  }
+  function m2d(a, b, c, d, e, f) { return [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]; }
+  function rad(v) {
+    var m = /^(-?[\d.]+(?:e-?\d+)?)(deg|rad|grad|turn)?$/.exec(v);
+    if (!m) throw new SyntaxError("bad angle " + v);
+    var n = parseFloat(m[1]), u = m[2] || "deg";
+    return u === "deg" ? n * Math.PI / 180 : u === "grad" ? n * Math.PI / 200 : u === "turn" ? n * 2 * Math.PI : n;
+  }
+  function axisRot(x, y, z, angle) {
+    var len = Math.sqrt(x * x + y * y + z * z);
+    if (len === 0) return IDENT.slice();
+    x /= len; y /= len; z /= len;
+    var s = Math.sin(angle), c = Math.cos(angle), t = 1 - c;
+    return [t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
+            t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+            t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1];
+  }
+  // A CSS transform list (CSS Transforms 1 §7) as a matrix and whether it is 2D.
+  function parseTransform(text) {
+    var s = String(text).trim();
+    if (s === "" || s === "none") return { m: IDENT.slice(), is2D: true };
+    var re = /([a-zA-Z0-9]+)\(([^)]*)\)/g, m, out = IDENT.slice(), flat = true, seen = 0;
+    while ((m = re.exec(s))) {
+      seen += m[0].length;
+      var args = m[2].split(/\s*,\s*|\s+/).filter(function (x) { return x !== ""; });
+      var px = args.map(function (x) { return parseFloat(x); });
+      var t;
+      switch (m[1].toLowerCase()) {
+        case "matrix": t = m2d(px[0], px[1], px[2], px[3], px[4], px[5]); break;
+        case "matrix3d": t = px.slice(0, 16); flat = false; break;
+        case "translate": t = m2d(1, 0, 0, 1, px[0], px[1] || 0); break;
+        case "translatex": t = m2d(1, 0, 0, 1, px[0], 0); break;
+        case "translatey": t = m2d(1, 0, 0, 1, 0, px[0]); break;
+        case "translate3d": t = IDENT.slice(); t[12] = px[0]; t[13] = px[1]; t[14] = px[2]; flat = flat && !px[2]; break;
+        case "scale": t = m2d(px[0], 0, 0, args.length > 1 ? px[1] : px[0], 0, 0); break;
+        case "scalex": t = m2d(px[0], 0, 0, 1, 0, 0); break;
+        case "scaley": t = m2d(1, 0, 0, px[0], 0, 0); break;
+        case "rotate": case "rotatez": var a = rad(args[0]); t = m2d(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0); break;
+        case "skew": t = m2d(1, Math.tan(rad(args[1] || "0")), Math.tan(rad(args[0])), 1, 0, 0); break;
+        case "skewx": t = m2d(1, 0, Math.tan(rad(args[0])), 1, 0, 0); break;
+        case "skewy": t = m2d(1, Math.tan(rad(args[0])), 0, 1, 0, 0); break;
+        default: throw new DOMException("Failed to construct 'DOMMatrix': Failed to parse '" + s + "'.", "SyntaxError");
+      }
+      if (t.length !== 16 || t.some(function (x) { return x !== x; })) throw new DOMException("Failed to construct 'DOMMatrix': Failed to parse '" + s + "'.", "SyntaxError");
+      out = mul(out, t);
+    }
+    if (seen === 0) throw new DOMException("Failed to construct 'DOMMatrix': Failed to parse '" + s + "'.", "SyntaxError");
+    return { m: out, is2D: flat };
+  }
+  function DOMMatrixReadOnly(init) {
+    var m = IDENT.slice(), flat = true;
+    if (typeof init === "string") { var p = parseTransform(init); m = p.m; flat = p.is2D; }
+    else if (init && init[GK] && init[GK].m) { m = init[GK].m.slice(); flat = init[GK].is2D; }
+    else if (init && typeof init.length === "number") {
+      var a = Array.prototype.map.call(init, Number);
+      if (a.length === 6) m = m2d(a[0], a[1], a[2], a[3], a[4], a[5]);
+      else if (a.length === 16) { m = a; flat = false; }
+      else throw new TypeError("Failed to construct 'DOMMatrix': The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.");
+    } else if (init && typeof init === "object") {
+      var o = init;
+      m = m2d(num(o.m11 !== undefined ? o.m11 : o.a, 1), num(o.m12 !== undefined ? o.m12 : o.b, 0), num(o.m21 !== undefined ? o.m21 : o.c, 0),
+              num(o.m22 !== undefined ? o.m22 : o.d, 1), num(o.m41 !== undefined ? o.m41 : o.e, 0), num(o.m42 !== undefined ? o.m42 : o.f, 0));
+      flat = o.is2D !== false;
+    }
+    this[GK] = { m: m, is2D: flat };
+  }
+  var MP = DOMMatrixReadOnly.prototype;
+  var mnames = [];
+  for (var mi = 1; mi <= 4; mi++) for (var mj = 1; mj <= 4; mj++) mnames.push("m" + mi + mj);
+  function defMatrix(proto, ro) {
+    function prop(n, i) {
+      var d = { get: function () { return this[GK].m[i]; }, enumerable: true, configurable: true };
+      if (!ro) d.set = function (v) { this[GK].m[i] = Number(v); if (!(i === 0 || i === 1 || i === 4 || i === 5 || i === 12 || i === 13) && Number(v) !== IDENT[i]) this[GK].is2D = false; };
+      Object.defineProperty(proto, n, d);
+    }
+    mnames.forEach(prop);
+    ["a", "b", "c", "d", "e", "f"].forEach(function (n, k) { prop(n, [0, 1, 4, 5, 12, 13][k]); });
+  }
+  defMatrix(MP, true);
+  Object.defineProperty(MP, "is2D", { get: function () { return this[GK].is2D; }, enumerable: true, configurable: true });
+  Object.defineProperty(MP, "isIdentity", { get: function () { var m = this[GK].m; return m.every(function (x, i) { return x === IDENT[i]; }); }, enumerable: true, configurable: true });
+  function make(C, m, flat) { var o = Object.create(C.prototype); o[GK] = { m: m, is2D: flat }; return o; }
+  function invert(m) {
+    var inv = new Array(16), det;
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (det === 0) return null;
+    return inv.map(function (x) { return x / det; });
+  }
+  // Each operation returns what the matrix becomes; the *Self forms of
+  // DOMMatrix store it, the plain forms return a new DOMMatrix.
+  var ops = {
+    multiply: function (s, o) { var b = new DOMMatrixReadOnly(o)[GK]; return [mul(s.m, b.m), s.is2D && b.is2D]; },
+    preMultiply: function (s, o) { var b = new DOMMatrixReadOnly(o)[GK]; return [mul(b.m, s.m), s.is2D && b.is2D]; },
+    translate: function (s, x, y, z) { var t = IDENT.slice(); t[12] = num(x, 0); t[13] = num(y, 0); t[14] = num(z, 0); return [mul(s.m, t), s.is2D && !t[14]]; },
+    scale: function (s, sx, sy, sz, ox, oy, oz) {
+      sx = num(sx, 1); sy = num(sy, sx); sz = num(sz, 1); ox = num(ox, 0); oy = num(oy, 0); oz = num(oz, 0);
+      var t = IDENT.slice(); t[0] = sx; t[5] = sy; t[10] = sz;
+      var a = IDENT.slice(); a[12] = ox; a[13] = oy; a[14] = oz;
+      var b = IDENT.slice(); b[12] = -ox; b[13] = -oy; b[14] = -oz;
+      return [mul(mul(mul(s.m, a), t), b), s.is2D && sz === 1 && oz === 0];
+    },
+    rotate: function (s, rx, ry, rz) {
+      if (ry === undefined && rz === undefined) { rz = num(rx, 0); rx = 0; ry = 0; }
+      rx = num(rx, 0); ry = num(ry, 0); rz = num(rz, 0);
+      var m = s.m, k = Math.PI / 180;
+      if (rz) m = mul(m, axisRot(0, 0, 1, rz * k));
+      if (ry) m = mul(m, axisRot(0, 1, 0, ry * k));
+      if (rx) m = mul(m, axisRot(1, 0, 0, rx * k));
+      return [m, s.is2D && !rx && !ry];
+    },
+    rotateAxisAngle: function (s, x, y, z, a) { return [mul(s.m, axisRot(num(x, 0), num(y, 0), num(z, 0), num(a, 0) * Math.PI / 180)), s.is2D && !num(x, 0) && !num(y, 0)]; },
+    skewX: function (s, a) { return [mul(s.m, m2d(1, 0, Math.tan(num(a, 0) * Math.PI / 180), 1, 0, 0)), s.is2D]; },
+    skewY: function (s, a) { return [mul(s.m, m2d(1, Math.tan(num(a, 0) * Math.PI / 180), 0, 1, 0, 0)), s.is2D]; },
+    invert: function (s) { var i = invert(s.m); return i ? [i, s.is2D] : [IDENT.map(function () { return NaN; }), false]; },
+    flipX: function (s) { return [mul(s.m, m2d(-1, 0, 0, 1, 0, 0)), s.is2D]; },
+    flipY: function (s) { return [mul(s.m, m2d(1, 0, 0, -1, 0, 0)), s.is2D]; }
+  };
+  function DOMMatrix(init) { DOMMatrixReadOnly.call(this, init); }
+  iface(DOMMatrixReadOnly, "DOMMatrixReadOnly");
+  iface(DOMMatrix, "DOMMatrix", DOMMatrixReadOnly);
+  defMatrix(DOMMatrix.prototype, false);
+  Object.keys(ops).forEach(function (k) {
+    var name = k === "invert" ? "inverse" : k;
+    if (k !== "preMultiply") MP[name] = function () {
+      var r = ops[k].apply(null, [this[GK]].concat(Array.prototype.slice.call(arguments)));
+      return make(DOMMatrix, r[0], r[1]);
+    };
+    DOMMatrix.prototype[k + "Self"] = function () {
+      var r = ops[k].apply(null, [this[GK]].concat(Array.prototype.slice.call(arguments)));
+      this[GK] = { m: r[0], is2D: r[1] };
+      return this;
+    };
+  });
+  DOMMatrix.prototype.setMatrixValue = function (s) { this[GK] = parseTransform(s); return this; };
+  MP.transformPoint = function (p) {
+    p = p || {};
+    var m = this[GK].m, x = num(p.x, 0), y = num(p.y, 0), z = num(p.z, 0), w = num(p.w, 1);
+    return new DOMPoint(m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+                        m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w);
+  };
+  MP.toFloat32Array = function () { return new Float32Array(this[GK].m); };
+  MP.toFloat64Array = function () { return new Float64Array(this[GK].m); };
+  MP.toString = function () {
+    var m = this[GK].m;
+    return this.is2D ? "matrix(" + [m[0], m[1], m[4], m[5], m[12], m[13]].join(", ") + ")" : "matrix3d(" + m.join(", ") + ")";
+  };
+  MP.toJSON = function () {
+    var o = { a: this.a, b: this.b, c: this.c, d: this.d, e: this.e, f: this.f }, t = this;
+    mnames.forEach(function (n) { o[n] = t[n]; });
+    o.is2D = this.is2D; o.isIdentity = this.isIdentity;
+    return o;
+  };
+  [DOMMatrixReadOnly, DOMMatrix].forEach(function (C) {
+    C.fromMatrix = function (o) { return new C(o); };
+    C.fromFloat32Array = C.fromFloat64Array = function (a) { return new C(Array.from(a)); };
+  });
+  g.WebKitCSSMatrix = DOMMatrix;
+
+  // ---- Range and StaticRange (DOM §5) -------------------------------------
+  var RK = Symbol("range");
+  function domErr(msg, name) { return new DOMException(msg, name); }
+  function nodeLength(n) { var t = n.nodeType; return t === 3 || t === 4 || t === 7 || t === 8 ? n.data.length : n.childNodes.length; }
+  function indexIn(n) { var i = 0; while ((n = n.previousSibling)) i++; return i; }
+  function rootOf(n) { while (n.parentNode) n = n.parentNode; return n; }
+  function isText(n) { var t = n.nodeType; return t === 3 || t === 4 || t === 7 || t === 8; }
+  // -1, 0 or 1: boundary point (a, ao) against (b, bo) (DOM §5.2).
+  function cmpPoint(a, ao, b, bo) {
+    if (a === b) return ao === bo ? 0 : ao < bo ? -1 : 1;
+    if (b.compareDocumentPosition(a) & 4) return -cmpPoint(b, bo, a, ao);
+    if (a.contains(b)) {
+      var child = b;
+      while (child.parentNode !== a) child = child.parentNode;
+      if (indexIn(child) < ao) return 1;
+    }
+    return -1;
+  }
+  function AbstractRange() { throw new TypeError("Illegal constructor"); }
+  ["startContainer", "startOffset", "endContainer", "endOffset"].forEach(function (n, i) {
+    Object.defineProperty(AbstractRange.prototype, n, { get: function () { return this[RK][i]; }, enumerable: true, configurable: true });
+  });
+  Object.defineProperty(AbstractRange.prototype, "collapsed", {
+    get: function () { var r = this[RK]; return r[0] === r[2] && r[1] === r[3]; }, enumerable: true, configurable: true
+  });
+  iface(AbstractRange, "AbstractRange");
+  function StaticRange(init) {
+    if (!init || !init.startContainer || !init.endContainer) throw new TypeError("Failed to construct 'StaticRange': required member startContainer is undefined.");
+    this[RK] = [init.startContainer, Number(init.startOffset) || 0, init.endContainer, Number(init.endOffset) || 0];
+  }
+  iface(StaticRange, "StaticRange", AbstractRange);
+  function Range() { this[RK] = [doc, 0, doc, 0]; }
+  iface(Range, "Range", AbstractRange);
+  var doc = g.document;
+  var RP = Range.prototype;
+  ["START_TO_START", "START_TO_END", "END_TO_END", "END_TO_START"].forEach(function (n, i) { Range[n] = RP[n] = i; });
+  function checkPoint(node, offset, what) {
+    if (!node || typeof node.nodeType !== "number") throw new TypeError("Failed to execute '" + what + "' on 'Range': parameter 1 is not of type 'Node'.");
+    if (node.nodeType === 10) throw domErr("Failed to execute '" + what + "' on 'Range': The node provided is of type 'DocumentType'.", "InvalidNodeTypeError");
+    offset = Number(offset) >>> 0;
+    if (offset > nodeLength(node)) throw domErr("Failed to execute '" + what + "' on 'Range': The offset " + offset + " is larger than the node's length (" + nodeLength(node) + ").", "IndexSizeError");
+    return offset;
+  }
+  function setBoundary(r, start, node, offset) {
+    var s = r[RK];
+    if (start) {
+      s[0] = node; s[1] = offset;
+      if (rootOf(node) !== rootOf(s[2]) || cmpPoint(node, offset, s[2], s[3]) > 0) { s[2] = node; s[3] = offset; }
+    } else {
+      s[2] = node; s[3] = offset;
+      if (rootOf(node) !== rootOf(s[0]) || cmpPoint(node, offset, s[0], s[1]) < 0) { s[0] = node; s[1] = offset; }
+    }
+  }
+  function parentOf(n, what) {
+    var p = n && n.parentNode;
+    if (!p) throw domErr("Failed to execute '" + what + "' on 'Range': the given Node has no parent.", "InvalidNodeTypeError");
+    return p;
+  }
+  RP.setStart = function (n, o) { setBoundary(this, true, n, checkPoint(n, o, "setStart")); };
+  RP.setEnd = function (n, o) { setBoundary(this, false, n, checkPoint(n, o, "setEnd")); };
+  RP.setStartBefore = function (n) { setBoundary(this, true, parentOf(n, "setStartBefore"), indexIn(n)); };
+  RP.setStartAfter = function (n) { setBoundary(this, true, parentOf(n, "setStartAfter"), indexIn(n) + 1); };
+  RP.setEndBefore = function (n) { setBoundary(this, false, parentOf(n, "setEndBefore"), indexIn(n)); };
+  RP.setEndAfter = function (n) { setBoundary(this, false, parentOf(n, "setEndAfter"), indexIn(n) + 1); };
+  RP.collapse = function (toStart) {
+    var s = this[RK];
+    if (toStart) { s[2] = s[0]; s[3] = s[1]; } else { s[0] = s[2]; s[1] = s[3]; }
+  };
+  RP.selectNode = function (n) { var p = parentOf(n, "selectNode"), i = indexIn(n); this[RK] = [p, i, p, i + 1]; };
+  RP.selectNodeContents = function (n) { checkPoint(n, 0, "selectNodeContents"); this[RK] = [n, 0, n, nodeLength(n)]; };
+  Object.defineProperty(RP, "commonAncestorContainer", {
+    get: function () { var n = this[RK][0], e = this[RK][2]; while (n !== e && !n.contains(e)) n = n.parentNode; return n; },
+    enumerable: true, configurable: true
+  });
+  RP.cloneRange = function () { var r = new Range(); r[RK] = this[RK].slice(); return r; };
+  RP.detach = function () {};
+  RP.compareBoundaryPoints = function (how, src) {
+    var a = this[RK], b = src[RK];
+    if (rootOf(a[0]) !== rootOf(b[0])) throw domErr("Failed to execute 'compareBoundaryPoints' on 'Range': The source range is in a different document than this range.", "WrongDocumentError");
+    switch (Number(how)) {
+      case 0: return cmpPoint(a[0], a[1], b[0], b[1]);
+      case 1: return cmpPoint(a[2], a[3], b[0], b[1]);
+      case 2: return cmpPoint(a[2], a[3], b[2], b[3]);
+      case 3: return cmpPoint(a[0], a[1], b[2], b[3]);
+    }
+    throw domErr("Failed to execute 'compareBoundaryPoints' on 'Range': The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.", "NotSupportedError");
+  };
+  RP.comparePoint = function (n, o) {
+    var s = this[RK];
+    if (rootOf(n) !== rootOf(s[0])) throw domErr("Failed to execute 'comparePoint' on 'Range': The node provided and the Range are not in the same tree.", "WrongDocumentError");
+    o = checkPoint(n, o, "comparePoint");
+    if (cmpPoint(n, o, s[0], s[1]) < 0) return -1;
+    if (cmpPoint(n, o, s[2], s[3]) > 0) return 1;
+    return 0;
+  };
+  RP.isPointInRange = function (n, o) {
+    var s = this[RK];
+    if (rootOf(n) !== rootOf(s[0])) return false;
+    o = checkPoint(n, o, "isPointInRange");
+    return cmpPoint(n, o, s[0], s[1]) >= 0 && cmpPoint(n, o, s[2], s[3]) <= 0;
+  };
+  RP.intersectsNode = function (n) {
+    var s = this[RK];
+    if (rootOf(n) !== rootOf(s[0])) return false;
+    var p = n.parentNode;
+    if (!p) return true;
+    var i = indexIn(n);
+    return cmpPoint(p, i, s[2], s[3]) < 0 && cmpPoint(p, i + 1, s[0], s[1]) > 0;
+  };
+  function contained(n, s) { return rootOf(n) === rootOf(s[0]) && cmpPoint(n, 0, s[0], s[1]) > 0 && cmpPoint(n, nodeLength(n), s[2], s[3]) < 0; }
+  RP.toString = function () {
+    var s = this[RK], out = "";
+    if (s[0] === s[2] && s[0].nodeType === 3) return s[0].data.slice(s[1], s[3]);
+    if (s[0].nodeType === 3) out += s[0].data.slice(s[1]);
+    var top = this.commonAncestorContainer;
+    (function walk(n) {
+      for (var c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) { if (c !== s[0] && c !== s[2] && contained(c, s)) out += c.data; }
+        else walk(c);
+      }
+    })(top);
+    if (s[2].nodeType === 3 && s[2] !== s[0]) out += s[2].data.slice(0, s[3]);
+    return out;
+  };
+  // Clone, extract or delete the contents (DOM §5.5 "extract" and "clone").
+  function contents(range, mode) {
+    var s = range[RK], frag = doc.createDocumentFragment();
+    if (s[0] === s[2] && s[1] === s[3]) return frag;
+    var sn = s[0], so = s[1], en = s[2], eo = s[3];
+    if (sn === en && isText(sn)) {
+      var c = sn.cloneNode(false); c.data = sn.data.slice(so, eo);
+      if (mode !== 2) frag.appendChild(c);
+      if (mode !== 0) sn.data = sn.data.slice(0, so) + sn.data.slice(eo);
+      if (mode !== 0) { s[2] = sn; s[3] = so; }
+      return frag;
+    }
+    var common = sn;
+    while (common !== en && !common.contains(en)) common = common.parentNode;
+    var first = null, last = null, kids = [];
+    for (var k = common.firstChild; k; k = k.nextSibling) {
+      if (contained(k, s)) kids.push(k);
+      else if (k !== sn && k.contains(sn) && !k.contains(en) || k === sn && !sn.contains(en)) first = k;
+      else if (k !== en && k.contains(en) && !k.contains(sn) || k === en && !en.contains(sn)) last = k;
+    }
+    if (sn.contains(en)) first = null;
+    if (en.contains(sn)) last = null;
+    var newNode = sn, newOffset = so;
+    if (!sn.contains(en)) {
+      var ref = sn;
+      while (ref.parentNode && !ref.parentNode.contains(en)) ref = ref.parentNode;
+      newNode = ref.parentNode; newOffset = indexIn(ref) + 1;
+    }
+    function sub(a, ao, b, bo, into) {
+      var r = new Range(); r[RK] = [a, ao, b, bo];
+      into.appendChild(contents(r, mode));
+    }
+    if (first) {
+      if (isText(first)) {
+        var c1 = sn.cloneNode(false); c1.data = sn.data.slice(so);
+        frag.appendChild(c1);
+        if (mode !== 0) sn.data = sn.data.slice(0, so);
+      } else {
+        var f1 = first.cloneNode(false); frag.appendChild(f1);
+        sub(sn, so, first, nodeLength(first), f1);
+      }
+    }
+    kids.forEach(function (k) { frag.appendChild(mode === 0 ? k.cloneNode(true) : k); });
+    if (last) {
+      if (isText(last)) {
+        var c2 = en.cloneNode(false); c2.data = en.data.slice(0, eo);
+        frag.appendChild(c2);
+        if (mode !== 0) en.data = en.data.slice(eo);
+      } else {
+        var l1 = last.cloneNode(false); frag.appendChild(l1);
+        sub(last, 0, en, eo, l1);
+      }
+    }
+    if (mode !== 0) range[RK] = [newNode, newOffset, newNode, newOffset];
+    return frag;
+  }
+  RP.cloneContents = function () { return contents(this, 0); };
+  RP.extractContents = function () { return contents(this, 1); };
+  RP.deleteContents = function () { contents(this, 2); };
+  RP.insertNode = function (node) {
+    var s = this[RK], sn = s[0], parent, ref;
+    if (isText(sn)) {
+      parent = parentOf(sn, "insertNode");
+      ref = doc.createTextNode(sn.data.slice(s[1]));
+      sn.data = sn.data.slice(0, s[1]);
+      parent.insertBefore(ref, sn.nextSibling);
+    } else {
+      parent = sn; ref = sn.childNodes[s[1]] || null;
+    }
+    var count = node.nodeType === 11 ? node.childNodes.length : 1;
+    var collapsed = s[0] === s[2] && s[1] === s[3];
+    parent.insertBefore(node, ref);
+    var at = ref ? indexIn(ref) : parent.childNodes.length;
+    if (collapsed) { s[2] = parent; s[3] = at; }
+    if (!isText(sn)) { s[0] = parent; s[1] = at - count; }
+  };
+  RP.surroundContents = function (n) {
+    var frag = this.extractContents();
+    while (n.firstChild) n.removeChild(n.firstChild);
+    this.insertNode(n);
+    n.appendChild(frag);
+    this.selectNode(n);
+  };
+  RP.createContextualFragment = function (html) {
+    var t = doc.createElement("template");
+    t.innerHTML = String(html);
+    var frag = doc.createDocumentFragment();
+    while (t.content.firstChild) frag.appendChild(t.content.firstChild);
+    return frag;
+  };
+  function rangeElement(r) { var n = r.commonAncestorContainer; return n.nodeType === 1 ? n : n.parentElement || doc.documentElement; }
+  RP.getBoundingClientRect = function () {
+    var b = rangeElement(this).getBoundingClientRect();
+    return this.collapsed ? new DOMRect(b.left, b.top, 0, b.height) : new DOMRect(b.left, b.top, b.width, b.height);
+  };
+  RP.getClientRects = function () { var b = this.getBoundingClientRect(); return b.width || b.height ? [b] : []; };
+  if (doc) {
+    Object.getPrototypeOf(doc).createRange = function createRange() { return new Range(); };
+  }
+
+  // ---- Option and Audio (HTML §4.10.10, §4.8.9) ---------------------------
+  if (doc && typeof g.HTMLOptionElement === "function") {
+    var Option = function Option(text, value, defaultSelected, selected) {
+      if (!new.target) throw new TypeError("Failed to construct 'Option': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      var o = doc.createElement("option");
+      if (text !== undefined && String(text) !== "") o.appendChild(doc.createTextNode(String(text)));
+      if (value !== undefined) o.setAttribute("value", String(value));
+      if (defaultSelected) o.setAttribute("selected", "");
+      if (selected) o.selected = true;
+      return o;
+    };
+    Option.prototype = g.HTMLOptionElement.prototype;
+    g.Option = Option;
+  }
+  if (doc && typeof g.HTMLAudioElement === "function") {
+    var Audio = function Audio(src) {
+      if (!new.target) throw new TypeError("Failed to construct 'Audio': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      var a = doc.createElement("audio");
+      a.setAttribute("preload", "auto");
+      if (src !== undefined) a.setAttribute("src", String(src));
+      return a;
+    };
+    Audio.prototype = g.HTMLAudioElement.prototype;
+    g.Audio = Audio;
+  }
+
+  // ---- Element scrolling (CSSOM View §7) ---------------------------------
+  // Garlic does not scroll inside elements: the root element's position is
+  // the window's, and any other element keeps the numbers a script stores.
+  var EP = g.Element && g.Element.prototype;
+  if (EP && !("scrollTop" in EP)) {
+    var SK = Symbol("scroll");
+    var isRoot = function (el) { return el === doc.documentElement; };
+    ["scrollLeft", "scrollTop"].forEach(function (n, i) {
+      Object.defineProperty(EP, n, {
+        get: function () {
+          if (isRoot(this)) return i ? g.scrollY : g.scrollX;
+          return this[SK] ? this[SK][i] : 0;
+        },
+        set: function (v) {
+          v = Number(v) || 0;
+          if (isRoot(this)) { g.scrollTo(i ? g.scrollX : v, i ? v : g.scrollY); return; }
+          if (!this[SK]) Object.defineProperty(this, SK, { value: [0, 0], writable: true });
+          this[SK][i] = Math.max(0, v);
+        },
+        enumerable: true,
+        configurable: true
+      });
+    });
+    var scrollArgs = function (el, a, b, by) {
+      var left = el.scrollLeft, top = el.scrollTop;
+      if (a !== null && typeof a === "object") {
+        if (a.left !== undefined) left = (by ? left : 0) + Number(a.left);
+        if (a.top !== undefined) top = (by ? top : 0) + Number(a.top);
+      } else if (a !== undefined) {
+        left = (by ? left : 0) + (Number(a) || 0); top = (by ? top : 0) + (Number(b) || 0);
+      }
+      el.scrollLeft = left; el.scrollTop = top;
+    };
+    EP.scrollTo = EP.scroll = function scrollTo(a, b) { scrollArgs(this, a, b, false); };
+    EP.scrollBy = function scrollBy(a, b) { scrollArgs(this, a, b, true); };
+    if (doc && !("scrollingElement" in doc)) {
+      Object.defineProperty(Object.getPrototypeOf(doc), "scrollingElement", { get: function () { return this.documentElement; }, enumerable: true, configurable: true });
+    }
+  }
+
+  // ---- DOMTokenList is iterable (DOM §7.1) -------------------------------
+  var TP = g.DOMTokenList && g.DOMTokenList.prototype;
+  if (TP && !TP[Symbol.iterator]) {
+    var tokens = function (l) { var out = []; for (var i = 0; i < l.length; i++) out.push(l.item(i)); return out; };
+    TP.values = TP[Symbol.iterator] = function values() { return tokens(this)[Symbol.iterator](); };
+    TP.keys = function keys() { return tokens(this).keys(); };
+    TP.entries = function entries() { return tokens(this).entries(); };
+    TP.forEach = function forEach(cb, thisArg) { var l = this; tokens(l).forEach(function (v, i) { cb.call(thisArg, v, i, l); }); };
+    TP.supports = function supports() { return true; };
+    TP.toString = function toString() { return this.value; };
+  }
+
+  // ---- requestIdleCallback's deadline (Cooperative Scheduling §4) ---------
+  // The virtual clock stands still inside a script, so each check of the
+  // time left spends a tenth of a millisecond of the 50 ms idle period:
+  // loops that run "while time remains" end.
+  if (typeof g.requestIdleCallback === "function" && !g.cancelIdleCallback) {
+    var ric = g.requestIdleCallback;
+    function IdleDeadline() { throw new TypeError("Illegal constructor"); }
+    iface(IdleDeadline, "IdleDeadline");
+    g.requestIdleCallback = function requestIdleCallback(cb, opts) {
+      if (typeof cb !== "function") throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': The callback provided as parameter 1 is not a function.");
+      return ric.call(g, function () {
+        var left = 50, dl = Object.create(IdleDeadline.prototype);
+        Object.defineProperty(dl, "didTimeout", { value: false, enumerable: true });
+        dl.timeRemaining = function timeRemaining() { left = Math.max(0, left - 0.1); return left; };
+        cb(dl);
+      }, opts);
+    };
+    g.cancelIdleCallback = function cancelIdleCallback(id) { g.clearTimeout(id); };
   }
 })(this);
 """

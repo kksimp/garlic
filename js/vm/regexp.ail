@@ -297,6 +297,70 @@ fn Vm.regexp_split(mut self, rv Value, s str, limit int) Value ! Thrown
     out.push(Str(from_units(us[start..])))
     array(out)
 
+## The `groups` object of a match: every named group, undefined if it did
+## not take part.
+fn Vm.named_groups(mut self, f Found, names List[str]) Value
+    g := plain()
+    for k in names
+        g.props[k] = data(if t := f.named.get(k) then Value.Str(t) else Undef)
+    Value.Obj(g)
+
+## The names of a pattern's named groups, in order: each `(?<name>` outside
+## a class and not escaped (lookbehinds are `(?<=` and `(?<!`).
+fn group_names(src str) List[str]
+    cs := src.chars()
+    mut out := List[str]()
+    mut in_class := false
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == '\\'
+            i += 2
+            continue
+        if in_class
+            in_class = c != ']'
+        elif c == '['
+            in_class = true
+        elif c == '('
+            and i + 3 < cs.len()
+            and cs[i + 1] == '?'
+            and cs[i + 2] == '<'
+            and cs[i + 3] != '='
+            and cs[i + 3] != '!'
+            mut j := i + 3
+            while j < cs.len() and cs[j] != '>'
+                j += 1
+            out.push(src.slice(i + 3, j))
+        i += 1
+    out
+
+## GetSubstitution's `$<name>` (§22.2.6.11 step 12): the named group's text,
+## with each `$` doubled so `expand_replacement` keeps it literal. Without
+## named groups `$<` is literal text.
+fn expand_named(rep str, named Map[str, str], has_named bool) str
+    if not has_named or not rep.contains("$<")
+        return rep
+    cs := rep.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        if cs[i] == '$' and i + 1 < cs.len() and cs[i + 1] == '$'
+            out.push("$$")
+            i += 2
+            continue
+        if cs[i] == '$' and i + 1 < cs.len() and cs[i + 1] == '<'
+            mut j := i + 2
+            while j < cs.len() and cs[j] != '>'
+                j += 1
+            if j < cs.len()
+                name := rep.slice(i + 2, j)
+                out.push((named.get(name) else "").replace("$", "$$"))
+                i = j + 1
+                continue
+        out.push("{cs[i]}")
+        i += 1
+    out.join("")
+
 fn Vm.regexp_replace(mut self, rv Value, s str, replacement Value, all bool) Value ! Thrown
     p := self.regexp_parts(rv)?
     if all and not p.global
@@ -308,6 +372,7 @@ fn Vm.regexp_replace(mut self, rv Value, s str, replacement Value, all bool) Val
     ) else (if f := find_from(p.re, s, 0) then [f] else List[Found]())
     if p.global
         set_own(p.o, "lastIndex", Num(0.0))?
+    names := group_names(plain_string(p.o, "source") else "")
     mut out := List[str]()
     mut last := 0
     for f in found
@@ -319,10 +384,12 @@ fn Vm.regexp_replace(mut self, rv Value, s str, replacement Value, all bool) Val
                 cargs.push(if t := g then Value.Str(t) else Undef)
             cargs.push(Num(f.start.to_float()))
             cargs.push(Str(s))
+            if names.len() > 0
+                cargs.push(self.named_groups(f, names))
             out.push(to_string(call(replacement, Undef, cargs)?)?)
         else
             out.push(expand_replacement(
-                to_string(replacement)?,
+                expand_named(to_string(replacement)?, f.named, names.len() > 0),
                 matched,
                 from_units(us[0..f.start]),
                 from_units(us[f.end..]),
