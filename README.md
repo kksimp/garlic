@@ -30,7 +30,7 @@ Native macOS window (needs the SwiftUI host, ADR 0838): `../ail/tools/app-host/m
 
 | Module | Does |
 |---|---|
-| `html/` | WHATWG tokenizer and a simplified tree builder; `html.parse(src).dump()` prints the html5lib-tests tree format; mutation functions (`set_attr`, `append`, `insert_before`, `detach`, `set_text`, `create`) record what changed |
+| `html/` | WHATWG tokenizer and tree builder (all insertion modes, adoption agency, foster parenting, templates, foreign content); `html.parse(src).dump()` prints the html5lib-tests tree format; mutation functions (`set_attr`, `append`, `insert_before`, `detach`, `set_text`, `create`) record what changed |
 | `css/` | CSS parser, selector matching and cascade (the properties text cells use) |
 | `page/` | text-cell layout, link numbering, boxes with roles, names and positions, the page model JSON, URL resolution (RFC 3986) |
 | `draw/` | the display list and colors both windows share |
