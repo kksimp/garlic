@@ -71,8 +71,14 @@ way the editor's screen does (ADR 0181).
 
 - **Fetch and follow**: `http`, `https` and local files (redirects followed
   by `std.net`); relative links resolved against the page URL (RFC 3986).
+  A non-ASCII host name (typed, in a link, or in JS `URL`) is sent in its
+  ASCII form, `bücher.example` as `xn--bcher-kva.example` (`page.ascii_host`).
 - **Read**: headings, paragraphs, lists, block quotes, `pre`, horizontal
   rules, simple tables and inline emphasis, wrapped to the window width.
+  Lines break at spaces and where UAX #14 allows inside a run (`unicode.line_segments`
+  via `page.line_pieces`, in text cells and pixels): after hyphens, between Chinese
+  and Japanese characters, never before `。` or `)`. Runs of ASCII letters, digits and
+  `.,:;'"` skip the tables.
   Links are numbered `[3]`, and the title is in the window title.
 - **Navigate**: Tab and Shift-Tab move between links, Enter or a click
   follows, Backspace goes back and Alt-Right forward (the last 16 pages left are kept, tree and scroll place, so neither fetches), Up/Down/PageUp/PageDown/Home/End and the
