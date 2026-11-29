@@ -521,6 +521,25 @@ it comes later for speed, and these frames will move onto it).
   release, but Garlic does not keep the screen awake. IndexedDB is
   complete enough for stores, indexes, key ranges and cursors, but lives
   in memory for the life of the page: nothing is written to disk yet.
+- Ranges and geometry (platform.ail): `Range` (boundary points, compare,
+  `toString`, clone/extract/delete/insert, `createContextualFragment`;
+  its rects are its common ancestor's box), `StaticRange`, `DOMRect`,
+  `DOMPoint` and `DOMMatrix` (CSS transform strings, 2D and 3D; also
+  `WebKitCSSMatrix`); `getBoundingClientRect` returns a `DOMRect`.
+  Elements do not scroll: `scrollTop`/`scrollLeft` keep what a script
+  stores (Chrome clamps them to 0 on a box that cannot scroll), and the
+  root element's are the window's. `offsetTop`/`offsetLeft` are from the
+  page, as if `body` were every element's `offsetParent`. The virtual
+  clock stands still in a script, so an idle deadline's `timeRemaining()`
+  drops 0.1 ms per call from 50 ms. A constructed `CSSStyleSheet` holds
+  rules but applies nowhere (`adoptedStyleSheets` is not applied).
+  Namespaces are not stored per node: an element is SVG inside `<svg>`
+  (up to `foreignObject`), MathML inside `<math>`, or what
+  `createElementNS` gave it; SVG elements get `SVGElement` prototypes and
+  keep their lower-case `tagName`. `document.fonts` is always loaded and a
+  `FontFace` loads at once (Garlic draws with its own fonts).
+  `elementFromPoint` is the last element in tree order whose box holds the
+  point.
 - BigInt literals (`10n`).
 - Regular expression pattern syntax (§22.2.1): the literal's body and flags
   are checked, and the pattern is checked when the regex engine compiles it.

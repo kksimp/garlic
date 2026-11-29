@@ -10,7 +10,50 @@ pub fn normalize_url(href str) str
     host := rest.slice(0, cut).to_lower()
     tail := rest.slice(cut, rest.chars().len())
     path := if tail.starts_with("/") then tail else "/{tail}"
-    "{href.slice(0, scheme_end).to_lower()}://{host}{path}"
+    without_dots("{href.slice(0, scheme_end).to_lower()}://{host}{path}")
+
+## Whether `u` starts with a scheme and ":" (URL §4.4 scheme state):
+## ASCII alpha, then alphanumerics, "+", "-" or ".".
+pub fn has_scheme(u str) bool
+    cs := u.chars()
+    if cs.len() == 0 or not cs[0].is_alpha() or cs[0].code() > 127
+        return false
+    for i in 1..cs.len()
+        c := cs[i]
+        if c == ':'
+            return true
+        if c.code() > 127 or not (c.is_alpha() or c.is_digit() or c == '+' or c == '-' or c == '.')
+            return false
+    false
+
+## `href` (scheme "://" host path) with the path's "." and ".." segments
+## resolved (URL §4.4 path state); the query and fragment are left alone.
+pub fn without_dots(href str) str
+    scheme_end := href.find("://") else return href
+    cs := href.chars()
+    start := scheme_end + 3 + first_of(href.slice(scheme_end + 3, cs.len()), "/?#")
+    if start >= cs.len() or cs[start] != '/'
+        return href
+    end := start + first_of(href.slice(start, cs.len()), "?#")
+    path := href.slice(start, end)
+    if not path.contains(".") and not path.contains("%2")
+        return href
+    segs := path.split("/")
+    mut out := List[str]()
+    for i in 1..segs.len()
+        seg := segs[i].to_lower()
+        last := i == segs.len() - 1
+        if seg == ".." or seg == ".%2e" or seg == "%2e." or seg == "%2e%2e"
+            if out.len() > 0
+                out.pop()
+            if last
+                out.push("")
+        elif seg == "." or seg == "%2e"
+            if last
+                out.push("")
+        else
+            out.push(segs[i])
+    "{href.slice(0, start)}/{out.join("/")}{href.slice(end, cs.len())}"
 
 pub fn Vm.url_setup(mut self)
     object_proto := proto_of("Object")
@@ -63,18 +106,31 @@ fn Vm.make_url(mut self, args List[Value], new_target Value) Value ! Thrown
         return type_error("Failed to construct 'URL': 1 argument required, but only 0 present.")
     u := to_string(args[0])?
     mut href := u.trim()
-    if not href.contains("://")
-        and not href.starts_with("data:")
-        and not href.starts_with("about:")
-        and not href.starts_with("mailto:")
-        and not href.starts_with("javascript:")
+    if not has_scheme(href)
         base := arg_at(args, 1)
         if base == Undef
             return type_error("Failed to construct 'URL': Invalid URL")
-        b := to_string(base)?
-        if not b.contains("://")
+        b := to_string(base)?.trim()
+        if not has_scheme(b)
             return type_error("Failed to construct 'URL': Invalid base URL")
-        href = resolve_against(normalize_url(b), href)
+        if b.contains("://")
+            href = resolve_against(normalize_url(b), href)
+        else
+            # A base with no host, such as "x:/": a path base resolves
+            # against its path; an opaque one ("mailto:a") only takes a
+            # fragment (URL §4.4 no scheme state).
+            colon := b.find(":") else 0
+            scheme := b.slice(0, colon + 1)
+            rest := b.slice(colon + 1, b.chars().len())
+            if href.starts_with("#")
+                href = "{b.split("#")[0]}{href}"
+            elif not rest.starts_with("/")
+                return type_error("Failed to construct 'URL': Invalid URL")
+            else
+                marker := "{scheme}//host.invalid"
+                whole := resolve_against("{marker}{rest}", href)
+                tail := whole.slice(marker.chars().len(), whole.chars().len())
+                href = if whole.starts_with(marker) then "{scheme}{tail}" else whole
     o := object("URL", proto_of("URL"))
     o.prim = Str(normalize_url(href))
     Value.Obj(o)
@@ -147,6 +203,14 @@ fn Vm.make_params(mut self, args List[Value]) Value ! Thrown
     oo := obj_of(out) else return out
     if io.class == "Array"
         for pair in io.elems
+            oo.elems.push(Str(to_string(get(pair, "0")?)?))
+            oo.elems.push(Str(to_string(get(pair, "1")?)?))
+        return out
+    # Any other iterable of pairs: FormData, a Map, entries() (URL §6.2).
+    if items := drain_iterator(init)?
+        for pair in items
+            if self.iterate(pair)?.len() != 2
+                return type_error("Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements")
             oo.elems.push(Str(to_string(get(pair, "0")?)?))
             oo.elems.push(Str(to_string(get(pair, "1")?)?))
         return out
