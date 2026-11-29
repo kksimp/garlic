@@ -450,11 +450,11 @@ pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
                 return self.reference_error("Cannot access '{name}' before initialization")
             return e.vars.value_at(i)
         if name == "arguments" and e.has_this and e.is_function and e != self.global_env
-            if is_obj(e.func)
+            if e.func != none
                 args := self.make_arguments(e.args)
                 e.vars.set("arguments", Binding(value: args, mutable: true, ready: true))
                 return args
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             # The global object's own data properties: what has_property
             # and get_from would find, with one map lookup.
             if o.class == "global"
@@ -462,7 +462,7 @@ pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
                 if j >= 0 and not o.props.is_accessor_at(j)
                     return o.props.value_at(j)
             if has_property(o, name)
-                return get_from(o, name, e.object)
+                return get_from(o, name, env_object(e))
         e = e.parent else break
     return self.reference_error("{name} is not defined")
 
@@ -472,7 +472,7 @@ pub fn Vm.is_declared(self, name str, env ref Env) bool
     while true
         if e.vars.contains(name)
             return true
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             if has_property(o, name)
                 return true
         e = e.parent else return false
@@ -491,11 +491,11 @@ pub fn Vm.assign_name(mut self, name str, v Value, env ref Env) ! Thrown
             # Ready and mutable: only the value changes.
             e.vars.set_value_at(i, v)
             return
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             if has_property(o, name) or e.parent == none
                 if e.parent == none and not has_property(o, name) and env.strict
                     return self.reference_error("{name} is not defined")
-                put_obj(o, name, v, e.object)?
+                put_obj(o, name, v, env_object(e))?
                 return
         e = e.parent else break
     put_obj(self.global_obj, name, v, Obj(global_obj))?
@@ -507,14 +507,15 @@ pub fn copy_env(e ref Env) ref Env
         is_function: e.is_function,
         has_this: e.has_this,
         strict: e.strict,
-        object: e.object,
         this_val: e.this_val,
-        this_ready: e.this_ready,
-        new_target: e.new_target,
-        home: e.home,
         func: e.func,
         args: e.args,
+        extra: copy_extra(e.extra),
     )
+
+fn copy_extra(x ref EnvExtra?) ref EnvExtra?
+    y := x else return none
+    ref EnvExtra(object: y.object, this_ready: y.this_ready, new_target: y.new_target, home: y.home)
 
 pub fn Vm.make_arguments(mut self, args List[Value]) Value
     o := object("Arguments", proto_of("Object"))
@@ -742,7 +743,7 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
         Labeled(label, body, _) => self.labeled(label, body, env, labels)
         With(object, body, _) =>
             w := new_env(env, false)
-            w.object = Obj(self.to_object(self.eval(object, env)?)?)
+            set_env_object(w, Obj(self.to_object(self.eval(object, env)?)?))
             self.exec_in(body, w, none)
 
 # The statements with loops or several steps run in functions of their own,
@@ -1217,7 +1218,7 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
             self.chain_shorted = false
             v
         Paren(inner, _) => self.eval(inner, env)
-        NewTarget => this_scope(env).new_target
+        NewTarget => env_new_target(this_scope(env))
         Super => return self.syntax_error("'super' keyword unexpected here")
         Spread => return self.syntax_error("Unexpected token '...'")
         PrivName(name, _) => Value.Str("{PRIVATE}{name}")
@@ -1401,7 +1402,7 @@ fn array_fast_get(base Value, kv Value) Value?
         Obj(o) =>
             if i < o.elems.len()
                 # A hole reads through the prototype: the slow path.
-                if o.holey and is_hole(o.elems[i])
+                if is_holey(o) and is_hole(o.elems[i])
                     return none
                 return o.elems[i]
             none
@@ -1415,7 +1416,7 @@ fn array_fast_get(base Value, kv Value) Value?
 ## writable data property, so no setter on the prototype chain can apply.
 fn array_fast_set(base Value, kv Value, v Value) bool
     o := obj_of(base) else return false
-    if o.frozen
+    if is_frozen(o)
         return false
     n := num_of(kv) else return false
     i := as_index(n) else return false
@@ -1426,7 +1427,7 @@ fn array_fast_set(base Value, kv Value, v Value) bool
 
 ## `super[key]` with the current `this` as the receiver.
 fn Vm.get_super(mut self, key str, env ref Env) Value ! Thrown
-    home := this_scope(env).home
+    home := env_home(this_scope(env))
     match home
         Obj(h) =>
             match h.proto
@@ -1437,7 +1438,7 @@ fn Vm.get_super(mut self, key str, env ref Env) Value ! Thrown
 ## `this` (§9.4.4 ResolveThisBinding).
 fn Vm.this_value(mut self, env ref Env) Value ! Thrown
     scope := this_scope(env)
-    if not scope.this_ready
+    if not env_this_ready(scope)
         return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
     scope.this_val
 
@@ -2030,11 +2031,11 @@ fn Vm.function_env(
 ) ref Env
     env := new_env(scope, true)
     env.strict = fun.strict
-    env.func = Obj(fobj)
+    env.func = fobj
     if not fun.is_arrow
         env.has_this = true
-        env.home = home
-        env.new_target = new_target
+        set_env_home(env, home)
+        set_env_new_target(env, new_target)
         if fun.strict
             env.this_val = this_val
         else
@@ -2100,7 +2101,7 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
                 if i := info
                     self.init_fields(this_obj, i)?
             env := self.function_env(o, fun, scope, home, this_obj, new_target)
-            env.this_ready = not derived
+            set_env_this_ready(env, not derived)
             mut result := Value.Undef
             if derived and info_implicit(info)
                 result = self.super_construct(env, args)?
@@ -2110,7 +2111,7 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
                 return result
             if derived and result != Value.Undef
                 return self.type_error("Derived constructors may only return object or undefined")
-            if not env.this_ready
+            if not env_this_ready(env)
                 return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
             env.this_val
 
@@ -2125,17 +2126,15 @@ fn Vm.super_call(mut self, args List[syntax.Expr], env ref Env) Value ! Thrown
     self.super_construct(this_scope(env), xs)
 
 fn Vm.super_construct(mut self, fenv ref Env, args List[Value]) Value ! Thrown
-    f := match fenv.func
-        Obj(x) => x
-        Undef | Null | Bool | Num | Str | Big | Sym => return self.syntax_error("'super' keyword unexpected here")
+    f := fenv.func else return self.syntax_error("'super' keyword unexpected here")
     parent := f.proto
     if not self.is_constructor(parent)
         return self.type_error("Super constructor {describe(parent)} of anonymous class is not a constructor")
-    result := self.construct(parent, args, fenv.new_target)?
-    if fenv.this_ready
+    result := self.construct(parent, args, env_new_target(fenv))?
+    if env_this_ready(fenv)
         return self.reference_error("Super constructor may only be called once")
     fenv.this_val = result
-    fenv.this_ready = true
+    set_env_this_ready(fenv, true)
     if c := f.call
         if i := class_info_of(c)
             self.init_fields(result, i)?
@@ -2149,7 +2148,7 @@ fn Vm.init_fields(mut self, obj Value, info ClassInfo) ! Thrown
     env := new_env(info.scope, true)
     env.has_this = true
     env.this_val = obj
-    env.home = info.home
+    set_env_home(env, info.home)
     env.strict = true
     for i in 0..info.fields.len()
         m := info.fields[i]
@@ -2296,7 +2295,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
     static_env := new_env(class_env, true)
     static_env.has_this = true
     static_env.this_val = Obj(ctor)
-    static_env.home = Obj(ctor)
+    set_env_home(static_env, Obj(ctor))
     static_env.strict = true
     for m in c.members
         if m.is_static and m.kind == "field"
