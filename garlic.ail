@@ -146,6 +146,11 @@ struct Browser
     ## Pictures left for later in the window: far from what it shows, they
     ## are fetched when a scroll brings them near (`Gui.picture_step`).
     pics_left bool
+    ## Whether the system colour scheme is dark: `prefers-color-scheme`,
+    ## `light-dark()`, `color-scheme` and `matchMedia` follow it. Light when
+    ## unknown (Kaleb, 2026-11-29): headless runs unless `--dark`, and the
+    ## window until the host reports its appearance (std.app.30).
+    dark bool
 
 ## A page as it was left: its tree, style sheets and place.
 struct Kept
@@ -1966,6 +1971,7 @@ fn Browser.empty(url str, width int, height int) Browser
         cells: true,
         pics_due: false,
         pics_left: false,
+        dark: false,
     )
     b
 
@@ -1996,7 +2002,7 @@ fn Browser.lay_cells(mut self)
 fn Browser.lay_pixels(mut self, width float) gfx.Scene
     self.whole_sheet()
     high := (width * 5.0 / 8.0).max(1.0)
-    sheet := css.for_size(self.whole, width.to_int().max(1), high.to_int().max(1), true)
+    sheet := css.for_size(self.whole, width.to_int().max(1), high.to_int().max(1), self.dark)
     gfx.layout_env(self.doc, self.url, width, high, sheet, self.sizes, {}, -1)
 
 ## Rows of page the window shows: all but the status row.
@@ -2136,6 +2142,22 @@ fn Browser.viewport(
     mut s := self.js else return
     s.viewport(w, h, dpr, page_height, screen_w, screen_h)
     self.js = s
+
+## Switches the system colour scheme the page sees to dark (`dark`) or
+## light: its scripts are told, and the next frame lays it out again.
+fn Browser.set_dark(mut self, dark bool)
+    if dark == self.dark
+        return
+    self.dark = dark
+    self.stamp += 1
+    if s0 := self.js
+        mut s := s0
+        s.scheme(dark)
+        self.js = s
+    if l0 := self.ld.live
+        mut live := l0
+        live.scheme(dark)
+        self.ld.live = live
 
 ## Remembers what the page logged and requested, for the page model.
 fn Browser.record(mut self, out jsdom.Outcome)
@@ -2357,7 +2379,7 @@ fn Browser.script_step(mut self)
         return
     now := time.now_ms().to_float()
     t_run := time.now_ms()
-    self.ld.live = jsdom.begin(
+    mut live := jsdom.begin(
         self.ld.d,
         script_url(at),
         scripts,
@@ -2368,6 +2390,8 @@ fn Browser.script_step(mut self)
         5000000,
         self.workers,
     )
+    live.scheme(self.dark)
+    self.ld.live = live
     spent(self.perf, "script.run", t_run)
     limit := script_ms()
     self.ld.deadline = if limit > 0 then time.now_ms() + limit else 0
@@ -3725,13 +3749,13 @@ fn Gui.refresh(mut self)
             spent(self.b.perf, "fetch.images", t_images)
         t_pixels := time.now_ms()
         high := self.area_h.max(1.0)
-        key := "{self.b.whole_sheet()}:{self.area_w}:{high}"
+        key := "{self.b.whole_sheet()}:{self.area_w}:{high}:{self.b.dark}"
         if key != self.sheet_key
             self.page_sheet = css.for_size(
                 self.b.whole,
                 self.area_w.to_int().max(1),
                 high.to_int().max(1),
-                true,
+                self.b.dark,
             )
             self.sheet_key = key
         self.scene = gfx.layout_env(
@@ -3786,6 +3810,7 @@ fn pic_src(op draw.Op) str
     match op
         Pic(_, _, _, _, src) => src
         Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => ""
+        Clip(_, _, _, _) | Unclip => ""
 
 ## A click at (`x`, `y`) points in the page area: uses the target there.
 fn Gui.click(mut self, x float, y float)
@@ -3964,7 +3989,15 @@ fn Gui.marked(self) List[draw.Op]
                 ))
                 i += 1
                 out.push(op)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => out.push(op)
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => out.push(op)
     out
 
 ## Scrolls to the next line of the page with `needle` in it (case does not
@@ -3990,7 +4023,15 @@ fn Gui.find_step(mut self, needle str, dir int)
         match op
             Str(_, y, t, _, _, _, _, _, _) => if t.to_lower().contains(want)
                 ys.push(y)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => ys = ys
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => ys = ys
     self.find_n = ys.len()
     if ys.len() == 0
         self.b.message = "`{needle}` not found"
@@ -4058,7 +4099,15 @@ fn Gui.selected(self) Map[int, (int, int)]
                     to = tmp
                 if from < to
                     out[k - 1] = (from, to)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => k = k
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => k = k
     out
 
 ## The top and bottom of the text line at height `py` of the page: the
@@ -4075,7 +4124,15 @@ fn Gui.line_at(self, py float)(float, float)
                 if d < best_d
                     best_d = d
                     best = (y, y + h)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => best = best
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => best = best
     best
 
 ## The horizontal extent of the column of text at `px` on the line
@@ -4089,7 +4146,15 @@ fn Gui.column_at(self, px float, line (float, float))(float, float)
                 mid := y + size * 0.65
                 if mid >= line.0 - 2.0 and mid <= line.1 + 2.0
                     runs.push((x, x + gfx.text_width(t, size, bold, font == "mono")))
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => runs = runs
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => runs = runs
     if runs.len() == 0
         return (px, px)
     mut seed := runs[0]
@@ -4171,7 +4236,15 @@ fn Gui.selection(self) str
                     last_top = y
                     last_bottom = y + size * 1.3
                     last_piece = piece
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => k = k
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => k = k
     parts.join("")
 
 ## A press on the page starts a drag at (`x`, `y`) of the view and drops
@@ -4204,7 +4277,15 @@ fn Gui.text_at(self, x float, y float) str
                 w := gfx.text_width(t, size, bold, font == "mono")
                 if x >= ox and x < ox + w and y >= oy and y < oy + size * 1.3
                     hit = t
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => hit = hit
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => hit = hit
     hit
 
 ## What the page area shows, as drawing operations.
@@ -4314,8 +4395,9 @@ struct Garlic
     ## The widths the host measured for the chrome's own text, by
     ## `chrome.width_key`.
     cw Map[str, float]
-    ## Chromium's light look instead of the dark one (`--light`).
-    light bool
+    ## Whether `--light`, `--dark` or the menu chose the colour scheme, so
+    ## the host's appearance events no longer change it.
+    scheme_set bool
     ## Edge mode (std.app.25): the room the host's window controls take, and
     ## the `drag` / `zoom` lines queued for the host.
     inset_left float
@@ -4397,7 +4479,7 @@ fn Garlic.new(b Browser, w float, h float, cell_w float, cell_h float) Garlic
         page_x: -1.0,
         page_y: -1.0,
         cw: {},
-        light: false,
+        scheme_set: false,
         inset_left: 0.0,
         inset_top: 0.0,
         queue: [],
@@ -4586,6 +4668,7 @@ fn Garlic.new_tab(mut self)
     self.tabs[self.cur] = self.g
     mut fresh := Browser.empty("", self.g.b.width, self.g.b.height).with_workers(self.g.b.workers)
     fresh.zone = self.g.b.zone
+    fresh.dark = self.g.b.dark
     fresh.lazy_pics = self.g.b.lazy_pics
     fresh.cells = self.g.b.cells
     mut fresh_gui := Gui.new(fresh, self.g.area_w, self.g.area_h, self.g.cell_w, self.g.cell_h)
@@ -4680,7 +4763,7 @@ fn Garlic.menu_rows(self) List[str]
         rows.push("Find in page")
         rows.push("Reload")
         rows.push(if self.g.ids then "Hide node ids" else "Show node ids")
-        rows.push(if self.light then "Dark theme" else "Light theme")
+        rows.push(if self.g.b.dark then "Light theme" else "Dark theme")
         rows.push("About Garlic")
         return rows
     if self.menu_tab == -3
@@ -4729,7 +4812,9 @@ fn Garlic.menu_pick(mut self, r int)
         "Forward" => self.start_load("forward")
         "Reload" => self.start_load("reload")
         "Show node ids" | "Hide node ids" => self.g.ids = not self.g.ids
-        "Light theme" | "Dark theme" => self.light = not self.light
+        "Light theme" | "Dark theme" =>
+            self.scheme_set = true
+            self.set_dark(not self.g.b.dark)
         "About Garlic" => self.g.b.message = if self.build
             == "" then "Garlic (not run from a checkout)" else self.build
         _ => self.menu_tab = -1
@@ -5001,9 +5086,17 @@ fn Garlic.note_display(mut self, ev app.Event)
     if ev.scale > 0.0
         self.g.scale = ev.scale
 
-## The look: Chromium's, dark unless `--light`.
+## The look: Chromium's, light or dark as the pages are (`Browser.dark`).
 fn Garlic.theme(self) chrome.Theme
-    if self.light then chrome.light() else chrome.dark()
+    if self.g.b.dark then chrome.dark() else chrome.light()
+
+## Puts every tab and the chrome in the dark (`dark`) or light colour scheme.
+fn Garlic.set_dark(mut self, dark bool)
+    self.g.b.set_dark(dark)
+    for k in 0..self.tabs.len()
+        if k != self.cur
+            self.tabs[k].b.set_dark(dark)
+    self.g.refresh()
 
 ## The chrome: one canvas with the tabs, the toolbar and any infobar.
 fn Garlic.chrome_node(self) app.Node
@@ -5046,6 +5139,11 @@ impl app.App for Garlic
                 self.inset_left = ev.inset_left
                 self.inset_top = ev.inset_top
                 self.note_display(ev)
+            Appearance =>
+                ## The system's light or dark setting (std.app.30), unless a
+                ## flag or the menu chose one.
+                if not self.scheme_set
+                    self.set_dark(ev.text == "dark")
             Resize =>
                 self.note_display(ev)
                 if ev.inset_left > 0.0 or ev.inset_top > 0.0
@@ -5323,6 +5421,8 @@ impl app.App for Garlic
 ## A drawing operation of the page, as a `std.app` canvas operation.
 fn to_app(op draw.Op, g Gui) app.Op
     match op
+        Clip(x, y, w, h) => app.Op.Clip(x: x, y: y, w: w, h: h)
+        Unclip => app.Op.Unclip
         Rect(x, y, w, h, c) => app.draw_rect(x, y, w, h, c)
         Text(x, y, t, fg, bold, italic, underline) => app.Op.Str(
             x: x,
@@ -5383,7 +5483,7 @@ fn app_main(
     pixel bool,
     attached bool,
     sites str,
-    light bool,
+    scheme_set bool,
     inbox app.Inbox,
     first bool,
 ) !
@@ -5391,7 +5491,7 @@ fn app_main(
     a.first = first
     a.g.pixel = pixel
     a.g.b.cells = not pixel
-    a.light = light
+    a.scheme_set = scheme_set
     a.history_file = history.default_path()
     a.build = build_id()
     a.visits = history.load(a.history_file)
@@ -5537,6 +5637,8 @@ fn target_of(args List[str]) str
 ## kind, position, size, colour and text.
 fn op_line(op draw.Op) str
     match op
+        Clip(x, y, w, h) => "clip {x.round()},{y.round()} {w.round()}x{h.round()}"
+        Unclip => "unclip"
         Rect(
             x,
             y,
@@ -5654,6 +5756,7 @@ fn marks_svg(s gfx.Scene, width float) str
     out.push("<rect width='100%' height='100%' fill='#{s.bg.to_hex().pad_left(6, '0')}'/>")
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => out = out
             Rect(
                 x,
                 y,
@@ -5744,6 +5847,7 @@ HEADLESS := [
 fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inbox) !
     mut b := Browser.empty(cli_target(target_of(args)), width, height)
     b.zone = tz.system()
+    b.dark = args.contains("--dark") and not args.contains("--light")
     b.workers = pool
     ## The window opens before its first page loads; everything else needs
     ## the page now.
@@ -5819,7 +5923,7 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
             not args.contains("--cells"),
             args.contains("--attach"),
             flag(args, "--allow") else "",
-            args.contains("--light"),
+            args.contains("--light") or args.contains("--dark"),
             inbox,
             not eager,
         ) else err
@@ -6169,8 +6273,8 @@ fn testdata() str
     assert(not css.media_matches("print", 800))
     assert(css.media_matches("not print", 800))
     assert(css.media_matches("(width >= 700px)", 800))
-    assert(css.media_matches("(prefers-color-scheme: dark)", 800))
-    assert(not css.media_matches("(prefers-color-scheme: light)", 800))
+    assert(css.media_matches("(prefers-color-scheme: light)", 800))
+    assert(not css.media_matches("(prefers-color-scheme: dark)", 800))
     src := """
         <style>.wide \{ display: none } @media (min-width: 640px) \{ .wide \{ display: block } .narrow \{ display: none } }</style>
         <p class=wide>Wide layout</p><p class=narrow>Narrow layout</p>
@@ -6183,6 +6287,7 @@ fn show_ops(ops List[draw.Op]) List[str]
     mut out := List[str]()
     for op in ops
         match op
+            Clip(_, _, _, _) | Unclip => out = out
             Rect(x, y, w, h, _) => out.push("rect@{x},{y} {w}x{h}")
             Text(x, y, text, _, _, _, _) => out.push("{text}@{x},{y}")
             Str(x, y, text, _, _, _, _, _, _) => out.push("{text}@{x},{y}")
@@ -6204,7 +6309,17 @@ fn show_ops(ops List[draw.Op]) List[str]
         Text(_, _, _, fg, _, _, underline) =>
             assert_eq(fg, draw.LINK_FG)
             assert(underline)
-        Rect(_, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) | Pic(_, _, _, _, _) => assert(false)
+        Rect(_, _, _, _, _) | Str(
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => assert(false)
     scrolled := show_ops(draw.display_list(p, 2, 2, 40, 0, 8.0, 16.0))
     assert_eq(scrolled[1], "one@0.0,0.0")
     assert(not scrolled.contains("# Hi@0.0,0.0"))
@@ -6785,6 +6900,7 @@ fn len_starting(ts List[str], prefix str) int
     mut pw := -1.0
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => pw = pw
             Pic(_, _, w, _, _) => pw = w
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
                 _,
@@ -6835,6 +6951,7 @@ fn len_starting(ts List[str], prefix str) int
     mut top := -1.0
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => top = top
             Pic(_, y, _, _, _) => top = y
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
                 _,
@@ -6865,7 +6982,15 @@ fn pixel_text(ops List[draw.Op]) List[str]
     for op in ops
         match op
             Str(x, y, text, _, _, _, _, _, _) => out.push("{text}@{x.round()},{y.round()}")
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => out = out
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => out = out
     out
 
 fn pixels(src str, width float) gfx.Scene
@@ -6888,8 +7013,8 @@ fn pixels(src str, width float) gfx.Scene
     assert_eq(gfx.number("calc(1.5 / 1)"), 1.5)
     assert_eq((gfx.number("calc(2.5 / 2.25)") else 0.0) > 1.1, true)
     assert_eq(gfx.number("calc(0.25rem * 4)"), none)
-    assert_eq(gfx.color("light-dark(#eee, #222)"), 0x222222)
-    assert_eq(gfx.color("light-dark(rgb(1, 2, 3), #fff)"), 0xffffff)
+    assert_eq(gfx.color("light-dark(#eee, #222)"), 0xeeeeee)
+    assert_eq(gfx.color("light-dark(rgb(1, 2, 3), #fff)"), 0x010203)
     assert_eq(gfx.color("#fff"), 0xffffff)
     assert_eq(gfx.color("rgb(255, 0, 0)"), 0xff0000)
     assert_eq(gfx.color("transparent"), none)
@@ -6948,7 +7073,7 @@ fn pixels(src str, width float) gfx.Scene
                 _,
                 _,
                 _,
-            ) | Pic(_, _, _, _, _) => found = found
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => found = found
     assert(found)
     h := s.hits[0]
     assert_eq(s.link_at(h.x + 1.0, h.y + 1.0), "https://x.test/go")
@@ -7026,7 +7151,15 @@ fn bench(args List[str])
     for op in s.ops
         match op
             Str(_, _, t, _, _, fg, _, _, _) => texts.push((t, fg))
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => texts = texts
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => texts = texts
     assert_eq(texts[0], ("Voltare", 0xf0f0f5))
     assert_eq(texts[1], ("Support", 0x6b6b80))
     assert_eq(texts[2], ("GitHub", 0x6b6b80))
@@ -7047,7 +7180,7 @@ fn bench(args List[str])
                 _,
                 _,
                 _,
-            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => dot = dot
+            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => dot = dot
     assert(dot)
 
 @test fn pictures_without_sizes_take_their_own_from_the_fetched_header()
@@ -7063,6 +7196,7 @@ fn bench(args List[str])
     mut got := List[List[float]]()
     for op in scene.ops
         match op
+            draw.Op.Clip(_, _, _, _) | draw.Op.Unclip => 0
             draw.Op.Pic(x, y, w, h, src) => got.push([w, h])
             draw.Op.Rect(_, _, _, _, _) => 0
             draw.Op.Text(_, _, _, _, _, _, _) => 0
@@ -7082,6 +7216,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     mut got := List[List[float]]()
     for op in scene.ops
         match op
+            draw.Op.Clip(_, _, _, _) | draw.Op.Unclip => 0
             draw.Op.Pic(x, y, w, h, src) => got.push([w, h])
             draw.Op.Rect(_, _, _, _, _) => 0
             draw.Op.Text(_, _, _, _, _, _, _) => 0
@@ -7187,6 +7322,7 @@ fn flat(s gfx.Scene) List[str]
     mut out := List[str]()
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => out = out
             Str(
                 x,
                 y,
@@ -7249,7 +7385,7 @@ fn flat(s gfx.Scene) List[str]
                 _,
                 _,
                 _,
-            ) | Pic(_, _, _, _, _) => max_right = max_right
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => max_right = max_right
     assert(max_right <= 200.0)
 
 @test fn rounded_corners_cut_the_rectangle_into_strips()
@@ -7284,7 +7420,7 @@ fn flat(s gfx.Scene) List[str]
                 _,
                 _,
                 _,
-            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => starts = starts
+            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => starts = starts
     assert_eq(starts.len(), 2)
     assert(starts[1] >= ends[0] + 5.0)
 
@@ -7969,6 +8105,7 @@ fn fwd_slashes(p str) str
     mut found := false
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => found = found
             Pic(_, _, w, h, p) => if p.starts_with("svg:") and w == 16.0 and h == 16.0
                 found = true
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
@@ -8086,7 +8223,8 @@ fn fwd_slashes(p str) str
     menu.text = "left"
     a.update(menu)
     assert_eq(a.menu_tab, -2)
-    assert(a.menu_rows().contains("Light theme"))
+    ## The page and the chrome are light until the host says the system is dark.
+    assert(a.menu_rows().contains("Dark theme"))
     ## A second click on the button closes its menu.
     a.update(menu)
     assert_eq(a.menu_tab, -1)
@@ -8234,6 +8372,7 @@ fn fwd_slashes(p str) str
 ## The box of picture `op` (x, y, w, h); empty for any other operation.
 fn pic_box(op draw.Op) List[float]
     match op
+        Clip(_, _, _, _) | Unclip => []
         Pic(x, y, w, h, _) => [x, y, w, h]
         Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => []
 
