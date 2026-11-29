@@ -10,10 +10,75 @@ use syntax
 ## from one set: copies share the cache, threads included.
 pub struct Preludes
     progs Mutex[Map[str, syntax.Program]]
+    ## Pages' parsed scripts and modules, by source text (`script`).
+    scripts Mutex[ScriptCache]
 
 ## An empty set.
 pub fn new_preludes() Preludes
-    Preludes(progs: Mutex(Map[str, syntax.Program]()))
+    Preludes(progs: Mutex(Map[str, syntax.Program]()), scripts: Mutex(ScriptCache(
+        classic: {},
+        modules: {},
+        order: [],
+        bytes: 0,
+        parses: 0,
+    )))
+
+## Parsed page scripts, so a script that runs again (the same bundle in two
+## elements, a reload, another tab) is not parsed again. Classic scripts and
+## modules parse differently, so each has its own table. The oldest go once
+## the sources pass `SCRIPT_CACHE_BYTES`.
+pub struct ScriptCache
+    classic Map[str, syntax.Program]
+    modules Map[str, syntax.Program]
+    ## Sources in the order they were added, and whether each is a module.
+    order List[(str, bool)]
+    bytes int
+    ## Sources parsed for the cache, hits not counted.
+    parses int
+
+## Sources shorter than this parse faster than they are worth keeping.
+SCRIPT_CACHE_MIN := 512
+SCRIPT_CACHE_BYTES := 32000000
+
+## The tree of a page's script or module `source`: parsed once, then shared
+## by every engine made from this set, as the preludes are.
+pub fn Preludes.script(self, source str, module bool) syntax.Program ! syntax.JsError
+    n := source.byte_len()
+    if n < SCRIPT_CACHE_MIN or n > SCRIPT_CACHE_BYTES
+        return if module then syntax.parse_module(source)? else syntax.parse(source)?
+    with self.scripts as mut c
+        if module
+            if q := c.modules.get(source)
+                return q
+        elif q := c.classic.get(source)
+            return q
+    p := if module then syntax.parse_module(source)? else syntax.parse(source)?
+    with self.scripts as mut c
+        if module
+            c.modules[source] = p
+        else
+            c.classic[source] = p
+        c.order.push((source, module))
+        c.bytes += n
+        c.parses += 1
+        mut drop := 0
+        while c.bytes > SCRIPT_CACHE_BYTES and drop < c.order.len()
+            old := c.order[drop]
+            if old.1
+                c.modules.remove(old.0)
+            else
+                c.classic.remove(old.0)
+            c.bytes -= old.0.byte_len()
+            drop += 1
+        if drop > 0
+            c.order = c.order[drop..]
+    p
+
+## How many page scripts and modules are cached, and how many times one
+## was parsed for the cache.
+pub fn Preludes.scripts_cached(self)(int, int)
+    c := self.scripts.get()
+    (c.classic.len() + c.modules.len(), c.parses)
 
 ## Every prelude name, in the order an engine runs them.
 pub PRELUDE_NAMES := [
