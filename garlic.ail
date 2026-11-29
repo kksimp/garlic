@@ -11,6 +11,7 @@ use std.fs
 use std.net
 use std.proc
 use std.net.jar
+use std.net.http
 use std.compress
 use std.time
 use std.tz
@@ -155,14 +156,18 @@ fn options() net.Options
     o.headers["user-agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Garlic/0.1" # keep equal to USER_AGENT in js/vm/dom.ail
     o.headers["accept"] = "text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8,*/*;q=0.5"
     o.headers["accept-language"] = "en-US,en;q=0.9"
-    o.headers["accept-encoding"] = "gzip, deflate"
+    ## As browsers offer; `body_text` undoes each (std.net offers no
+    ## `zstd`, so Garlic sets the header and decodes the body itself).
+    o.headers["accept-encoding"] = "gzip, deflate, br, zstd"
     o
 
-## The headers for a picture: any image type.
+## The headers for a picture: any image type, with no `Accept-Encoding`
+## of Garlic's, so std.net offers and undoes `gzip`, `deflate` and `br`
+## itself (an SVG often comes compressed; std.net.26).
 fn image_options() net.Options
     mut o := options()
     o.headers["accept"] = "image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5"
-    o.headers["accept-encoding"] = "identity"
+    o.headers.remove("accept-encoding")
     o
 
 ## The text of `url`: `http` and `https` through `net.request` (which
@@ -391,12 +396,10 @@ fn settle(
 # results are used in document order, so the page comes out as a serial
 # load makes it. A lane gets plain values only (addresses, headers, a copy
 # of the jar) and gives back a `Walked`; the cache and the jar stay with the
-# window, which applies what came back. std.net's keep-alive pool has no
-# lock, so lanes never use it: each lane holds its own keep-alive connection
-# per origin for the batch (`images.Conns`), and the batch is dealt to the
-# lanes in runs by origin (`images.host_runs`), so requests to one host
-# queue on a few connections instead of each paying a handshake. One
-# request alone goes through the pool on the caller's thread as before.
+# window, which applies what came back. Every request goes through
+# std.net's keep-alive pool, which is safe across tasks and puts the
+# requests to an HTTP/2 origin on one connection (`images.request`). One
+# request alone runs on the caller's thread.
 
 ## One sub-resource GET for `fetch_many`: its address, the page it is for,
 ## and the conditional headers for a kept copy.
@@ -432,17 +435,16 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
         if s == "http" or s == "https"
             return [walk("GET", w.url, "", "", w.from, false, true, w.cond, mut cj, perf)]
         return [file_walk(w.url)]
-    runs := images.host_runs([w.url for w in wants], images.LANES)
-    queue := Channel[int](runs.len())
-    for k in 0..runs.len()
+    queue := Channel[int](n)
+    for k in 0..n
         queue.send(k)
     queue.close()
     out := Mutex([not_fetched(w.url) for w in wants])
     nt := images.new_tally()
-    run_text_lanes(wants, runs, queue, out, cj, nt, runs.len().min(images.LANES))
+    run_text_lanes(wants, queue, out, cj, nt, n.min(images.LANES))
     got := out.get()
     tally(perf, "fetch.batches", 1)
-    count_connections(perf, nt)
+    count_retries(perf, nt)
     for w in got
         tally(perf, "requests", w.requests)
         tally(perf, "bytes", w.bytes)
@@ -454,18 +456,15 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
                 cj.set_cookie(parts[0], parts[1])
     got
 
-## Adds the connections and TLS handshakes a batch's lanes made, and the
-## requests that went over a kept connection, to the load's counters.
-fn count_connections(perf ref Perf, nt images.NetTally)
-    tally(perf, "net.connections", nt.opened())
-    tally(perf, "net.handshakes", nt.handshakes())
-    tally(perf, "net.reused", nt.reused())
+## Adds the requests a batch sent again after a TLS failure
+## (`images.request`) to the load's counters.
+fn count_retries(perf ref Perf, nt images.NetTally)
+    tally(perf, "net.retries", nt.retries())
 
 ## Runs `lanes` text lanes over `queue` (indexes into `runs`) and returns
 ## when all have ended.
 fn run_text_lanes(
     wants List[Want],
-    runs List[List[int]],
     queue Channel[int],
     out Mutex[List[Walked]],
     cj jar.Jar,
@@ -474,48 +473,30 @@ fn run_text_lanes(
 )
     g := TaskGroup()
     for _ in 0..lanes
-        g.add(spawn text_lane(wants, runs, queue, out, cj, nt))
+        g.add(spawn text_lane(wants, queue, out, cj, nt))
     g.wait_all() else return
 
-## One text lane (a task): takes the next run from `queue` and sends its
-## requests one after another over the lane's own connections, storing what
-## came back at each want's index of `out`, until `queue` is empty; then
-## closes its connections and counts them in `nt`.
+## One text lane (a task): takes the next want's index from `queue`, sends
+## it, and stores what came back at that index of `out`, until `queue` is
+## empty.
 fn text_lane(
     wants List[Want],
-    runs List[List[int]],
     queue Channel[int],
     out Mutex[List[Walked]],
     cj jar.Jar,
     nt images.NetTally,
 )
     mut own := cj
-    mut conns := images.Conns.new()
-    for k in queue
-        for i in runs[k]
-            w := wants[i]
-            mut got := not_fetched(w.url)
-            s := page.scheme(w.url)
-            if s == "http" or s == "https"
-                got = walk_on(
-                    "GET",
-                    w.url,
-                    "",
-                    "",
-                    w.from,
-                    false,
-                    true,
-                    w.cond,
-                    true,
-                    mut own,
-                    mut conns,
-                )
-            else
-                got = file_walk(w.url)
-            with out as mut results
-                results[i] = got
-    conns.close_all()
-    nt.add(conns)
+    for i in queue
+        w := wants[i]
+        mut got := not_fetched(w.url)
+        s := page.scheme(w.url)
+        if s == "http" or s == "https"
+            got = walk_on("GET", w.url, "", "", w.from, false, true, w.cond, true, mut own, nt)
+        else
+            got = file_walk(w.url)
+        with out as mut results
+            results[i] = got
 
 ## A file read as a `Walked`.
 fn file_walk(url str) Walked
@@ -642,29 +623,18 @@ fn walk(
     mut cj jar.Jar,
     perf ref Perf,
 ) Walked
-    mut pooled := images.Conns.new()
-    w := walk_on(
-        method,
-        url,
-        body,
-        ctype,
-        from,
-        navigation,
-        creds,
-        extra,
-        false,
-        mut cj,
-        mut pooled,
-    )
+    nt := images.new_tally()
+    w := walk_on(method, url, body, ctype, from, navigation, creds, extra, false, mut cj, nt)
+    count_retries(perf, nt)
     tally(perf, "requests", w.requests)
     tally(perf, "bytes", w.bytes)
     if w.failure != ""
         tally(perf, "requests.failed", 1)
     w
 
-## `walk`, over the lane's own connections `conns` when `alone` (a lane:
-## see `images.Conns`), else through std.net's keep-alive pool. The
-## cookies each hop sets go into `cj` and into `Walked.cookies`.
+## `walk`, with a sub-resource's shorter limits when `alone` (a lane),
+## counting TLS retries in `nt`. The cookies each hop sets go into `cj` and
+## into `Walked.cookies`.
 fn walk_on(
     method str,
     url str,
@@ -676,7 +646,7 @@ fn walk_on(
     extra Map[str, str],
     alone bool,
     mut cj jar.Jar,
-    mut conns images.Conns,
+    nt images.NetTally,
 ) Walked
     mut o := options()
     o.max_redirects = 0
@@ -708,7 +678,7 @@ fn walk_on(
         else
             o.headers.remove("cookie")
         sent += 1
-        r := request_once(m, cur, o, alone, mut conns) else err
+        r := images.request(m, cur, o, nt) else err
             return Walked(
                 url: cur,
                 failure: "{err}",
@@ -764,19 +734,6 @@ fn walk_on(
 SUB_CONNECT_MS := 3000
 SUB_TIMEOUT_MS := 10000
 
-## One request with no redirects followed: over the lane's connections
-## `conns` when `alone`, else through the keep-alive pool.
-fn request_once(
-    method str,
-    url str,
-    o net.Options,
-    alone bool,
-    mut conns images.Conns,
-) net.RawResponse ! net.NetError
-    if alone
-        return conns.request(method, url, o)
-    net.request_bytes(method, url, o)
-
 ## The labels that name windows-1252, which HTML reads `iso-8859-1` and
 ## `us-ascii` as (WHATWG Encoding).
 WINDOWS_1252 := {
@@ -791,17 +748,26 @@ WINDOWS_1252 := {
     "ascii",
 }
 
-## A response body as text: its `Content-Encoding` (gzip or deflate)
-## undone, then decoded by its charset. A body that won't decompress is
-## used as it came.
+## A response body as text: its `Content-Encoding` (gzip, deflate, br or
+## zstd, as `options` offers) undone, then decoded by its charset. A body
+## that won't decompress is used as it came.
 fn body_text(r net.RawResponse) str
-    mut data := r.data
+    decode(undo_encoding(r), r.headers.get("content-type") else "")
+
+## The body of `r` with its `Content-Encoding` undone; as it came when the
+## encoding is another or the body won't decompress.
+fn undo_encoding(r net.RawResponse) bytes
+    data := r.data
     enc := (r.headers.get("content-encoding") else "").trim().to_lower()
     if enc == "gzip" or enc == "x-gzip"
-        data = compress.gunzip(data) else data
-    elif enc == "deflate"
-        data = compress.unzlib(data) else (compress.inflate(data) else data)
-    decode(data, r.headers.get("content-type") else "")
+        return compress.gunzip(data) else data
+    if enc == "deflate"
+        return compress.unzlib(data) else (compress.inflate(data) else data)
+    if enc == "br"
+        return compress.unbrotli(data) else data
+    if enc == "zstd"
+        return compress.unzstd(data) else data
+    data
 
 ## `data` as text in the charset that `content_type` names, or failing that
 ## a `<meta charset>` in its first 1024 bytes (HTML's prescan, simplified).
@@ -2503,7 +2469,7 @@ fn Browser.picture_step(mut self)
     self.stamp += 1
 
 ## A batch of the pictures at `urls` (`Gui.picture_step` chose them): fetched
-## and decoded side by side over the lanes' own connections. With none to
+## and decoded side by side in the fetch lanes. With none to
 ## fetch the pictures' steps end, and `far` says some wait for a scroll.
 fn Browser.pictures_for(mut self, urls List[str], far bool)
     if urls.len() == 0
@@ -2522,7 +2488,7 @@ fn Browser.pictures_for(mut self, urls List[str], far bool)
         nt,
     )
     spent(self.perf, "fetch.images", t0)
-    count_connections(self.perf, nt)
+    count_retries(self.perf, nt)
     tally(self.perf, "images", n)
     self.stamp += 1
 
@@ -5960,6 +5926,30 @@ fn testdata() str
         all_headers: {},
     )
     assert_eq(body_text(raw), doc)
+    br := net.RawResponse(
+        status: 200,
+        headers: {"content-encoding": "br"},
+        data: compress.brotli(doc),
+        all_headers: {},
+    )
+    assert_eq(body_text(br), doc)
+    zs := net.RawResponse(
+        status: 200,
+        headers: {"content-encoding": "zstd"},
+        data: compress.zstd(doc),
+        all_headers: {},
+    )
+    assert_eq(body_text(zs), doc)
+    ## A body that won't decompress is used as it came.
+    bad := net.RawResponse(
+        status: 200,
+        headers: {"content-encoding": "br"},
+        data: "<p>plain".to_bytes(),
+        all_headers: {},
+    )
+    assert_eq(body_text(bad), "<p>plain")
+    assert_eq(options().headers["accept-encoding"], "gzip, deflate, br, zstd")
+    assert(not image_options().headers.contains("accept-encoding"))
 
 @test fn data_tables_line_up_in_columns()
     src := """
@@ -8059,24 +8049,28 @@ fn pic_box(op draw.Op) List[float]
     assert_eq(b.message, "stopped")
     assert(b.pg.text().contains("Waiting"))
 
-@test fn a_batch_queues_requests_to_one_host_on_few_connections()
-    urls := [
-        "https://a.test/1.js",
-        "https://b.test/x.css",
-        "https://a.test/2.js",
-        "https://a.test/3.js",
-        "https://a.test/4.js",
-        "https://a.test/5.js",
-        "data:text/css,a",
-        "https://A.test:443/6.js",
-        "http://a.test/7.js",
-    ]
-    ## Six requests to https://a.test make two runs (`PER_CONN` 4) dealt in
-    ## turn; runs are listed by their first request.
-    assert_eq(images.host_runs(urls, 6), [[0, 3, 5], [1], [2, 4, 7], [6], [8]])
-    ## One lane: one run per origin.
-    assert_eq(images.host_runs(urls, 1), [[0, 2, 3, 4, 5, 7], [1], [6], [8]])
-    assert_eq(images.host_runs([], 6), List[List[int]]())
+@needs(net, net.serve) @test fn a_batch_of_twelve_requests_brings_back_all_twelve()
+    srv := net.serve("127.0.0.1:0") else
+        assert(false)
+        return
+    t := spawn http.run_dir(srv, testdata())
+    base := "http://{srv.addr()}"
+    names := [n for n in (fs.list_dir(testdata()) else List[str]()) if n.ends_with(".html")]
+    assert(names.len() >= 12)
+    picked := [names[k] for k in 0..12]
+    wants := [Want(url: "{base}/{n}", from: "{base}/index.html", cond: {}) for n in picked]
+    mut cj := jar.new()
+    perf := new_perf()
+    got := fetch_many(wants, mut cj, perf)
+    srv.shutdown()
+    t.wait() else return
+    assert_eq(got.len(), 12)
+    for k in 0..12
+        assert_eq(got[k].failure, "")
+        assert_eq(got[k].status, 200)
+        assert_eq(got[k].text, fs.read_text("{testdata()}/{picked[k]}") else "")
+    assert_eq(perf.counts.get("requests") else 0, 12)
+    assert_eq(perf.counts.get("requests.failed") else 0, 0)
 
 @test fn pictures_before_a_scroll_are_those_within_two_screens()
     assert(near_view(0.0, 100.0, 0.0, 600.0))

@@ -47,8 +47,8 @@ url ─► fetch (std.net) ─► bytes ─► decode ─► HTML tokenizer ─�
 
 | Stage | Module | First milestone | Later |
 |---|---|---|---|
-| Fetch | `std.net` | `net.request_bytes` over in-house TLS 1.3 (ADR 0360), which follows redirects; `Accept-Encoding: gzip, deflate` | cookies (with the JS engine's jar), HTTP/2 |
-| Decode | `str` | gzip and deflate undone; charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
+| Fetch | `std.net` | `net.request_bytes` over in-house TLS 1.3 (ADR 0360), which follows redirects; `Accept-Encoding: gzip, deflate, br, zstd` (pictures: std.net's own `gzip, deflate, br`) | cookies (with the JS engine's jar), HTTP/2 |
+| Decode | `str` | gzip, deflate, br and zstd undone (`body_text`); charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
 | Tokenize | `html` | WHATWG tokenizer: data, tags, attributes (quoted, unquoted, bare), comments, doctype, raw text (`script`, `style`), escapable raw text (`title`, `textarea`), character references (numeric and a named subset) | the full named-reference table, every parse-error state |
 | Tree | `html` | simplified tree construction: implied `html`/`head`/`body`, void elements, implied end tags (`p`, `li`, `dt`, `dd`, `option`, `tr`, `td`, `th`), end tags close up to the matching open element | adoption agency, foster parenting, templates, foreign content (SVG, MathML) |
 | Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a dark screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements, `@supports`, colors and margins on cells, then the box model in pixels |
@@ -99,11 +99,9 @@ way the editor's screen does (ADR 0181).
   load to the update after which its first frame goes out, window only),
   `requests`, `bytes` (as received, before decompression),
   `requests.failed`, `fetch.batches` (side-by-side batches),
-  `net.connections` and `net.handshakes` (connections the lanes opened and
-  TLS handshakes they made, pictures included; a lone request through
-  std.net's pool is not counted, since the pool does not say whether it
-  reused one), `net.reused` (lane requests that went over a kept
-  connection), `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
+  `net.retries` (requests sent again after a TLS failure; std.net reports
+  no connection or handshake counts, `AIL_NET_DEBUG=1` prints them),
+  `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
   `scripts.inserted`, `modules`, `replies`, `dom.nodes.parsed`,
   `dom.mutations`, `js.steps`, `js.stopped` (the step limit ended the page's
   scripts), `script.slices` and `script.slice.max.ms` (the slices the
@@ -159,43 +157,32 @@ way the editor's screen does (ADR 0181).
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at
   a time), its `<script src>`, its module graph (a level at a time, with its
   `<link rel=modulepreload>` addresses in the first) and its pictures go out
-  six at a time from short tasks (lanes) the caller waits for, and are used
+  sixteen at a time from short tasks (lanes) the caller waits for, and are used
   in document order, so the page is the one a serial load gives. Lanes get
   plain values (addresses, headers, a copy of the jar); the cookies they
   bring are stored in the jar afterwards, in order, and the cache is
   consulted before and updated after on the window's thread. Pictures are
-  decoded in the lanes too. std.net's keep-alive pool is one table shared by
-  every thread with no lock (`pool_take`/`pool_put` in ail's
-  `compiler/rt/native/net_http.ail`), so a lane never uses it. Module
+  decoded in the lanes too. Module
   imports are found by a scan of the source (`jsdom.import_specifiers`)
   instead of a parse, so each module is parsed once, when it runs; an
   import the scan misses is still asked for by the engine.
-- **Connections** (`images/conns.ail`): each lane holds its own HTTP/1.1
-  keep-alive connection per origin for the length of a batch
-  (`images.Conns`), opened with `net.connect` or `net.connect_tls` and
-  closed when the batch ends; no other task sees it. A batch is dealt to
-  the lanes in runs by origin (`images.host_runs`): about four requests to
-  an origin per run, at most six runs per origin, listed by their first
-  request, so the first asked for goes first and requests to one host queue
-  on a few connections instead of each paying a TCP and TLS handshake. A
-  kept connection that fails before any response byte (the server closed
-  it while idle) is dropped and the request sent again once on a new one.
-  Before this every lane request asked with `Connection: close` through
-  `net.open`, and BBC (21.7 s) and X (20.2 s) loaded slower than serially.
-  What std.net lacks for this to be its own: a client connection a program
-  can hold and send several requests on (or a pool with a lock), and a
-  connect timeout on `connect` and `connect_tls`, so a lane's new
-  connection waits std.net's 30 s default where `fetch_alone` waited 3 s
-  (the 10 s read limit still holds). The exchange is written here: request
-  head, `1xx` skipped, a body framed by length, chunks or the end of the
-  connection, no HTTP/2. With a proxy set (`HTTPS_PROXY`, `HTTP_PROXY`), a
-  query map, a chunked upload, user info or an IPv6 literal in the
-  address, a lane falls back to `fetch_alone`; a lone request still goes
-  through the pool. Rejected: one connection per host handed between lanes
-  (a `Conn` is used from one task at a time, and handing it over through a
-  channel serialises the lanes), and keeping lane connections across
-  batches (the lanes are short tasks; a batch's connections close with
-  it).
+- **Connections** (`images/fetch.ail`): every request, a lane's too, goes
+  through std.net's keep-alive pool (`images.request`), which is safe across
+  tasks (std.net.19): requests that overlap at an HTTP/2 origin are streams
+  of one connection (std.net.31) and TLS sessions are resumed. A lane takes
+  the next request from one queue; HTTP/1.1 origins are bounded by the
+  pool. A sub-resource has a 3 s connect and 10 s read limit. A `GET` or
+  `HEAD` that fails with kind `tls` is sent again once: ail's TLS client
+  loses resumed sessions when several tasks handshake at once
+  (`bad_record_mac`); remove the retry when ail fixes it. Documents, sheets
+  and scripts offer `gzip, deflate, br, zstd` and `body_text` undoes them
+  (std.net offers no `zstd`); pictures set no `Accept-Encoding`, so std.net
+  offers and undoes `gzip`, `deflate` and `br`. Before 2026-11-29 each lane
+  held its own HTTP/1.1 connections (`images/conns.ail`, written while the
+  pool had no lock), and with a proxy set every lane request paid a TCP and
+  TLS handshake: MDN `fetch.sheets` 2.5-3.1 s, now about 50 ms; BBC lost
+  6-11 of 52 requests per load, now none. Rejected: keeping the HTTP/1.1
+  lanes (no HTTP/2, a handshake per origin per lane and batch).
 - **Priorities**: render-blocking sheets are fetched first (with the first
   frame), then the scripts in document order, then, after the load, the
   pictures. Before a scroll the window fetches only the pictures near what
@@ -398,7 +385,7 @@ the page show up in the page model so an agent can see what a script did.
 | `fetch`, XMLHttpRequest | done (lane 177) | page scripts; see [garlic-js.md](garlic-js.md) |
 | HTTP cache | done (lane 177) | pages, sheets and scripts (64 entries): `max-age` freshness, `ETag`/`Last-Modified` revalidation (304 renews), Reload always asks, `no-store` not kept, Back/Forward keep the last 16 pages without a request; Garlic follows redirects itself so each hop sends and stores cookies |
 | Binary bodies | done (`net.request_bytes`, lane 123) | images and fonts still need decoders |
-| gzip/deflate | done (`std.compress` on bytes, lane 128); Garlic sends `Accept-Encoding: gzip, deflate` | nothing |
+| gzip/deflate/br/zstd | done (`std.compress` on bytes, lane 128); Garlic sends `Accept-Encoding: gzip, deflate, br, zstd` | nothing |
 | Regex | lane 127 | nothing essential (CSS and HTML are hand-written state machines) |
 | Pixel drawing, images, fonts | **no lane** | graphical rendering. Needs a `std.ui` pixel surface (blit an RGBA buffer), PNG/JPEG decoders (PNG needs deflate), and text shaping and rasterization (a bitmap font first, then TrueType outlines) |
 | JS engine | parallel lane (lane 160) | dynamic sites |

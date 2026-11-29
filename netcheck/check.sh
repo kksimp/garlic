@@ -4,7 +4,7 @@
 # answered by 303, a sheet that carries the cookie and a Referer, and a
 # redirect loop. Run from anywhere: netcheck/check.sh
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'kill "$srv" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 python3 netcheck/server.py > "$tmp/port" &
@@ -45,7 +45,7 @@ expect "a reload asks about a kept page; a fresh page is not asked again" "2 1 1
 expect "a WebSocket opens, echoes and closes" "ws echo:hi closed 1000" "$(plain "$site/wsapp")"
 expect "a 301 is followed" "\"url\":\"$site/dir/home\"" "$(garlic "$site/old")"
 expect "a gzip page is read" '"title":"zipped"' "$(garlic "$site/zip")"
-expect "a missing page shows its status" "HTTP status 404" "$(plain "$site/nothing")"
+expect "a missing page shows its status" "\"message\":\"HTTP status 404\"" "$(garlic "$site/nothing")"
 expect "a redirect loop stops" "redirects" "$(plain "$site/loop")"
 [ $fail = 0 ] && echo "netcheck: all passed"
 exit $fail
