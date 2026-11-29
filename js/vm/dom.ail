@@ -380,8 +380,42 @@ fn Vm.after_insert(mut self, id int)
             ))
         else
             self.run_classic(s, self.text_content(s))
+    for l in self.descendants_by_tag(id, "link")
+        self.link_settle_later(l)
     if dom[id].kind == 1
         ce_connected(id)
+
+## A `<link>` a script put into the document that fetches something
+## (`stylesheet`, `preload`, `modulepreload`) fires `load` on a later turn
+## of the event loop (HTML §4.6.7 "process the linked resource"): the
+## browser fetches style sheets when it lays the page out, so the link is
+## taken as loaded. Chunk loaders (webpack, Turbopack) wait for this
+## `load` before they render what the chunk's styles are for.
+fn Vm.link_settle_later(mut self, id int)
+    href := self.attr_of(id, "href") else return
+    if href == ""
+        return
+    rel := " {(self.attr_of(id, "rel") else "").to_lower()} "
+    if not (rel.contains(" stylesheet ") or rel.contains(" preload ") or rel.contains(" modulepreload "))
+        return
+    timer_seq += 1
+    timers.push(Timer(
+        id: timer_seq,
+        due: clock_ms,
+        seq: timer_seq,
+        callback: native_fn("dom.link.settle", "", 0),
+        args: [self.node_value(id), Value.Str(href)],
+        every: 0.0,
+        level: 0,
+    ))
+
+fn Vm.link_settle(mut self, args List[Value]) Value ! Thrown
+    id := node_id(arg_at(args, 0)) else return Undef
+    href := to_string(arg_at(args, 1))?
+    if (self.attr_of(id, "href") else "") != href or not self.connected(id)
+        return Undef
+    self.fire(id, "load", false)
+    Undef
 
 ## What a script element is (HTML §4.12.1.1): "classic", "module", or "skip"
 ## for data blocks, other languages, and `nomodule` scripts (which a browser
@@ -763,7 +797,7 @@ pub fn Vm.dom_setup(mut self)
     methods(
         element_proto,
         "dom",
-        "getAttribute:1 setAttribute:2 removeAttribute:1 getAttributeNS:2 setAttributeNS:3 removeAttributeNS:2 hasAttributeNS:2 replaceChildren:0 normalize:0 hasAttribute:1 hasAttributes:0 toggleAttribute:1 getAttributeNames:0 getElementsByTagName:1 getElementsByClassName:1 querySelector:1 querySelectorAll:1 closest:1 matches:1 remove:0 append:0 prepend:0 before:0 after:0 replaceWith:0 click:0 focus:0 blur:0 submit:0 reset:0 select:0 getBoundingClientRect:0 getClientRects:0 insertAdjacentHTML:2 insertAdjacentElement:2 insertAdjacentText:2 scrollIntoView:0 animate:0 requestSubmit:0 checkValidity:0 attachShadow:1",
+        "getAttribute:1 setAttribute:2 removeAttribute:1 getAttributeNS:2 setAttributeNS:3 removeAttributeNS:2 hasAttributeNS:2 replaceChildren:0 normalize:0 hasAttribute:1 hasAttributes:0 toggleAttribute:1 getAttributeNames:0 getElementsByTagName:1 getElementsByClassName:1 querySelector:1 querySelectorAll:1 closest:1 matches:1 remove:0 append:0 prepend:0 before:0 after:0 replaceWith:0 click:0 focus:0 blur:0 submit:0 reset:0 select:0 getBoundingClientRect:0 getClientRects:0 insertAdjacentHTML:2 insertAdjacentElement:2 insertAdjacentText:2 scrollIntoView:0 requestSubmit:0 checkValidity:0 attachShadow:1",
     )
     html_element := object("Object", Obj(element_proto))
     protos["HTMLElement"] = Obj(html_element)
@@ -1379,6 +1413,8 @@ fn dom_route(m str) DomRoute
         "Image" => DomRoute(group: 28, rest: m)
         "navigator.javaEnabled" => DomRoute(group: 29, rest: m)
         "navigator.sendBeacon" => DomRoute(group: 30, rest: m)
+        "link.settle" => DomRoute(group: 31, rest: m)
+        "listener.drop" => DomRoute(group: 32, rest: m)
         _ => DomRoute(group: 0, rest: m)
 
 pub fn Vm.dom_native(
@@ -1447,6 +1483,8 @@ pub fn Vm.dom_native(
         28 => self.image_constructor(args)
         29 => Value.Bool(false)
         30 => self.send_beacon(args)
+        31 => self.link_settle(args)
+        32 => self.listener_drop(args)
         _ => self.dom_node_native(m, this_val, args)
 
 ## `navigator.plugins` and `mimeTypes`: `item`, `namedItem`, `refresh`.
@@ -1525,6 +1563,10 @@ fn Vm.send_beacon(mut self, args List[Value]) Value ! Thrown
 fn Vm.dom_node_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     match m
         "addEventListener" | "removeEventListener" | "dispatchEvent" =>
+            if m != "dispatchEvent"
+                if so := obj_of(this_val)
+                    if so.class == "AbortSignal"
+                        return self.abort_method(m, this_val, args)
             if this_val != Obj(global_obj) and node_id(this_val) == none
                 return self.plain_listener(m, this_val, args)
             target := if this_val
@@ -1547,13 +1589,21 @@ fn Vm.listener_method(mut self, m str, target int, args List[Value]) Value ! Thr
     opts := arg_at(args, 2)
     mut capture := false
     mut once := false
+    mut signal := Value.Undef
     if o := obj_of(opts)
         capture = truthy(get(Obj(o), "capture")?)
-        once = truthy(get(Obj(o), "once")?)
+        if m == "addEventListener"
+            # DOM §2.7 "flatten more": each option is read, as pages test.
+            once = truthy(get(Obj(o), "once")?)
+            _ := get(Obj(o), "passive")?
+            signal = get(Obj(o), "signal")?
     else
         capture = truthy(opts)
     if is_nullish(cb)
         return Undef
+    if so := obj_of(signal)
+        if so.class == "AbortSignal" and truthy(get(signal, "aborted")?)
+            return Undef
     for i in 0..listeners.len()
         l := listeners[i]
         if l.target == target
@@ -1571,6 +1621,34 @@ fn Vm.listener_method(mut self, m str, target int, args List[Value]) Value ! Thr
             capture: capture,
             once: once,
         ))
+        # The signal's abort removes the listener (DOM §2.7 step 6).
+        if so := obj_of(signal)
+            if so.class == "AbortSignal"
+                if lp := so.props.get("{PRIVATE}listeners")
+                    if lo := obj_of(lp.value)
+                        drop := object("Function", proto_of("Function"))
+                        drop.call = Bound(
+                            target: native_fn("dom.listener.drop", "", 0),
+                            this_val: Undef,
+                            args: [Num(target.to_float()), Str(type_name), cb, Bool(capture)],
+                        )
+                        lo.elems.push(Obj(drop))
+    Undef
+
+## Removes the listener an aborted signal was given for.
+fn Vm.listener_drop(mut self, args List[Value]) Value ! Thrown
+    target := (num_of(arg_at(args, 0)) else -2.0).to_int()
+    type_name := to_string(arg_at(args, 1))?
+    cb := arg_at(args, 2)
+    capture := truthy(arg_at(args, 3))
+    for i in 0..listeners.len()
+        l := listeners[i]
+        if l.target == target
+            and l.type_name == type_name
+            and l.callback == cb
+            and l.capture == capture
+            listeners.remove_at(i)
+            return Undef
     Undef
 
 # --------------------------------------------------------------- reads
@@ -2143,7 +2221,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             if active == id
                 host_focus(-1)
             Undef
-        "select" | "scrollIntoView" | "reset" | "animate" => Undef
+        "select" | "scrollIntoView" | "reset" => Undef
         "checkValidity" => Value.Bool(true)
         "getBoundingClientRect" | "getBBox" => self.rect_value(id)
         "getClientRects" => if self.rect_of(id)[2]
@@ -2528,9 +2606,19 @@ fn Vm.invoke_listeners(
                 if r == Bool(false)
                     set_event_flag(ev, "defaultPrevented", true)
             continue
-        cb := if is_callable(l.callback) then l.callback else get(l.callback, "handleEvent")?
+        if is_callable(l.callback)
+            self.call_listener(l.callback, target, ev, [ev])?
+            continue
+        # A listener object's `handleEvent` runs with the object as `this`
+        # (DOM §2.10 "inner invoke", step 10).
+        cb := get(l.callback, "handleEvent")?
         if is_callable(cb)
-            self.call_listener(cb, target, ev, [ev])?
+            if v := call(cb, l.callback, [ev])
+                v
+            else err
+                if err.limit
+                    return err
+                report_error(err)
 
 ## Whether `key` names an event handler property (HTML §8.1.8.2).
 pub fn is_event_handler_name(key str) bool
@@ -3434,7 +3522,15 @@ fn Vm.location_method(mut self, m str, args List[Value]) Value ! Thrown
             self.navigate(to_string(arg_at(args, 0))?)
             Undef
         "reload" =>
-            self.navigate(location_href)
+            # A navigation to the page's own address (HTML §7.4.6.4 "reload"),
+            # marked so the browser loads it again rather than staying.
+            host_requests.push(HostRequest(
+                kind: "navigate",
+                url: location_href,
+                method: "GET",
+                node: -1,
+                text: "reload",
+            ))
             Undef
         _ => Value.Str(location_href)
 

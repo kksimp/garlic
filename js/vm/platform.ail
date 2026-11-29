@@ -835,6 +835,29 @@ PLATFORM_PRELUDE := r"""
     });
   }
 
+  // Each shadow root gets the same own, unapplied list, so code that adopts
+  // sheets into it (GitHub's popover polyfill) goes on; lit tests
+  // Document.prototype, which still lacks it, and keeps writing <style>.
+  var EPs = g.Element && g.Element.prototype, attach = EPs && EPs.attachShadow;
+  if (typeof attach === "function") {
+    EPs.attachShadow = function (init) {
+      var root = attach.call(this, init);
+      if (root && typeof root === "object" && !("adoptedStyleSheets" in root)) {
+        var sheets = [];
+        Object.defineProperty(root, "adoptedStyleSheets", {
+          get: function () { return sheets; },
+          set: function (v) {
+            if (v === null || v === undefined || typeof v[Symbol.iterator] !== "function") throw new TypeError("Failed to set the 'adoptedStyleSheets' property on 'ShadowRoot': The provided value cannot be converted to a sequence.");
+            sheets = Array.from(v);
+          },
+          enumerable: true,
+          configurable: true
+        });
+      }
+      return root;
+    };
+  }
+
   // ---- Geometry: DOMPoint, DOMRect, DOMMatrix (Geometry Interfaces 1) ----
   // State lives under symbols, so Object.keys of each is empty as in Chrome.
   var GK = Symbol("geometry");
@@ -1415,6 +1438,16 @@ PLATFORM_PRELUDE := r"""
     var DP = Object.getPrototypeOf(Object.getPrototypeOf(doc)) || Object.getPrototypeOf(doc);
     var docGet = function (name, fn) { if (!(name in doc)) Object.defineProperty(DP, name, { get: fn, enumerable: true, configurable: true }); };
     docGet("contentType", function () { return "text/html"; });
+    // ParentNode on the document (DOM §4.2.6): its element children.
+    var docKids = function (d) {
+      var out = [], c = d.childNodes || [];
+      for (var i = 0; i < c.length; i++) if (c[i].nodeType === 1) out.push(c[i]);
+      return out;
+    };
+    docGet("children", function () { var k = docKids(this); k.item = function (i) { return k[i] || null; }; k.namedItem = function (n) { for (var i = 0; i < k.length; i++) if (k[i].id === n || k[i].getAttribute("name") === n) return k[i]; return null; }; return k; });
+    docGet("firstElementChild", function () { return docKids(this)[0] || null; });
+    docGet("lastElementChild", function () { var k = docKids(this); return k[k.length - 1] || null; });
+    docGet("childElementCount", function () { return docKids(this).length; });
     var opened = new Date(), pad = function (n) { return (n < 10 ? "0" : "") + n; };
     var modified = pad(opened.getMonth() + 1) + "/" + pad(opened.getDate()) + "/" + opened.getFullYear() + " " + pad(opened.getHours()) + ":" + pad(opened.getMinutes()) + ":" + pad(opened.getSeconds());
     docGet("lastModified", function () { return modified; });
@@ -1468,7 +1501,127 @@ PLATFORM_PRELUDE := r"""
   if (EP) {
     if (!("setAttributeNode" in EP)) EP.setAttributeNode = function (a) { var old = this.getAttributeNode(a.name); this.setAttribute(a.name, a.value); return old; };
     if (!("getAttributeNode" in EP)) EP.getAttributeNode = function (n) { return this.attributes.getNamedItem(n); };
-    if (!("getAnimations" in EP)) EP.getAnimations = function () { return []; };
+    // Web Animations (§4.4 Animation, §6.4 Animatable.animate): an effect
+    // runs on the page's clock and finishes after delay + duration x
+    // iterations; a `forwards`/`both` fill leaves the last keyframe on the
+    // element's style. Infinite animations never finish.
+    var Anim = function Animation(effect) {
+      this.effect = effect || null; this.timeline = doc ? doc.timeline || null : null;
+      this.playState = "idle"; this.currentTime = null; this.startTime = null; this.playbackRate = 1;
+      this.pending = false; this.id = ""; this.onfinish = null; this.oncancel = null; this.onremove = null;
+      this.replaceState = "active"; this._t = 0; this._l = {};
+      var a = this; this.finished = new Promise(function (r, j) { a._fr = r; a._fj = j; });
+      this.finished["catch"](function () {});
+      this.ready = Promise.resolve(this);
+    };
+    Object.defineProperty(Anim.prototype, Symbol.toStringTag, { value: "Animation", configurable: true });
+    Anim.prototype.addEventListener = function (t, f) { (this._l[t] = this._l[t] || []).push(f); };
+    Anim.prototype.removeEventListener = function (t, f) { var l = this._l[t] || []; var i = l.indexOf(f); if (i >= 0) l.splice(i, 1); };
+    Anim.prototype.dispatchEvent = function (ev) {
+      var h = this["on" + ev.type]; if (typeof h === "function") h.call(this, ev);
+      var l = (this._l[ev.type] || []).slice(); for (var i = 0; i < l.length; i++) l[i].call(this, ev);
+      return true;
+    };
+    Anim.prototype._end = function () {
+      var e = this.effect, k = e && e._frames, el = e && e.target;
+      if (el && k && (e._fill === "forwards" || e._fill === "both") && el.style) {
+        for (var p in k) if (p !== "offset" && p !== "easing" && p !== "composite") { try { el.style[p] = k[p]; } catch (x) {} }
+      }
+      this.playState = "finished"; this.currentTime = e ? e._total : 0;
+      var ev = { type: "finish", target: this, currentTime: this.currentTime, timelineTime: null };
+      this.dispatchEvent(ev); this._fr(this);
+    };
+    Anim.prototype.play = function () {
+      var a = this, e = this.effect, total = e ? e._total : 0;
+      if (this.playState === "running") return;
+      this.playState = "running"; this.currentTime = 0;
+      if (total === Infinity) return;
+      clearTimeout(this._t);
+      this._t = setTimeout(function () { if (a.playState === "running") a._end(); }, total / (Math.abs(this.playbackRate) || 1));
+    };
+    Anim.prototype.pause = function () { clearTimeout(this._t); this.playState = "paused"; };
+    Anim.prototype.finish = function () { clearTimeout(this._t); if (this.playState !== "finished") this._end(); };
+    Anim.prototype.cancel = function () {
+      clearTimeout(this._t);
+      if (this.playState === "idle") return;
+      this.playState = "idle"; this.currentTime = null;
+      var err = new (g.DOMException || Error)("The user aborted a request.", "AbortError");
+      var j = this._fj, a = this; this.finished = new Promise(function (r, jj) { a._fr = r; a._fj = jj; });
+      this.finished["catch"](function () {});
+      j(err);
+      this.dispatchEvent({ type: "cancel", target: this, currentTime: null, timelineTime: null });
+    };
+    Anim.prototype.reverse = function () { this.playbackRate = -this.playbackRate; this.play(); };
+    Anim.prototype.updatePlaybackRate = function (r) { this.playbackRate = r; };
+    Anim.prototype.persist = function () { this.replaceState = "persisted"; };
+    Anim.prototype.commitStyles = function () {
+      var e = this.effect, k = e && e._frames, el = e && e.target;
+      if (el && k && el.style) for (var p in k) if (p !== "offset" && p !== "easing" && p !== "composite") { try { el.style[p] = k[p]; } catch (x) {} }
+    };
+    var KE = function KeyframeEffect(target, frames, opts) {
+      this.target = target || null; this.pseudoElement = null; this.composite = "replace";
+      var o = typeof opts === "number" ? { duration: opts } : (opts || {});
+      var dur = typeof o.duration === "number" ? o.duration : 0, it = o.iterations === undefined ? 1 : o.iterations;
+      this._fill = o.fill || "auto";
+      this._total = (o.delay || 0) + (it === Infinity ? Infinity : dur * it) + (o.endDelay || 0);
+      this._timing = { delay: o.delay || 0, endDelay: o.endDelay || 0, fill: this._fill, iterationStart: 0, iterations: it, duration: dur, direction: o.direction || "normal", easing: o.easing || "linear" };
+      var last = {};
+      if (Array.isArray(frames)) { if (frames.length) { for (var i = 0; i < frames.length; i++) for (var q in frames[i]) last[q] = frames[i][q]; } }
+      else if (frames && typeof frames === "object") for (var p in frames) { var v = frames[p]; last[p] = Array.isArray(v) ? v[v.length - 1] : v; }
+      this._frames = last; this._raw = frames;
+    };
+    KE.prototype.getTiming = function () { return this._timing; };
+    KE.prototype.getComputedTiming = function () { var t = {}; for (var k in this._timing) t[k] = this._timing[k]; t.endTime = this._total; t.activeDuration = this._total; t.progress = null; t.currentIteration = null; return t; };
+    KE.prototype.updateTiming = function (t) { for (var k in t) this._timing[k] = t[k]; };
+    KE.prototype.getKeyframes = function () { return Array.isArray(this._raw) ? this._raw.slice() : [this._frames]; };
+    KE.prototype.setKeyframes = function (f) { KE.call(this, this.target, f, this._timing); };
+    // HTMLHyperlinkElementUtils (HTML §4.6.3): `a` and `area` take apart
+    // their `href` as `URL` does; a setter writes the changed URL back.
+    [g.HTMLAnchorElement, g.HTMLAreaElement].forEach(function (C) {
+      var P = C && C.prototype;
+      if (!P || "pathname" in P || !g.URL) return;
+      var parse = function (el) {
+        var h = el.getAttribute("href");
+        if (h === null) return null;
+        try { return new g.URL(h, doc.baseURI || g.location.href); } catch (x) { return null; }
+      };
+      ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"].forEach(function (n) {
+        Object.defineProperty(P, n, {
+          get: function () { var u = parse(this); return u ? u[n] : ""; },
+          set: function (v) {
+            var u = parse(this); if (!u) return;
+            var q = { protocol: u.protocol, host: u.host, pathname: u.pathname, search: u.search, hash: u.hash };
+            v = String(v);
+            if (n === "protocol") q.protocol = v.replace(/:.*$/, "") + ":";
+            else if (n === "host") q.host = v;
+            else if (n === "hostname") q.host = v + (u.port ? ":" + u.port : "");
+            else if (n === "port") q.host = u.hostname + (v ? ":" + v : "");
+            else if (n === "pathname") q.pathname = v.charAt(0) === "/" ? v : "/" + v;
+            else if (n === "search") q.search = v === "" ? "" : (v.charAt(0) === "?" ? v : "?" + v);
+            else if (n === "hash") q.hash = v === "" ? "" : (v.charAt(0) === "#" ? v : "#" + v);
+            else return;
+            this.setAttribute("href", q.protocol + "//" + q.host + q.pathname + q.search + q.hash);
+          },
+          enumerable: true, configurable: true
+        });
+      });
+      Object.defineProperty(P, "origin", { get: function () { var u = parse(this); return u ? u.origin : ""; }, enumerable: true, configurable: true });
+    });
+    if (!g.Animation) g.Animation = Anim;
+    if (!g.KeyframeEffect) g.KeyframeEffect = KE;
+    var running = [];
+    EP.animate = function (frames, opts) {
+      var a = new Anim(new KE(this, frames, opts));
+      if (opts && typeof opts === "object" && opts.id) a.id = String(opts.id);
+      running = running.filter(function (r) { return r.playState === "running" || r.playState === "paused"; });
+      running.push(a); a.play(); return a;
+    };
+    EP.getAnimations = function () {
+      var out = [];
+      for (var i = 0; i < running.length; i++) { var a = running[i]; if (a.effect && a.effect.target === this && (a.playState === "running" || a.playState === "paused")) out.push(a); }
+      return out;
+    };
+    if (doc && !doc.getAnimations) Object.getPrototypeOf(doc).getAnimations = function () { return running.filter(function (a) { return a.playState === "running" || a.playState === "paused"; }); };
     if (!("checkVisibility" in EP)) EP.checkVisibility = function (o) {
       for (var e = this; e && e.nodeType === 1; e = e.parentElement) {
         var cs = g.getComputedStyle(e);

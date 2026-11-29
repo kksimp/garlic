@@ -88,15 +88,42 @@ NET_PRELUDE := r"""
     var done = pending[id]; delete pending[id];
     if (done) done(JSON.parse(json));
   }, enumerable: false });
-  function bodyText(b) { return b == null ? "" : (typeof b === "string" ? b : String(b)); }
+  function bodyText(b) { return extractBody(b).text; }
+  // Fetch §5 "extract a body": the text sent and the Content-Type it
+  // implies. A FormData goes as multipart/form-data (HTML §4.10.21.8), a
+  // Blob with its own type, a buffer as its bytes. Bodies cross to the
+  // host as text, so bytes outside UTF-8 do not survive.
+  function extractBody(b) {
+    if (b == null) return { text: "", type: "" };
+    if (typeof b === "string") return { text: b, type: "text/plain;charset=UTF-8" };
+    if (g.URLSearchParams && b instanceof g.URLSearchParams) return { text: String(b), type: "application/x-www-form-urlencoded;charset=UTF-8" };
+    if (g.FormData && b instanceof g.FormData) {
+      var abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", tag = "";
+      for (var i = 0; i < 16; i++) tag += abc.charAt(Math.floor(Math.random() * abc.length));
+      var boundary = "----GarlicFormBoundary" + tag, out = "";
+      var esc = function (n) { return String(n).replace(/\r?\n|\r/g, "\r\n").replace(/"/g, "%22").replace(/\r\n/g, "%0D%0A"); };
+      b.forEach(function (v, k) {
+        out += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + esc(k) + "\"";
+        if (g.Blob && v instanceof g.Blob) out += "; filename=\"" + esc(v.name || "blob") + "\"\r\nContent-Type: " + (v.type || "application/octet-stream") + "\r\n\r\n" + v._text + "\r\n";
+        else out += "\r\n\r\n" + String(v).replace(/\r?\n|\r/g, "\r\n") + "\r\n";
+      });
+      return { text: out + "--" + boundary + "--\r\n", type: "multipart/form-data; boundary=" + boundary };
+    }
+    if (g.Blob && b instanceof g.Blob) return { text: b._text, type: b.type };
+    if (b instanceof ArrayBuffer) return { text: new TextDecoder().decode(new Uint8Array(b)), type: "" };
+    if (ArrayBuffer.isView(b)) return { text: new TextDecoder().decode(new Uint8Array(b.buffer, b.byteOffset, b.byteLength)), type: "" };
+    if (typeof b === "object" && "append" in b && "toString" in b) return { text: String(b), type: "application/x-www-form-urlencoded;charset=UTF-8" };
+    return { text: String(b), type: "text/plain;charset=UTF-8" };
+  }
 
   g.fetch = function (input, init) {
     init = init || {};
     var url = typeof input === "string" ? input : (input && input.url) || String(input);
     var method = String(init.method || (input && input.method) || "GET").toUpperCase();
     var headers = new Headers(init.headers);
-    var body = method === "GET" || method === "HEAD" ? "" : bodyText(init.body);
-    var type = headers.get("content-type") || (init.body && typeof init.body === "object" && "append" in init.body && "toString" in init.body ? "application/x-www-form-urlencoded;charset=UTF-8" : (body ? "text/plain;charset=UTF-8" : ""));
+    var ex = method === "GET" || method === "HEAD" ? { text: "", type: "" } : extractBody(init.body);
+    var body = ex.text;
+    var type = headers.get("content-type") || ex.type;
     if (/^data:/i.test(url)) {
       var dr = dataResponse(url);
       return dr ? Promise.resolve(dr) : Promise.reject(new TypeError("Failed to fetch"));
@@ -134,8 +161,9 @@ NET_PRELUDE := r"""
   XHR.prototype.abort = function () { this._aborted = true; this.readyState = 0; this._fire("abort"); };
   XHR.prototype.send = function (body) {
     var self = this, rq = this._req;
-    var b = rq.method === "GET" || rq.method === "HEAD" ? "" : bodyText(body);
-    var type = rq.headers.get("content-type") || (b ? "text/plain;charset=UTF-8" : "");
+    var ex = rq.method === "GET" || rq.method === "HEAD" ? { text: "", type: "" } : extractBody(body);
+    var b = ex.text;
+    var type = rq.headers.get("content-type") || ex.type;
     ask(rq.method, rq.url, type, b, function (r) {
       if (self._aborted) return;
       if (r.error) { self.readyState = 4; self._fire("readystatechange"); self._fire("error"); self._fire("loadend"); return; }
