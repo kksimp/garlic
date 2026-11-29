@@ -52,6 +52,10 @@ Native macOS window (needs the SwiftUI host, ADR 0838): `../ail/tools/app-host/m
 - Select and copy: drag over the page to select text (std.app.27); Cmd-C copies the selection, else the omnibox's text while you edit it, the find bar's text, or the link under the pointer (std.app.26); Escape clears the selection. A right-click on the page opens Chromium's page menu: Open link in new tab, Copy link address, Copy (the selection) or Copy text (the run under the pointer), Back, Forward, Reload.
 - `garlic --pixels-dump URL` prints the canvas, ops and image decode status.
 
+## Parity with Chromium: `tools/parity/run.sh`
+
+Garlic against headless Chromium (Playwright) at 1280 x 800, per site: `tools/parity/run.sh` (all of `tools/parity/sites.txt`), `tools/parity/run.sh hn wiki-main`, or `tools/parity/run.sh name=URL`. It compares the words Chromium shows (with their page positions) to Garlic's `--pixels-dump`, and prints `placed` (words within 24 px of Chromium's place), `y-ok`, `flow` (neighbouring words keep their offset: local layout), `text` (words present), `extra` (words Chromium hides), `img`, the height ratio and `look` (coarse picture likeness). With GTK 3 headers, Xvfb, xdotool and ImageMagick it also runs the window in the `std.app` host and writes `NAME.side.jpg` (Chromium left, Garlic right) to `$PARITY_OUT` (`/tmp/parity`). `tools/parity/fixtures/` holds one page per CSS area (`run.sh fx-flex=file://$PWD/tools/parity/fixtures/flex.html`, `PARITY_SCHEME=light`). Sites that block the container (bot walls) score against the block page: read `chromium_status` in `NAME.score.json`.
+
 Network behaviour (cookies on redirects, the final address, gzip, sheets with cookie and Referer) is checked against a scripted site with `netcheck/check.sh` (`GARLIC=path` runs it against a native build).
 ## Agents: `garlic --serve`
 

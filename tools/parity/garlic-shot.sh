@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# garlic-shot.sh GARLIC_BIN HOST_BIN URL OUT.png [WIDTH HEIGHT]
+# Runs Garlic's window in the GTK std.app host under Xvfb, sizes the page area to
+# WIDTH x HEIGHT, waits until the picture stops changing (at most PARITY_WAIT s, 40),
+# and writes the page area (no browser chrome) to OUT.png.
+set -u
+bin="$1"; host="$2"; url="$3"; out="$4"; w="${5:-1280}"; h="${6:-800}"
+chrome_h=94   # the tab strip and toolbar above the page, in the host's pixels
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+export AIL_APP_HOST="$host" GARLIC_HISTORY="$tmp/history.txt" HOME="$tmp" GDK_BACKEND=x11 NO_AT_BRIDGE=1
+export -n DISPLAY 2>/dev/null
+xvfb-run -a -s "-screen 0 ${w}x$((h + chrome_h + 6))x24 -nolisten tcp" bash -c '
+  bin="$0"; url="$1"; out="$2"; w="$3"; h="$4"; ch="$5"; tmp="$6"
+  "$bin" --light "$url" >"$tmp/app.log" 2>&1 &
+  pid=$!
+  win=""
+  for _ in $(seq 1 40); do
+    win="$(xdotool search --onlyvisible --pid "$(pgrep -n -f ail-app-host)" 2>/dev/null | tail -1)"
+    [ -n "$win" ] && break; sleep 0.25
+  done
+  [ -n "$win" ] || win="$(xdotool search --onlyvisible --name . 2>/dev/null | tail -1)"
+  [ -n "$win" ] && xdotool windowmove "$win" 0 0 windowsize "$win" "$w" "$((h + ch))" 2>/dev/null
+  prev=""; same=0
+  for i in $(seq 1 "${PARITY_WAIT:-40}"); do
+    sleep 1
+    import -window root "$tmp/s.png" 2>/dev/null || continue
+    cur="$(md5sum < "$tmp/s.png")"
+    if [ "$cur" = "$prev" ] && [ "$i" -ge 5 ]; then same=$((same + 1)); else same=0; fi
+    [ "$same" -ge 3 ] && break
+    prev="$cur"
+  done
+  [ -s "$tmp/s.png" ] && convert "$tmp/s.png" -crop "${w}x${h}+0+${ch}" +repage "$out"
+  kill "$pid" 2>/dev/null; pkill -P "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; true
+' "$bin" "$url" "$out" "$w" "$h" "$chrome_h" "$tmp"
+[ -s "$out" ]
