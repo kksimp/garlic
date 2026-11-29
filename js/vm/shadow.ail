@@ -1,0 +1,250 @@
+## Shadow trees (DOM §4.2.2, §4.8; HTML §4.12.4 `<slot>`): `attachShadow`,
+## `shadowRoot`, slots and their assignment. A shadow root is a node named
+## "#shadow-root" with no parent; `shadow_hosts` and `shadow_roots` link it
+## and its host both ways. Its changes are logged as for any node, and the
+## link as an "attach_shadow" mutation (`node` the root, `parent` the
+## host), so Garlic lays out the flat tree (html.Doc.kids).
+
+## Elements that may host a shadow root besides autonomous custom elements
+## (DOM §4.9 "valid shadow host name").
+SHADOW_HOSTS := {
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "div",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "span",
+}
+
+## Interfaces, getters and methods of shadow trees and slots.
+fn Vm.shadow_setup(mut self)
+    root := self.sub_interface("ShadowRoot", "DocumentFragment")
+    for name in [
+        "host",
+        "mode",
+        "delegatesFocus",
+        "slotAssignment",
+        "clonable",
+        "serializable",
+        "activeElement",
+    ]
+        getter(root, name, "dom.get.{name}")
+    methods(root, "dom", "getElementById:1 getHTML:0 elementFromPoint:2 getSelection:0")
+    if el := obj_of(proto_of("Element"))
+        getter(el, "shadowRoot", "dom.get.shadowRoot")
+        getter(el, "assignedSlot", "dom.get.assignedSlot")
+        self.accessor(el, "slot")
+    if t := obj_of(proto_of("Text"))
+        getter(t, "assignedSlot", "dom.get.assignedSlot")
+    if s := obj_of(proto_of("HTMLSlotElement"))
+        methods(s, "dom", "assignedNodes:0 assignedElements:0 assign:0")
+
+## Whether `id` is a shadow root.
+pub fn Vm.is_shadow_root(self, id int) bool
+    id >= 0 and id < dom.len() and dom[id].tag == "#shadow-root" and dom[id].kind == 1
+
+## `Element.attachShadow(init)` (DOM §4.9).
+fn Vm.attach_shadow_method(mut self, host int, init Value) Value ! Thrown
+    what := "Failed to execute 'attachShadow' on 'Element'"
+    if obj_of(init) == none
+        return type_error("{what}: The provided value is not of type 'ShadowRootInit'.")
+    mv := get(init, "mode")?
+    if mv == Undef
+        return type_error("{what}: Failed to read the 'mode' property from 'ShadowRootInit': Required member is undefined.")
+    mode := to_string(mv)?
+    if mode != "open" and mode != "closed"
+        return type_error("{what}: The provided value '{mode}' is not a valid enum value of type ShadowRootMode.")
+    tag := dom[host].tag
+    if self.namespace_of(host) != HTML_NS
+        or (not SHADOW_HOSTS.contains(tag) and not valid_element_name(tag))
+        return self.dom_exception(
+            "NotSupportedError",
+            "{what}: This element does not support attachShadow",
+        )
+    if shadow_roots.contains(host)
+        return self.dom_exception(
+            "NotSupportedError",
+            "{what}: Shadow root cannot be created on a host which already hosts a shadow tree.",
+        )
+    root := self.attach_shadow(host, mode)
+    v := self.node_value(root)
+    if o := obj_of(v)
+        for key in ["delegatesFocus", "clonable", "serializable"]
+            o.props["{PRIVATE}{key}"] = hidden(Bool(truthy(get(init, key)?)))
+        sa := get(init, "slotAssignment")?
+        o.props["{PRIVATE}slotAssignment"] = hidden(Str(if sa == Undef then "named" else to_string(sa)?))
+    v
+
+## Makes and links a shadow root of `host` in `mode`, logged for Garlic.
+pub fn Vm.attach_shadow(mut self, host int, mode str) int
+    root := self.dom_create("#shadow-root", 1, "")
+    shadow_roots[host] = root
+    shadow_hosts[root] = host
+    shadow_modes[root] = mode
+    self.dom_log("attach_shadow", root, host, -1, mode, "")
+    root
+
+## Takes on a shadow root the page's parser attached (a declarative one):
+## Garlic's tree gives `root` the host as parent and a `mode` attribute.
+pub fn Vm.adopt_shadow(mut self, host int, root int)
+    dom[root].parent = -1
+    mode := (self.attr_of(root, "mode") else "open")
+    dom[root].attrs = []
+    shadow_roots[host] = root
+    shadow_hosts[root] = host
+    shadow_modes[root] = mode
+
+## The node a shadow-including walk goes to from `id` upwards: the parent,
+## or a shadow root's host; -1 at the top.
+pub fn Vm.shadow_parent(self, id int) int
+    p := dom[id].parent
+    if p >= 0
+        return p
+    shadow_hosts.get(id) else -1
+
+## `id` and every element below it, shadow trees included, in shadow-
+## including tree order (DOM §4.2.2.1).
+pub fn Vm.shadow_including(self, id int) List[int]
+    mut out := List[int]()
+    self.walk_shadow(id, mut out)
+    out
+
+fn Vm.walk_shadow(self, id int, mut out List[int])
+    if dom[id].kind == 1 and dom[id].tag != "#shadow-root"
+        out.push(id)
+    if root := shadow_roots.get(id)
+        self.walk_shadow(root, mut out)
+    for c in dom[id].children
+        self.walk_shadow(c, mut out)
+
+## The slot name of slottable `id` (DOM §4.2.2.1): an element's `slot`
+## attribute, "" for text.
+fn Vm.slot_name_of(self, id int) str
+    if dom[id].kind == 1 then (self.attr_of(id, "slot") else "") else ""
+
+## The first `<slot>` named `name` under `id` in tree order, or -1.
+fn Vm.first_slot_in(self, id int, name str) int
+    for c in dom[id].children
+        if dom[c].kind != 1
+            continue
+        if dom[c].tag == "slot" and (self.attr_of(c, "name") else "") == name
+            return c
+        found := self.first_slot_in(c, name)
+        if found >= 0
+            return found
+    -1
+
+## The nodes assigned to slot `slot` (DOM §4.2.2.3 "find slottables").
+pub fn Vm.assigned_to(self, slot int) List[int]
+    mut root := slot
+    while dom[root].parent >= 0
+        root = dom[root].parent
+    host := shadow_hosts.get(root) else return []
+    name := self.attr_of(slot, "name") else ""
+    if self.first_slot_in(root, name) != slot
+        return []
+    [
+        c
+        for c in dom[host].children if (dom[c].kind == 1 or dom[c].kind == 3)
+            and self.slot_name_of(c) == name
+    ]
+
+## The slot slottable `id` is assigned to (DOM §4.2.2.3 "find a slot"), or
+## -1; a closed shadow root's slots are not shown (`open_only`).
+fn Vm.assigned_slot_of(self, id int, open_only bool) int
+    p := dom[id].parent
+    if p < 0
+        return -1
+    root := shadow_roots.get(p) else return -1
+    if open_only and (shadow_modes.get(root) else "open") != "open"
+        return -1
+    self.first_slot_in(root, self.slot_name_of(id))
+
+## `assignedNodes()`, with `{flatten: true}` the slots inside replaced by
+## their own (or their fallback content).
+fn Vm.slot_nodes(self, slot int, flatten bool) List[int]
+    got := self.assigned_to(slot)
+    if not flatten
+        return got
+    mut out := List[int]()
+    for c in (if got.len() > 0 then got else dom[slot].children)
+        if dom[c].kind == 1 and dom[c].tag == "slot" and self.in_shadow(c)
+            out.extend(self.slot_nodes(c, true))
+        else
+            out.push(c)
+    out
+
+## Whether node `id` is in a shadow tree.
+fn Vm.in_shadow(self, id int) bool
+    mut root := id
+    while dom[root].parent >= 0
+        root = dom[root].parent
+    shadow_hosts.contains(root)
+
+## The getters of shadow roots, hosts and slottables; none when `p` is
+## not one of them.
+fn Vm.shadow_get(mut self, p str, id int) Value?
+    match p
+        "shadowRoot" =>
+            root := shadow_roots.get(id) else return Value.Null
+            if (shadow_modes.get(root) else "open")
+                == "open" then self.node_value(root) else Value.Null
+        "assignedSlot" => self.node_value(self.assigned_slot_of(id, true))
+        "slot" => Value.Str(self.attr_of(id, "slot") else "")
+        _ =>
+            if not self.is_shadow_root(id)
+                return none
+            match p
+                "host" => self.node_value(shadow_hosts.get(id) else -1)
+                "mode" => Value.Str(shadow_modes.get(id) else "open")
+                "activeElement" =>
+                    ## The focused element retargeted against the root: it,
+                    ## or the host in this tree whose shadow tree holds it.
+                    mut e := active
+                    while e >= 0
+                        mut top := e
+                        while dom[top].parent >= 0
+                            top = dom[top].parent
+                        if top == id
+                            return self.node_value(e)
+                        e = shadow_hosts.get(top) else -1
+                    Value.Null
+                "delegatesFocus" | "slotAssignment" | "clonable" | "serializable" =>
+                    o := obj_of(self.node_value(id)) else return Value.Undef
+                    if prop := o.props.get("{PRIVATE}{p}")
+                        return prop.value
+                    if p == "slotAssignment" then Value.Str("named") else Value.Bool(false)
+                _ => none
+
+## The methods of shadow roots and slots; none when `m` is not one.
+fn Vm.shadow_method(mut self, m str, id int, args List[Value]) Value? ! Thrown
+    a0 := arg_at(args, 0)
+    match m
+        "attachShadow" => self.attach_shadow_method(id, a0)?
+        "assignedNodes" | "assignedElements" =>
+            flatten := obj_of(a0) != none and truthy(get(a0, "flatten")?)
+            got := self.slot_nodes(id, flatten)
+            ids := if m == "assignedElements" then [c for c in got if dom[c].kind == 1] else got
+            array([self.node_value(c) for c in ids])
+        "assign" => Value.Undef
+        "getElementById" =>
+            want := to_string(a0)?
+            for e in self.elements_under(id)
+                if self.attr_of(e, "id") == want
+                    return self.node_value(e)
+            Value.Null
+        "getHTML" => Value.Str(self.inner_html(id))
+        "elementFromPoint" | "getSelection" => Value.Null
+        _ => none

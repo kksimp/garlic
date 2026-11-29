@@ -158,6 +158,9 @@ pub fn Vm.dom_reset(mut self)
     dom_gen += 1
     mutations = []
     node_objs = {}
+    shadow_roots = {}
+    shadow_hosts = {}
+    shadow_modes = {}
 
 ## Make a node; logged as a mutation once the page has loaded.
 pub fn Vm.dom_create(mut self, tag str, kind int, text str) int
@@ -339,11 +342,13 @@ fn Vm.collect_text(self, id int, mut out List[str])
         elif dom[c].kind == 1
             self.collect_text(c, mut out)
 
-## Whether `id` is inside the document.
+## Whether `id` is inside the document, through the hosts of shadow
+## trees (DOM §4.2.2.1 "connected").
 pub fn Vm.connected(self, id int) bool
     mut n := id
     while n > 0
-        n = dom[n].parent
+        p := dom[n].parent
+        n = if p >= 0 then p else (shadow_hosts.get(n) else -1)
     n == 0
 
 ## A script element put into the document runs (HTML §4.12.1.1).
@@ -492,7 +497,7 @@ pub fn Vm.node_value(mut self, id int) Value
         return v
     n := dom[id]
     proto := match n.kind
-        1 => proto_of(if n.tag == "svg" then "SVGSVGElement" elif n.tag == "#fragment" then "DocumentFragment" else (if n.parent >= 0 and self.namespace_of(n.parent) == SVG_NS then "SVGElement" else element_interface(n.tag)))
+        1 => proto_of(if n.tag == "svg" then "SVGSVGElement" elif n.tag == "#fragment" then "DocumentFragment" elif n.tag == "#shadow-root" then "ShadowRoot" else (if n.parent >= 0 and self.namespace_of(n.parent) == SVG_NS then "SVGElement" else element_interface(n.tag)))
         3 => proto_of("Text")
         8 => proto_of("Comment")
         10 => proto_of("DocumentType")
@@ -763,6 +768,12 @@ pub fn Vm.dom_setup(mut self)
         )
     character_data := object("Object", Obj(node_proto))
     protos["CharacterData"] = Obj(character_data)
+    ## NonDocumentTypeChildNode (DOM §4.2.7): Lit's hydration reads a
+    ## marker comment's `nextElementSibling`.
+    getter(character_data, "nextElementSibling", "dom.get.nextElementSibling")
+    getter(character_data, "previousElementSibling", "dom.get.previousElementSibling")
+    ## ChildNode (DOM §4.2.8) is on text and comments too.
+    methods(character_data, "dom", "remove:0 before:0 after:0 replaceWith:0")
     protos["Text"] = Obj(object("Object", Obj(character_data)))
     protos["Comment"] = Obj(object("Object", Obj(character_data)))
     document_proto := object("Object", Obj(node_proto))
@@ -826,6 +837,7 @@ pub fn Vm.dom_setup(mut self)
     # Fragments are kept as elements named "#fragment", so their prototype
     # sits under HTMLElement's to keep querySelector, append and the rest.
     sub_interface("DocumentFragment", "HTMLElement")
+    self.shadow_setup()
     # SVG elements (SVG 2 §4.4): they have the event handlers too.
     svg := sub_interface("SVGElement", "Element")
     for t in EVENT_TYPES
@@ -1569,10 +1581,14 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
         return Value.Bool(false)
     if attr := reflected_attr(p)
         return Value.Str(self.attr_of(id, attr) else "")
+    if v := self.shadow_get(p, id)
+        return v
     match p
-        # A fragment is kept as an element named "#fragment".
-        "nodeType" => Value.Num(if n.tag == "#fragment" then 11.0 else n.kind.to_float())
-        "nodeName" if n.tag == "#fragment" => Value.Str("#document-fragment")
+        # A fragment is kept as an element named "#fragment", a shadow root
+        # as one named "#shadow-root".
+        "nodeType" => Value.Num(if n.tag == "#fragment" or n.tag == "#shadow-root" then 11.0 else n.kind.to_float())
+        "nodeName" if n.tag == "#fragment"
+            or n.tag == "#shadow-root" => Value.Str("#document-fragment")
         "nodeName" | "tagName" if n.kind == 1 => Value.Str(if self.namespace_of(id) == HTML_NS then n.tag.to_upper() else n.tag)
         "nodeName" => Value.Str(n.tag)
         "namespaceURI" => Value.Str(self.namespace_of(id))
@@ -1801,7 +1817,7 @@ fn Vm.dom_set(mut self, p str, this_val Value, v Value) ! Thrown
             if parent < 0
                 return
             holder := self.dom_create("#fragment", 1, "")
-            parse_into(holder, to_string(v)?)
+            self.fragment_into(holder, to_string(v)?, parent)
             for c in dom[holder].children
                 self.insert_checked(parent, c, id)?
             self.dom_detach(id)
@@ -1818,8 +1834,8 @@ fn Vm.dom_set(mut self, p str, this_val Value, v Value) ! Thrown
         "innerHTML" =>
             for c in dom[id].children
                 self.dom_detach(c)
-            parse_into(id, to_string(v)?)
-        "id" | "title" | "lang" | "name" | "placeholder" | "alt" | "rel" | "target" | "type" | "href" | "src" | "action" | "method" | "content" | "srcdoc" =>
+            self.fragment_into(id, to_string(v)?, id)
+        "id" | "title" | "lang" | "name" | "placeholder" | "alt" | "rel" | "target" | "type" | "href" | "src" | "action" | "method" | "content" | "srcdoc" | "slot" =>
             self.set_attr(id, p, to_string(v)?)
         "className" => self.set_attr(id, "class", to_string(v)?)
         "htmlFor" => self.set_attr(id, "for", to_string(v)?)
@@ -2082,9 +2098,14 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             Value.Bool(false)
         "hasChildNodes" => Value.Bool(dom[id].children.len() > 0)
         "getRootNode" =>
+            ## `{composed: true}` goes on through shadow hosts (DOM §4.4).
+            composed := obj_of(a0) != none and truthy(get(a0, "composed")?)
             mut root := id
-            while dom[root].parent >= 0
-                root = dom[root].parent
+            while true
+                up := if composed then self.shadow_parent(root) else dom[root].parent
+                if up < 0
+                    break
+                root = up
             self.node_value(root)
         "click" =>
             ok := self.dispatch(id, mouse_event("click"))?
@@ -2101,7 +2122,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             if active == id
                 host_focus(-1)
             Undef
-        "select" | "scrollIntoView" | "reset" | "animate" | "attachShadow" => Undef
+        "select" | "scrollIntoView" | "reset" | "animate" => Undef
         "checkValidity" => Value.Bool(true)
         "getBoundingClientRect" | "getBBox" => self.rect_value(id)
         "getClientRects" => if self.rect_of(id)[2]
@@ -2110,7 +2131,8 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             pos := to_string(a0)?.to_lower()
             holder := self.dom_create("#fragment", 1, "")
             if m == "insertAdjacentHTML"
-                parse_into(holder, to_string(a1)?)
+                outside := pos == "beforebegin" or pos == "afterend"
+                self.fragment_into(holder, to_string(a1)?, if outside then dom[id].parent else id)
             elif m == "insertAdjacentText"
                 self.dom_append(holder, self.dom_create("#text", 3, to_string(a1)?))
             else
@@ -2128,7 +2150,10 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             if m == "insertAdjacentElement"
                 return a1
             Undef
-        _ => return type_error("{m} is not a function")
+        _ =>
+            if r := self.shadow_method(m, id, args)?
+                return r
+            return type_error("{m} is not a function")
 
 ## Node.normalize (DOM §4.4): drop empty text nodes and join adjacent ones.
 fn Vm.normalize_text(mut self, id int)
@@ -2384,25 +2409,42 @@ fn Vm.dispatch_run(mut self, target int, ev Value) bool ! Thrown
     o := obj_of(ev) else return true
     type_name := to_string(get(ev, "type")?)?
     mut path := List[int]()
+    ## The target each path entry sees: a shadow host stands in for the
+    ## nodes of its shadow tree outside it (DOM §2.5 "retarget").
+    mut seen := List[int]()
     if target >= 0
+        ## A composed event leaves a shadow tree through its host (DOM §2.9).
+        composed := event_flag(ev, "composed")
         mut e := target
+        mut shown := target
         while e >= 0
             path.push(e)
-            e = dom[e].parent
+            seen.push(shown)
+            up := dom[e].parent
+            if up < 0 and composed
+                if host := shadow_hosts.get(e)
+                    e = host
+                    shown = host
+                    continue
+            e = up
         if path[path.len() - 1] == 0
             path.push(-1)
+            seen.push(shown)
     else
         path.push(-1)
+        seen.push(-1)
     o.props["target"] = data(self.target_value(target))
     o.props["{PRIVATE}stop"] = hidden(Bool(false))
     o.props["{PRIVATE}path"] = hidden(array([self.target_value(e) for e in path]))
     # Capture: outermost first, the target excluded.
     mut i := path.len() - 1
     while i > 0
+        o.props["target"] = data(self.target_value(seen[i]))
         self.invoke_listeners(path[i], ev, type_name, 1, true)?
         if event_flag(ev, "{PRIVATE}stop")
             return not event_flag(ev, "defaultPrevented")
         i -= 1
+    o.props["target"] = data(self.target_value(target))
     self.invoke_listeners(path[0], ev, type_name, 2, true)?
     if not event_flag(ev, "{PRIVATE}stop")
         self.invoke_listeners(path[0], ev, type_name, 2, false)?
@@ -2410,6 +2452,7 @@ fn Vm.dispatch_run(mut self, target int, ev Value) bool ! Thrown
         for k in 1..path.len()
             if event_flag(ev, "{PRIVATE}stop")
                 break
+            o.props["target"] = data(self.target_value(seen[k]))
             self.invoke_listeners(path[k], ev, type_name, 3, false)?
     o.props["currentTarget"] = data(Null)
     o.props["eventPhase"] = data(Num(0.0))
@@ -2852,6 +2895,14 @@ fn Vm.first_match(self, id int, sel List[List[Compound]]) int
 
 ## The first element in the page with id `want` (DOM §4.2.4), from an index
 ## rebuilt when the tree or an `id` attribute changed since it was made.
+## The element a name no script declared finds on the window (HTML
+## §7.2.2.3 named properties): the first with that id, or none.
+pub fn Vm.named_element(mut self, name str) Value?
+    found := self.element_by_id(name)
+    if found < 0
+        return none
+    self.node_value(found)
+
 fn Vm.element_by_id(mut self, want str) int
     if id_gen != dom_gen or id_len != dom.len()
         mut index := Map[str, int]()
@@ -3632,8 +3683,37 @@ pub fn Vm.host_submit(mut self, id int)
         report_error(err)
 
 ## A DOMException (WebIDL §2.8.1) named `name`, e.g. "NotFoundError".
+## The legacy `code` of a DOMException name (WebIDL §2.8.1), 0 for newer
+## names.
+fn exception_code(name str) int
+    match name
+        "IndexSizeError" => 1
+        "HierarchyRequestError" => 3
+        "WrongDocumentError" => 4
+        "InvalidCharacterError" => 5
+        "NoModificationAllowedError" => 7
+        "NotFoundError" => 8
+        "NotSupportedError" => 9
+        "InUseAttributeError" => 10
+        "InvalidStateError" => 11
+        "SyntaxError" => 12
+        "InvalidModificationError" => 13
+        "NamespaceError" => 14
+        "InvalidAccessError" => 15
+        "TypeMismatchError" => 17
+        "SecurityError" => 18
+        "NetworkError" => 19
+        "AbortError" => 20
+        "URLMismatchError" => 21
+        "QuotaExceededError" => 22
+        "TimeoutError" => 23
+        "InvalidNodeTypeError" => 24
+        "DataCloneError" => 25
+        _ => 0
+
 fn Vm.dom_exception(mut self, name str, msg str) Thrown
     o := object("Error", proto_of("DOMException"))
     o.props["message"] = hidden(Str(msg))
     o.props["name"] = hidden(Str(name))
+    o.props["code"] = hidden(Num(exception_code(name).to_float()))
     Thrown(value: Obj(o), text: "{name}: {msg}", limit: false)
