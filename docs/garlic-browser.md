@@ -344,8 +344,15 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`), grid
   tracks (`repeat`, `fr`, `minmax`), images with `width`/`height` attributes (an unsized one takes the size its
   header gives: `images.prefetch` fetches them side by side, see
-  "Side-by-side fetches", and `image.dims` reads PNG, JPEG or GIF headers; `image.decode` returns RGBA pixels
-  for a host that can take a bitmap, and the current host still draws `Pic` from the URL),
+  "Side-by-side fetches"). Pictures stay `bytes` from the response to the host: `image.dims` reads the
+  size from a PNG, JPEG, GIF or WebP header and `image.decode` (std.image, chosen by the first bytes, never
+  the address; a JPEG turned upright by its EXIF orientation) gives the RGBA pixels, sent as
+  `img.pixels.base64()`. AVIF and JPEG XL candidates are skipped while another remains. An SVG file is drawn
+  again at the size it is shown (`images.svg_key`). `background-image: url()` is drawn with
+  `background-size`, `background-position` and `background-repeat` (whole tiles only; `cover` is stretched,
+  since `draw.Op` has no clip); its picture is fetched after the first layout (`Scene.wants`) and the page is
+  laid out again. A `mask-image` icon is its picture's alpha in the background colour (`images.mask_key`).
+  Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Output**: `draw.Op.Str`/`Pic`/`Rect` in page pixels plus a rectangle for
   each link (`Scene.link_at`); the window scrolls by points.
