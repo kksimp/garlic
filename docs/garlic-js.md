@@ -642,6 +642,18 @@ and maps when they are bound from a place, so the hot paths read in place:
 - Compiled generator and async bodies are shared (`ref Code`) and kept by
   source as well as per function object.
 
+**The parser** (2026-11-29). YouTube's 10.9 MB base script (one non-ASCII
+character) parses with `js --check` in 0.81 s of CPU, 13.5 MB/s (2.37 s,
+4.6 MB/s before; peak RSS 540 MB, was 946 MB). The lexer fills one token in
+place (`Lexer.scan`, `set_token`) instead of allocating one per token; names,
+strings, numbers, templates and regular expressions are slices of the source
+(`Lexer.text_of`: the string on ASCII text, else 4,096-character chunks or
+the UTF-8 bytes, since `str.slice` counts from the start on non-ASCII text);
+punctuators are dispatched on their first character, shared constants, and
+carry their binary precedence. A scope keeps one map of name kinds, and a
+block that declares nothing reuses an empty scope. A `@test` in
+`jsdom/jsdom.ail` parses a function of 20,000 `var`s in under 300 ms.
+
 `js/testdata/bench/run.sh` times six pure-JS scripts (properties, calls,
 strings, arrays, Map and Set, loops) against Node's output.
 
