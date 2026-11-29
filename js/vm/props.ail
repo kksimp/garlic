@@ -19,6 +19,9 @@ SMALL_TABLE := 8
 ## dictionaries do not grow the shape tree.
 MAX_SHARED_KEYS := 32
 MAX_TRANSITIONS := 64
+## The most shared shapes one engine makes: past it, objects that reach a
+## new key set get shapes of their own, so the tree cannot grow without end.
+MAX_SHAPES := 50000
 
 ## A removed key, until its table is compacted: a symbol-like key (theirs
 ## are "\u{0}@ID:DESC") no script can make.
@@ -51,8 +54,13 @@ pub struct Shape
     ## The shapes one more key leads to (shared shapes only).
     next ref Transitions?
     shared bool
+    ## The tree a shared shape is in, which counts its shapes.
+    tree ref ShapeTree?
     ## Removed keys still in the lists (unshared, indexed shapes only).
     dead int
+
+pub struct ShapeTree
+    made int
 
 pub struct KeyIndex
     at Map[str, int]
@@ -62,7 +70,15 @@ pub struct Transitions
 
 ## The shape every object that `put` builds starts from.
 pub fn root_shape() ref Shape
-    ref Shape(keys: [], flags: [], index: none, next: none, shared: true, dead: 0)
+    ref Shape(
+        keys: [],
+        flags: [],
+        index: none,
+        next: none,
+        shared: true,
+        tree: ref ShapeTree(made: 0),
+        dead: 0,
+    )
 
 ## An object with no properties yet.
 pub fn no_props() Props
@@ -88,7 +104,7 @@ fn flags_of(p Prop) int
     f
 
 fn new_shape(k str, f int) ref Shape
-    ref Shape(keys: [k], flags: [f], index: none, next: none, shared: false, dead: 0)
+    ref Shape(keys: [k], flags: [f], index: none, next: none, shared: false, tree: none, dead: 0)
 
 fn has_flag(f int, bit int) bool
     f.bit_and(bit) != 0
@@ -114,18 +130,26 @@ fn shape_child(sh ref Shape, k str, f int) ref Shape
         index: if keys.len() > SMALL_TABLE then index_of_keys(keys) else none,
         next: none,
         shared: true,
+        tree: sh.tree,
         dead: 0,
     )
-    if keys.len() > MAX_SHARED_KEYS
+    tree := sh.tree else
         c.shared = false
+        return c
+    if keys.len() > MAX_SHARED_KEYS or tree.made >= MAX_SHAPES
+        c.shared = false
+        c.tree = none
         return c
     if tr := sh.next
         if tr.to.len() >= MAX_TRANSITIONS or tr.to.contains(k)
             c.shared = false
+            c.tree = none
             return c
         tr.to[k] = c
+        tree.made += 1
         return c
     sh.next = ref Transitions(to: {k: c})
+    tree.made += 1
     c
 
 ## Give the table a shape of its own before changing its keys or attributes.
@@ -139,6 +163,7 @@ fn own_shape(t ref PropTable)
         index: if sh.keys.len() > SMALL_TABLE then index_of_keys(sh.keys) else none,
         next: none,
         shared: false,
+        tree: none,
         dead: 0,
     )
 
@@ -343,17 +368,27 @@ pub fn Props.copy(self) Props
         out.set(k, self.at(k))
     out
 
-## A scope's bindings, as `Props` keeps properties; bindings are never removed.
+## A scope's bindings, as `Props` keeps properties: names, values and
+## flags in lists of their own (a list of `Binding` structs is copied struct
+## by struct whenever it is stored); bindings are never removed.
 pub struct Vars
     t ref VarTable?
 
 pub struct VarTable
     names List[str]
-    binds List[Binding]
+    vals List[Value]
+    ## READY and MUTABLE bits.
+    flags List[int]
     index ref KeyIndex?
+
+READY := 1
+MUTABLE := 2
 
 pub fn no_vars() Vars
     Vars(t: none)
+
+fn binding_flags(b Binding) int
+    (if b.ready then READY else 0) + (if b.mutable then MUTABLE else 0)
 
 ## The position of `name` in the table's lists, or -1.
 pub fn Vars.find(self, name str) int
@@ -373,41 +408,49 @@ pub fn Vars.get(self, name str) Binding?
     if i < 0
         return none
     t := self.t else return none
-    t.binds[i]
+    Binding(
+        value: t.vals[i],
+        mutable: has_flag(t.flags[i], MUTABLE),
+        ready: has_flag(t.flags[i], READY),
+    )
 
 ## The binding at position `i` (from `find`), read in place.
 pub fn Vars.value_at(self, i int) Value
     t := self.t else return Undef
-    t.binds[i].value
+    t.vals[i]
 
 pub fn Vars.ready_at(self, i int) bool
     t := self.t else return false
-    t.binds[i].ready
+    has_flag(t.flags[i], READY)
 
 pub fn Vars.mutable_at(self, i int) bool
     t := self.t else return false
-    t.binds[i].mutable
+    has_flag(t.flags[i], MUTABLE)
 
 pub fn Vars.set_value_at(self, i int, v Value)
     t := self.t else return
-    t.binds[i].value = v
+    t.vals[i] = v
 
 ## Add `name` or replace its binding.
 pub fn Vars.set(mut self, name str, b Binding)
+    f := binding_flags(b)
     t := self.t else
-        self.t = ref VarTable(names: [name], binds: [b], index: none)
+        self.t = ref VarTable(names: [name], vals: [b.value], flags: [f], index: none)
         return
     i := self.find(name)
     if i >= 0
-        t.binds[i] = b
+        t.vals[i] = b.value
+        t.flags[i] = f
         return
     n := t.names.len()
     if n < SMALL_TABLE
         t.names = t.names.concat([name])
-        t.binds = t.binds.concat([b])
+        t.vals = t.vals.concat([b.value])
+        t.flags = t.flags.concat([f])
         return
     t.names.push(name)
-    t.binds.push(b)
+    t.vals.push(b.value)
+    t.flags.push(f)
     if ix := t.index
         ix.at[name] = n
     else
@@ -422,6 +465,7 @@ pub fn Vars.copy(self) Vars
     t := self.t else return no_vars()
     Vars(t: ref VarTable(
         names: t.names,
-        binds: t.binds,
+        vals: t.vals,
+        flags: t.flags,
         index: if t.names.len() > SMALL_TABLE then index_of_keys(t.names) else none,
     ))

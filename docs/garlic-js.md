@@ -88,7 +88,8 @@ tools/garlic/js/
     docimpl.ail     document.implementation and DOMParser: detached documents
     collections.ail HTMLCollection and HTMLFormControlsCollection
     streams.ail     ReadableStream, WritableStream, TransformStream (a JavaScript prelude)
-    preludes.ail    the JavaScript preludes parsed once per process, and WebGL installed on first touch
+    preludes.ail    the JavaScript preludes and pages' scripts parsed once per process, and WebGL installed on first touch
+    props.ail       objects' property tables with shared shapes, and scopes' binding tables
     segmenter.ail   Intl.Segmenter, an approximation of UAX #29
   testdata/
     syntax/         NAME.js with NAME.ast (tree) or NAME.err (SyntaxError)
@@ -130,6 +131,13 @@ match an eager install; only `Object.getOwnPropertyDescriptor` shows the
 accessor before then. The install's steps are not the page's. On example.com
 `script.run` went from about 110 ms to about 10-30 ms and `js.steps` from
 9,307 to 2,143.
+
+Pages' classic scripts and modules of 512 bytes or more are parsed once per
+process too (`Preludes.script`, keyed by source text, classic and module
+apart, the oldest dropped past 32 MB of source): a bundle in two script
+elements, a reload or another tab reuses the tree. Code the engine writes to
+deliver events (`run_script_once`) is not kept. A page loading one 600 KB
+bundle twice: `script.run` 150 to 95 ms, peak RSS 106 to 85 MB.
 
 ```sh
 ./ail run tools/garlic/js --ast page.js          # ESTree JSON, one line
@@ -620,13 +628,31 @@ reports 1,324 constructs outside the native subset: `?` 342, `==` on `str`
 string methods. These are the same groups the native lanes are closing for
 self-compilation.
 
+**Small objects and scopes** (2026-11-29, props.ail). A `Map[str, ...]`
+costs about 700 bytes even for two keys, so properties and bindings live in
+small tables: parallel lists searched in order, made on the first key,
+exactly sized while small, with a hash index of positions past 8 keys. An
+object's keys and attributes are a `Shape` (a hidden class) shared by every
+object that gained the same keys in the same order through assignments,
+literals or `make_function`, found by transitions from `Vm.root_shape`;
+the object keeps only a list of values (an accessor's getter there, its
+setter in `sets`). A shared shape never changes: an attribute change, a
+delete or a built-in's `props.set` gives the object a shape of its own.
+Shared shapes stop at 32 keys, 64 transitions per shape and 50,000 per
+engine. Rare object fields (extensible, frozen, holey, a collection's
+index) and scope fields (`with` object, `this_ready`, `new.target`, home
+object) sit in one optional record each (`ObjExtra`, `EnvExtra`, read
+through `is_frozen`, `env_home`, ...). `js --run`: 100,000 `{x, y}` objects
+152 to 62 MB, 100,000 closures 366 to 130 MB, 100,000 `new P` and 300,000
+method calls 1.33 to 0.88 s (447 to 159 MB).
+
 **Fast paths in the walker** (2026-11-16). Native AIL copies structs, lists
 and maps when they are bound from a place, so the hot paths read in place:
 
-- Bindings and properties are read and written through `vars[name]` and
-  `props[key]` (no `Binding` or `Prop` copied); `props_only` says when an
-  object's own property is just its map entry. A name that doesn't start with
-  a digit is never parsed as an index.
+- Bindings and properties are found once (`vars.find`, `props.find`) and
+  read and written by position (no `Binding` or `Prop` copied); `props_only`
+  says when an object's own property is just its table entry. A name that
+  doesn't start with a digit is never parsed as an index.
 - `a[i]` and `a[i] = v` (and `op=`) on an array with a number index use the
   element itself; on ASCII text `s[i]`, `length` and the indexing string
   methods use `slice`, which is O(1) there, instead of a list of UTF-16
