@@ -58,6 +58,14 @@ Garlic against headless Chromium (Playwright) at 1280 x 800, per site: `tools/pa
 
 The `box` column compares element boxes, not words, so it is blind to font differences: the share of Chromium's block-level boxes (`getBoundingClientRect`) whose tag path Garlic's `--boxes-dump` has within 24 px on every edge (`box_found`, `box_x_w`, `box_y_h` and `box_off_sample` in `NAME.score.json` say why one misses). `PARITY_SHOTS=0 tools/parity/run.sh --fixtures` runs every fixture in the light scheme and exits 1 when a row falls under its floor in `tools/parity/floor.txt` (seconds, needs Chromium; not part of `tools/check.sh`). Raise a floor when a change lifts its fixture.
 
+## Load benchmark: `tools/loadbench.sh`
+
+Garlic's window (std.app GTK host under Xvfb, `--timings`) against Chromium (Playwright) for the sites of `tools/parity/sites.txt`, three rounds each: medians of first paint (`first.frame.ms` against first-contentful-paint) and load complete (`load.complete.ms`, else `nav.total`, against the `load` event), the Garlic over Chromium ratios, Garlic's `first.picture.ms`, and the geometric means. `tools/loadbench.sh hn wiki-main` runs some. About 6 minutes for all 16 (`LOADBENCH_ROUNDS`, `LOADBENCH_TIMEOUT` 25 s; a site that times out is not run again). A Chromium status of 400 or more marks a bot wall (`ref?`), left out of the means; github.com answers this container's Garlic with a proxy refusal, so its row is not a reference either.
+
+## Conformance: `tools/conformance/run.sh`
+
+html5lib tree-construction (through `DOMParser`), every 4th test262 test (the `js` CLI) and the WPT files of `tools/conformance/wpt.txt` (on wpt.live), each against a recorded baseline in `tools/conformance/baseline/`: it prints the rates and only regressions and new passes, and exits 1 on a regression. `run.sh h5`, `run.sh t262`, `run.sh wpt` run one; `run.sh --update SUITE` records a new baseline. `fetch.sh` fetches the suites at the commits in `pins.txt` into `~/.cache/garlic-conformance` (shallow and sparse git fetches; see its header for what the proxy lets through and the fallbacks). Not part of `tools/check.sh`.
+
 Network behaviour (cookies on redirects, the final address, gzip, sheets with cookie and Referer) is checked against a scripted site with `netcheck/check.sh` (`GARLIC=path` runs it against a native build).
 ## Agents: `garlic --serve`
 
