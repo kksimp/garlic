@@ -128,7 +128,10 @@ pub struct Parser
     proto_dups Set[int]
     ## The next `assign` parses an element that may become part of a pattern.
     maybe_pattern bool
+    ## Open scopes are `scopes[0..depth]`; the ones above are kept, empty,
+    ## for reuse, so a block that declares nothing allocates nothing.
     scopes List[Scope]
+    depth int
     ## Parsing the Module goal (§16.2): strict, with `import` and `export`.
     module bool
     ## A module's top level has used `await` (top-level await).
@@ -146,9 +149,8 @@ struct ExportRef
 ## The names one scope declares (§8.2, §16.1.7, §14.2.1): an error names
 ## one twice where either is lexical (`let`, `const`, `class`).
 struct Scope
-    vars Set[str]
-    lexical Set[str]
-    functions Set[str]
+    ## Each name's kinds: `VAR`, `LEXICAL` and `FUNCTION` added up.
+    names Map[str, int]
     ## A function's or the script's top scope, where functions are like `var`.
     is_function bool
     ## `catch (e)`'s simple parameter, which a `var e` may redeclare (Annex B.3.4).
@@ -191,6 +193,7 @@ fn parse_goal(source str, module bool) Program ! JsError
         proto_dups: Set[int](),
         maybe_pattern: false,
         scopes: [],
+        depth: 0,
         module: module,
         tla: false,
         exported: Set[str](),
@@ -200,8 +203,7 @@ fn parse_goal(source str, module bool) Program ! JsError
     p.next()?
     body := p.statements_until_end("")?
     for r in p.export_refs
-        top := p.scopes[0]
-        if not (top.vars.contains(r.name) or top.lexical.contains(r.name) or top.functions.contains(r.name))
+        if not p.scopes[0].names.contains(r.name)
             return p.fail_at("Export '{r.name}' is not defined in module", r.pos)
     Program(body: body.stmts, strict: body.strict, module: module, has_tla: p.tla)
 
@@ -222,11 +224,9 @@ fn Parser.peek(mut self) Token ! JsError
 
 ## The source from `p` to the last token consumed.
 fn Parser.source_since(self, p Pos) str
-    # Every function keeps its text, nested ones too: on ASCII source a
-    # slice of the string, not a copy of the characters joined again.
-    if self.lx.ascii
-        return self.lx.text.slice(p.offset, self.last_end)
-    self.lx.src[p.offset..self.last_end].join("")
+    # Every function keeps its text, nested ones too: a slice of the
+    # source, not a copy of the characters joined again.
+    self.lx.text_of(p.offset, self.last_end)
 
 fn Parser.pos(self) Pos
     Pos(line: self.tok.line, col: self.tok.col, offset: self.tok.start)
@@ -357,41 +357,58 @@ fn Parser.enter(mut self, super_call_ok bool, super_prop_ok bool)
 # ---- Scopes ----
 
 fn Parser.enter_scope(mut self, is_function bool)
-    self.scopes.push(Scope(
-        vars: Set[str](),
-        lexical: Set[str](),
-        functions: Set[str](),
-        is_function: is_function,
-        catch_param: "",
-    ))
+    if self.depth < self.scopes.len()
+        self.scopes[self.depth].is_function = is_function
+        self.scopes[self.depth].catch_param = ""
+    else
+        self.scopes.push(Scope(names: Map[str, int](), is_function: is_function, catch_param: ""))
+    self.depth += 1
 
 fn Parser.leave_scope(mut self)
-    self.scopes.pop()
+    self.depth -= 1
+    # A fresh map, not one emptied by `remove`, whose probes would still
+    # walk the removed entries.
+    if self.scopes[self.depth].names.len() > 0
+        self.scopes[self.depth].names = Map[str, int]()
+
+## Kinds of declaration in `Scope.names`, one bit each.
+VAR := 1
+LEXICAL := 2
+FUNCTION := 4
+
+## The kinds `name` is declared as in scope `k`.
+fn Parser.kinds(self, k int, name str) int
+    self.scopes[k].names.get_or(name, 0)
+
+## Record `name` as declared with `kind` in scope `k`.
+fn Parser.add_name(mut self, k int, name str, kind int)
+    old := self.kinds(k, name)
+    if old.bit_and(kind) == 0
+        self.scopes[k].names[name] = old + kind
 
 ## Declare `name` as `kind`: "var", "lexical", "function" (a sloppy-mode
 ## function declaration) or "catch" (§14.2.1, §14.3.1.1, §15.2.1, Annex B.3.2-B.3.4).
 fn Parser.declare(mut self, name str, kind str, p Pos) ! JsError
-    top := self.scopes.len() - 1
+    top := self.depth - 1
     mut clash := false
     if kind == "lexical"
-        clash = self.scopes[top].lexical.contains(name)
-            or self.scopes[top].functions.contains(name)
-            or self.scopes[top].vars.contains(name)
-        self.scopes[top].lexical.add(name)
+        clash = self.kinds(top, name) != 0
+        self.add_name(top, name, LEXICAL)
     elif kind == "catch"
-        self.scopes[top].lexical.add(name)
+        self.add_name(top, name, LEXICAL)
         self.scopes[top].catch_param = name
     elif kind == "function"
-        clash = self.scopes[top].lexical.contains(name)
-            or not self.scopes[top].is_function and self.scopes[top].vars.contains(name)
-        self.scopes[top].functions.add(name)
+        has := self.kinds(top, name)
+        clash = has.bit_and(LEXICAL) != 0 or not self.scopes[top].is_function and has.bit_and(VAR) != 0
+        self.add_name(top, name, FUNCTION)
     else
         mut k := top
         while k >= 0
-            if self.scopes[k].lexical.contains(name) and self.scopes[k].catch_param != name
-                or not self.scopes[k].is_function and self.scopes[k].functions.contains(name)
+            has := self.kinds(k, name)
+            if has.bit_and(LEXICAL) != 0 and self.scopes[k].catch_param != name
+                or not self.scopes[k].is_function and has.bit_and(FUNCTION) != 0
                 clash = true
-            self.scopes[k].vars.add(name)
+            self.add_name(k, name, VAR)
             if self.scopes[k].is_function
                 break
             k -= 1
@@ -402,7 +419,7 @@ fn Parser.declare(mut self, name str, kind str, p Pos) ! JsError
 fn Parser.catch_clash(self, target Pat) ! JsError
     mut names := List[str]()
     collect_names(target, mut names)
-    mut k := self.scopes.len() - 1
+    mut k := self.depth - 1
     while k >= 0 and not self.scopes[k].is_function
         for n in names
             if self.scopes[k].catch_param == n
@@ -420,7 +437,7 @@ fn Parser.declare_pat(mut self, target Pat, kind str) ! JsError
 fn Parser.function_kind(self) str
     if not self.strict
         return "function"
-    if self.scopes[self.scopes.len() - 1].is_function then "var" else "lexical"
+    if self.scopes[self.depth - 1].is_function then "var" else "lexical"
 
 # ---- Modules (§16.2) ----
 
@@ -702,7 +719,7 @@ fn Parser.statements_until_end(mut self, close str) Body ! JsError
             prologue = false
             if first.kind == Str and is_string_statement(s)
                 prologue = true
-                raw := self.lx.src[first.start + 1..first.end - 1].join("")
+                raw := self.lx.text_of(first.start + 1, first.end - 1)
                 if raw == "use strict"
                     self.strict = true
                     if octal_directive.len() > 0
@@ -810,7 +827,7 @@ fn Parser.statement(mut self, decl bool) Stmt ! JsError
                         if self.tok.text == "import"
                             return self.fail("Cannot use import statement outside a module")
                         return self.unexpected()
-                    if not decl or self.scopes.len() != 1
+                    if not decl or self.depth != 1
                         return self.unexpected()
                     return self.module_item(p)
             _ => p = self.pos()
@@ -824,11 +841,12 @@ fn Parser.statement(mut self, decl bool) Stmt ! JsError
     Exp(e, p)
 
 ## `let` here starts a declaration: `let x`, `let [`, `let {` (§14.3.1).
+## `let of` does too, in a `for` head as well: a for-of's left side may not
+## start with `let` (§14.7.5), so `for (let of of xs)` declares `of`.
 fn Parser.let_starts_declaration(mut self) bool ! JsError
     n := self.peek()?
     if n.kind == Name
-        return not (n.text == "in" or n.text == "instanceof" or n.text == "of" and not n.nl_before)
-            or n.text == "let"
+        return not (n.text == "in" or n.text == "instanceof") or n.text == "let"
     n.kind == Punct and (n.text == "[" or n.text == "\{")
 
 ## `let` or `const` declarations (§14.3.1).
@@ -985,8 +1003,11 @@ fn Parser.for_in_scope(mut self) Stmt ! JsError
     else
         before := self.covers.len()
         starts_let := self.is_kw("let")
+        let_pos := self.pos()
         self.maybe_pattern = true
         e := self.expression(true)?
+        if starts_let and self.is_kw("of")
+            return self.fail_at("The left-hand side of a for-of loop may not start with 'let'.", let_pos)
         if self.is_kw("of") and not starts_let or self.is_kw("in")
             of := self.is_kw("of")
             target := self.assign_target(e)?
@@ -2165,7 +2186,7 @@ fn Parser.function(mut self, is_stmt bool, is_async bool) Func ! JsError
             # Annex B.3.3's duplicates are for plain functions only.
             if (is_gen or is_async)
                 and kind == "function"
-                and not self.scopes[self.scopes.len() - 1].is_function
+                and not self.scopes[self.depth - 1].is_function
                 kind = "lexical"
             self.declare(n, kind, np)?
         name = n

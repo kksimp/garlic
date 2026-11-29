@@ -61,83 +61,57 @@ pub struct Lexer
     ## character offset is a byte offset and `text.slice` is O(1).
     text str
     ascii bool
+    ## Otherwise its UTF-8 bytes, the offsets of its non-ASCII characters
+    ## and the extra bytes each brings (running total), so a character
+    ## offset maps to a byte offset in O(log n) (see `text_of`): `str.slice`
+    ## counts characters from the start on such a string.
+    utf8 bytes
+    wide List[int]
+    wide_extra List[int]
+    ## And the source cut every `CHUNK` characters, with whether each
+    ## piece is ASCII, where `slice` is O(1).
+    chunks List[str]
+    chunk_ascii List[bool]
     pos int
     line int
     ## Offset of the first character of `line`.
     line_start int
-    ## `PUNCTUATORS` as characters, split once.
-    puncts List[List[char]]
-
-## Punctuators (§12.8), longest first. `/` and `/=` are added only where a
-## division is possible, `?.` only when no digit follows.
-PUNCTUATORS := [
-    ">>>=",
-    "...",
-    "===",
-    "!==",
-    "**=",
-    "<<=",
-    ">>=",
-    ">>>",
-    "&&=",
-    "||=",
-    "??=",
-    "=>",
-    "==",
-    "!=",
-    "<=",
-    ">=",
-    "&&",
-    "||",
-    "??",
-    "?.",
-    "++",
-    "--",
-    "+=",
-    "-=",
-    "*=",
-    "%=",
-    "&=",
-    "|=",
-    "^=",
-    "<<",
-    ">>",
-    "**",
-    "\{",
-    "}",
-    "(",
-    ")",
-    "[",
-    "]",
-    ";",
-    ",",
-    "<",
-    ">",
-    "+",
-    "-",
-    "*",
-    "%",
-    "&",
-    "|",
-    "^",
-    "!",
-    "~",
-    "?",
-    ":",
-    "=",
-    ".",
-    "@",
-]
 
 pub fn new_lexer(source str) Lexer
+    src := source.chars()
+    ascii := source.byte_len() == src.len()
+    mut wide := List[int]()
+    mut wide_extra := List[int]()
+    if not ascii
+        mut extra := 0
+        for i in 0..src.len()
+            k := src[i].code()
+            if k >= 128
+                extra += if k < 0x800 then 1 elif k < 0x10000 then 2 else 3
+                wide.push(i)
+                wide_extra.push(extra)
+    mut chunks := List[str]()
+    mut chunk_ascii := List[bool]()
+    if not ascii
+        mut from := 0
+        while from < src.len()
+            to := if from + CHUNK < src.len() then from + CHUNK else src.len()
+            piece := src[from..to].join("")
+            chunks.push(piece)
+            chunk_ascii.push(piece.byte_len() == to - from)
+            from = to
     Lexer(
-        src: source.chars(),
+        src: src,
         text: source,
-        ascii: source.byte_len() == source.len(),
+        ascii: ascii,
+        utf8: if ascii then b"" else source.to_bytes(),
+        wide: wide,
+        wide_extra: wide_extra,
+        chunks: chunks,
+        chunk_ascii: chunk_ascii,
         pos: 0,
         line: 1,
         line_start: 0,
-        puncts: [p.chars() for p in PUNCTUATORS],
     )
 
 ## Line terminators (§12.3): LF, CR, LS, PS.
@@ -271,9 +245,10 @@ fn Lexer.skip_space(mut self) bool ! JsError
 
 ## `<!--`, or `-->` with no token before it on its line (Annex B.1.1).
 fn Lexer.html_comment(self, line_start_seen bool) bool
-    if self.matches("<!--")
-        return true
-    self.matches("-->") and line_start_seen
+    c := self.cur()
+    if c == '<'
+        return self.at(self.pos + 1) == '!' and self.at(self.pos + 2) == '-' and self.at(self.pos + 3) == '-'
+    c == '-' and self.at(self.pos + 1) == '-' and self.at(self.pos + 2) == '>' and line_start_seen
 
 ## The next token. `regex` is the goal: a `/` starts a regular expression
 ## (InputElementRegExp) instead of being a division.
@@ -311,28 +286,113 @@ pub fn Lexer.next(mut self, regex bool) Token ! JsError
             return self.token(Punct, "/=", start, line_no, col, nl)
         self.pos += 1
         return self.token(Punct, "/", start, line_no, col, nl)
-    for pk in 0..PUNCTUATORS.len()
-        if self.matches_p(pk)
-            p := PUNCTUATORS[pk]
-            if p == "?." and self.at(self.pos + 2).is_digit()
-                # `a?.5:b` is a conditional (§12.8, OptionalChainingPunctuator).
-                continue
-            self.pos += p.chars().len()
-            return self.token(Punct, p, start, line_no, col, nl)
-    self.fail("Invalid or unexpected token", start)
+    p := self.punctuator(c)
+    if p == ""
+        return self.fail("Invalid or unexpected token", start)
+    self.pos += p.byte_len()
+    self.token(Punct, p, start, line_no, col, nl)
 
-fn Lexer.matches(self, p str) bool
-    cs := p.chars()
-    for k in 0..cs.len()
-        if self.at(self.pos + k) != cs[k]
-            return false
-    true
+## The punctuator at `pos` (§12.8), longest match, dispatched on its first
+## character `c`; "" for none. The texts are constants, shared by every
+## token. `/` and `/=` are scanned by the caller; `?.` is one only when no
+## digit follows (`a?.5:b` is a conditional, §12.8 OptionalChainingPunctuator).
+fn Lexer.punctuator(self, c char) str
+    c1 := self.at(self.pos + 1)
+    c2 := self.at(self.pos + 2)
+    match c
+        '\{' => "\{"
+        '}' => "}"
+        '(' => "("
+        ')' => ")"
+        '[' => "["
+        ']' => "]"
+        ';' => ";"
+        ',' => ","
+        '~' => "~"
+        ':' => ":"
+        '@' => "@"
+        '.' => if c1 == '.' and c2 == '.' then "..." else "."
+        '?' =>
+            if c1 == '?'
+                return if c2 == '=' then "??=" else "??"
+            if c1 == '.' and not c2.is_digit()
+                return "?."
+            "?"
+        '<' =>
+            if c1 == '<'
+                return if c2 == '=' then "<<=" else "<<"
+            if c1 == '=' then "<=" else "<"
+        '>' =>
+            if c1 == '>'
+                if c2 == '>'
+                    return if self.at(self.pos + 3) == '=' then ">>>=" else ">>>"
+                return if c2 == '=' then ">>=" else ">>"
+            if c1 == '=' then ">=" else ">"
+        '=' =>
+            if c1 == '='
+                return if c2 == '=' then "===" else "=="
+            if c1 == '>' then "=>" else "="
+        '!' =>
+            if c1 == '='
+                return if c2 == '=' then "!==" else "!="
+            "!"
+        '+' => if c1 == '+' then "++" elif c1 == '=' then "+=" else "+"
+        '-' => if c1 == '-' then "--" elif c1 == '=' then "-=" else "-"
+        '*' =>
+            if c1 == '*'
+                return if c2 == '=' then "**=" else "**"
+            if c1 == '=' then "*=" else "*"
+        '%' => if c1 == '=' then "%=" else "%"
+        '&' =>
+            if c1 == '&'
+                return if c2 == '=' then "&&=" else "&&"
+            if c1 == '=' then "&=" else "&"
+        '|' =>
+            if c1 == '|'
+                return if c2 == '=' then "||=" else "||"
+            if c1 == '=' then "|=" else "|"
+        '^' => if c1 == '=' then "^=" else "^"
+        _ => ""
 
-fn Lexer.matches_p(self, pk int) bool
-    for k in 0..self.puncts[pk].len()
-        if self.at(self.pos + k) != self.puncts[pk][k]
-            return false
-    true
+## `src[from..to]` as a string, never through a character list: a slice of
+## the source text when it is ASCII, else of its UTF-8 bytes.
+pub fn Lexer.text_of(self, from int, to int) str
+    if self.ascii
+        return self.text.slice(from, to)
+    if to <= from
+        return ""
+    first := from / CHUNK
+    last := (to - 1) / CHUNK
+    if first == last
+        return self.chunk_text(first, from, to)
+    # A long text, a function's source: its pieces joined, no UTF-8 to check.
+    mut parts := [self.chunk_text(first, from, (first + 1) * CHUNK)]
+    for c in first + 1..last
+        parts.push(self.chunks[c])
+    parts.push(self.chunk_text(last, last * CHUNK, to))
+    parts.join("")
+
+## Characters per piece of a non-ASCII source in `Lexer.chunks`.
+CHUNK := 4096
+
+## `src[from..to]`, all inside chunk `c`.
+fn Lexer.chunk_text(self, c int, from int, to int) str
+    if self.chunk_ascii[c]
+        return self.chunks[c].slice(from - c * CHUNK, to - c * CHUNK)
+    self.utf8[self.byte_offset(from)..self.byte_offset(to)].to_str() else self.src[from..to].join("")
+
+## The byte offset of character offset `i` of a non-ASCII source.
+fn Lexer.byte_offset(self, i int) int
+    # The last wide character before `i`.
+    mut lo := 0
+    mut hi := self.wide.len()
+    while lo < hi
+        mid := (lo + hi) / 2
+        if self.wide[mid] < i
+            lo = mid + 1
+        else
+            hi = mid
+    if lo == 0 then i else i + self.wide_extra[lo - 1]
 
 ## A scanned name and whether it used escapes.
 struct Word
@@ -341,6 +401,13 @@ struct Word
 
 ## IdentifierName (§12.7), with `\uXXXX` and `\u{X}` escapes.
 fn Lexer.name(mut self) Word ! JsError
+    # Most names have no escapes: scan them and slice the source.
+    begin := self.pos
+    while not self.done() and self.cur() != '\\' and id_part(self.cur())
+        self.pos += 1
+    if self.cur() != '\\'
+        return Word(text: self.text_of(begin, self.pos), escaped: false)
+    self.pos = begin
     mut out := List[char]()
     mut escaped := false
     while not self.done()
@@ -445,16 +512,20 @@ fn Lexer.number(mut self, start int, line_no int, col int, nl bool) Token ! JsEr
                 return self.fail("Invalid or unexpected token", start)
             self.pos = k
             exp = "e{sign}{self.digits(start)?}"
-        if int_part == ""
-            int_part = "0"
-        if frac == ""
-            frac = "0"
-        value = "{int_part}.{frac}{exp}".to_float() else 0.0
+        if not real and int_part.byte_len() <= 15
+            # An integer below 10^15 is exact: no text to build.
+            value = (int_part.to_int() else 0).to_float()
+        else
+            if int_part == ""
+                int_part = "0"
+            if frac == ""
+                frac = "0"
+            value = "{int_part}.{frac}{exp}".to_float() else 0.0
     if self.cur() == 'n'
         return self.bigint_literal(start, line_no, col, nl, radix_lit, real or octal)?
     if id_start(self.cur()) or self.cur().is_digit() or self.cur() == '\\'
         return self.fail("Invalid or unexpected token", self.pos)
-    mut t := self.token(Num, self.src[start..self.pos].join(""), start, line_no, col, nl)
+    mut t := self.token(Num, self.text_of(start, self.pos), start, line_no, col, nl)
     t.num = value
     t.octal = octal
     t
@@ -472,7 +543,7 @@ fn Lexer.bigint_literal(
 ) Token ! JsError
     if bad
         return self.fail("Invalid or unexpected token", start)
-    mut body := self.src[start..self.pos].join("").replace("_", "")
+    mut body := self.text_of(start, self.pos).replace("_", "")
     if radix != 10
         body = body.slice(2, body.chars().len())
     mut v := bigint.from_int(0)
@@ -497,15 +568,16 @@ fn Lexer.legacy_decimal(self) bool
 
 ## Decimal digits with `_` separators between them (§12.9.3), without the separators.
 fn Lexer.digits(mut self, start int) str ! JsError
-    mut out := List[char]()
+    begin := self.pos
+    mut sep := false
     while self.cur().is_digit() or self.cur() == '_'
         if self.cur() == '_'
-            if out.len() == 0 or not self.at(self.pos + 1).is_digit()
+            if self.pos == begin or not self.at(self.pos + 1).is_digit()
                 return self.fail("Numeric separators are only allowed between two digits", self.pos)
-        else
-            out.push(self.cur())
+            sep = true
         self.pos += 1
-    out.join("")
+    out := self.text_of(begin, self.pos)
+    if sep then out.replace("_", "") else out
 
 ## Digits of `radix` after `0x`, `0o` or `0b`, with separators.
 fn Lexer.radix_digits(mut self, radix int, start int) float ! JsError
@@ -531,6 +603,17 @@ fn Lexer.radix_digits(mut self, radix int, start int) float ! JsError
 ## StringLiteral (§12.9.4), opened by `quote`.
 fn Lexer.string(mut self, close char, start int, line_no int, col int, nl bool) Token ! JsError
     self.pos += 1
+    # No escape before the closing quote: the value is a slice of the source.
+    begin := self.pos
+    while not self.done()
+        c := self.cur()
+        if c == close
+            self.pos += 1
+            return self.token(Str, self.text_of(begin, self.pos - 1), start, line_no, col, nl)
+        if c == '\\' or c == '\n' or c == '\r'
+            break
+        self.pos += 1
+    self.pos = begin
     mut out := List[char]()
     mut octal := false
     while true
@@ -654,6 +737,29 @@ fn push_code(mut out List[char], code int)
 ## A template chunk (§12.9.6), from after its opening backquote or `}` to
 ## its closing backquote (`tail`) or `${`.
 fn Lexer.template(mut self, start int, line_no int, col int, nl bool) Token ! JsError
+    # No escape and no CR: the cooked and raw values are one slice of the source.
+    begin := self.pos
+    begin_line := self.line
+    begin_line_start := self.line_start
+    while not self.done()
+        c := self.cur()
+        if c == '`' or c == '$' and self.at(self.pos + 1) == '\{'
+            body := self.text_of(begin, self.pos)
+            tail := c == '`'
+            self.pos += if tail then 1 else 2
+            mut t := self.token(Template, body, start, line_no, col, nl)
+            t.raw = body
+            t.tail = tail
+            return t
+        if c == '\\' or c == '\r'
+            break
+        if is_line_term(c)
+            self.newline()
+        else
+            self.pos += 1
+    self.pos = begin
+    self.line = begin_line
+    self.line_start = begin_line_start
     mut cooked := List[char]()
     mut raw := List[char]()
     mut bad := false
@@ -741,12 +847,12 @@ fn Lexer.regexp(mut self, start int, line_no int, col int, nl bool) Token ! JsEr
         elif c == '/' and not in_class
             break
         self.pos += 1
-    body := self.src[body_start..self.pos].join("")
+    body := self.text_of(body_start, self.pos)
     self.pos += 1
     flags_start := self.pos
     while not self.done() and id_part(self.cur())
         self.pos += 1
-    flags := self.src[flags_start..self.pos].join("")
+    flags := self.text_of(flags_start, self.pos)
     mut seen := Set[char]()
     for f in flags.chars()
         if not "dgimsuvy".contains(f) or not seen.add(f)
