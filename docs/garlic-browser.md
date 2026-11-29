@@ -93,7 +93,8 @@ way the editor's screen does (ADR 0181).
   phases that ran, in milliseconds, in load order (`fetch.document`,
   `html.parse`, `paint.first` (the first frame's sheets and layout, window
   only), `fetch.scripts`, `fetch.modules`, `script.run`, `fetch.replies`,
-  `fetch.sheets`, `css.parse` of linked sheets, `layout.cells`,
+  `fetch.sheets`, `css.parse` of linked sheets, `sheet.build` (joining the
+  linked sheets and the `<style>` rules, inside a layout), `layout.cells`,
   `fetch.images` with their decoding, `layout.pixels` with the display list,
   `fetch.favicon`), then counters: `first.frame.ms` (from the start of the
   load to the update after which its first frame goes out, window only),
@@ -108,7 +109,9 @@ way the editor's screen does (ADR 0181).
   `dom.mutations`, `js.steps`, `js.stopped` (the step limit ended the page's
   scripts), `script.slices` and `script.slice.max.ms` (the slices the
   scripts ran in and the longest; headless, the run is one or two slices),
-  `repaints.during.load`, `relayouts`, `relayouts.skipped`,
+  `repaints.during.load`, `relayouts`, `relayouts.skipped`, `sheet.builds`
+  (page sheets built: one per style version, `css.style_version`, not one
+  per layout),
   `layouts.pixels`, `images` (pictures taken by the window's steps). Image
   and favicon requests are timed but not counted as `requests` (they go
   through `images` and `favicon`). Clocks are `time.now_ms`, so phases
@@ -205,6 +208,16 @@ way the editor's screen does (ADR 0181).
   nearest drawn ancestor. The rest keep their placeholders until a scroll
   of a quarter window or more brings them near (`Gui.picture_step`).
   Headless, every picture is fetched as before.
+- **Style sharing across layouts**: the page's sheet (linked sheets plus
+  `<style>` rules, all indexed) is built once per style version: the linked
+  sheets' generation and a hash of every `<style>` element's `media`, text
+  and script-inserted rules. A layout picks the rules for its window size
+  in place (`css.select_size`, no rule copied). Each layout first
+  `css.prepare`s the document once: per element its id, class list,
+  element-sibling positions and a 2 x 64-bit ancestor filter (Blink's Bloom
+  filter); a rule whose selector needs an ancestor type, id or class the
+  filter lacks is dropped before matching. `--bench FILE` prints `page
+  sheet` (that build) apart from the two layouts.
 - **Speed**: the Go specification (290 KB of HTML) parses, cascades and
   lays out in 1.5 s on the bytecode tier (Linux x86-64; 1.1 s before CSS).
 

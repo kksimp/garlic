@@ -90,6 +90,9 @@ pub struct Sheet
     pub by_tag Map[str, List[int]]
     pub general List[int]
     pub layers List[str]
+    ## Two words per rule: the ancestor-filter bits its selector needs
+    ## (`need_bits`), so `cascade_with` drops it without walking up.
+    pub need List[int]
 
 ## Where the parser is: the media queries, layer and enclosing style
 ## rule's selector list ("" at the top level) of the rules it reads.
@@ -545,25 +548,47 @@ pub fn index(rules List[Rule]) Sheet
 ## Builds the lookup maps of a sheet's rules, whose `layer` fields index
 ## `layers`.
 fn build(rules List[Rule], layers List[str]) Sheet
-    mut s := Sheet(rules, by_id: {}, by_class: {}, by_tag: {}, general: [], layers)
-    for k in 0..rules.len()
-        last := rules[k].selector.parts.len() - 1
-        if rules[k].selector.parts[last].ids.len() > 0
-            s.by_id.push(rules[k].selector.parts[last].ids[0], k)
-        elif rules[k].selector.parts[last].classes.len() > 0
-            s.by_class.push(rules[k].selector.parts[last].classes[0], k)
-        elif rules[k].selector.parts[last].tag != ""
-            s.by_tag.push(rules[k].selector.parts[last].tag, k)
-        elif not index_alts(mut s, rules[k].selector.parts[last], k)
-            s.general.push(k)
+    mut s := Sheet(rules, by_id: {}, by_class: {}, by_tag: {}, general: [], layers, need: [])
+    add_needs(mut s)
+    for k in 0..s.rules.len()
+        file_rule(mut s, k)
     s
 
-## Files rule `k` under the keys of its rightmost compound's first
-## `:is()`/`:where()` list (such as `:is(h1, .x)` or a nested `&` rule's
-## `:is(parent)`) when every alternative's rightmost compound has an id,
-## class or type; false (the rule is then general) otherwise. A rule
-## filed twice is only tried twice.
-fn index_alts(mut s Sheet, c Compound, k int) bool
+## Fills `s.need` for the rules that have no entry yet.
+fn add_needs(mut s Sheet)
+    for k in s.need.len() / 2..s.rules.len()
+        bits := need_bits(s.rules[k].selector)
+        s.need.push(bits[0])
+        s.need.push(bits[1])
+
+## Files rule `k` of `s` under its rightmost compound's id, first class or
+## type, or else under the keys of its first `:is()`/`:where()` list
+## (`alt_keys`); a rule with none is general.
+fn file_rule(mut s Sheet, k int)
+    last := s.rules[k].selector.parts.len() - 1
+    keys := index_keys(s.rules[k].selector.parts[last])
+    if keys.len() == 0
+        s.general.push(k)
+    for key in keys
+        if rest := key.strip_prefix("#")
+            s.by_id.push(rest, k)
+        elif rest := key.strip_prefix(".")
+            s.by_class.push(rest, k)
+        else
+            s.by_tag.push(key, k)
+
+## The index keys of compound `c`: `#id`, `.class` or a type, one of them;
+## else those of its first `:is()`/`:where()` list (such as `:is(h1, .x)`
+## or a nested `&` rule's `:is(parent)`) when every alternative's
+## rightmost compound has one; else none. A rule filed twice is only
+## tried twice.
+fn index_keys(c Compound) List[str]
+    if c.ids.len() > 0
+        return ["#{c.ids[0]}"]
+    if c.classes.len() > 0
+        return [".{c.classes[0]}"]
+    if c.tag != ""
+        return [c.tag]
     for alt in c.alts
         if alt.negate
             continue
@@ -577,44 +602,69 @@ fn index_alts(mut s Sheet, c Compound, k int) bool
             elif sel.parts[n].tag != ""
                 keys.push(sel.parts[n].tag)
             else
-                return false
-        for key in keys
-            if rest := key.strip_prefix("#")
-                s.by_id.push(rest, k)
-            elif rest := key.strip_prefix(".")
-                s.by_class.push(rest, k)
-            else
-                s.by_tag.push(key, k)
-        return true
-    false
+                return []
+        return keys
+    []
 
 ## Two sheets as one, `b`'s rules after `a`'s; `b`'s layers join `a`'s
 ## (a layer both name keeps `a`'s place).
 pub fn concat(a Sheet, b Sheet) Sheet
-    mut all := a.rules
-    mut layers := a.layers
+    mut all := a
+    append(mut all, b)
+    all
+
+## Appends `b`'s rules to `a` in place, after `a`'s own (`concat`), and
+## indexes them; `a`'s rules are not copied.
+pub fn append(mut a Sheet, b Sheet)
+    base := a.rules.len()
     mut remap := List[int]()
     for name in b.layers
-        remap.push(declare_layer(name, mut layers))
+        remap.push(declare_layer(name, mut a.layers))
     for r in b.rules
-        all.push(Rule(
+        a.rules.push(Rule(
             selector: r.selector,
             decls: r.decls,
-            order: a.rules.len() + r.order,
+            order: base + r.order,
             media: r.media,
             layer: if r.layer >= 0 and r.layer < remap.len() then remap[r.layer] else r.layer,
         ))
-    build(all, layers)
+    add_needs(mut a)
+    for k in base..a.rules.len()
+        file_rule(mut a, k)
 
 ## The rules of `s` that apply in a window `px` CSS pixels wide.
 pub fn for_width(s Sheet, px int) Sheet
     for_size(s, px, default_height(px), true)
 
+## `for_width` in place (`select_size`).
+pub fn select_width(mut s Sheet, px int)
+    select_size(mut s, px, default_height(px), true)
+
 ## The rules of `s` that apply in a window `w` by `h` CSS pixels, in the
 ## dark colour scheme when `dark` is true.
 pub fn for_size(s Sheet, w int, h int, dark bool) Sheet
+    mut out := s
+    select_size(mut out, w, h, dark)
+    out
+
+## Indexes only the rules of `s` that apply in a window `w` by `h` CSS
+## pixels (`for_size`) in place: the rules stay, so their numbers and
+## orders do not change, and none is copied. Each distinct media text is
+## evaluated once.
+pub fn select_size(mut s Sheet, w int, h int, dark bool)
     scr := Media(w, h, dark)
-    build([r for r in s.rules if r.media == "" or all_match(r.media, scr)], s.layers)
+    s.by_id = {}
+    s.by_class = {}
+    s.by_tag = {}
+    s.general = []
+    mut seen := Map[str, bool]()
+    for k in 0..s.rules.len()
+        if s.rules[k].media != ""
+            if not seen.contains(s.rules[k].media)
+                seen[s.rules[k].media] = all_match(s.rules[k].media, scr)
+            if not seen[s.rules[k].media]
+                continue
+        file_rule(mut s, k)
 
 ## The window height assumed when only the width is known: a landscape
 ## window of 16:10.
@@ -1445,6 +1495,123 @@ fn compound(word str) Compound?
         i += 1
     c
 
+## What selector matching needs of each element of a document, worked out
+## once per layout (`prepare`) instead of per rule: its id ("" for none),
+## its classes, its previous element sibling (-1 for none), its 1-based
+## place among its parent's element children from the start and from the
+## end, and the ancestor filter: two 64-bit words with the bits of every
+## ancestor's type, id and classes (`key_bits`), so a rule whose selector
+## needs an ancestor that is not there is dropped without walking up
+## (the Bloom filter of Blink and WebKit). `ok[id]` is false for a node
+## the root does not reach; matching it reads the tree.
+pub struct Matcher
+    ok List[bool]
+    ids List[str]
+    classes List[List[str]]
+    prev List[int]
+    pos List[int]
+    rpos List[int]
+    lo List[int]
+    hi List[int]
+
+## A matcher that knows no element, so every test reads the tree.
+fn no_matcher() Matcher
+    Matcher(ok: [], ids: [], classes: [], prev: [], pos: [], rpos: [], lo: [], hi: [])
+
+## The `Matcher` of `d`, from one walk down from the root.
+pub fn prepare(d html.Doc) Matcher
+    n := d.nodes.len()
+    mut m := Matcher(
+        ok: [false for _ in 0..n],
+        ids: ["" for _ in 0..n],
+        classes: [List[str]() for _ in 0..n],
+        prev: [-1 for _ in 0..n],
+        pos: [1 for _ in 0..n],
+        rpos: [1 for _ in 0..n],
+        lo: [0 for _ in 0..n],
+        hi: [0 for _ in 0..n],
+    )
+    if n == 0
+        return m
+    m.ok[0] = true
+    mut stack := [0]
+    while stack.len() > 0
+        p := stack.pop() else break
+        ## The filter words p's children inherit: p's own, plus p itself
+        ## when it is an element other than the root node (`matches_from`
+        ## never tries node 0 as an ancestor).
+        mut lo := m.lo[p]
+        mut hi := m.hi[p]
+        if p > 0 and d.nodes[p].kind == html.Kind.Element
+            lo = lo | key_lo(d.nodes[p].tag)
+            hi = hi | key_hi(d.nodes[p].tag)
+            if m.ids[p] != ""
+                key := "#{m.ids[p]}"
+                lo = lo | key_lo(key)
+                hi = hi | key_hi(key)
+            for cls in m.classes[p]
+                key := ".{cls}"
+                lo = lo | key_lo(key)
+                hi = hi | key_hi(key)
+        mut count := 0
+        mut last := -1
+        for c in d.nodes[p].children
+            if c < 0 or c >= n or m.ok[c]
+                continue
+            m.ok[c] = true
+            m.lo[c] = lo
+            m.hi[c] = hi
+            stack.push(c)
+            if d.nodes[c].kind != html.Kind.Element
+                continue
+            count += 1
+            m.pos[c] = count
+            m.prev[c] = last
+            last = c
+            m.ids[c] = d.attr(c, "id") else ""
+            if attr := d.attr(c, "class")
+                for cls in attr.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ")
+                    if cls != ""
+                        m.classes[c].push(cls)
+        for c in d.nodes[p].children
+            if c >= 0 and c < n and d.nodes[c].kind == html.Kind.Element
+                m.rpos[c] = count - m.pos[c] + 1
+    m
+
+## Whether `m` knows node `id`.
+fn known(m Matcher, id int) bool
+    id >= 0 and id < m.ok.len() and m.ok[id]
+
+## The filter bit of `key` in the low word: a type, `#id` or `.class`.
+fn key_lo(key str) int
+    1 << (hash.hash64(key) & 63)
+
+## The filter bit of `key` in the high word.
+fn key_hi(key str) int
+    1 << ((hash.hash64(key) >> 6) & 63)
+
+## The ancestor-filter bits selector `s` needs, [low, high]: the type, ids
+## and classes of each compound that must hold on an ancestor of the
+## subject, that is each compound followed by a descendant or child
+## combinator (an ancestor of a sibling is an ancestor too). `:is()`,
+## `:not()` and attribute tests add nothing.
+fn need_bits(s Selector) List[int]
+    mut lo := 0
+    mut hi := 0
+    for j in 0..s.parts.len() - 1
+        if j >= s.comb.len() or (s.comb[j] != " " and s.comb[j] != ">")
+            continue
+        if s.parts[j].tag != ""
+            lo = lo | key_lo(s.parts[j].tag)
+            hi = hi | key_hi(s.parts[j].tag)
+        for x in s.parts[j].ids
+            lo = lo | key_lo("#{x}")
+            hi = hi | key_hi("#{x}")
+        for x in s.parts[j].classes
+            lo = lo | key_lo(".{x}")
+            hi = hi | key_hi(".{x}")
+    [lo, hi]
+
 ## Whether element `id` has attribute `name`, whatever its value.
 fn has_attr(d html.Doc, id int, name str) bool
     for a in d.nodes[id].attrs
@@ -1474,7 +1641,9 @@ fn attr_ok(d html.Doc, id int, a AttrTest) bool
 
 ## The 1-based position of element `id` among its parent's element
 ## children (or those of its type), counted from the start or the end.
-fn sib_pos(d html.Doc, id int, from_end bool, of_type bool) int
+fn sib_pos(d html.Doc, m Matcher, id int, from_end bool, of_type bool) int
+    if not of_type and known(m, id)
+        return if from_end then m.rpos[id] else m.pos[id]
     p := d.nodes[id].parent
     if p < 0
         return 1
@@ -1493,21 +1662,21 @@ fn sib_pos(d html.Doc, id int, from_end bool, of_type bool) int
     (if from_end then after else before) + 1
 
 ## Whether pseudo-class `p` (as `add_pseudo` stored it) holds on `id`.
-fn pseudo_ok(d html.Doc, id int, p str) bool
+fn pseudo_ok(d html.Doc, m Matcher, id int, p str) bool
     if p == "never"
         return false
     if p == "first-child"
-        return sib_pos(d, id, false, false) == 1
+        return sib_pos(d, m, id, false, false) == 1
     if p == "last-child"
-        return sib_pos(d, id, true, false) == 1
+        return sib_pos(d, m, id, true, false) == 1
     if p == "only-child"
-        return sib_pos(d, id, false, false) == 1 and sib_pos(d, id, true, false) == 1
+        return sib_pos(d, m, id, false, false) == 1 and sib_pos(d, m, id, true, false) == 1
     if p == "first-of-type"
-        return sib_pos(d, id, false, true) == 1
+        return sib_pos(d, m, id, false, true) == 1
     if p == "last-of-type"
-        return sib_pos(d, id, true, true) == 1
+        return sib_pos(d, m, id, true, true) == 1
     if p == "only-of-type"
-        return sib_pos(d, id, false, true) == 1 and sib_pos(d, id, true, true) == 1
+        return sib_pos(d, m, id, false, true) == 1 and sib_pos(d, m, id, true, true) == 1
     if p == "empty"
         for k in d.nodes[id].children
             if d.nodes[k].kind == html.Kind.Element
@@ -1530,7 +1699,7 @@ fn pseudo_ok(d html.Doc, id int, p str) bool
     ab := nth_ab(p.slice(open + 1, p.len() - 1))
     if ab.len() == 0
         return false
-    pos := sib_pos(d, id, name.contains("last"), name.contains("of-type"))
+    pos := sib_pos(d, m, id, name.contains("last"), name.contains("of-type"))
     diff := pos - ab[1]
     if ab[0] == 0
         return diff == 0
@@ -1548,9 +1717,11 @@ fn has_class(attr str, want str) bool
         return " {norm} ".contains(" {want} ")
     " {attr} ".contains(" {want} ")
 
-## Whether element `id` satisfies one set of simple selectors.
+## Whether element `id` satisfies one set of simple selectors; its id and
+## classes come from `m` when it knows the element.
 fn simple_ok(
     d html.Doc,
+    m Matcher,
     id int,
     tag str,
     ids List[str],
@@ -1560,35 +1731,44 @@ fn simple_ok(
 ) bool
     if tag != "" and tag != d.nodes[id].tag
         return false
+    fast := known(m, id)
     for want in ids
-        if d.attr(id, "id") != want
+        if fast
+            if m.ids[id] != want
+                return false
+        elif d.attr(id, "id") != want
             return false
     if classes.len() > 0
-        have := d.attr(id, "class") else return false
-        for want in classes
-            if not has_class(have, want)
-                return false
+        if fast
+            for want in classes
+                if not m.classes[id].contains(want)
+                    return false
+        else
+            have := d.attr(id, "class") else return false
+            for want in classes
+                if not has_class(have, want)
+                    return false
     for a in attrs
         if not attr_ok(d, id, a)
             return false
     for p in pseudos
-        if not pseudo_ok(d, id, p)
+        if not pseudo_ok(d, m, id, p)
             return false
     true
 
 ## Whether element `id` matches compound `c`.
-fn matches_compound(d html.Doc, id int, c Compound) bool
+fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
     if d.nodes[id].kind != html.Kind.Element
         return false
-    if not simple_ok(d, id, c.tag, c.ids, c.classes, c.attrs, c.pseudos)
+    if not simple_ok(d, m, id, c.tag, c.ids, c.classes, c.attrs, c.pseudos)
         return false
     for ng in c.nots
-        if simple_ok(d, id, ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
+        if simple_ok(d, m, id, ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
             return false
     for alt in c.alts
         mut hit := false
         for s in alt.sels
-            if matches(d, id, s)
+            if matches_from(d, m, id, s, s.parts.len() - 1)
                 hit = true
                 break
         if hit == alt.negate
@@ -1597,10 +1777,14 @@ fn matches_compound(d html.Doc, id int, c Compound) bool
 
 ## Whether element `id` matches selector `s`, right to left.
 pub fn matches(d html.Doc, id int, s Selector) bool
-    matches_from(d, id, s, s.parts.len() - 1)
+    matches_from(d, no_matcher(), id, s, s.parts.len() - 1)
 
-fn matches_from(d html.Doc, id int, s Selector, k int) bool
-    if not matches_compound(d, id, s.parts[k])
+## `matches` with the document's `prepare`d matcher.
+pub fn matches_with(d html.Doc, m Matcher, id int, s Selector) bool
+    matches_from(d, m, id, s, s.parts.len() - 1)
+
+fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
+    if not matches_compound(d, m, id, s.parts[k])
         return false
     if k == 0
         return true
@@ -1608,6 +1792,15 @@ fn matches_from(d html.Doc, id int, s Selector, k int) bool
     mut p := d.nodes[id].parent
     if op == "+" or op == "~"
         if p < 0
+            return false
+        if known(m, id)
+            mut sb := m.prev[id]
+            if op == "+"
+                return sb >= 0 and matches_from(d, m, sb, s, k - 1)
+            while sb >= 0
+                if matches_from(d, m, sb, s, k - 1)
+                    return true
+                sb = m.prev[sb]
             return false
         mut before := List[int]()
         for sb in d.nodes[p].children
@@ -1618,23 +1811,45 @@ fn matches_from(d html.Doc, id int, s Selector, k int) bool
         if before.len() == 0
             return false
         if op == "+"
-            return matches_from(d, before[before.len() - 1], s, k - 1)
+            return matches_from(d, m, before[before.len() - 1], s, k - 1)
         for sb in before
-            if matches_from(d, sb, s, k - 1)
+            if matches_from(d, m, sb, s, k - 1)
                 return true
         return false
     if op == ">"
-        return p > 0 and matches_from(d, p, s, k - 1)
+        return p > 0 and matches_from(d, m, p, s, k - 1)
     while p > 0
-        if matches_from(d, p, s, k - 1)
+        if matches_from(d, m, p, s, k - 1)
             return true
         p = d.nodes[p].parent
     false
 
 ## The rules of `sheet` that may match element `id`, by the index: a
-## fresh list, so the sheet's own lists are read, not copied.
-fn candidates(d html.Doc, id int, sheet Sheet) List[int]
+## fresh list, so the sheet's own lists are read, not copied. A rule whose
+## ancestor-filter bits (`need_bits`) the element's ancestors lack is left
+## out when `m` knows the element.
+fn candidates(d html.Doc, m Matcher, id int, sheet Sheet) List[int]
     mut out := List[int]()
+    if known(m, id)
+        lo := m.lo[id]
+        hi := m.hi[id]
+        for k in sheet.general
+            if fits(sheet, k, lo, hi)
+                out.push(k)
+        if m.ids[id] != "" and sheet.by_id.contains(m.ids[id])
+            for k in sheet.by_id[m.ids[id]]
+                if fits(sheet, k, lo, hi)
+                    out.push(k)
+        for cls in m.classes[id]
+            if sheet.by_class.contains(cls)
+                for k in sheet.by_class[cls]
+                    if fits(sheet, k, lo, hi)
+                        out.push(k)
+        if sheet.by_tag.contains(d.nodes[id].tag)
+            for k in sheet.by_tag[d.nodes[id].tag]
+                if fits(sheet, k, lo, hi)
+                    out.push(k)
+        return out
     for k in sheet.general
         out.push(k)
     if key := d.attr(id, "id")
@@ -1650,6 +1865,15 @@ fn candidates(d html.Doc, id int, sheet Sheet) List[int]
         for k in sheet.by_tag[d.nodes[id].tag]
             out.push(k)
     out
+
+## Whether the ancestor filter words `lo` and `hi` hold every bit rule `k`
+## of `sheet` needs.
+fn fits(sheet Sheet, k int, lo int, hi int) bool
+    if 2 * k + 1 >= sheet.need.len()
+        return true
+    need_lo := sheet.need[2 * k]
+    need_hi := sheet.need[2 * k + 1]
+    (lo & need_lo) == need_lo and (hi & need_hi) == need_hi
 
 ## The cascade weight of a declaration from a style sheet (Cascade 5,
 ## 6.1): importance, then layer, then specificity, then order. Unlayered
@@ -1669,13 +1893,24 @@ INLINE_IMPORTANT := 3003000000000000000
 ## The cascaded value of each property Garlic uses on element `id`:
 ## matching rules by importance, layer, specificity and order, then the
 ## element's own `style` attribute (Cascade 5, simplified). Inherited
-## values are the layout's business. Rules are read through
-## `sheet.rules[k]`, never bound, so no rule is copied.
+## values are the layout's business. Every test reads the tree; a layout
+## `prepare`s the document once and calls `cascade_with`.
 pub fn cascade(d html.Doc, id int, sheet Sheet) Map[str, str]
+    cascade_with(d, id, sheet, no_matcher())
+
+## `cascade` with the document's `prepare`d matcher `m`. Rules are read
+## through `sheet.rules[k]`, never bound, so no rule is copied.
+pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
     mut best := Map[str, int]()
     mut out := Map[str, str]()
-    for k in candidates(d, id, sheet)
-        if not matches(d, id, sheet.rules[k].selector)
+    for k in candidates(d, m, id, sheet)
+        if not matches_from(
+            d,
+            m,
+            id,
+            sheet.rules[k].selector,
+            sheet.rules[k].selector.parts.len() - 1,
+        )
             continue
         spec := sheet.rules[k].selector.specificity
         order := sheet.rules[k].order
@@ -1692,6 +1927,21 @@ pub fn cascade(d html.Doc, id int, sheet Sheet) Map[str, str]
                 best[decl.name] = own
                 out[decl.name] = decl.value
     out
+
+## A number that changes when anything `document_sheet` reads changes: each
+## `<style>` element's `media`, text and script-inserted rules. A caller
+## that keeps a built sheet rebuilds it only when this changes.
+pub fn style_version(d html.Doc) int
+    mut h := 0
+    for s in d.all("style")
+        h = mix(h, d.attr(s, "media") else "")
+        h = mix(h, d.text(s))
+        h = mix(h, d.attr(s, "data-garlic-rules") else "")
+    h
+
+## `h` with text `t` folded in, order mattering.
+fn mix(h int, t str) int
+    h.wrapping_mul(1099511628211) ^ hash.hash64(t)
 
 ## Every `<style>` element's sheet, in document order, as one sheet. The
 ## rules are collected into one list and indexed once.
