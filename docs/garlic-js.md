@@ -89,7 +89,7 @@ tools/garlic/js/
     collections.ail HTMLCollection and HTMLFormControlsCollection
     streams.ail     ReadableStream, WritableStream, TransformStream (a JavaScript prelude)
     preludes.ail    the JavaScript preludes parsed once per process, and WebGL installed on first touch
-    segmenter.ail   Intl.Segmenter, an approximation of UAX #29
+    segmenter.ail   Intl.Segmenter: UAX #29 from std.unicode
   testdata/
     syntax/         NAME.js with NAME.ast (tree) or NAME.err (SyntaxError)
     tokens/         a lexer sample and its tokens
@@ -292,8 +292,8 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   (base64 or percent-encoded, RFC 2397) with no host request.
   `createImageBitmap(blob)` asks `__imageDims` (`image.dims`, the header's
   size) and resolves an `ImageBitmap`; unknown bytes reject
-  `InvalidStateError`. It reads sizes only, not pixels, and WebP and AVIF
-  succeed once `vendor/image` `dims` knows them.
+  `InvalidStateError`. It reads sizes only, not pixels: PNG, JPEG, GIF and
+  WebP (std.image); AVIF rejects.
 - **WebSocket** is a JavaScript class over `__hostWs` (open, send, close).
   The browser (`ws/ws.ail`, RFC 6455 over `net.connect`/`net.connect_tls`)
   makes the connection with the page's origin and cookies, and delivers
@@ -457,9 +457,10 @@ it comes later for speed, and these frames will move onto it).
   compiler for the whole interpreter will remove this.
 - Import maps and `<link rel=modulepreload>`; module workers.
 - `Intl` knows one locale, en-US. `Intl.Segmenter` (`vm/segmenter.ail`)
-  approximates UAX #29 without break tables: graphemes join combining
-  marks, ZWJ emoji, modifiers and flag pairs; words have no dictionary
-  (each Han or kana character is a word). Local time is the system zone in the
+  takes graphemes and words from std.unicode (UAX #29); words have no
+  dictionary (each Han or kana character is a word) and sentences are an
+  approximation. `String.prototype.normalize` is std.unicode's NFC, NFD,
+  NFKC or NFKD. Local time is the system zone in the
   app (`Vm.zone`, offsets from std.tz) and UTC in tests and `jsdom.run`.
   Zone names are IANA names: `Date.prototype.toString` ends in
   "(America/New_York)" and `timeZoneName: "short"` gives "GMT-5", where
