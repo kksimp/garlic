@@ -71,6 +71,8 @@ way the editor's screen does (ADR 0181).
 
 - **Fetch and follow**: `http`, `https` and local files (redirects followed
   by `std.net`); relative links resolved against the page URL (RFC 3986).
+  A non-ASCII host name (typed, in a link, or in JS `URL`) is sent in its
+  ASCII form, `bücher.example` as `xn--bcher-kva.example` (`page.ascii_host`).
 - **Read**: headings, paragraphs, lists, block quotes, `pre`, horizontal
   rules, simple tables and inline emphasis, wrapped to the window width.
   Links are numbered `[3]`, and the title is in the window title.
