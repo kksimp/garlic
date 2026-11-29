@@ -3,9 +3,10 @@
 #   tools/parity/run.sh                 every site of tools/parity/sites.txt
 #   tools/parity/run.sh hn wiki-main    only these
 #   tools/parity/run.sh name=URL        any page (a file:// URL works for fixtures)
-#   tools/parity/run.sh --fixtures      every page of fixtures/ as fx-NAME, light scheme, and
+#   tools/parity/run.sh --fixtures      every page of fixtures/ as fx-NAME, and
 #                                       exits 1 when a row is under its floor in floor.txt
-# Environment: AIL_DIR (../ail), PARITY_OUT (/tmp/parity), PARITY_SHOTS=0 skips Garlic's window
+# Environment: PARITY_SCHEME=dark runs both browsers in the dark system colour scheme (light by
+# default, Garlic's default too), AIL_DIR (../ail), PARITY_OUT (/tmp/parity), PARITY_SHOTS=0 skips Garlic's window
 # pictures (no GTK or Xvfb needed then), PARITY_REUSE=1 keeps Chromium captures already in
 # PARITY_OUT, GARLIC=path uses a built binary. Prints one row per site and the mean; see score.py
 # for what the columns mean. Needs node with playwright, python3 (Pillow for pictures).
@@ -36,7 +37,6 @@ fi
 sites=()
 if [ "${1:-}" = "--fixtures" ]; then
     shift
-    export PARITY_SCHEME="${PARITY_SCHEME:-light}"
     for f in "$here"/fixtures/*.html; do
         n="$(basename "$f" .html)"
         sites+=("fx-$n=file://$f")
@@ -53,6 +53,9 @@ else
         esac
     done
 fi
+export PARITY_SCHEME="${PARITY_SCHEME:-light}"
+scheme=""; [ "$PARITY_SCHEME" = dark ] && scheme="--dark"
+export PARITY_GARLIC_SCHEME="${scheme:---light}"
 python3 "$here/score.py" --head
 rows="$out/rows.txt"; : > "$rows"
 for s in "${sites[@]}"; do
@@ -62,7 +65,7 @@ for s in "${sites[@]}"; do
     fi
     [ -s "$out/$name.chromium.json" ] || { echo "$name  chromium capture failed (see $out/errors.log)"; continue; }
     t0="$(date +%s%N)"
-    timeout "${PARITY_TIMEOUT:-90}" "$bin" --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
+    timeout "${PARITY_TIMEOUT:-90}" "$bin" $scheme --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
     rc=$?
     echo "$name rc=$rc ms=$(( ($(date +%s%N) - t0) / 1000000 ))" >> "$out/garlic-runs.log"
     if [ -n "$host" ]; then

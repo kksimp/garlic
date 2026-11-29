@@ -51,7 +51,7 @@ url ─► fetch (std.net) ─► bytes ─► decode ─► HTML tokenizer ─�
 | Decode | `str` | gzip, deflate, br and zstd undone (`body_text`); charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
 | Tokenize | `html` | WHATWG tokenizer driven by the tree builder: data, RCDATA, RAWTEXT, script data (with its escaped states), PLAINTEXT, CDATA in foreign content, tags, attributes, comments, doctype with public and system ids, the full named-reference table (`html/entities.ail`, legacy names without `;`) | parse-error reporting; encoding sniffing is elsewhere |
 | Tree | `html` | WHATWG tree construction: every insertion mode, active formatting elements and the adoption agency algorithm, foster parenting, templates (contents are the template's children), foreign content (SVG, MathML namespaces in `TreeNode.ns`), quirks mode (`Doc.quirks`). html5lib-tests tree-construction (html5lib 1.1 data, no fragment or scripting-on cases): 1515/1516 through `html.parse(src).dump()` | fragment parsing (`innerHTML` and `DOMParser` still use the JS engine's own small parser, `js/vm/markup.ail`) |
-| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a dark screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements, `@supports`, colors and margins on cells, then the box model in pixels |
+| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements, `@supports`, colors and margins on cells, then the box model in pixels |
 | Layout | `page` | text cells: block flow, inline runs, whitespace collapsing, word wrap to the window's width, lists, block quotes, `pre`; data tables (one line of text and links per cell, no `colspan`, fits the width) as aligned columns, others as cells joined by ` | ` | CSS box model on the cell grid, then pixels (needs a pixel layer) |
 | Paint | `std.ui` | the text-cell window (`put_styled`), colors per run, link highlighting | pixels, images, fonts (see Dependencies) |
 | Script | none | no JavaScript (decision pending with the designer) | see below |
@@ -388,7 +388,14 @@ a display list.
   host bright and path dimmed at rest), an Agent chip when `--attach` is on,
   a kebab menu, an infobar for an agent's Allow / Deny, and the status as a
   bubble over the page's bottom-left corner (the link under the pointer,
-  prompts, messages). Dark by default, `--light` for Chromium's light look.
+  prompts, messages). Light or dark as the system is (Kaleb, 2026-11-29,
+  like Chrome): light when it is not known (headless runs, and the window
+  until the host sends `appearance`, std.app.30), dark when the host says
+  so; `--light` and `--dark` (or the toolbar menu) fix it. One `dark` flag
+  on the browser drives the chrome, `prefers-color-scheme`, `matchMedia`
+  and `light-dark()`; a page whose root `color-scheme` allows dark (and the
+  system is dark, or it offers only dark) gets Chromium's dark canvas
+  (#121212) and text, any other page stays light.
   No native field: three hosts would give three looks, and the omnibox needs
   its own drawing for the dimmed path and, later, a suggestion dropdown.
   Rejected: copying Chrome's assets (Google branding); the icons are stroked.
@@ -450,8 +457,19 @@ module lays the document out in CSS pixels, with no cells:
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Output**: `draw.Op.Str`/`Pic`/`Rect` in page pixels plus a rectangle for
-  each link (`Scene.link_at`); the window scrolls by points.
-- **Not yet**: floats, positioning, web fonts,
+  each link (`Scene.link_at`); the window scrolls by points. An `overflow`
+  that hides wraps its content in `Clip` ... `Unclip` (the host cuts at the
+  edge; what lies wholly outside, and words starting past the right edge,
+  are dropped from the scene).
+- **Positioning and stacking**: relative offsets, `translate()` (px and %,
+  also `translateX/Y`, `translate3d`, `matrix`) move a laid-out box; one moved
+  wholly off the page's side is not drawn (parked menus). Absolutes without
+  `width` shrink to fit; a percentage `top` is of the containing block's
+  height. Paint order: positioned and transformed boxes are layers, sorted
+  stably by `z-index` within stacking contexts after the display list is
+  built (`gfx.stacked`, a patch the box tree's paint walk will replace);
+  `auto` margins on flex items take the free space.
+- **Not yet**: floats (partly), relative offsets on inline boxes, web fonts,
   interactive form controls in pixel mode, page-model boxes with pixel
   rectangles, a host text-measuring call. Unverified on a real window.
 
