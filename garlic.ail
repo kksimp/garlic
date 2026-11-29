@@ -5377,7 +5377,7 @@ fn flag(args List[str], name str) str?
     if at + 1 < args.len() then args[at + 1] else none
 
 fn usage()
-    print("usage: ail run garlic.ail [--width N] [--height N] [--follow N | --find TEXT | --do ACTION:ARG]... [--viewport] [--budget TOKENS] [--diff] [--no-js] [--console] [--timings] [--print | --json | --links | --session | --pixels-dump [--pixel-width N] | --marks FILE.svg [--pixel-width N] | --keys] URL|FILE (options may come before or after it)")
+    print("usage: ail run garlic.ail [--width N] [--height N] [--follow N | --find TEXT | --do ACTION:ARG]... [--viewport] [--budget TOKENS] [--diff] [--no-js] [--console] [--timings] [--print | --json | --links | --session | --pixels-dump [--boxes-dump] [--pixel-width N] | --marks FILE.svg [--pixel-width N] | --keys] URL|FILE (options may come before or after it)")
 
 ## Flags that take a value, so the address is the first argument that is
 ## neither a flag nor a value.
@@ -5453,8 +5453,9 @@ fn op_line(op draw.Op) str
         Pic(x, y, w, h, src) => "pic {x.round()},{y.round()} {w.round()}x{h.round()} {src}"
 
 ## `--pixels-dump`: the pixel layout of the page, one operation per line,
-## after the canvas colour and height.
-fn pixels_dump(mut b Browser, width float)
+## after the canvas colour and height. `--boxes-dump` prints the element boxes
+## (`box_line`) instead, and both flags print both, ops first.
+fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     t_images := time.now_ms()
     images.prefetch(
         b.doc,
@@ -5470,13 +5471,47 @@ fn pixels_dump(mut b Browser, width float)
     s := gfx.layout_with(b.doc, b.url, width, b.sheet, b.sizes)
     spent(b.perf, "layout.pixels", t_pixels)
     print("canvas #{s.bg.to_hex().pad_left(6, '0')} height {s.height.round()} ops {s.ops.len()} links {s.hits.len()}")
-    for op in s.ops
-        print(op_line(op))
+    if ops
+        for op in s.ops
+            print(op_line(op))
+    if boxes
+        for bx in s.boxes
+            if bx.node > 0
+                print(box_line(b.doc, bx))
+    if not ops
+        return
     for at in b.sizes.keys()
         dims := b.sizes[at]
         state := if dims[0] * dims[1]
             == 0 then "failed" else (if b.bits.contains(at) then "decoded" else "too big to decode")
         print("image {at} {dims[0]}x{dims[1]} {state}")
+
+## One element box of `--boxes-dump`: "box ID TAG X,Y WxH PATH", the border
+## box in page pixels and the element's `tag_path`, which the parity harness
+## matches with Chromium's `getBoundingClientRect` (tools/parity/score.py).
+fn box_line(d html.Doc, bx gfx.Box) str
+    tag := if bx.node >= 0 and bx.node < d.nodes.len() then d.nodes[bx.node].tag else "?"
+    "box {bx.node} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}"
+
+## Where element `id` sits in the tree as tags from the root element down,
+## each with its place among the siblings of that tag: `html[1]/body[1]/div[2]`.
+fn tag_path(d html.Doc, id int) str
+    mut parts := List[str]()
+    mut n := id
+    while n >= 0 and n < d.nodes.len() and d.nodes[n].kind == html.Kind.Element
+        tag := d.nodes[n].tag
+        parent := d.nodes[n].parent
+        mut k := 1
+        if parent >= 0
+            for c in d.nodes[parent].children
+                if c == n
+                    break
+                if d.nodes[c].kind == html.Kind.Element and d.nodes[c].tag == tag
+                    k += 1
+        parts.push("{tag}[{k}]")
+        n = parent
+    parts.reverse()
+    parts.join("/")
 
 ## Text for an XML attribute or element.
 fn xml_esc(t str) str
@@ -5577,6 +5612,7 @@ fn main() !
 HEADLESS := [
     "--marks",
     "--pixels-dump",
+    "--boxes-dump",
     "--session",
     "--print",
     "--tables",
@@ -5626,8 +5662,13 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
             flag(args, "--marks") else "marks.svg",
             (flag(args, "--pixel-width") else "960").to_float() else 960.0,
         )?
-    elif args.contains("--pixels-dump")
-        pixels_dump(mut b, (flag(args, "--pixel-width") else "960").to_float() else 960.0)
+    elif args.contains("--pixels-dump") or args.contains("--boxes-dump")
+        pixels_dump(
+            mut b,
+            (flag(args, "--pixel-width") else "960").to_float() else 960.0,
+            args.contains("--pixels-dump"),
+            args.contains("--boxes-dump"),
+        )
     elif args.contains("--session")
         b.session()
     elif args.contains("--print")
@@ -7319,6 +7360,21 @@ fn flat(s gfx.Scene) List[str]
     assert(text.contains("load fired"))
     assert_eq(b.net_log.len(), 2)
     assert(b.net_log[1].ends_with("no-such-script.js (script, failed)"))
+
+@test fn boxes_dump_names_each_element_by_its_tag_path()
+    d := html.parse("<div></div><p>a</p><div><span>b</span><span>c</span></div>")
+    spans := d.all("span")
+    assert_eq(tag_path(d, spans[1]), "html[1]/body[1]/div[2]/span[2]")
+    assert_eq(tag_path(d, d.all("p")[0]), "html[1]/body[1]/p[1]")
+    src := "<div style='width:300px;height:40px;padding:10px'></div><p>x</p>"
+    page_doc := html.parse(src)
+    divs := [
+        box_line(page_doc, bx)
+        for bx in pixels(src, 800.0).boxes if bx.node == page_doc.all("div")[0]
+    ]
+    assert(divs.len() > 0)
+    assert(divs[0].starts_with("box {page_doc.all("div")[0]} div "))
+    assert(divs[0].ends_with(" html[1]/body[1]/div[1]"))
 
 @test fn error_statuses_show_the_body_as_sent()
     assert_eq(failed_body("https://a.org/", 403, "<h1>Blocked</h1>"), "<h1>Blocked</h1>")

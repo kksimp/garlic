@@ -3,6 +3,8 @@
 #   tools/parity/run.sh                 every site of tools/parity/sites.txt
 #   tools/parity/run.sh hn wiki-main    only these
 #   tools/parity/run.sh name=URL        any page (a file:// URL works for fixtures)
+#   tools/parity/run.sh --fixtures      every page of fixtures/ as fx-NAME, light scheme, and
+#                                       exits 1 when a row is under its floor in floor.txt
 # Environment: AIL_DIR (../ail), PARITY_OUT (/tmp/parity), PARITY_SHOTS=0 skips Garlic's window
 # pictures (no GTK or Xvfb needed then), PARITY_REUSE=1 keeps Chromium captures already in
 # PARITY_OUT, GARLIC=path uses a built binary. Prints one row per site and the mean; see score.py
@@ -32,7 +34,14 @@ if [ "${PARITY_SHOTS:-1}" = 1 ] && command -v xvfb-run >/dev/null && command -v 
     fi
 fi
 sites=()
-if [ "$#" -eq 0 ]; then
+if [ "${1:-}" = "--fixtures" ]; then
+    shift
+    export PARITY_SCHEME="${PARITY_SCHEME:-light}"
+    for f in "$here"/fixtures/*.html; do
+        n="$(basename "$f" .html)"
+        sites+=("fx-$n=file://$f")
+    done
+elif [ "$#" -eq 0 ]; then
     while read -r n u; do case "$n" in ''|'#'*) ;; *) sites+=("$n=$u") ;; esac; done < "$here/sites.txt"
 else
     for a in "$@"; do
@@ -53,7 +62,7 @@ for s in "${sites[@]}"; do
     fi
     [ -s "$out/$name.chromium.json" ] || { echo "$name  chromium capture failed (see $out/errors.log)"; continue; }
     t0="$(date +%s%N)"
-    timeout "${PARITY_TIMEOUT:-90}" "$bin" --pixels-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
+    timeout "${PARITY_TIMEOUT:-90}" "$bin" --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
     rc=$?
     echo "$name rc=$rc ms=$(( ($(date +%s%N) - t0) / 1000000 ))" >> "$out/garlic-runs.log"
     if [ -n "$host" ]; then
@@ -63,4 +72,26 @@ for s in "${sites[@]}"; do
     fi
     python3 "$here/score.py" "$name" "$out" | tee -a "$rows"
 done
-awk '{ n += 1; p += $2; y += $3; f += $4; t += $5 } END { if (n) printf "%-14s%7.1f%6.1f%6.1f%6.1f   (%d sites)\n", "MEAN", p / n, y / n, f / n, t / n, n }' "$rows"
+awk '{ n += 1; p += $2; y += $3; f += $4; t += $5; if ($10 != "-") { nb += 1; b += $10 } } END { if (n) printf "%-14s%7.1f%6.1f%6.1f%6.1f%29s   (%d sites)\n", "MEAN", p / n, y / n, f / n, t / n, (nb ? sprintf("%.1f", b / nb) : "-"), n }' "$rows"
+# Floors (floor.txt: NAME PLACED BOX, "-" for none): any row under its floor fails the run.
+python3 - "$here/floor.txt" "$out" "${sites[@]}" <<'PY'
+import json, os, sys
+floors = {}
+for line in open(sys.argv[1]):
+    f = line.split("#")[0].split()
+    if len(f) == 3:
+        floors[f[0]] = f[1:]
+bad = 0
+for s in sys.argv[3:]:
+    name = s.split("=", 1)[0]
+    if name not in floors:
+        continue
+    path = os.path.join(sys.argv[2], name + ".score.json")
+    if not os.path.exists(path):
+        print(f"floor: {name} has no score"); bad += 1; continue
+    r = json.load(open(path))
+    for key, want in zip(("placed", "box"), floors[name]):
+        if want != "-" and (r.get(key) is None or r[key] < float(want)):
+            print(f"floor: {name} {key} {r.get(key)} is under its floor {want}"); bad += 1
+sys.exit(1 if bad else 0)
+PY

@@ -17,6 +17,9 @@ Scores (all of Chromium's visible words in the top PARITY_MAX_Y px, 6000 by defa
   img     % of Chromium's pictures (img, svg, video, canvas) with a Garlic picture overlapping (IoU >= 0.5)
   h       Garlic's page height over Chromium's
   look    100 * (1 - mean absolute difference) of the two first-viewport pictures at 64 x 40 grey
+  box     % of Chromium's block-level element boxes (block, list-item, flex, grid, table, flow-root)
+          whose border box Garlic's `--boxes-dump` gives within TOL px on every edge, matched by
+          tag path (html[1]/body[1]/div[2]); blind to fonts inside a line. "-" without box lines.
 Fonts differ between the two, so word positions inside a line drift: TOL grows along a run.
 """
 import difflib, json, os, re, sys
@@ -26,6 +29,48 @@ MAX_Y = float(os.environ.get("PARITY_MAX_Y", "6000"))
 STR = re.compile(r"^str (-?[\d.]+),(-?[\d.]+) (\S+) ([\d.]+) #([0-9a-f]{6})( bold)? (.*)$")
 PIC = re.compile(r"^pic (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+)")
 CANVAS = re.compile(r"^canvas #([0-9a-f]{6}) height ([\d.]+)")
+BOX = re.compile(r"^box (\d+) (\S+) (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+) (\S+)$")
+BLOCKISH = {"block", "flow-root", "list-item", "flex", "grid", "table"}
+
+def garlic_boxes(path):
+    """Garlic's element boxes by tag path (the first box of each element)."""
+    out = {}
+    for line in open(path, encoding="utf-8", errors="replace"):
+        if m := BOX.match(line.rstrip("\n")):
+            out.setdefault(norm_path(m.group(7)), tuple(float(m.group(k)) for k in range(3, 7)))
+    return out
+
+def norm_path(p):
+    """A tag path without the first `tbody`, which Chromium's parser implies and Garlic's may not."""
+    return p.replace("/tbody[1]/", "/")
+
+def box_score(c, gb):
+    """The `box` score and its parts: Chromium's block-level boxes Garlic has, and within TOL."""
+    cb = [b for b in c.get("boxes", []) if b["d"] in BLOCKISH and b["y"] <= MAX_Y]
+    if not gb or not cb:
+        return None, {}
+    found = ok = xw = yh = 0
+    off = []
+    for b in cb:
+        g = gb.get(norm_path(b["p"]))
+        if g is None:
+            continue
+        found += 1
+        dx, dy, dw, dh = g[0] - b["x"], g[1] - b["y"], g[2] - b["w"], g[3] - b["h"]
+        hx = abs(dx) <= TOL and abs(dw) <= TOL
+        vy = abs(dy) <= TOL and abs(dh) <= TOL
+        xw += hx
+        yh += vy
+        if hx and vy:
+            ok += 1
+        elif len(off) < 40:
+            off.append((b["p"], b["x"], b["y"], b["w"], b["h"], round(dx), round(dy), round(dw), round(dh)))
+    n = len(cb)
+    return round(100.0 * ok / n, 1), {
+        "chromium_boxes": n, "box_found": round(100.0 * found / n, 1),
+        "box_x_w": round(100.0 * xw / n, 1), "box_y_h": round(100.0 * yh / n, 1),
+        "box_off_sample": off,
+    }
 
 def norm(t):
     return t.replace(" ", " ").replace("’", "'").lower()
@@ -132,6 +177,8 @@ def score(name, out):
         "missing_sample": missing[:40], "misplaced_sample": misplaced[:40], "extra_sample": extra[:40],
     }
     res["look"] = look(name, out)
+    res["box"], parts = box_score(c, garlic_boxes(f"{out}/{name}.garlic.txt"))
+    res.update(parts)
     json.dump(res, open(f"{out}/{name}.score.json", "w"), indent=1)
     return res
 
@@ -156,11 +203,11 @@ def look(name, out):
     side.save(f"{out}/{name}.side.jpg", quality=72)
     return round(100.0 * (1.0 - diff), 1)
 
-HEAD = f"{'site':<14}{'placed':>7}{'y-ok':>6}{'flow':>6}{'text':>6}{'extra':>6}{'img':>5}{'h':>6}{'look':>6}  words(c/g)"
+HEAD = f"{'site':<14}{'placed':>7}{'y-ok':>6}{'flow':>6}{'text':>6}{'extra':>6}{'img':>5}{'h':>6}{'look':>6}{'box':>6}  words(c/g)"
 
 def row(r):
     f = lambda v: "-" if v is None else f"{v:g}"
-    return f"{r['name']:<14}{r['placed']:>7}{r['y_ok']:>6}{r['flow']:>6}{r['text']:>6}{r['extra']:>6}{f(r['img']):>5}{f(r['height_ratio']):>6}{f(r['look']):>6}  {r['chromium_words']}/{r['garlic_words']}"
+    return f"{r['name']:<14}{r['placed']:>7}{r['y_ok']:>6}{r['flow']:>6}{r['text']:>6}{r['extra']:>6}{f(r['img']):>5}{f(r['height_ratio']):>6}{f(r['look']):>6}{f(r.get('box')):>6}  {r['chromium_words']}/{r['garlic_words']}"
 
 if __name__ == "__main__":
     if sys.argv[1] == "--head":
