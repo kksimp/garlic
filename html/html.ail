@@ -1,8 +1,12 @@
 ## html: Garlic's HTML tokenizer and tree builder (docs/design/garlic-browser.md).
 ##
-## Written from the WHATWG HTML Living Standard: tokenization (13.2.5) and a
-## simplified tree construction (13.2.6). The document is a flat list of
-## nodes; `nodes[0]` is the document and children are indexes into the list.
+## Written from the WHATWG HTML Living Standard: tokenization (13.2.5) and
+## tree construction (13.2.6) with its insertion modes, the stack of open
+## elements, the list of active formatting elements (the adoption agency
+## algorithm), foster parenting, templates and foreign content. The
+## document is a flat list of nodes; `nodes[0]` is the document and
+## children are indexes into the list. A template's contents are its
+## children.
 
 ## A node's kind.
 pub enum Kind
@@ -19,7 +23,8 @@ pub struct Attr
 
 ## One node of the tree: `tag` is the element name (lowercase, except the
 ## mixed-case SVG names such as `linearGradient`), `text` the
-## content of a text or comment node, `parent` -1 for the document.
+## content of a text or comment node, `parent` -1 for the document. `ns`
+## is the element's namespace: 0 HTML, 1 SVG, 2 MathML.
 pub struct TreeNode
     pub kind Kind
     pub tag str
@@ -27,6 +32,7 @@ pub struct TreeNode
     pub text str
     pub parent int
     pub children List[int]
+    pub ns int = 0
 
 ## A token, as the tokenizer emits it (13.2.5).
 pub enum Token
@@ -34,20 +40,25 @@ pub enum Token
     End(name str)
     Chars(text str)
     Note(text str)
-    Doctype(name str)
+    Doctype(name str, public_id str?, system_id str?, force_quirks bool)
+    Eof
 
 ## A parsed document.
 pub struct Doc
     pub nodes List[TreeNode]
+    ## The doctype's name, "" without one.
     pub doctype str
     ## Nodes changed since parsing (by scripts or form input), in order,
     ## each once; the page model reports them.
     pub changed List[int]
-
-## Elements whose content is raw text up to their end tag.
-RAW_TEXT := {"script", "style", "xmp", "iframe", "noembed", "noframes"}
-## Raw text in which character references are decoded.
-RCDATA := {"title", "textarea"}
+    ## The doctype's public and system identifiers, when it has them.
+    pub doctype_public str? = none
+    pub doctype_system str? = none
+    ## How many of the document's children come before the doctype; -1
+    ## without one.
+    pub doctype_at int = -1
+    ## The document is in quirks mode (13.2.6.4.1).
+    pub quirks bool = false
 
 ## Elements that never have content (13.1.2).
 pub VOID := {
@@ -66,11 +77,104 @@ pub VOID := {
     "wbr",
 }
 
-## Elements that belong in `head` when they come before the body.
-HEAD_TAGS := {"base", "link", "meta", "noscript", "script", "style", "template", "title"}
+## The special elements of the HTML namespace (13.2.4.2).
+SPECIAL := {
+    "address",
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "bgsound",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "iframe",
+    "img",
+    "input",
+    "keygen",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "marquee",
+    "menu",
+    "meta",
+    "nav",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "p",
+    "param",
+    "plaintext",
+    "pre",
+    "script",
+    "search",
+    "section",
+    "select",
+    "source",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+    "wbr",
+    "xmp",
+}
 
-## Start tags that close an open `p` (13.2.6.4.7, "in body").
-CLOSES_P := {
+## MathML text integration points (13.2.6.5).
+MATHML_TEXT := {"mi", "mo", "mn", "ms", "mtext"}
+
+## SVG elements that are HTML integration points, and special.
+SVG_HTML := {"foreignObject", "desc", "title"}
+
+## HTML elements that bound "has an element in scope" (13.2.4.2).
+SCOPE := {"applet", "caption", "html", "table", "td", "th", "marquee", "object", "template"}
+
+## Start tags of "in body" that close an open `p` and insert themselves.
+BLOCKS := {
     "address",
     "article",
     "aside",
@@ -85,43 +189,237 @@ CLOSES_P := {
     "figcaption",
     "figure",
     "footer",
-    "form",
+    "header",
+    "hgroup",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "search",
+    "section",
+    "summary",
+    "ul",
+}
+
+## End tags of "in body" that close the element if it is in scope.
+BLOCK_ENDS := {
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "button",
+    "center",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "header",
+    "hgroup",
+    "listing",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "ul",
+}
+
+HEADINGS := {"h1", "h2", "h3", "h4", "h5", "h6"}
+
+## The formatting elements (13.2.4.3).
+FORMATTING := {
+    "a",
+    "b",
+    "big",
+    "code",
+    "em",
+    "font",
+    "i",
+    "nobr",
+    "s",
+    "small",
+    "strike",
+    "strong",
+    "tt",
+    "u",
+}
+
+## Elements whose end tags are implied (13.2.6.3).
+IMPLIED := {"dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc"}
+
+## The same, "thoroughly".
+IMPLIED_ALL := {
+    "caption",
+    "colgroup",
+    "dd",
+    "dt",
+    "li",
+    "optgroup",
+    "option",
+    "p",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+}
+
+## Start tags "in head" handles wherever they come.
+HEAD_RULES := {
+    "base",
+    "basefont",
+    "bgsound",
+    "link",
+    "meta",
+    "noframes",
+    "script",
+    "style",
+    "template",
+    "title",
+}
+
+## Table parts whose start tags end a caption, cell or row.
+TABLE_PARTS := {"caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"}
+
+## Where text in a table is gathered as "in table text".
+TABLE_TEXT := {"table", "tbody", "template", "tfoot", "thead", "tr"}
+
+## Start tags that leave foreign content (13.2.6.5).
+BREAKOUT := {
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
     "h1",
     "h2",
     "h3",
     "h4",
     "h5",
     "h6",
-    "header",
-    "hgroup",
+    "head",
     "hr",
-    "main",
+    "i",
+    "img",
+    "li",
+    "listing",
     "menu",
-    "nav",
+    "meta",
+    "nobr",
     "ol",
     "p",
     "pre",
-    "section",
-    "summary",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strong",
+    "strike",
+    "sub",
+    "sup",
     "table",
+    "tt",
+    "u",
     "ul",
+    "var",
 }
 
-HEADINGS := {"h1", "h2", "h3", "h4", "h5", "h6"}
-
-## Elements that bound a search for an open element to close implicitly.
-SCOPE := {
-    "html",
-    "table",
-    "td",
-    "th",
-    "caption",
-    "marquee",
-    "object",
-    "applet",
-    "template",
-    "button",
+## Foreign attributes whose names keep a namespace prefix ("adjust foreign
+## attributes", 13.2.6.3): the tree keeps `xlink:href`, the dump shows
+## `xlink href`.
+FOREIGN_ATTRS := {
+    "xlink:actuate",
+    "xlink:arcrole",
+    "xlink:href",
+    "xlink:role",
+    "xlink:show",
+    "xlink:title",
+    "xlink:type",
+    "xml:lang",
+    "xml:space",
+    "xmlns:xlink",
 }
+
+## Public identifiers that start quirks mode (13.2.6.4.1), lowercased.
+QUIRKS_PREFIXES := [
+    "+//silmaril//dtd html pro v0r11 19970101//",
+    "-//as//dtd html 3.0 aswedit + extensions//",
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+    "-//ietf//dtd html 2.0 level 1//",
+    "-//ietf//dtd html 2.0 level 2//",
+    "-//ietf//dtd html 2.0 strict level 1//",
+    "-//ietf//dtd html 2.0 strict level 2//",
+    "-//ietf//dtd html 2.0 strict//",
+    "-//ietf//dtd html 2.0//",
+    "-//ietf//dtd html 2.1e//",
+    "-//ietf//dtd html 3.0//",
+    "-//ietf//dtd html 3.2 final//",
+    "-//ietf//dtd html 3.2//",
+    "-//ietf//dtd html 3//",
+    "-//ietf//dtd html level 0//",
+    "-//ietf//dtd html level 1//",
+    "-//ietf//dtd html level 2//",
+    "-//ietf//dtd html level 3//",
+    "-//ietf//dtd html strict level 0//",
+    "-//ietf//dtd html strict level 1//",
+    "-//ietf//dtd html strict level 2//",
+    "-//ietf//dtd html strict level 3//",
+    "-//ietf//dtd html strict//",
+    "-//ietf//dtd html//",
+    "-//metrius//dtd metrius presentational//",
+    "-//microsoft//dtd internet explorer 2.0 html strict//",
+    "-//microsoft//dtd internet explorer 2.0 html//",
+    "-//microsoft//dtd internet explorer 2.0 tables//",
+    "-//microsoft//dtd internet explorer 3.0 html strict//",
+    "-//microsoft//dtd internet explorer 3.0 html//",
+    "-//microsoft//dtd internet explorer 3.0 tables//",
+    "-//netscape comm. corp.//dtd html//",
+    "-//netscape comm. corp.//dtd strict html//",
+    "-//o'reilly and associates//dtd html 2.0//",
+    "-//o'reilly and associates//dtd html extended 1.0//",
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+    "-//sq//dtd html 2.0 hotmetal + extensions//",
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+    "-//spyglass//dtd html 2.0 extended//",
+    "-//sun microsystems corp.//dtd hotjava html//",
+    "-//sun microsystems corp.//dtd hotjava strict html//",
+    "-//w3c//dtd html 3 1995-03-24//",
+    "-//w3c//dtd html 3.2 draft//",
+    "-//w3c//dtd html 3.2 final//",
+    "-//w3c//dtd html 3.2//",
+    "-//w3c//dtd html 3.2s draft//",
+    "-//w3c//dtd html 4.0 frameset//",
+    "-//w3c//dtd html 4.0 transitional//",
+    "-//w3c//dtd html experimental 19960712//",
+    "-//w3c//dtd html experimental 970421//",
+    "-//w3c//dtd w3 html//",
+    "-//w3o//dtd w3 html 3.0//",
+    "-//webtechs//dtd mozilla html 2.0//",
+    "-//webtechs//dtd mozilla html//",
+]
 
 ## SVG element names the tokenizer lowered, restored ("adjust SVG tag
 ## names", 13.2.6.5).
@@ -228,62 +526,6 @@ SVG_ATTRS := {
     "zoomandpan": "zoomAndPan",
 }
 
-## Named character references Garlic decodes (a subset of 13.5).
-NAMED := {
-    "amp": "&",
-    "lt": "<",
-    "gt": ">",
-    "quot": "\"",
-    "apos": "'",
-    "nbsp": "\u{a0}",
-    "copy": "\u{a9}",
-    "reg": "\u{ae}",
-    "trade": "\u{2122}",
-    "hellip": "\u{2026}",
-    "mdash": "\u{2014}",
-    "ndash": "\u{2013}",
-    "lsquo": "\u{2018}",
-    "rsquo": "\u{2019}",
-    "ldquo": "\u{201c}",
-    "rdquo": "\u{201d}",
-    "laquo": "\u{ab}",
-    "raquo": "\u{bb}",
-    "bull": "\u{2022}",
-    "middot": "\u{b7}",
-    "times": "\u{d7}",
-    "divide": "\u{f7}",
-    "deg": "\u{b0}",
-    "euro": "\u{20ac}",
-    "pound": "\u{a3}",
-    "yen": "\u{a5}",
-    "cent": "\u{a2}",
-    "sect": "\u{a7}",
-    "para": "\u{b6}",
-    "shy": "\u{ad}",
-    "larr": "\u{2190}",
-    "rarr": "\u{2192}",
-    "uarr": "\u{2191}",
-    "darr": "\u{2193}",
-    "eacute": "\u{e9}",
-    "egrave": "\u{e8}",
-    "aacute": "\u{e1}",
-    "agrave": "\u{e0}",
-    "ouml": "\u{f6}",
-    "uuml": "\u{fc}",
-    "auml": "\u{e4}",
-    "ccedil": "\u{e7}",
-    "ntilde": "\u{f1}",
-    "szlig": "\u{df}",
-    "zwj": "\u{200d}",
-    "zwnj": "\u{200c}",
-    "ensp": "\u{2002}",
-    "emsp": "\u{2003}",
-    "thinsp": "\u{2009}",
-}
-
-## Names decoded without a closing `;`, outside attributes (13.5).
-LEGACY := {"amp", "lt", "gt", "quot", "nbsp", "copy", "reg"}
-
 ## Whether `c` is HTML whitespace (13.2.5: tab, LF, FF, CR, space).
 pub fn is_space(c char) bool
     c == ' ' or c == '\n' or c == '\t' or c == '\r' or c == '\u{c}'
@@ -305,16 +547,23 @@ fn is_alnum(c char) bool
     k := c.code()
     is_letter(c) or (k >= 48 and k <= 57)
 
+## The tokenizer's content states, which the tree builder switches
+## (13.2.5.1-5).
+enum LexState
+    Data
+    Rcdata
+    Rawtext
+    ScriptData
+    Plaintext
+
 struct Lexer
     cs List[char]
     i int
-    out List[Token]
-    text List[char]
-    ## Scripting is on: `noscript` holds raw text (13.2.5.4).
-    scripting bool
-    ## Open `svg` and `math` start tags not yet ended: foreign content,
-    ## where `<![CDATA[` is text and `<script/>` holds nothing.
-    foreign int
+    state LexState
+    ## The appropriate end tag's name in RCDATA, RAWTEXT and script data.
+    end_tag str
+    ## The adjusted current node is not HTML: `<![CDATA[` is text.
+    cdata bool
 
 ## The character `k` places ahead, or U+0000 past the end.
 fn Lexer.at(self, k int) char
@@ -329,27 +578,32 @@ fn Lexer.looking_at(self, word str) bool
         k += 1
     true
 
-## Emits the pending text as one `Chars` token.
-fn Lexer.flush(mut self)
-    if self.text.len() > 0
-        self.out.push(Chars(self.text.join("")))
-        self.text.clear()
+## Whether the input continues with exactly `word`.
+fn Lexer.looking_at_exact(self, word str) bool
+    mut k := 0
+    for w in word.chars()
+        if self.i + k >= self.cs.len() or self.cs[self.i + k] != w
+            return false
+        k += 1
+    true
 
-## Reads up to and past `end`, returning what came before it (all the rest
-## when `end` never comes).
+## Reads up to `end`, returning what came before it and stepping past
+## `end` (all the rest when `end` never comes); NUL becomes U+FFFD.
 fn Lexer.until(mut self, end str) str
     mut buf := List[char]()
     while self.i < self.cs.len()
-        if self.looking_at(end)
+        if self.looking_at_exact(end)
             self.i += end.chars().len()
             return buf.join("")
-        buf.push(self.cs[self.i])
+        c := self.cs[self.i]
+        buf.push(if c == '\u{0}' then '\u{fffd}' else c)
         self.i += 1
     buf.join("")
 
 ## Decodes the character reference at `&` (13.2.5.72-80), or gives "&"
-## when there is none. In an attribute, a legacy name without `;` followed
-## by `=` or a letter or digit stays literal.
+## when there is none. A name matches the longest legacy name when it has
+## no `;`; in an attribute, such a match followed by `=` or a letter or
+## digit stays literal.
 fn Lexer.char_ref(mut self, in_attr bool) str
     if self.at(1) == '#'
         mut k := 2
@@ -378,14 +632,23 @@ fn Lexer.char_ref(mut self, in_attr bool) str
     while is_alnum(self.at(k)) and k < 33
         name.push(self.at(k))
         k += 1
-    word := name.join("")
+    if name.len() == 0
+        self.i += 1
+        return "&"
     if self.at(k) == ';'
-        if v := NAMED.get(word)
+        if v := NAMED.get(name.join(""))
             self.i += k + 1
             return v
-    elif LEGACY.contains(word) and not (in_attr and (self.at(k) == '=' or is_alnum(self.at(k))))
-        self.i += k
-        return NAMED[word]
+    mut m := name.len()
+    while m > 1
+        word := name[0..m].join("")
+        if LEGACY.contains(word)
+            after := self.at(m + 1)
+            if in_attr and (after == '=' or is_alnum(after))
+                break
+            self.i += m + 1
+            return NAMED[word]
+        m -= 1
     self.i += 1
     "&"
 
@@ -435,20 +698,29 @@ pub fn windows_1252(n int) char
         _ => char.from_code(n) else '\u{fffd}'
 
 ## Reads a tag or attribute name: up to whitespace, `/`, `>` (and `=` for
-## an attribute after its first character), lowered.
+## an attribute after its first character), lowered; NUL becomes U+FFFD.
 fn Lexer.name(mut self, attr bool) str
     mut buf := List[char]()
     while self.i < self.cs.len()
         c := self.cs[self.i]
         if is_space(c) or c == '/' or c == '>' or (attr and c == '=' and buf.len() > 0)
             break
-        buf.push(lower(c))
+        buf.push(if c == '\u{0}' then '\u{fffd}' else lower(c))
         self.i += 1
     buf.join("")
 
 fn Lexer.skip_space(mut self)
     while self.i < self.cs.len() and is_space(self.cs[self.i])
         self.i += 1
+
+## One character of an attribute value, with references decoded.
+fn Lexer.value_char(mut self, mut buf List[char])
+    c := self.cs[self.i]
+    if c == '&'
+        buf.extend(self.char_ref(true).chars())
+        return
+    buf.push(if c == '\u{0}' then '\u{fffd}' else c)
+    self.i += 1
 
 ## An attribute value: quoted or unquoted, references decoded (13.2.5.36-38).
 fn Lexer.value(mut self) str
@@ -457,25 +729,17 @@ fn Lexer.value(mut self) str
     if q == '"' or q == '\''
         self.i += 1
         while self.i < self.cs.len() and self.cs[self.i] != q
-            if self.cs[self.i] == '&'
-                buf.extend(self.char_ref(true).chars())
-            else
-                buf.push(self.cs[self.i])
-                self.i += 1
+            self.value_char(mut buf)
         self.i += 1
         return buf.join("")
     while self.i < self.cs.len() and not is_space(self.cs[self.i]) and self.cs[self.i] != '>'
-        if self.cs[self.i] == '&'
-            buf.extend(self.char_ref(true).chars())
-        else
-            buf.push(self.cs[self.i])
-            self.i += 1
+        self.value_char(mut buf)
     buf.join("")
 
-## A start tag from `<` plus a letter (13.2.5.6-40). Gives none at the end
-## of input inside the tag, which drops it.
-fn Lexer.start_tag(mut self) Token?
-    self.i += 1
+## A start or end tag from `<` or `</` plus a letter (13.2.5.6-40). Gives
+## none at the end of input inside the tag, which drops it.
+fn Lexer.tag(mut self, end bool) Token?
+    self.i += if end then 2 else 1
     tag := self.name(false)
     mut attrs := List[Attr]()
     mut seen := Set[str]()
@@ -486,11 +750,15 @@ fn Lexer.start_tag(mut self) Token?
         c := self.cs[self.i]
         if c == '>'
             self.i += 1
+            if end
+                return End(tag)
             return Start(name: tag, attrs, self_closing: false)
         if c == '/'
             self.i += 1
             if self.at(0) == '>'
                 self.i += 1
+                if end
+                    return End(tag)
                 return Start(name: tag, attrs, self_closing: true)
             continue
         attr := self.name(true)
@@ -504,23 +772,200 @@ fn Lexer.start_tag(mut self) Token?
             attrs.push(Attr(name: attr, value: v))
     none
 
-## The raw text of a `script`, `style`, `title` or `textarea` element, up
-## to its end tag (13.2.5.2-3, 13.2.5.9-23); references decoded in RCDATA.
-fn Lexer.raw(mut self, tag str, refs bool)
+## A comment from `<!--` (13.2.5.43-52): it ends at `-->` or `--!>`, and at
+## the end of input a trailing `-` or `--` is not part of it.
+fn Lexer.comment(mut self) Token
+    self.i += 4
+    if self.at(0) == '>'
+        self.i += 1
+        return Note("")
+    if self.at(0) == '-' and self.at(1) == '>'
+        self.i += 2
+        return Note("")
     mut buf := List[char]()
     while self.i < self.cs.len()
-        if self.cs[self.i] == '<' and self.at(1) == '/' and raw_end(self.cs, self.i + 2, tag)
+        c := self.cs[self.i]
+        if c == '-' and self.at(1) == '-'
+            if self.at(2) == '>'
+                self.i += 3
+                return Note(buf.join(""))
+            if self.at(2) == '!' and self.at(3) == '>'
+                self.i += 4
+                return Note(buf.join(""))
+        buf.push(if c == '\u{0}' then '\u{fffd}' else c)
+        self.i += 1
+    mut n := buf.len()
+    if n >= 3 and buf[n - 3] == '-' and buf[n - 2] == '-' and buf[n - 1] == '!'
+        n -= 3
+    elif n >= 2 and buf[n - 2] == '-' and buf[n - 1] == '-'
+        n -= 2
+    elif n >= 1 and buf[n - 1] == '-'
+        n -= 1
+    Note(buf[0..n].join(""))
+
+## A quoted doctype identifier (13.2.5.58-66), and whether its closing
+## quote came: a `>` or the end of input ends it early.
+fn Lexer.doctype_id(mut self)(str, bool)
+    q := self.cs[self.i]
+    self.i += 1
+    mut buf := List[char]()
+    while self.i < self.cs.len()
+        c := self.cs[self.i]
+        if c == q
+            self.i += 1
+            return (buf.join(""), true)
+        if c == '>'
+            return (buf.join(""), false)
+        buf.push(if c == '\u{0}' then '\u{fffd}' else c)
+        self.i += 1
+    (buf.join(""), false)
+
+## Skips a bogus doctype's rest, past its `>`.
+fn Lexer.bogus_doctype(mut self)
+    while self.i < self.cs.len()
+        if self.cs[self.i] == '>'
+            self.i += 1
+            return
+        self.i += 1
+
+## A doctype's name: up to whitespace or `>`, lowered (13.2.5.55).
+fn Lexer.doctype_name(mut self) str
+    mut buf := List[char]()
+    while self.i < self.cs.len()
+        c := self.cs[self.i]
+        if is_space(c) or c == '>'
             break
-        if refs and self.cs[self.i] == '&'
-            buf.extend(self.char_ref(false).chars())
-        else
+        buf.push(if c == '\u{0}' then '\u{fffd}' else lower(c))
+        self.i += 1
+    buf.join("")
+
+## Whether the character under the cursor is a quote.
+fn Lexer.at_quote(self) bool
+    self.i < self.cs.len() and (self.cs[self.i] == '"' or self.cs[self.i] == '\'')
+
+## Ends a doctype at `>` (stepping past it) or the end of input (which
+## forces quirks); anything else makes the rest bogus, with `quirks`.
+fn Lexer.doctype_end(mut self, name str, pid str?, sid str?, quirks bool) Token
+    self.skip_space()
+    if self.i >= self.cs.len()
+        return Doctype(name, public_id: pid, system_id: sid, force_quirks: true)
+    if self.cs[self.i] == '>'
+        self.i += 1
+        return Doctype(name, public_id: pid, system_id: sid, force_quirks: false)
+    self.bogus_doctype()
+    Doctype(name, public_id: pid, system_id: sid, force_quirks: quirks)
+
+## Ends a doctype whose identifier is missing or cut short: in quirks
+## mode, at `>` or a bogus rest.
+fn Lexer.doctype_cut(mut self, name str, pid str?, sid str?) Token
+    if self.at(0) == '>' and self.i < self.cs.len()
+        self.i += 1
+        return Doctype(name, public_id: pid, system_id: sid, force_quirks: true)
+    self.doctype_end(name, pid, sid, true)
+
+## A doctype from `<!doctype` (13.2.5.53-68).
+fn Lexer.doctype(mut self) Token
+    self.i += 9
+    self.skip_space()
+    if self.i >= self.cs.len() or self.at(0) == '>'
+        if self.i < self.cs.len()
+            self.i += 1
+        return Doctype(name: "", public_id: none, system_id: none, force_quirks: true)
+    name := self.doctype_name()
+    self.skip_space()
+    is_public := self.looking_at("public")
+    if not is_public and not self.looking_at("system")
+        return self.doctype_end(name, none, none, true)
+    self.i += 6
+    self.skip_space()
+    if not self.at_quote()
+        return self.doctype_cut(name, none, none)
+    id, closed := self.doctype_id()
+    mut pid := none
+    mut sid := none
+    if is_public
+        pid = id
+    else
+        sid = id
+    if not closed
+        return self.doctype_cut(name, pid, sid)
+    if is_public
+        self.skip_space()
+        if not self.at_quote()
+            return self.doctype_end(name, pid, sid, true)
+        sys, sclosed := self.doctype_id()
+        sid = sys
+        if not sclosed
+            return self.doctype_cut(name, pid, sid)
+    self.doctype_end(name, pid, sid, false)
+
+## Markup after `<`: a tag, comment, doctype or CDATA section, or none for
+## what makes no token (`</>`, a tag cut off by the end of input).
+fn Lexer.markup(mut self) Token?
+    d := self.at(1)
+    if is_letter(d)
+        tok := self.tag(false) else
+            self.i = self.cs.len()
+            return none
+        return tok
+    if d == '/'
+        if is_letter(self.at(2))
+            tok := self.tag(true) else
+                self.i = self.cs.len()
+                return none
+            return tok
+        if self.at(2) == '>'
+            self.i += 3
+            return none
+        # `</` and anything else: a bogus comment (13.2.5.42).
+        self.i += 2
+        return Note(self.until(">"))
+    if d == '?'
+        self.i += 1
+        return Note(self.until(">"))
+    # `<!`
+    if self.looking_at_exact("<!--")
+        return self.comment()
+    if self.looking_at("<!doctype")
+        return self.doctype()
+    if self.cdata and self.looking_at_exact("<![CDATA[")
+        # A CDATA section is text in foreign content (13.2.5.69).
+        self.i += 9
+        mut buf := List[char]()
+        while self.i < self.cs.len() and not self.looking_at_exact("]]>")
             buf.push(self.cs[self.i])
             self.i += 1
+        self.i = (self.i + 3).min(self.cs.len())
+        return Chars(buf.join(""))
+    self.i += 2
+    Note(self.until(">"))
+
+## Whether a token starts at the `<` under the cursor.
+fn Lexer.markup_here(self) bool
+    d := self.at(1)
+    if is_letter(d) or d == '!' or d == '?'
+        return true
+    d == '/' and self.i + 2 < self.cs.len()
+
+## The data state (13.2.5.1): text with references decoded, up to markup.
+fn Lexer.data(mut self) Token?
+    mut buf := List[char]()
+    while self.i < self.cs.len()
+        c := self.cs[self.i]
+        if c == '&'
+            buf.extend(self.char_ref(false).chars())
+            continue
+        if c == '<' and self.markup_here()
+            if buf.len() > 0
+                return Chars(buf.join(""))
+            if tok := self.markup()
+                return tok
+            continue
+        buf.push(c)
+        self.i += 1
     if buf.len() > 0
-        self.out.push(Chars(buf.join("")))
-    if self.i < self.cs.len()
-        self.until(">")
-    self.out.push(End(tag))
+        return Chars(buf.join(""))
+    none
 
 ## Whether `cs[at..]` is `tag` (any case) followed by whitespace, `/` or `>`.
 fn raw_end(cs List[char], at int, tag str) bool
@@ -529,205 +974,1843 @@ fn raw_end(cs List[char], at int, tag str) bool
         if k >= cs.len() or lower(cs[k]) != t
             return false
         k += 1
-    k >= cs.len() or is_space(cs[k]) or cs[k] == '/' or cs[k] == '>'
+    k < cs.len() and (is_space(cs[k]) or cs[k] == '/' or cs[k] == '>')
 
-fn Lexer.run(mut self)
-    while self.i < self.cs.len()
-        c := self.cs[self.i]
-        if c == '&'
-            self.text.extend(self.char_ref(false).chars())
-            continue
-        if c != '<'
-            self.text.push(c)
-            self.i += 1
-            continue
-        d := self.at(1)
-        if is_letter(d)
-            self.flush()
-            tok := self.start_tag() else
-                self.i = self.cs.len()
+## Where RCDATA or RAWTEXT ends: at the appropriate end tag or the end.
+fn Lexer.raw_stop(self) int
+    mut k := self.i
+    while k < self.cs.len()
+        if self.cs[k] == '<' and k + 1 < self.cs.len() and self.cs[k + 1] == '/' and raw_end(
+            self.cs,
+            k + 2,
+            self.end_tag,
+        )
+            return k
+        k += 1
+    k
+
+## Where script data ends (13.2.5.4, 13.2.5.15-31): at `</script` outside
+## an escaped `<!-- <script>` run, or the end.
+fn Lexer.script_stop(self) int
+    cs := self.cs
+    n := cs.len()
+    mut k := self.i
+    # 0 plain, 1 escaped, 2 double escaped
+    mut st := 0
+    while k < n
+        c := cs[k]
+        if st == 0
+            if c == '<' and k + 1 < n and cs[k + 1] == '/' and raw_end(cs, k + 2, "script")
+                return k
+            if c == '<' and k + 3 < n and cs[k + 1] == '!' and cs[k + 2] == '-' and cs[k + 3] == '-'
+                st = 1
+                k += 4
+                # `<!--` ends in the escaped dash dash state.
+                while k < n and cs[k] == '-'
+                    k += 1
+                if k < n and cs[k] == '>'
+                    st = 0
+                    k += 1
                 continue
-            self.out.push(tok)
-            match tok
-                Start(tag, _, sc) =>
-                    if (tag == "svg" or tag == "math") and not sc
-                        self.foreign += 1
-                    if sc and self.foreign > 0
-                        continue
-                    if RAW_TEXT.contains(tag) or (self.scripting and tag == "noscript")
-                        self.raw(tag, false)
-                    elif RCDATA.contains(tag)
-                        self.raw(tag, true)
-                End(_) | Chars(_) | Note(_) | Doctype(_) => continue
+            k += 1
             continue
-        if d == '/' and is_letter(self.at(2))
-            self.flush()
-            self.i += 2
-            tag := self.name(false)
-            self.until(">")
-            if (tag == "svg" or tag == "math") and self.foreign > 0
-                self.foreign -= 1
-            self.out.push(End(tag))
+        if c == '-' and k + 1 < n and cs[k + 1] == '-'
+            k += 2
+            while k < n and cs[k] == '-'
+                k += 1
+            if k < n and cs[k] == '>'
+                st = 0
+                k += 1
             continue
-        if d == '!' and self.foreign > 0 and self.looking_at("<![cdata[")
-            # A CDATA section is text in foreign content (13.2.5.69).
-            self.i += 9
-            self.text.extend(self.until("]]>").chars())
-            continue
-        if d == '/' and self.at(2) == '>'
-            self.i += 3
-            continue
-        if d == '!' or d == '?' or d == '/'
-            self.flush()
-            if self.looking_at("<!--")
-                self.i += 4
-                if self.at(0) == '>'
-                    self.i += 1
-                    self.out.push(Note(""))
-                elif self.at(0) == '-' and self.at(1) == '>'
-                    self.i += 2
-                    self.out.push(Note(""))
+        if c == '<'
+            if st == 1
+                if k + 1 < n and cs[k + 1] == '/' and raw_end(cs, k + 2, "script")
+                    return k
+                if raw_end(cs, k + 1, "script")
+                    st = 2
+                    k += 7
+                    continue
+            elif k + 1 < n and cs[k + 1] == '/' and raw_end(cs, k + 2, "script")
+                st = 1
+                k += 8
+                continue
+        k += 1
+    n
+
+## The next token, or none at the end of input.
+fn Lexer.next(mut self) Token?
+    match self.state
+        Data => return self.data()
+        Plaintext =>
+            if self.i >= self.cs.len()
+                return none
+            s := self.cs[self.i..].join("").replace("\u{0}", "\u{fffd}")
+            self.i = self.cs.len()
+            return Chars(s)
+        Rcdata | Rawtext | ScriptData =>
+            stop := if self.state == ScriptData then self.script_stop() else self.raw_stop()
+            mut buf := List[char]()
+            refs := self.state == Rcdata
+            while self.i < stop
+                c := self.cs[self.i]
+                if refs and c == '&'
+                    buf.extend(self.char_ref(false).chars())
                 else
-                    self.out.push(Note(self.until("-->")))
-            elif self.looking_at("<!doctype")
-                self.i += 9
-                self.skip_space()
-                self.out.push(Doctype(self.name(false)))
-                self.until(">")
-            else
-                self.i += 2
-                self.out.push(Note(self.until(">")))
-            continue
-        self.text.push(c)
-        self.i += 1
-    self.flush()
+                    buf.push(if c == '\u{0}' then '\u{fffd}' else c)
+                    self.i += 1
+            self.state = Data
+            if buf.len() > 0
+                return Chars(buf.join(""))
+            self.data()
 
-## Splits `src` into tokens (13.2.5).
-pub fn tokenize(src str) List[Token]
-    tokenize_with(src, false)
+## The insertion modes (13.2.4.1).
+enum Mode
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    InText
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InSelect
+    InSelectInTable
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
 
-## `tokenize`, with `noscript` read as raw text when `scripting` is on.
-pub fn tokenize_with(src str, scripting bool) List[Token]
-    mut lx := Lexer(cs: src.chars(), i: 0, out: [], text: [], scripting: scripting, foreign: 0)
-    lx.run()
-    lx.out
+## Where a node goes: into `parent`, before child `before` (-1: at the end).
+struct Place
+    parent int
+    before int
 
 struct Builder
     nodes List[TreeNode]
+    ## The stack of open elements, `html` first.
     stack List[int]
-    html int
+    ## The list of active formatting elements; -1 is a marker.
+    afe List[int]
+    mode Mode
+    original Mode
+    ## The stack of template insertion modes.
+    templates List[Mode]
     head int
-    body int
-    doctype str
+    form int
+    frameset_ok bool
+    foster bool
+    quirks bool
+    scripting bool
+    ## Character tokens gathered "in table text".
+    pending List[str]
     skip_newline bool
+    doctype str
+    doctype_public str?
+    doctype_system str?
+    doctype_at int
+    ## The tokenizer state the last token asks for (Data: no change).
+    switch_to LexState
+    switch_tag str
 
-fn Builder.top(self) int
-    self.stack[self.stack.len() - 1]
+fn Builder.cur(self) int
+    if self.stack.len() == 0 then -1 else self.stack[self.stack.len() - 1]
 
-fn Builder.add(mut self, parent int, node TreeNode) int
-    id := self.nodes.len()
-    self.nodes.push(node)
-    self.nodes[parent].children.push(id)
-    id
+## Whether node `id` is the HTML element `tag`.
+fn Builder.is(self, id int, tag str) bool
+    id >= 0 and self.nodes[id].ns == 0 and self.nodes[id].tag == tag
 
-fn Builder.element(mut self, parent int, tag str, attrs List[Attr]) int
-    self.add(parent, TreeNode(kind: Element, tag, attrs, text: "", parent, children: []))
+## Whether node `id` is an HTML element named in `tags`.
+fn Builder.is_in(self, id int, tags Set[str]) bool
+    id >= 0 and self.nodes[id].ns == 0 and tags.contains(self.nodes[id].tag)
 
-## Opens `html` if it isn't yet.
-fn Builder.ensure_html(mut self)
-    if self.html < 0
-        self.html = self.element(0, "html", [])
-        self.stack = [0, self.html]
+fn Builder.is_special(self, id int) bool
+    n := self.nodes[id]
+    match n.ns
+        0 => SPECIAL.contains(n.tag)
+        1 => SVG_HTML.contains(n.tag)
+        _ => MATHML_TEXT.contains(n.tag) or n.tag == "annotation-xml"
 
-## Opens `head` if neither `head` nor `body` is open yet.
-fn Builder.ensure_head(mut self)
-    self.ensure_html()
-    if self.head < 0 and self.body < 0
-        self.head = self.element(self.html, "head", [])
-        self.stack.push(self.head)
+## Whether node `id` bounds the default scope (13.2.4.2).
+fn Builder.is_scope_bound(self, id int) bool
+    n := self.nodes[id]
+    match n.ns
+        0 => SCOPE.contains(n.tag)
+        1 => SVG_HTML.contains(n.tag)
+        _ => MATHML_TEXT.contains(n.tag) or n.tag == "annotation-xml"
 
-## Closes `head` and opens `body` if it isn't yet: "after head" (13.2.6.4.6).
-fn Builder.ensure_body(mut self)
-    self.ensure_html()
-    if self.body >= 0
-        return
-    if self.head < 0
-        self.head = self.element(self.html, "head", [])
-    while self.stack.len() > 2
-        self.stack.pop()
-    self.body = self.element(self.html, "body", [])
-    self.stack.push(self.body)
+## Whether node `id` is an HTML integration point (13.2.6.5).
+fn Builder.is_html_point(self, id int) bool
+    n := self.nodes[id]
+    if n.ns == 1
+        return SVG_HTML.contains(n.tag)
+    if n.ns == 2 and n.tag == "annotation-xml"
+        for a in n.attrs
+            if a.name == "encoding"
+                e := a.value.to_lower()
+                return e == "text/html" or e == "application/xhtml+xml"
+    false
 
-## Where `tag` is open, searching down from the current node and stopping
-## at a scope boundary (13.2.4.2), or none.
-fn Builder.open_in_scope(self, tags Set[str], bounds Set[str]) int?
+fn Builder.is_mathml_text(self, id int) bool
+    self.nodes[id].ns == 2 and MATHML_TEXT.contains(self.nodes[id].tag)
+
+## Whether an HTML element named in `tags` is in scope; `kind` picks the
+## scope: 0 default, 1 list item, 2 button, 3 table, 4 select.
+fn Builder.in_scope_any(self, tags Set[str], kind int) bool
     mut k := self.stack.len() - 1
-    while k > 0
-        t := self.nodes[self.stack[k]].tag
-        if tags.contains(t)
-            return k
-        if bounds.contains(t)
-            return none
+    while k >= 0
+        id := self.stack[k]
+        n := self.nodes[id]
+        if n.ns == 0 and tags.contains(n.tag)
+            return true
+        if kind == 3
+            if n.ns == 0 and (n.tag == "html" or n.tag == "table" or n.tag == "template")
+                return false
+        elif kind == 4
+            if not (n.ns == 0 and (n.tag == "optgroup" or n.tag == "option"))
+                return false
+        else
+            if self.is_scope_bound(id)
+                return false
+            if kind == 1 and n.ns == 0 and (n.tag == "ol" or n.tag == "ul")
+                return false
+            if kind == 2 and n.ns == 0 and n.tag == "button"
+                return false
         k -= 1
-    none
+    false
 
-## Pops the stack down to and including position `k`.
-fn Builder.close_to(mut self, k int)
-    while self.stack.len() > k
-        self.stack.pop()
+fn Builder.in_scope(self, tag str, kind int) bool
+    self.in_scope_any({tag}, kind)
 
-## The implied end tags of 13.2.6.4.7 for a start tag `tag`.
-fn Builder.close_implied(mut self, tag str)
-    if CLOSES_P.contains(tag)
-        if k := self.open_in_scope({"p"}, SCOPE)
-            self.close_to(k)
-    if HEADINGS.contains(tag) and HEADINGS.contains(self.nodes[self.top()].tag)
-        self.stack.pop()
-    if tag == "li"
-        if k := self.open_in_scope({"li"}, SCOPE.union({"ul", "ol"}))
-            self.close_to(k)
-    elif tag == "dt" or tag == "dd"
-        if k := self.open_in_scope({"dt", "dd"}, SCOPE.union({"dl"}))
-            self.close_to(k)
-    elif tag == "option" or tag == "optgroup"
-        if self.nodes[self.top()].tag == "option"
-            self.stack.pop()
-    elif tag == "tr"
-        if k := self.open_in_scope({"tr"}, {"table"})
-            self.close_to(k)
-    elif tag == "td" or tag == "th"
-        if k := self.open_in_scope({"td", "th"}, {"table", "tr"})
-            self.close_to(k)
-    elif tag == "tbody" or tag == "thead" or tag == "tfoot"
-        if k := self.open_in_scope({"tbody", "thead", "tfoot", "tr", "td", "th"}, {"table"})
-            self.close_to(k)
-    elif tag == "a"
-        if k := self.open_in_scope({"a"}, SCOPE)
-            self.close_to(k)
+## Whether node `target` is in the default scope.
+fn Builder.node_in_scope(self, target int) bool
+    mut k := self.stack.len() - 1
+    while k >= 0
+        id := self.stack[k]
+        if id == target
+            return true
+        if self.is_scope_bound(id)
+            return false
+        k -= 1
+    false
 
-## Whether the current node is inside `svg` or `math`, where `/>` closes.
-fn Builder.foreign(self) bool
-    for k in self.stack
-        t := self.nodes[k].tag
-        if t == "svg" or t == "math"
+fn Builder.has_template(self) bool
+    for id in self.stack
+        if self.is(id, "template")
             return true
     false
 
-## The namespace a new element goes in, from the nearest open `svg`,
-## `math` or `foreignObject` (an HTML integration point, 13.2.6.5): 1 for
-## SVG, 2 for MathML, 0 for HTML.
-fn Builder.namespace(self) int
-    mut k := self.stack.len() - 1
-    while k > 0
-        t := self.nodes[self.stack[k]].tag
-        if t == "svg"
-            return 1
-        if t == "math"
-            return 2
-        if t == "foreignObject"
-            return 0
+## A new element, not yet in the tree.
+fn Builder.create(mut self, tag str, attrs List[Attr], ns int) int
+    self.nodes.push(TreeNode(kind: Element, tag, attrs, text: "", parent: -1, children: [], ns))
+    self.nodes.len() - 1
+
+## Takes node `id` out of its parent.
+fn Builder.unhook(mut self, id int)
+    p := self.nodes[id].parent
+    if p < 0
+        return
+    at := self.nodes[p].children.index_of(id) else -1
+    if at >= 0
+        self.nodes[p].children.remove_at(at)
+    self.nodes[id].parent = -1
+
+## Puts node `id` at `place`.
+fn Builder.put(mut self, place Place, id int)
+    self.unhook(id)
+    self.nodes[id].parent = place.parent
+    if place.before < 0
+        self.nodes[place.parent].children.push(id)
+        return
+    at := self.nodes[place.parent].children.index_of(place.before) else self.nodes[place.parent].children.len()
+    self.nodes[place.parent].children.insert(at, id)
+
+## The appropriate place for inserting a node (13.2.6.1), into `target`
+## (-1: the current node), with foster parenting when it is on.
+fn Builder.place(self, target int) Place
+    t := if target >= 0 then target else self.cur()
+    if self.foster and self.is_in(t, {"table", "tbody", "tfoot", "thead", "tr"})
+        mut last_template := -1
+        mut last_table := -1
+        for k in 0..self.stack.len()
+            if self.is(self.stack[k], "template")
+                last_template = k
+            if self.is(self.stack[k], "table")
+                last_table = k
+        if last_template >= 0 and (last_table < 0 or last_template > last_table)
+            return Place(parent: self.stack[last_template], before: -1)
+        if last_table < 0
+            return Place(parent: self.stack[0], before: -1)
+        table := self.stack[last_table]
+        p := self.nodes[table].parent
+        if p >= 0
+            return Place(parent: p, before: table)
+        return Place(parent: self.stack[last_table - 1], before: -1)
+    Place(parent: t, before: -1)
+
+## Inserts an element at the appropriate place and pushes it.
+fn Builder.insert(mut self, tag str, attrs List[Attr], ns int) int
+    id := self.create(tag, attrs, ns)
+    self.put(self.place(-1), id)
+    self.stack.push(id)
+    id
+
+fn Builder.insert_html(mut self, tag str, attrs List[Attr]) int
+    self.insert(tag, attrs, 0)
+
+## Inserts text at the appropriate place, joining a text node just before.
+fn Builder.insert_text(mut self, s str)
+    if s == ""
+        return
+    place := self.place(-1)
+    if self.nodes[place.parent].kind == Document
+        return
+    kids := self.nodes[place.parent].children
+    mut prev := -1
+    if place.before < 0
+        if kids.len() > 0
+            prev = kids[kids.len() - 1]
+    else
+        at := kids.index_of(place.before) else 0
+        if at > 0
+            prev = kids[at - 1]
+    if prev >= 0 and self.nodes[prev].kind == Text
+        self.nodes[prev].text = "{self.nodes[prev].text}{s}"
+        return
+    self.nodes.push(TreeNode(kind: Text, tag: "", attrs: [], text: s, parent: -1, children: []))
+    self.put(place, self.nodes.len() - 1)
+
+## Inserts a comment into `parent` (-1: the appropriate place).
+fn Builder.insert_comment(mut self, s str, parent int)
+    self.nodes.push(TreeNode(kind: Comment, tag: "", attrs: [], text: s, parent: -1, children: []))
+    id := self.nodes.len() - 1
+    if parent >= 0
+        self.put(Place(parent, before: -1), id)
+    else
+        self.put(self.place(-1), id)
+
+## Pops elements until an HTML `tag` has been popped.
+fn Builder.pop_until(mut self, tag str)
+    while self.stack.len() > 0
+        id := self.stack.pop() else return
+        if self.is(id, tag)
+            return
+
+## Pops elements until an HTML element named in `tags` has been popped.
+fn Builder.pop_until_any(mut self, tags Set[str])
+    while self.stack.len() > 0
+        id := self.stack.pop() else return
+        if self.is_in(id, tags)
+            return
+
+## Generates implied end tags (13.2.6.3), except for `except`.
+fn Builder.implied(mut self, except str)
+    while self.stack.len() > 0
+        c := self.cur()
+        if not self.is_in(c, IMPLIED) or self.nodes[c].tag == except
+            return
+        self.stack.pop()
+
+fn Builder.implied_all(mut self)
+    while self.stack.len() > 0 and self.is_in(self.cur(), IMPLIED_ALL)
+        self.stack.pop()
+
+## Closes a `p` element (13.2.6.4.7).
+fn Builder.close_p(mut self)
+    self.implied("p")
+    self.pop_until("p")
+
+fn Builder.close_p_in_button_scope(mut self)
+    if self.in_scope("p", 2)
+        self.close_p()
+
+## Clears the active formatting elements back to the last marker.
+fn Builder.clear_to_marker(mut self)
+    while self.afe.len() > 0
+        e := self.afe.pop() else return
+        if e < 0
+            return
+
+## Whether elements `a` and `b` have the same name, namespace and
+## attributes (the Noah's Ark clause, 13.2.4.3).
+fn Builder.same_element(self, a int, b int) bool
+    x := self.nodes[a]
+    y := self.nodes[b]
+    if x.tag != y.tag or x.ns != y.ns or x.attrs.len() != y.attrs.len()
+        return false
+    for at in x.attrs
+        if not y.attrs.contains(at)
+            return false
+    true
+
+## Pushes `id` onto the list of active formatting elements.
+fn Builder.push_formatting(mut self, id int)
+    mut count := 0
+    mut earliest := -1
+    mut k := self.afe.len() - 1
+    while k >= 0 and self.afe[k] >= 0
+        if self.same_element(self.afe[k], id)
+            count += 1
+            earliest = k
         k -= 1
-    0
+    if count >= 3
+        self.afe.remove_at(earliest)
+    self.afe.push(id)
+
+## Reconstructs the active formatting elements (13.2.4.3).
+fn Builder.reconstruct(mut self)
+    n := self.afe.len()
+    if n == 0
+        return
+    last := self.afe[n - 1]
+    if last < 0 or self.stack.contains(last)
+        return
+    mut i := n - 1
+    while i > 0
+        e := self.afe[i - 1]
+        if e < 0 or self.stack.contains(e)
+            break
+        i -= 1
+    while i < n
+        old := self.afe[i]
+        tag := self.nodes[old].tag
+        attrs := self.nodes[old].attrs
+        ns := self.nodes[old].ns
+        self.afe[i] = self.insert(tag, attrs, ns)
+        i += 1
+
+## The adoption agency algorithm (13.2.6.4.7) for end tag `subject`;
+## false when the caller should act as for any other end tag.
+fn Builder.adoption(mut self, subject str) bool
+    c := self.cur()
+    if self.is(c, subject) and not self.afe.contains(c)
+        self.stack.pop()
+        return true
+    mut outer := 0
+    while outer < 8
+        outer += 1
+        mut fi := -1
+        mut k := self.afe.len() - 1
+        while k >= 0 and self.afe[k] >= 0
+            if self.is(self.afe[k], subject)
+                fi = k
+                break
+            k -= 1
+        if fi < 0
+            return false
+        fe := self.afe[fi]
+        si := self.stack.index_of(fe) else
+            self.afe.remove_at(fi)
+            return true
+        if not self.node_in_scope(fe)
+            return true
+        mut fb_i := -1
+        for j in si + 1..self.stack.len()
+            if self.is_special(self.stack[j])
+                fb_i = j
+                break
+        if fb_i < 0
+            while self.stack.len() > si
+                self.stack.pop()
+            self.afe.remove_at(fi)
+            return true
+        fb := self.stack[fb_i]
+        common := self.stack[si - 1]
+        mut bookmark := fi
+        mut node_i := fb_i
+        mut last := fb
+        mut inner := 0
+        while true
+            inner += 1
+            node_i -= 1
+            node := self.stack[node_i]
+            if node == fe
+                break
+            mut ai := self.afe.index_of(node) else -1
+            if inner > 3 and ai >= 0
+                self.afe.remove_at(ai)
+                if ai < bookmark
+                    bookmark -= 1
+                ai = -1
+            if ai < 0
+                self.stack.remove_at(node_i)
+                continue
+            tag := self.nodes[node].tag
+            attrs := self.nodes[node].attrs
+            ns := self.nodes[node].ns
+            fresh := self.create(tag, attrs, ns)
+            self.afe[ai] = fresh
+            self.stack[node_i] = fresh
+            if last == fb
+                bookmark = ai + 1
+            self.put(Place(parent: fresh, before: -1), last)
+            last = fresh
+        self.put(self.place(common), last)
+        ftag := self.nodes[fe].tag
+        fattrs := self.nodes[fe].attrs
+        fns := self.nodes[fe].ns
+        fresh := self.create(ftag, fattrs, fns)
+        kids := self.nodes[fb].children
+        self.nodes[fb].children = []
+        for kid in kids
+            self.nodes[kid].parent = fresh
+        self.nodes[fresh].children = kids
+        self.put(Place(parent: fb, before: -1), fresh)
+        fpos := self.afe.index_of(fe) else 0
+        self.afe.remove_at(fpos)
+        if fpos < bookmark
+            bookmark -= 1
+        self.afe.insert(bookmark, fresh)
+        self.stack.remove_at(self.stack.index_of(fe) else 0)
+        fbpos := self.stack.index_of(fb) else 0
+        self.stack.insert(fbpos + 1, fresh)
+    true
+
+## Resets the insertion mode appropriately (13.2.4.1).
+fn Builder.reset_mode(mut self)
+    mut k := self.stack.len() - 1
+    while k >= 0
+        id := self.stack[k]
+        last := k == 0
+        t := if self.nodes[id].ns == 0 then self.nodes[id].tag else ""
+        if t == "select"
+            if not last
+                mut j := k - 1
+                while j > 0
+                    a := self.stack[j]
+                    if self.is(a, "template")
+                        break
+                    if self.is(a, "table")
+                        self.mode = InSelectInTable
+                        return
+                    j -= 1
+            self.mode = InSelect
+            return
+        if (t == "td" or t == "th") and not last
+            self.mode = InCell
+            return
+        match t
+            "tr" =>
+                self.mode = InRow
+                return
+            "tbody" | "thead" | "tfoot" =>
+                self.mode = InTableBody
+                return
+            "caption" =>
+                self.mode = InCaption
+                return
+            "colgroup" =>
+                self.mode = InColumnGroup
+                return
+            "table" =>
+                self.mode = InTable
+                return
+            "template" =>
+                self.mode = self.templates.last() else InBody
+                return
+            "body" =>
+                self.mode = InBody
+                return
+            "frameset" =>
+                self.mode = InFrameset
+                return
+            "html" =>
+                self.mode = if self.head < 0 then BeforeHead else AfterHead
+                return
+            _ => go_on()
+        if t == "head" and not last
+            self.mode = InHead
+            return
+        if last
+            self.mode = InBody
+            return
+        k -= 1
+
+## The generic raw text and RCDATA element parsing algorithms (13.2.6.2).
+fn Builder.raw_element(mut self, tag str, attrs List[Attr], state LexState)
+    self.insert_html(tag, attrs)
+    self.switch_to = state
+    self.switch_tag = tag
+    self.original = self.mode
+    self.mode = InText
+
+## `s` split at its first character that is not whitespace: how many
+## characters lead.
+fn space_prefix(s str) int
+    mut n := 0
+    for c in s.chars()
+        if not is_space(c)
+            return n
+        n += 1
+    n
+
+fn all_space(s str) bool
+    for c in s.chars()
+        if not is_space(c)
+            return false
+    true
+
+## Handles the leading whitespace of `s` with `keep` (insert it or not)
+## and gives the rest, "" when all of it was whitespace.
+fn Builder.leading_space(mut self, s str, keep bool) str
+    n := space_prefix(s)
+    if n == 0
+        return s
+    if keep
+        self.insert_text(s.slice(0, n))
+    total := s.chars().len()
+    if n == total
+        return ""
+    s.slice(n, total)
+
+## Whether `tok` goes by the insertion mode rather than the rules for
+## foreign content (the tree construction dispatcher, 13.2.6).
+fn Builder.html_rules(self, tok Token) bool
+    if self.stack.len() == 0
+        return true
+    c := self.cur()
+    if self.nodes[c].ns == 0
+        return true
+    match tok
+        Eof => return true
+        Start(tag, _, _) =>
+            if self.is_mathml_text(c) and tag != "mglyph" and tag != "malignmark"
+                return true
+            if self.nodes[c].ns == 2 and self.nodes[c].tag == "annotation-xml" and tag == "svg"
+                return true
+            return self.is_html_point(c)
+        Chars(_) => return self.is_mathml_text(c) or self.is_html_point(c)
+        _ => return false
+
+fn Builder.process(mut self, tok Token)
+    if self.skip_newline
+        self.skip_newline = false
+        match tok
+            Chars(s) =>
+                if s.starts_with("\n")
+                    rest := s.slice(1, s.chars().len())
+                    if rest != ""
+                        self.process(Chars(rest))
+                    return
+            _ => go_on()
+    if self.html_rules(tok)
+        self.by_mode(self.mode, tok)
+    else
+        self.foreign(tok)
+
+fn Builder.by_mode(mut self, m Mode, tok Token)
+    match m
+        Initial => self.initial(tok)
+        BeforeHtml => self.before_html(tok)
+        BeforeHead => self.before_head(tok)
+        InHead => self.in_head(tok)
+        InHeadNoscript => self.in_head_noscript(tok)
+        AfterHead => self.after_head(tok)
+        InBody => self.in_body(tok)
+        InText => self.in_text(tok)
+        InTable => self.in_table(tok)
+        InTableText => self.in_table_text(tok)
+        InCaption => self.in_caption(tok)
+        InColumnGroup => self.in_column_group(tok)
+        InTableBody => self.in_table_body(tok)
+        InRow => self.in_row(tok)
+        InCell => self.in_cell(tok)
+        InSelect => self.in_select(tok)
+        InSelectInTable => self.in_select_in_table(tok)
+        InTemplate => self.in_template(tok)
+        AfterBody => self.after_body(tok)
+        InFrameset => self.in_frameset(tok)
+        AfterFrameset => self.after_frameset(tok)
+        AfterAfterBody => self.after_after_body(tok)
+        AfterAfterFrameset => self.after_after_frameset(tok)
+
+## Whether a doctype puts the document in quirks mode (13.2.6.4.1).
+fn quirks_doctype(name str, pid str?, sid str?, force bool) bool
+    if force or name != "html"
+        return true
+    p := (pid else "").to_lower()
+    s := (sid else "").to_lower()
+    if sid != none and s == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+        return true
+    if pid == none
+        return false
+    if p == "-//w3o//dtd w3 html strict 3.0//en//"
+        or p == "-/w3c/dtd html 4.0 transitional/en"
+        or p == "html"
+        return true
+    for q in QUIRKS_PREFIXES
+        if p.starts_with(q)
+            return true
+    if sid == none
+        and (p.starts_with("-//w3c//dtd html 4.01 frameset//") or p.starts_with("-//w3c//dtd html 4.01 transitional//"))
+        return true
+    false
+
+fn Builder.initial(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            rest := self.leading_space(s, false)
+            if rest == ""
+                return
+            self.quirks = true
+            self.mode = BeforeHtml
+            self.process(Chars(rest))
+        Note(s) => self.insert_comment(s, 0)
+        Doctype(name, pid, sid, force) =>
+            self.doctype = name
+            self.doctype_public = pid
+            self.doctype_system = sid
+            self.doctype_at = self.nodes[0].children.len()
+            self.quirks = quirks_doctype(name, pid, sid, force)
+            self.mode = BeforeHtml
+        _ =>
+            self.quirks = true
+            self.mode = BeforeHtml
+            self.process(tok)
+
+fn Builder.before_html(mut self, tok Token)
+    match tok
+        Doctype => return
+        Note(s) =>
+            self.insert_comment(s, 0)
+            return
+        Chars(s) =>
+            rest := self.leading_space(s, false)
+            if rest == ""
+                return
+            self.before_html_else()
+            self.process(Chars(rest))
+            return
+        Start(tag, attrs, _) =>
+            if tag == "html"
+                self.stack.push(self.create("html", attrs, 0))
+                self.put(Place(parent: 0, before: -1), self.cur())
+                self.mode = BeforeHead
+                return
+        End(tag) =>
+            if tag != "head" and tag != "body" and tag != "html" and tag != "br"
+                return
+        Eof => go_on()
+    self.before_html_else()
+    self.process(tok)
+
+fn Builder.before_html_else(mut self)
+    id := self.create("html", [], 0)
+    self.put(Place(parent: 0, before: -1), id)
+    self.stack.push(id)
+    self.mode = BeforeHead
+
+fn Builder.before_head(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            rest := self.leading_space(s, false)
+            if rest == ""
+                return
+            self.head = self.insert_html("head", [])
+            self.mode = InHead
+            self.process(Chars(rest))
+            return
+        Note(s) =>
+            self.insert_comment(s, -1)
+            return
+        Doctype => return
+        Start(tag, attrs, _) =>
+            if tag == "html"
+                self.in_body(tok)
+                return
+            if tag == "head"
+                self.head = self.insert_html("head", attrs)
+                self.mode = InHead
+                return
+        End(tag) =>
+            if tag != "head" and tag != "body" and tag != "html" and tag != "br"
+                return
+        Eof => go_on()
+    self.head = self.insert_html("head", [])
+    self.mode = InHead
+    self.process(tok)
+
+fn Builder.in_head(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            rest := self.leading_space(s, true)
+            if rest == ""
+                return
+            self.stack.pop()
+            self.mode = AfterHead
+            self.process(Chars(rest))
+            return
+        Note(s) =>
+            self.insert_comment(s, -1)
+            return
+        Doctype => return
+        Start(tag, attrs, _) =>
+            match tag
+                "html" =>
+                    self.in_body(tok)
+                    return
+                "base" | "basefont" | "bgsound" | "link" | "meta" =>
+                    self.insert_html(tag, attrs)
+                    self.stack.pop()
+                    return
+                "title" =>
+                    self.raw_element(tag, attrs, Rcdata)
+                    return
+                "noframes" | "style" =>
+                    self.raw_element(tag, attrs, Rawtext)
+                    return
+                "noscript" =>
+                    if self.scripting
+                        self.raw_element(tag, attrs, Rawtext)
+                    else
+                        self.insert_html(tag, attrs)
+                        self.mode = InHeadNoscript
+                    return
+                "script" =>
+                    self.raw_element(tag, attrs, ScriptData)
+                    return
+                "template" =>
+                    self.insert_html(tag, attrs)
+                    self.afe.push(-1)
+                    self.frameset_ok = false
+                    self.mode = InTemplate
+                    self.templates.push(InTemplate)
+                    return
+                "head" => return
+                _ => go_on()
+        End(tag) =>
+            if tag == "head"
+                self.stack.pop()
+                self.mode = AfterHead
+                return
+            if tag == "template"
+                if not self.has_template()
+                    return
+                self.implied_all()
+                self.pop_until("template")
+                self.clear_to_marker()
+                self.templates.pop()
+                self.reset_mode()
+                return
+            if tag != "body" and tag != "html" and tag != "br"
+                return
+        Eof => go_on()
+    self.stack.pop()
+    self.mode = AfterHead
+    self.process(tok)
+
+fn Builder.in_head_noscript(mut self, tok Token)
+    match tok
+        Doctype => return
+        Start(tag, _, _) =>
+            if tag == "html"
+                self.in_body(tok)
+                return
+            if tag == "basefont"
+                or tag == "bgsound"
+                or tag == "link"
+                or tag == "meta"
+                or tag == "noframes"
+                or tag == "style"
+                self.in_head(tok)
+                return
+            if tag == "head" or tag == "noscript"
+                return
+        End(tag) =>
+            if tag == "noscript"
+                self.stack.pop()
+                self.mode = InHead
+                return
+            if tag != "br"
+                return
+        Chars(s) =>
+            n := space_prefix(s)
+            if n > 0
+                self.in_head(Chars(s.slice(0, n)))
+            total := s.chars().len()
+            if n == total
+                return
+            self.stack.pop()
+            self.mode = InHead
+            self.process(Chars(s.slice(n, total)))
+            return
+        Note(_) =>
+            self.in_head(tok)
+            return
+        Eof => go_on()
+    self.stack.pop()
+    self.mode = InHead
+    self.process(tok)
+
+fn Builder.after_head(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            rest := self.leading_space(s, true)
+            if rest == ""
+                return
+            self.insert_html("body", [])
+            self.mode = InBody
+            self.process(Chars(rest))
+            return
+        Note(s) =>
+            self.insert_comment(s, -1)
+            return
+        Doctype => return
+        Start(tag, attrs, _) =>
+            if tag == "html"
+                self.in_body(tok)
+                return
+            if tag == "body"
+                self.insert_html("body", attrs)
+                self.frameset_ok = false
+                self.mode = InBody
+                return
+            if tag == "frameset"
+                self.insert_html("frameset", attrs)
+                self.mode = InFrameset
+                return
+            if HEAD_RULES.contains(tag)
+                self.stack.push(self.head)
+                self.in_head(tok)
+                at := self.stack.index_of(self.head) else -1
+                if at >= 0
+                    self.stack.remove_at(at)
+                return
+            if tag == "head"
+                return
+        End(tag) =>
+            if tag == "template"
+                self.in_head(tok)
+                return
+            if tag != "body" and tag != "html" and tag != "br"
+                return
+        Eof => go_on()
+    self.insert_html("body", [])
+    self.mode = InBody
+    self.process(tok)
+
+## Characters "in body": NULs dropped, formatting reconstructed.
+fn Builder.body_chars(mut self, s str)
+    t := if s.contains("\u{0}") then s.replace("\u{0}", "") else s
+    if t == ""
+        return
+    self.reconstruct()
+    self.insert_text(t)
+    if not all_space(t)
+        self.frameset_ok = false
+
+fn Builder.in_body(mut self, tok Token)
+    match tok
+        Chars(s) => self.body_chars(s)
+        Note(s) => self.insert_comment(s, -1)
+        Doctype => return
+        Start(tag, attrs, sc) => self.body_start(tag, attrs, sc, tok)
+        End(tag) => self.body_end(tag, tok)
+        Eof =>
+            if self.templates.len() > 0
+                self.in_template(tok)
+
+## Adds the attributes `attrs` that element `id` lacks.
+fn Builder.merge_attrs(mut self, id int, attrs List[Attr])
+    for a in attrs
+        mut has := false
+        for b in self.nodes[id].attrs
+            if b.name == a.name
+                has = true
+        if not has
+            self.nodes[id].attrs.push(a)
+
+fn Builder.body_start(mut self, tag str, attrs List[Attr], sc bool, tok Token)
+    if HEAD_RULES.contains(tag)
+        self.in_head(tok)
+        return
+    if BLOCKS.contains(tag)
+        self.close_p_in_button_scope()
+        self.insert_html(tag, attrs)
+        return
+    if HEADINGS.contains(tag)
+        self.close_p_in_button_scope()
+        if self.is_in(self.cur(), HEADINGS)
+            self.stack.pop()
+        self.insert_html(tag, attrs)
+        return
+    match tag
+        "html" =>
+            if not self.has_template() and self.stack.len() > 0
+                self.merge_attrs(self.stack[0], attrs)
+        "body" =>
+            if self.stack.len() < 2 or not self.is(self.stack[1], "body") or self.has_template()
+                return
+            self.frameset_ok = false
+            self.merge_attrs(self.stack[1], attrs)
+        "frameset" =>
+            if self.stack.len() < 2 or not self.is(self.stack[1], "body") or not self.frameset_ok
+                return
+            self.unhook(self.stack[1])
+            while self.stack.len() > 1
+                self.stack.pop()
+            self.insert_html(tag, attrs)
+            self.mode = InFrameset
+        "pre" | "listing" =>
+            self.close_p_in_button_scope()
+            self.insert_html(tag, attrs)
+            self.skip_newline = true
+            self.frameset_ok = false
+        "form" =>
+            if self.form >= 0 and not self.has_template()
+                return
+            self.close_p_in_button_scope()
+            id := self.insert_html(tag, attrs)
+            if not self.has_template()
+                self.form = id
+        "li" | "dd" | "dt" =>
+            self.frameset_ok = false
+            ends := if tag == "li" then {"li"} else {"dd", "dt"}
+            mut k := self.stack.len() - 1
+            while k >= 0
+                node := self.stack[k]
+                if self.is_in(node, ends)
+                    t := self.nodes[node].tag
+                    self.implied(t)
+                    self.pop_until(t)
+                    break
+                if self.is_special(node) and not self.is_in(node, {"address", "div", "p"})
+                    break
+                k -= 1
+            self.close_p_in_button_scope()
+            self.insert_html(tag, attrs)
+        "plaintext" =>
+            self.close_p_in_button_scope()
+            self.insert_html(tag, attrs)
+            self.switch_to = Plaintext
+        "button" =>
+            if self.in_scope("button", 0)
+                self.implied("")
+                self.pop_until("button")
+            self.reconstruct()
+            self.insert_html(tag, attrs)
+            self.frameset_ok = false
+        "a" =>
+            mut k := self.afe.len() - 1
+            while k >= 0 and self.afe[k] >= 0
+                if self.is(self.afe[k], "a")
+                    old := self.afe[k]
+                    if not self.adoption("a")
+                        self.other_end("a")
+                    if at := self.afe.index_of(old)
+                        self.afe.remove_at(at)
+                    if at := self.stack.index_of(old)
+                        self.stack.remove_at(at)
+                    break
+                k -= 1
+            self.reconstruct()
+            self.push_formatting(self.insert_html(tag, attrs))
+        "nobr" =>
+            self.reconstruct()
+            if self.in_scope("nobr", 0)
+                if not self.adoption("nobr")
+                    self.other_end("nobr")
+                self.reconstruct()
+            self.push_formatting(self.insert_html(tag, attrs))
+        "applet" | "marquee" | "object" =>
+            self.reconstruct()
+            self.insert_html(tag, attrs)
+            self.afe.push(-1)
+            self.frameset_ok = false
+        "table" =>
+            if not self.quirks
+                self.close_p_in_button_scope()
+            self.insert_html(tag, attrs)
+            self.frameset_ok = false
+            self.mode = InTable
+        "area" | "br" | "embed" | "img" | "keygen" | "wbr" =>
+            self.reconstruct()
+            self.insert_html(tag, attrs)
+            self.stack.pop()
+            self.frameset_ok = false
+        "input" =>
+            self.reconstruct()
+            self.insert_html(tag, attrs)
+            self.stack.pop()
+            if not hidden_input(attrs)
+                self.frameset_ok = false
+        "param" | "source" | "track" =>
+            self.insert_html(tag, attrs)
+            self.stack.pop()
+        "hr" =>
+            self.close_p_in_button_scope()
+            self.insert_html(tag, attrs)
+            self.stack.pop()
+            self.frameset_ok = false
+        "image" => self.body_start("img", attrs, sc, Start(name: "img", attrs, self_closing: sc))
+        "textarea" =>
+            self.insert_html(tag, attrs)
+            self.skip_newline = true
+            self.switch_to = Rcdata
+            self.switch_tag = tag
+            self.original = self.mode
+            self.frameset_ok = false
+            self.mode = InText
+        "xmp" =>
+            self.close_p_in_button_scope()
+            self.reconstruct()
+            self.frameset_ok = false
+            self.raw_element(tag, attrs, Rawtext)
+        "iframe" =>
+            self.frameset_ok = false
+            self.raw_element(tag, attrs, Rawtext)
+        "noembed" => self.raw_element(tag, attrs, Rawtext)
+        "select" =>
+            self.reconstruct()
+            self.insert_html(tag, attrs)
+            self.frameset_ok = false
+            m := self.mode
+            if m == InTable or m == InCaption or m == InTableBody or m == InRow or m == InCell
+                self.mode = InSelectInTable
+            else
+                self.mode = InSelect
+        "optgroup" | "option" =>
+            if self.is(self.cur(), "option")
+                self.stack.pop()
+            self.reconstruct()
+            self.insert_html(tag, attrs)
+        "rb" | "rtc" =>
+            if self.in_scope("ruby", 0)
+                self.implied("")
+            self.insert_html(tag, attrs)
+        "rp" | "rt" =>
+            if self.in_scope("ruby", 0)
+                self.implied("rtc")
+            self.insert_html(tag, attrs)
+        "math" | "svg" =>
+            self.reconstruct()
+            ns := if tag == "svg" then 1 else 2
+            self.insert(tag, adjust_attrs(attrs, ns == 1), ns)
+            if sc
+                self.stack.pop()
+        "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return
+        _ =>
+            if tag == "noscript" and self.scripting
+                self.raw_element(tag, attrs, Rawtext)
+                return
+            self.reconstruct()
+            id := self.insert_html(tag, attrs)
+            if FORMATTING.contains(tag)
+                self.push_formatting(id)
+
+## Whether an `input`'s attributes make it hidden.
+fn hidden_input(attrs List[Attr]) bool
+    for a in attrs
+        if a.name == "type"
+            return a.value.to_lower() == "hidden"
+    false
+
+## "Any other end tag" in body.
+fn Builder.other_end(mut self, tag str)
+    mut k := self.stack.len() - 1
+    while k >= 0
+        node := self.stack[k]
+        if self.is(node, tag)
+            self.implied(tag)
+            while self.stack.len() > k
+                self.stack.pop()
+            return
+        if self.is_special(node)
+            return
+        k -= 1
+
+fn Builder.body_end(mut self, tag str, tok Token)
+    if BLOCK_ENDS.contains(tag)
+        if not self.in_scope(tag, 0)
+            return
+        self.implied("")
+        self.pop_until(tag)
+        return
+    if HEADINGS.contains(tag)
+        if not self.in_scope_any(HEADINGS, 0)
+            return
+        self.implied("")
+        self.pop_until_any(HEADINGS)
+        return
+    if FORMATTING.contains(tag)
+        if not self.adoption(tag)
+            self.other_end(tag)
+        return
+    match tag
+        "template" => self.in_head(tok)
+        "body" | "html" =>
+            if not self.in_scope("body", 0)
+                return
+            self.mode = AfterBody
+            if tag == "html"
+                self.process(tok)
+        "form" =>
+            if not self.has_template()
+                node := self.form
+                self.form = -1
+                if node < 0 or not self.node_in_scope(node)
+                    return
+                self.implied("")
+                if at := self.stack.index_of(node)
+                    self.stack.remove_at(at)
+                return
+            if not self.in_scope("form", 0)
+                return
+            self.implied("")
+            self.pop_until("form")
+        "p" =>
+            if not self.in_scope("p", 2)
+                self.insert_html("p", [])
+            self.close_p()
+        "li" =>
+            if not self.in_scope("li", 1)
+                return
+            self.implied("li")
+            self.pop_until("li")
+        "dd" | "dt" =>
+            if not self.in_scope(tag, 0)
+                return
+            self.implied(tag)
+            self.pop_until(tag)
+        "applet" | "marquee" | "object" =>
+            if not self.in_scope(tag, 0)
+                return
+            self.implied("")
+            self.pop_until(tag)
+            self.clear_to_marker()
+        "br" => self.body_start("br", [], false, Start(name: "br", attrs: [], self_closing: false))
+        _ => self.other_end(tag)
+
+fn Builder.in_text(mut self, tok Token)
+    match tok
+        Chars(s) => self.insert_text(s)
+        Eof =>
+            self.stack.pop()
+            self.mode = self.original
+            self.process(tok)
+        _ =>
+            self.stack.pop()
+            self.mode = self.original
+
+## Clears the stack back to a table context: to one of `tags`, `template`
+## or `html`.
+fn Builder.clear_back(mut self, tags Set[str])
+    while self.stack.len() > 1
+        c := self.cur()
+        if self.is_in(c, tags) or self.is(c, "template") or self.is(c, "html")
+            return
+        self.stack.pop()
+
+fn Builder.in_table(mut self, tok Token)
+    match tok
+        Chars(_) =>
+            if self.is_in(self.cur(), TABLE_TEXT)
+                self.pending = []
+                self.original = self.mode
+                self.mode = InTableText
+                self.process(tok)
+                return
+        Note(s) =>
+            self.insert_comment(s, -1)
+            return
+        Doctype => return
+        Start(tag, attrs, _) =>
+            match tag
+                "caption" =>
+                    self.clear_back({"table"})
+                    self.afe.push(-1)
+                    self.insert_html(tag, attrs)
+                    self.mode = InCaption
+                    return
+                "colgroup" =>
+                    self.clear_back({"table"})
+                    self.insert_html(tag, attrs)
+                    self.mode = InColumnGroup
+                    return
+                "col" =>
+                    self.clear_back({"table"})
+                    self.insert_html("colgroup", [])
+                    self.mode = InColumnGroup
+                    self.process(tok)
+                    return
+                "tbody" | "tfoot" | "thead" =>
+                    self.clear_back({"table"})
+                    self.insert_html(tag, attrs)
+                    self.mode = InTableBody
+                    return
+                "td" | "th" | "tr" =>
+                    self.clear_back({"table"})
+                    self.insert_html("tbody", [])
+                    self.mode = InTableBody
+                    self.process(tok)
+                    return
+                "table" =>
+                    if not self.in_scope("table", 3)
+                        return
+                    self.pop_until("table")
+                    self.reset_mode()
+                    self.process(tok)
+                    return
+                "style" | "script" | "template" =>
+                    self.in_head(tok)
+                    return
+                "input" =>
+                    if hidden_input(attrs)
+                        self.insert_html(tag, attrs)
+                        self.stack.pop()
+                        return
+                "form" =>
+                    if self.has_template() or self.form >= 0
+                        return
+                    self.form = self.insert_html(tag, attrs)
+                    self.stack.pop()
+                    return
+                _ => go_on()
+        End(tag) =>
+            match tag
+                "table" =>
+                    if not self.in_scope("table", 3)
+                        return
+                    self.pop_until("table")
+                    self.reset_mode()
+                    return
+                "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return
+                "template" =>
+                    self.in_head(tok)
+                    return
+                _ => go_on()
+        Eof =>
+            self.in_body(tok)
+            return
+    self.foster = true
+    self.in_body(tok)
+    self.foster = false
+
+fn Builder.in_table_text(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            t := if s.contains("\u{0}") then s.replace("\u{0}", "") else s
+            if t != ""
+                self.pending.push(t)
+            return
+        _ => go_on()
+    text := self.pending.join("")
+    self.pending = []
+    if not all_space(text)
+        self.foster = true
+        self.body_chars(text)
+        self.foster = false
+    else
+        self.insert_text(text)
+    self.mode = self.original
+    self.process(tok)
+
+fn Builder.in_caption(mut self, tok Token)
+    match tok
+        Start(tag, _, _) =>
+            if TABLE_PARTS.contains(tag)
+                if not self.in_scope("caption", 3)
+                    return
+                self.close_caption()
+                self.process(tok)
+                return
+        End(tag) =>
+            if tag == "caption"
+                if self.in_scope("caption", 3)
+                    self.close_caption()
+                return
+            if tag == "table"
+                if not self.in_scope("caption", 3)
+                    return
+                self.close_caption()
+                self.process(tok)
+                return
+            if tag == "body"
+                or tag == "col"
+                or tag == "colgroup"
+                or tag == "html"
+                or tag == "tbody"
+                or tag == "td"
+                or tag == "tfoot"
+                or tag == "th"
+                or tag == "thead"
+                or tag == "tr"
+                return
+        _ => go_on()
+    self.in_body(tok)
+
+fn Builder.close_caption(mut self)
+    self.implied("")
+    self.pop_until("caption")
+    self.clear_to_marker()
+    self.mode = InTable
+
+fn Builder.in_column_group(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            rest := self.leading_space(s, true)
+            if rest == ""
+                return
+            if not self.is(self.cur(), "colgroup")
+                return
+            self.stack.pop()
+            self.mode = InTable
+            self.process(Chars(rest))
+            return
+        Note(s) =>
+            self.insert_comment(s, -1)
+            return
+        Doctype => return
+        Start(tag, attrs, _) =>
+            if tag == "html"
+                self.in_body(tok)
+                return
+            if tag == "col"
+                self.insert_html(tag, attrs)
+                self.stack.pop()
+                return
+            if tag == "template"
+                self.in_head(tok)
+                return
+        End(tag) =>
+            if tag == "colgroup"
+                if self.is(self.cur(), "colgroup")
+                    self.stack.pop()
+                    self.mode = InTable
+                return
+            if tag == "col"
+                return
+            if tag == "template"
+                self.in_head(tok)
+                return
+        Eof =>
+            self.in_body(tok)
+            return
+    if not self.is(self.cur(), "colgroup")
+        return
+    self.stack.pop()
+    self.mode = InTable
+    self.process(tok)
+
+fn Builder.in_table_body(mut self, tok Token)
+    sections := {"tbody", "tfoot", "thead"}
+    match tok
+        Start(tag, attrs, _) =>
+            if tag == "tr"
+                self.clear_back(sections)
+                self.insert_html(tag, attrs)
+                self.mode = InRow
+                return
+            if tag == "th" or tag == "td"
+                self.clear_back(sections)
+                self.insert_html("tr", [])
+                self.mode = InRow
+                self.process(tok)
+                return
+            if tag == "caption" or tag == "col" or tag == "colgroup" or sections.contains(tag)
+                if not self.in_scope_any(sections, 3)
+                    return
+                self.clear_back(sections)
+                self.stack.pop()
+                self.mode = InTable
+                self.process(tok)
+                return
+        End(tag) =>
+            if sections.contains(tag)
+                if not self.in_scope(tag, 3)
+                    return
+                self.clear_back(sections)
+                self.stack.pop()
+                self.mode = InTable
+                return
+            if tag == "table"
+                if not self.in_scope_any(sections, 3)
+                    return
+                self.clear_back(sections)
+                self.stack.pop()
+                self.mode = InTable
+                self.process(tok)
+                return
+            if tag == "body"
+                or tag == "caption"
+                or tag == "col"
+                or tag == "colgroup"
+                or tag == "html"
+                or tag == "td"
+                or tag == "th"
+                or tag == "tr"
+                return
+        _ => go_on()
+    self.in_table(tok)
+
+fn Builder.in_row(mut self, tok Token)
+    match tok
+        Start(tag, attrs, _) =>
+            if tag == "th" or tag == "td"
+                self.clear_back({"tr"})
+                self.insert_html(tag, attrs)
+                self.mode = InCell
+                self.afe.push(-1)
+                return
+            if TABLE_PARTS.contains(tag)
+                if not self.in_scope("tr", 3)
+                    return
+                self.clear_back({"tr"})
+                self.stack.pop()
+                self.mode = InTableBody
+                self.process(tok)
+                return
+        End(tag) =>
+            if tag == "tr"
+                if not self.in_scope("tr", 3)
+                    return
+                self.clear_back({"tr"})
+                self.stack.pop()
+                self.mode = InTableBody
+                return
+            if tag == "table"
+                if not self.in_scope("tr", 3)
+                    return
+                self.clear_back({"tr"})
+                self.stack.pop()
+                self.mode = InTableBody
+                self.process(tok)
+                return
+            if tag == "tbody" or tag == "tfoot" or tag == "thead"
+                if not self.in_scope(tag, 3) or not self.in_scope("tr", 3)
+                    return
+                self.clear_back({"tr"})
+                self.stack.pop()
+                self.mode = InTableBody
+                self.process(tok)
+                return
+            if tag == "body"
+                or tag == "caption"
+                or tag == "col"
+                or tag == "colgroup"
+                or tag == "html"
+                or tag == "td"
+                or tag == "th"
+                return
+        _ => go_on()
+    self.in_table(tok)
+
+fn Builder.close_cell(mut self)
+    self.implied("")
+    self.pop_until_any({"td", "th"})
+    self.clear_to_marker()
+    self.mode = InRow
+
+fn Builder.in_cell(mut self, tok Token)
+    match tok
+        Start(tag, _, _) =>
+            if TABLE_PARTS.contains(tag)
+                if not self.in_scope_any({"td", "th"}, 3)
+                    return
+                self.close_cell()
+                self.process(tok)
+                return
+        End(tag) =>
+            if tag == "td" or tag == "th"
+                if not self.in_scope(tag, 3)
+                    return
+                self.implied("")
+                self.pop_until(tag)
+                self.clear_to_marker()
+                self.mode = InRow
+                return
+            if tag == "body"
+                or tag == "caption"
+                or tag == "col"
+                or tag == "colgroup"
+                or tag == "html"
+                return
+            if tag == "table" or tag == "tbody" or tag == "tfoot" or tag == "thead" or tag == "tr"
+                if not self.in_scope(tag, 3)
+                    return
+                self.close_cell()
+                self.process(tok)
+                return
+        _ => go_on()
+    self.in_body(tok)
+
+fn Builder.in_select(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            t := if s.contains("\u{0}") then s.replace("\u{0}", "") else s
+            self.insert_text(t)
+        Note(s) => self.insert_comment(s, -1)
+        Doctype => return
+        Start(tag, attrs, _) =>
+            match tag
+                "html" => self.in_body(tok)
+                "option" =>
+                    if self.is(self.cur(), "option")
+                        self.stack.pop()
+                    self.insert_html(tag, attrs)
+                "optgroup" =>
+                    if self.is(self.cur(), "option")
+                        self.stack.pop()
+                    if self.is(self.cur(), "optgroup")
+                        self.stack.pop()
+                    self.insert_html(tag, attrs)
+                "select" =>
+                    if self.in_scope("select", 4)
+                        self.pop_until("select")
+                        self.reset_mode()
+                "input" | "keygen" | "textarea" =>
+                    if not self.in_scope("select", 4)
+                        return
+                    self.pop_until("select")
+                    self.reset_mode()
+                    self.process(tok)
+                "script" | "template" => self.in_head(tok)
+                _ => return
+        End(tag) =>
+            match tag
+                "optgroup" =>
+                    n := self.stack.len()
+                    if self.is(self.cur(), "option") and n > 1 and self.is(
+                        self.stack[n - 2],
+                        "optgroup",
+                    )
+                        self.stack.pop()
+                    if self.is(self.cur(), "optgroup")
+                        self.stack.pop()
+                "option" =>
+                    if self.is(self.cur(), "option")
+                        self.stack.pop()
+                "select" =>
+                    if not self.in_scope("select", 4)
+                        return
+                    self.pop_until("select")
+                    self.reset_mode()
+                "template" => self.in_head(tok)
+                _ => return
+        Eof => self.in_body(tok)
+
+fn Builder.in_select_in_table(mut self, tok Token)
+    parts := {"caption", "table", "tbody", "tfoot", "thead", "tr", "td", "th"}
+    match tok
+        Start(tag, _, _) =>
+            if parts.contains(tag)
+                self.pop_until("select")
+                self.reset_mode()
+                self.process(tok)
+                return
+        End(tag) =>
+            if parts.contains(tag)
+                if not self.in_scope(tag, 3)
+                    return
+                self.pop_until("select")
+                self.reset_mode()
+                self.process(tok)
+                return
+        _ => go_on()
+    self.in_select(tok)
+
+fn Builder.in_template(mut self, tok Token)
+    match tok
+        Chars(_) | Note(_) | Doctype =>
+            self.in_body(tok)
+            return
+        Start(tag, _, _) =>
+            if HEAD_RULES.contains(tag)
+                self.in_head(tok)
+                return
+            mut next := Mode.InBody
+            if tag == "caption"
+                or tag == "colgroup"
+                or tag == "tbody"
+                or tag == "tfoot"
+                or tag == "thead"
+                next = Mode.InTable
+            elif tag == "col"
+                next = Mode.InColumnGroup
+            elif tag == "tr"
+                next = Mode.InTableBody
+            elif tag == "td" or tag == "th"
+                next = Mode.InRow
+            self.templates.pop()
+            self.templates.push(next)
+            self.mode = next
+            self.process(tok)
+            return
+        End(tag) =>
+            if tag == "template"
+                self.in_head(tok)
+            return
+        Eof =>
+            if not self.has_template()
+                return
+            self.pop_until("template")
+            self.clear_to_marker()
+            self.templates.pop()
+            self.reset_mode()
+            self.process(tok)
+
+fn Builder.after_body(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            if all_space(s)
+                self.in_body(tok)
+                return
+        Note(s) =>
+            self.insert_comment(s, self.stack[0])
+            return
+        Doctype => return
+        Start(tag, _, _) =>
+            if tag == "html"
+                self.in_body(tok)
+                return
+        End(tag) =>
+            if tag == "html"
+                self.mode = AfterAfterBody
+                return
+        Eof => return
+    self.mode = InBody
+    self.process(tok)
+
+## Keeps only the whitespace of `s` (framesets drop other text).
+fn only_space(s str) str
+    [c for c in s.chars() if is_space(c)].join("")
+
+fn Builder.in_frameset(mut self, tok Token)
+    match tok
+        Chars(s) => self.insert_text(only_space(s))
+        Note(s) => self.insert_comment(s, -1)
+        Start(tag, attrs, _) =>
+            match tag
+                "html" => self.in_body(tok)
+                "frameset" =>
+                    self.insert_html(tag, attrs)
+                    return
+                "frame" =>
+                    self.insert_html(tag, attrs)
+                    self.stack.pop()
+                "noframes" => self.in_head(tok)
+                _ => return
+        End(tag) =>
+            if tag == "frameset"
+                if self.stack.len() <= 1
+                    return
+                self.stack.pop()
+                if not self.is(self.cur(), "frameset")
+                    self.mode = AfterFrameset
+        _ => return
+
+fn Builder.after_frameset(mut self, tok Token)
+    match tok
+        Chars(s) => self.insert_text(only_space(s))
+        Note(s) => self.insert_comment(s, -1)
+        Start(tag, _, _) =>
+            if tag == "html"
+                self.in_body(tok)
+            elif tag == "noframes"
+                self.in_head(tok)
+        End(tag) =>
+            if tag == "html"
+                self.mode = AfterAfterFrameset
+        _ => return
+
+fn Builder.after_after_body(mut self, tok Token)
+    match tok
+        Note(s) =>
+            self.insert_comment(s, 0)
+            return
+        Doctype =>
+            self.in_body(tok)
+            return
+        Chars(s) =>
+            if all_space(s)
+                self.in_body(tok)
+                return
+        Start(tag, _, _) =>
+            if tag == "html"
+                self.in_body(tok)
+                return
+        Eof => return
+        _ => go_on()
+    self.mode = InBody
+    self.process(tok)
+
+fn Builder.after_after_frameset(mut self, tok Token)
+    match tok
+        Note(s) => self.insert_comment(s, 0)
+        Doctype => self.in_body(tok)
+        Chars(s) =>
+            sp := only_space(s)
+            if sp != ""
+                self.in_body(Chars(sp))
+        Start(tag, _, _) =>
+            if tag == "html"
+                self.in_body(tok)
+            elif tag == "noframes"
+                self.in_head(tok)
+        _ => return
+
+## The rules for foreign content (13.2.6.5).
+fn Builder.foreign(mut self, tok Token)
+    match tok
+        Chars(s) =>
+            t := if s.contains("\u{0}") then s.replace("\u{0}", "\u{fffd}") else s
+            self.insert_text(t)
+            if not all_space(s.replace("\u{0}", ""))
+                self.frameset_ok = false
+        Note(s) => self.insert_comment(s, -1)
+        Doctype => return
+        Start(tag, attrs, sc) =>
+            if BREAKOUT.contains(tag) or (tag == "font" and has_font_attr(attrs))
+                self.leave_foreign()
+                self.process(tok)
+                return
+            c := self.cur()
+            ns := self.nodes[c].ns
+            mut name := tag
+            if ns == 1
+                name = SVG_TAGS.get(tag) else tag
+            self.insert(name, adjust_attrs(attrs, ns == 1), ns)
+            if sc
+                self.stack.pop()
+        End(tag) =>
+            if tag == "br" or tag == "p"
+                self.leave_foreign()
+                self.process(tok)
+                return
+            mut k := self.stack.len() - 1
+            while k > 0
+                node := self.stack[k]
+                if self.nodes[node].tag.to_lower() == tag
+                    while self.stack.len() > k
+                        self.stack.pop()
+                    return
+                k -= 1
+                if self.nodes[self.stack[k]].ns == 0
+                    self.by_mode(self.mode, tok)
+                    return
+        Eof => self.by_mode(self.mode, tok)
+
+## Pops out of foreign content to an HTML element or integration point.
+fn Builder.leave_foreign(mut self)
+    while self.stack.len() > 1
+        c := self.cur()
+        if self.nodes[c].ns == 0 or self.is_mathml_text(c) or self.is_html_point(c)
+            return
+        self.stack.pop()
+
+fn has_font_attr(attrs List[Attr]) bool
+    for a in attrs
+        if a.name == "color" or a.name == "face" or a.name == "size"
+            return true
+    false
 
 ## `attrs` with their SVG (or, for MathML, `definitionURL`) case restored.
 fn adjust_attrs(attrs List[Attr], svg bool) List[Attr]
@@ -741,96 +2824,9 @@ fn adjust_attrs(attrs List[Attr], svg bool) List[Attr]
             out.push(a)
     out
 
-fn Builder.start(mut self, tag str, attrs List[Attr], self_closing bool)
-    if tag == "html"
-        self.ensure_html()
-        for a in attrs
-            if not self.nodes[self.html].attrs.contains(a)
-                self.nodes[self.html].attrs.push(a)
-        return
-    if tag == "head"
-        self.ensure_head()
-        return
-    if tag == "body"
-        self.ensure_body()
-        for a in attrs
-            self.nodes[self.body].attrs.push(a)
-        return
-    mut parent := 0
-    if self.body < 0 and HEAD_TAGS.contains(tag)
-        self.ensure_head()
-        parent = self.top()
-    else
-        self.ensure_body()
-        self.close_implied(tag)
-        parent = self.top()
-    mut name := tag
-    mut adjusted := attrs
-    mut ns := 0
-    if tag == "svg"
-        ns = 1
-    elif tag == "math"
-        ns = 2
-    else
-        ns = self.namespace()
-    if ns == 1
-        name = SVG_TAGS.get(tag) else tag
-        adjusted = adjust_attrs(attrs, true)
-    elif ns == 2
-        adjusted = adjust_attrs(attrs, false)
-    id := self.element(parent, name, adjusted)
-    if not VOID.contains(tag) and not (self_closing and self.foreign())
-        self.stack.push(id)
-    self.skip_newline = tag == "pre" or tag == "textarea" or tag == "listing"
-
-fn Builder.end(mut self, tag str)
-    if tag == "br"
-        self.start("br", [], false)
-        return
-    if tag == "html" or tag == "body" or tag == "head"
-        if tag == "head" and self.body < 0 and self.head >= 0 and self.top() == self.head
-            self.stack.pop()
-        return
-    svg_name := SVG_TAGS.get(tag) else tag
-    mut k := self.stack.len() - 1
-    while k > 1
-        t := self.nodes[self.stack[k]].tag
-        if t == tag or t == svg_name
-            self.close_to(k)
-            return
-        k -= 1
-
-fn Builder.chars(mut self, s str)
-    mut text := s
-    if self.skip_newline
-        self.skip_newline = false
-        text = text.strip_prefix("\n") else text
-        if text == ""
-            return
-    blank := all_space(text)
-    at := if self.stack.len() > 0 then self.top() else 0
-    if at == 0 or at == self.html or (at == self.head and self.body < 0)
-        if blank
-            return
-        self.ensure_body()
-    parent := self.top()
-    kids := self.nodes[parent].children
-    if kids.len() > 0
-        last := kids[kids.len() - 1]
-        if self.nodes[last].kind == Text
-            self.nodes[last].text = "{self.nodes[last].text}{text}"
-            return
-    self.add(parent, TreeNode(kind: Text, tag: "", attrs: [], text, parent, children: []))
-
-fn all_space(s str) bool
-    for c in s.chars()
-        if not is_space(c)
-            return false
-    true
-
-## Builds the tree from tokens: a simplified 13.2.6 with implied `html`,
-## `head` and `body`, void elements, implied end tags and lenient end tags.
-pub fn build(tokens List[Token]) Doc
+## Parses `src` with the tokenizer driven by the tree builder.
+fn parse_with(src str, scripting bool) Doc
+    text := if src.contains("\r") then src.replace("\r\n", "\n").replace("\r", "\n") else src
     root := TreeNode(
         kind: Document,
         tag: "#document",
@@ -841,41 +2837,60 @@ pub fn build(tokens List[Token]) Doc
     )
     mut b := Builder(
         nodes: [root],
-        stack: [0],
-        html: -1,
+        stack: [],
+        afe: [],
+        mode: Initial,
+        original: Initial,
+        templates: [],
         head: -1,
-        body: -1,
-        doctype: "",
+        form: -1,
+        frameset_ok: true,
+        foster: false,
+        quirks: false,
+        scripting,
+        pending: [],
         skip_newline: false,
+        doctype: "",
+        doctype_public: none,
+        doctype_system: none,
+        doctype_at: -1,
+        switch_to: Data,
+        switch_tag: "",
     )
-    for t in tokens
-        match t
-            Start(tag, attrs, sc) => b.start(tag, attrs, sc)
-            End(tag) => b.end(tag)
-            Chars(s) => b.chars(s)
-            Note(s) =>
-                b.skip_newline = false
-                at := b.top()
-                b.add(at, TreeNode(
-                    kind: Comment,
-                    tag: "",
-                    attrs: [],
-                    text: s,
-                    parent: at,
-                    children: [],
-                ))
-            Doctype(name) => b.doctype = name
-    b.ensure_body()
-    Doc(nodes: b.nodes, doctype: b.doctype, changed: [])
+    mut lx := Lexer(cs: text.chars(), i: 0, state: Data, end_tag: "", cdata: false)
+    while true
+        c := b.cur()
+        lx.cdata = c >= 0 and b.nodes[c].ns != 0
+        tok := lx.next() else
+            b.process(Eof)
+            break
+        b.process(tok)
+        if b.switch_to != Data
+            lx.state = b.switch_to
+            lx.end_tag = b.switch_tag
+            b.switch_to = Data
+    Doc(
+        nodes: b.nodes,
+        doctype: b.doctype,
+        changed: [],
+        doctype_public: b.doctype_public,
+        doctype_system: b.doctype_system,
+        doctype_at: b.doctype_at,
+        quirks: b.quirks,
+    )
 
 ## Parses an HTML document.
 pub fn parse(src str) Doc
-    build(tokenize(src))
+    parse_with(src, false)
 
 ## Parses an HTML document for a browser that runs scripts: `noscript`
 ## content is raw text, so it never becomes elements (13.2.6.4.4).
 pub fn parse_scripting(src str) Doc
-    build(tokenize_with(src, true))
+    parse_with(src, true)
+
+## Does nothing: a `match` arm whose token goes on to the rules after it.
+fn go_on()
+    return
 
 ## The value of attribute `name` of node `id`, or none. An exact match
 ## wins; otherwise the name matches ignoring ASCII case, so `viewBox` finds
@@ -1064,25 +3079,52 @@ pub fn collapse(s str) str
 ## spaces per depth, attributes sorted under their element.
 pub fn Doc.dump(self) str
     mut out := List[str]()
-    if self.doctype != ""
-        out.push("| <!DOCTYPE {self.doctype}>")
-    for c in self.nodes[0].children
-        dump_node(self, c, 1, mut out)
+    kids := self.nodes[0].children
+    for k in 0..kids.len() + 1
+        if k == self.doctype_at
+            out.push("| <!DOCTYPE {self.doctype_text()}>")
+        if k < kids.len()
+            dump_node(self, kids[k], 1, mut out)
     out.join("\n")
+
+## The doctype as the html5lib-tests format shows it: the name, then both
+## identifiers when either is present.
+fn Doc.doctype_text(self) str
+    if self.doctype_public == none and self.doctype_system == none
+        return self.doctype
+    "{self.doctype} \"{self.doctype_public else ""}\" \"{self.doctype_system else ""}\""
+
+## An attribute's name in the dump: a foreign one's prefix split off.
+fn dump_attr_name(a Attr, foreign bool) str
+    if foreign and FOREIGN_ATTRS.contains(a.name)
+        return a.name.replace(":", " ")
+    if foreign and a.name == "xmlns"
+        return "xmlns xmlns"
+    a.name
 
 fn dump_node(d Doc, id int, depth int, mut out List[str])
     n := d.nodes[id]
     pad := "| {"  ".repeat(depth - 1)}"
+    mut inner := depth + 1
     match n.kind
         Element =>
-            out.push("{pad}<{n.tag}>")
-            for a in n.attrs.sorted(by: |a| a.name)
-                out.push("{pad}  {a.name}=\"{a.value}\"")
+            prefix := if n.ns == 1 then "svg " else if n.ns == 2 then "math " else ""
+            out.push("{pad}<{prefix}{n.tag}>")
+            foreign := n.ns != 0
+            names := [dump_attr_name(a, foreign) for a in n.attrs]
+            mut lines := List[str]()
+            for k in 0..n.attrs.len()
+                lines.push("{pad}  {names[k]}=\"{n.attrs[k].value}\"")
+            for line in lines.sorted()
+                out.push(line)
+            if n.ns == 0 and n.tag == "template"
+                out.push("{pad}  content")
+                inner = depth + 2
         Text => out.push("{pad}\"{n.text}\"")
         Comment => out.push("{pad}<!-- {n.text} -->")
         Document => out.push("{pad}#document")
     for c in n.children
-        dump_node(d, c, depth + 1, mut out)
+        dump_node(d, c, inner, mut out)
 
 # ---- Tests -----------------------------------------------------------------
 
@@ -1134,3 +3176,115 @@ fn dump_node(d Doc, id int, depth int, mut out List[str])
     assert_eq(d.text(desc), "a<b")
     assert(d.first("rect") != none)
     assert(d.first("p") != none)
+
+## `parse(src).dump()` against `want`, a list of dump lines.
+fn check_tree(src str, want List[str])
+    assert_eq(parse(src).dump(), want.join("\n"))
+
+@test fn end_p_without_open_p_makes_an_empty_one()
+    check_tree("<div></p></div>", [
+        "| <html>",
+        "|   <head>",
+        "|   <body>",
+        "|     <div>",
+        "|       <p>",
+    ])
+
+@test fn head_elements_and_comments_stay_before_body()
+    check_tree("<!--a--><title>T</title><!--b--><meta charset=utf-8>x", [
+        "| <!-- a -->",
+        "| <html>",
+        "|   <head>",
+        "|     <title>",
+        "|       \"T\"",
+        "|     <!-- b -->",
+        "|     <meta>",
+        "|       charset=\"utf-8\"",
+        "|   <body>",
+        "|     \"x\"",
+    ])
+
+@test fn doctype_is_a_document_child_with_its_identifiers()
+    d := parse("<!--c--><!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\"><p>")
+    assert_eq(d.doctype, "html")
+    assert(not d.quirks)
+    assert(d.dump().starts_with("| <!-- c -->\n| <!DOCTYPE html \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n"))
+    assert(parse("<p>").quirks)
+
+@test fn table_gets_an_implied_tbody_and_fosters_text()
+    check_tree("<!DOCTYPE html><table>a<tr><td>b</table>", [
+        "| <!DOCTYPE html>",
+        "| <html>",
+        "|   <head>",
+        "|   <body>",
+        "|     \"a\"",
+        "|     <table>",
+        "|       <tbody>",
+        "|         <tr>",
+        "|           <td>",
+        "|             \"b\"",
+    ])
+
+@test fn misnested_formatting_goes_through_the_adoption_agency()
+    check_tree("<a><p>X</a>Y", [
+        "| <html>",
+        "|   <head>",
+        "|   <body>",
+        "|     <a>",
+        "|     <p>",
+        "|       <a>",
+        "|         \"X\"",
+        "|       \"Y\"",
+    ])
+    check_tree("<b>1<i>2</b>3</i>", [
+        "| <html>",
+        "|   <head>",
+        "|   <body>",
+        "|     <b>",
+        "|       \"1\"",
+        "|       <i>",
+        "|         \"2\"",
+        "|     <i>",
+        "|       \"3\"",
+    ])
+
+@test fn template_contents_and_foreign_namespaces_in_the_dump()
+    check_tree("<template><td>x</template><svg><g xlink:href=a /></svg><math><mi>", [
+        "| <html>",
+        "|   <head>",
+        "|     <template>",
+        "|       content",
+        "|         <td>",
+        "|           \"x\"",
+        "|   <body>",
+        "|     <svg svg>",
+        "|       <svg g>",
+        "|         xlink href=\"a\"",
+        "|     <math math>",
+        "|       <math mi>",
+    ])
+
+@test fn select_in_a_table_closes_at_a_cell()
+    check_tree("<table><tr><td><select><option>a<td>b", [
+        "| <html>",
+        "|   <head>",
+        "|   <body>",
+        "|     <table>",
+        "|       <tbody>",
+        "|         <tr>",
+        "|           <td>",
+        "|             <select>",
+        "|               <option>",
+        "|                 \"a\"",
+        "|           <td>",
+        "|             \"b\"",
+    ])
+
+@test fn legacy_references_decode_without_a_semicolon()
+    d := parse("<p title=\"&not; &not, &notit; &not=x\">&notit; &copy2 &amp</p>")
+    p := d.first("p") else
+        assert(false)
+        return
+    assert_eq(d.text(p), "\u{ac}it; \u{a9}2 &")
+    # in an attribute, a name without `;` before `=` or a letter stays
+    assert_eq((d.attr(p, "title") else ""), "\u{ac} \u{ac}, &notit; &not=x")
