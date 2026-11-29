@@ -54,6 +54,8 @@ pub struct Token
     pub col int
     ## A line terminator comes between this token and the previous one (§12.10, ASI).
     pub nl_before bool
+    ## A binary operator punctuator's precedence (§13.6-13.13), else 0.
+    pub prec int
 
 pub struct Lexer
     src List[char]
@@ -132,6 +134,7 @@ pub fn new_lexer(source str) Lexer
             line: 1,
             col: 1,
             nl_before: false,
+            prec: 0,
         ),
         name_escaped: false,
     )
@@ -220,6 +223,7 @@ fn Lexer.emit(mut self, kind Kind, txt str, start int, line_no int, col int, nl 
     self.t.line = line_no
     self.t.col = col
     self.t.nl_before = nl
+    self.t.prec = 0
 
 ## Copy token `from` into `to` field by field, in place.
 pub fn set_token(mut to Token, from Token)
@@ -237,6 +241,7 @@ pub fn set_token(mut to Token, from Token)
     to.line = from.line
     to.col = from.col
     to.nl_before = from.nl_before
+    to.prec = from.prec
 
 ## Skip white space and comments (§12.2-12.4); whether a line terminator
 ## was crossed. A `/* */` comment holding one counts as one (§12.4).
@@ -250,7 +255,9 @@ fn Lexer.skip_space(mut self) bool ! JsError
             self.pos += 1
     while not self.done()
         c := self.cur()
-        if is_line_term(c)
+        if c == ' '
+            self.pos += 1
+        elif is_line_term(c)
             self.newline()
             nl = true
         elif is_blank(c)
@@ -334,12 +341,30 @@ pub fn Lexer.scan(mut self, regex bool) ! JsError
             return
         self.pos += 1
         self.emit(Punct, "/", start, line_no, col, nl)
+        self.t.prec = 10
         return
     p := self.punctuator(c)
     if p == ""
         return self.fail("Invalid or unexpected token", start)
     self.pos += p.byte_len()
     self.emit(Punct, p, start, line_no, col, nl)
+    self.t.prec = binary_precedence(c, p)
+
+## The precedence of punctuator `p`, which starts with `c`, as a binary
+## operator (§13.6-13.13; `/` is set by the caller), 0 if it is none.
+fn binary_precedence(c char, p str) int
+    match c
+        '?' => if p == "??" then 1 else 0
+        '|' => if p == "||" then 1 elif p == "|" then 3 else 0
+        '&' => if p == "&&" then 2 elif p == "&" then 5 else 0
+        '^' => if p == "^" then 4 else 0
+        '=' | '!' => if p == "==" or p == "===" or p == "!=" or p == "!==" then 6 else 0
+        '<' => if p == "<" or p == "<=" then 7 elif p == "<<" then 8 else 0
+        '>' => if p == ">" or p == ">=" then 7 elif p == ">>" or p == ">>>" then 8 else 0
+        '+' | '-' => if p.byte_len() == 1 then 9 else 0
+        '*' => if p == "*" then 10 elif p == "**" then 11 else 0
+        '%' => if p == "%" then 10 else 0
+        _ => 0
 
 ## The punctuator at `pos` (§12.8), longest match, dispatched on its first
 ## character `c`; "" for none. The texts are constants, shared by every
@@ -447,8 +472,22 @@ fn Lexer.byte_offset(self, i int) int
 fn Lexer.name(mut self) str ! JsError
     # Most names have no escapes: scan them and slice the source.
     begin := self.pos
-    while not self.done() and self.cur() != '\\' and id_part(self.cur())
-        self.pos += 1
+    n := self.src.len()
+    mut k := self.pos
+    while k < n
+        c := self.src[k]
+        code := c.code()
+        if code >= 97 and code <= 122
+            or code >= 65 and code <= 90
+            or code >= 48 and code <= 57
+            or c == '$'
+            or c == '_'
+            k += 1
+        elif code >= 128 and id_part(c)
+            k += 1
+        else
+            break
+    self.pos = k
     if self.cur() != '\\'
         self.name_escaped = false
         return self.text_of(begin, self.pos)
