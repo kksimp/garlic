@@ -492,7 +492,7 @@ pub fn Vm.node_value(mut self, id int) Value
         return v
     n := dom[id]
     proto := match n.kind
-        1 => proto_of(element_interface(n.tag))
+        1 => proto_of(if n.tag == "svg" then "SVGSVGElement" elif n.tag == "#fragment" then "DocumentFragment" else (if n.parent >= 0 and self.namespace_of(n.parent) == SVG_NS then "SVGElement" else element_interface(n.tag)))
         3 => proto_of("Text")
         8 => proto_of("Comment")
         10 => proto_of("DocumentType")
@@ -528,6 +528,31 @@ fn reflected_attr(p str) str?
         "hreflang" | "dir" | "download" | "media" | "sizes" | "srcset" | "integrity" | "autocomplete" | "pattern" => p
         "accessKey" | "referrerPolicy" | "inputMode" | "enterKeyHint" => p.to_lower()
         _ => none
+
+HTML_NS := "http://www.w3.org/1999/xhtml"
+SVG_NS := "http://www.w3.org/2000/svg"
+MATHML_NS := "http://www.w3.org/1998/Math/MathML"
+
+## An element's namespace: SVG inside `<svg>` (up to a `foreignObject`),
+## MathML inside `<math>`, else HTML (HTML §13.2.6.5). Garlic keeps no
+## namespace per node, so it is worked out from the ancestors.
+fn Vm.namespace_of(self, id int) str
+    mut e := id
+    while e >= 0 and dom[e].kind == 1
+        # createElementNS's namespace, kept on the node's object.
+        if v := node_objs.get(e)
+            if o := obj_of(v)
+                if p := o.props.get("{PRIVATE}ns")
+                    if ns := str_of(p.value)
+                        return ns
+        match dom[e].tag
+            "svg" => return SVG_NS
+            "math" => return MATHML_NS
+            "foreignobject" => return if e == id then SVG_NS else HTML_NS
+            "annotation-xml" => return if e == id then MATHML_NS else HTML_NS
+            "html" | "body" | "head" => return HTML_NS
+            _ => e = dom[e].parent
+    HTML_NS
 
 ## The document's base URL (HTML §2.4.1): its first `<base href>`,
 ## resolved against the page's address, or the address itself.
@@ -668,6 +693,8 @@ pub fn Vm.dom_setup(mut self)
         "offsetTop",
         "offsetLeft",
         "offsetParent",
+        "namespaceURI",
+        "prefix",
     ]
         getter(element_proto, name, "dom.get.{name}")
     for name in [
@@ -796,7 +823,18 @@ pub fn Vm.dom_setup(mut self)
             if k.ends_with("_NODE") or k.starts_with("DOCUMENT_POSITION_")
                 c.props[k] = node_proto.props[k]
     element_interfaces()
-    sub_interface("DocumentFragment", "Node")
+    # Fragments are kept as elements named "#fragment", so their prototype
+    # sits under HTMLElement's to keep querySelector, append and the rest.
+    sub_interface("DocumentFragment", "HTMLElement")
+    # SVG elements (SVG 2 §4.4): they have the event handlers too.
+    svg := sub_interface("SVGElement", "Element")
+    for t in EVENT_TYPES
+        if not t.starts_with("touch")
+            svg.props["on{t}"] = html_element.props["on{t}"]
+    # getBBox belongs to SVGGraphicsElement; here every SVG element has it.
+    methods(svg, "dom", "getBBox:0")
+    sub_interface("SVGGraphicsElement", "SVGElement")
+    sub_interface("SVGSVGElement", "SVGGraphicsElement")
     ## Interfaces of nodes an HTML document never holds, which polyfills
     ## patch by name (YouTube's ShadyDOM walks Text, Comment, CDATASection
     ## and ProcessingInstruction).
@@ -1532,9 +1570,13 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
     if attr := reflected_attr(p)
         return Value.Str(self.attr_of(id, attr) else "")
     match p
-        "nodeType" => Value.Num(n.kind.to_float())
-        "nodeName" => Value.Str(if n.kind == 1 then n.tag.to_upper() else n.tag)
-        "tagName" => Value.Str(n.tag.to_upper())
+        # A fragment is kept as an element named "#fragment".
+        "nodeType" => Value.Num(if n.tag == "#fragment" then 11.0 else n.kind.to_float())
+        "nodeName" if n.tag == "#fragment" => Value.Str("#document-fragment")
+        "nodeName" | "tagName" if n.kind == 1 => Value.Str(if self.namespace_of(id) == HTML_NS then n.tag.to_upper() else n.tag)
+        "nodeName" => Value.Str(n.tag)
+        "namespaceURI" => Value.Str(self.namespace_of(id))
+        "prefix" => Null
         "localName" => Value.Str(n.tag)
         "parentNode" => self.node_value(n.parent)
         "parentElement" => if n.parent > 0
@@ -1856,6 +1898,15 @@ fn Vm.document_method(mut self, m str, args List[Value], doc int) Value ! Thrown
             tag := to_string(if m == "createElementNS" then arg_at(args, 1) else a0)?.to_lower()
             fresh := self.dom_create(tag, 1, "")
             ce_upgrade(fresh)
+            if m == "createElementNS"
+                ns := if is_nullish(a0) then "" else to_string(a0)?
+                if ns != HTML_NS
+                    v := self.node_value(fresh)
+                    if o := obj_of(v)
+                        o.props["{PRIVATE}ns"] = hidden(Str(ns))
+                        if ns == SVG_NS
+                            o.proto = proto_of(if tag == "svg" then "SVGSVGElement" else "SVGElement")
+                    return v
             self.node_value(fresh)
         "createTextNode" => self.node_value(self.dom_create("#text", 3, to_string(a0)?))
         "createComment" => self.node_value(self.dom_create("#comment", 8, to_string(a0)?))
@@ -2052,7 +2103,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             Undef
         "select" | "scrollIntoView" | "reset" | "animate" | "attachShadow" => Undef
         "checkValidity" => Value.Bool(true)
-        "getBoundingClientRect" => self.rect_value(id)
+        "getBoundingClientRect" | "getBBox" => self.rect_value(id)
         "getClientRects" => if self.rect_of(id)[2]
             == 0.0 then array([]) else array([self.rect_value(id)])
         "insertAdjacentHTML" | "insertAdjacentText" | "insertAdjacentElement" =>
@@ -2137,8 +2188,22 @@ fn Vm.clone(mut self, id int, deep bool) int
 
 # --------------------------------------------------------------- classes
 
+## The class attribute's tokens as an ordered set (DOM §7.1): split at
+## ASCII whitespace, each token once.
 pub fn Vm.classes_of(self, id int) List[str]
-    [c for c in (self.attr_of(id, "class") else "").split(" ") if c != ""]
+    text := self.attr_of(id, "class") else ""
+    if not text.contains(" ") and not text.contains("\t") and not text.contains("\n")
+        return if text == "" then List[str]() else [text]
+    mut out := List[str]()
+    for c in text
+        .replace("\t", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\u{c}", " ")
+        .split(" ")
+        if c != "" and not out.contains(c)
+            out.push(c)
+    out
 
 fn Vm.class_list_owner(mut self, v Value) int ! Thrown
     if o := obj_of(v)

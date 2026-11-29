@@ -504,6 +504,13 @@ it comes later for speed, and these frames will move onto it).
   clock stands still in a script, so an idle deadline's `timeRemaining()`
   drops 0.1 ms per call from 50 ms. A constructed `CSSStyleSheet` holds
   rules but applies nowhere (`adoptedStyleSheets` is not applied).
+  Namespaces are not stored per node: an element is SVG inside `<svg>`
+  (up to `foreignObject`), MathML inside `<math>`, or what
+  `createElementNS` gave it; SVG elements get `SVGElement` prototypes and
+  keep their lower-case `tagName`. `document.fonts` is always loaded and a
+  `FontFace` loads at once (Garlic draws with its own fonts).
+  `elementFromPoint` is the last element in tree order whose box holds the
+  point.
 - BigInt literals (`10n`).
 - Regular expression pattern syntax (§22.2.1): the literal's body and flags
   are checked, and the pattern is checked when the regex engine compiles it.
