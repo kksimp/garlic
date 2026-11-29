@@ -146,6 +146,17 @@ struct Browser
     ## Pictures left for later in the window: far from what it shows, they
     ## are fetched when a scroll brings them near (`Gui.picture_step`).
     pics_left bool
+    ## Whether the system colour scheme is dark: `prefers-color-scheme`,
+    ## `light-dark()`, `color-scheme` and `matchMedia` follow it. Light when
+    ## unknown (Kaleb, 2026-11-29): headless runs unless `--dark`, and the
+    ## window until the host reports its appearance (std.app.30).
+    dark bool
+    ## The window's background fetches (`Background`), the picture batch
+    ## on its way (its serial, 0 for none), and what the last pixel layout
+    ## cost (ms), which spaces the repaints of a load (`repaint_gap`).
+    bg Background
+    pic_serial int
+    pixel_ms int
 
 ## A page as it was left: its tree, style sheets and place.
 struct Kept
@@ -175,7 +186,7 @@ fn options() net.Options
 ## itself (an SVG often comes compressed; std.net.26).
 fn image_options() net.Options
     mut o := options()
-    o.headers["accept"] = "image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5"
+    o.headers["accept"] = "image/webp,image/apng,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5"
     o.headers.remove("accept-encoding")
     o
 
@@ -479,15 +490,19 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
     tally(perf, "fetch.batches", 1)
     count_retries(perf, nt)
     for w in got
-        tally(perf, "requests", w.requests)
-        tally(perf, "bytes", w.bytes)
-        if w.failure != ""
-            tally(perf, "requests.failed", 1)
-        for c in w.cookies
-            parts := c.split(" ", 2)
-            if parts.len() == 2
-                cj.set_cookie(parts[0], parts[1])
+        take_walked(w, mut cj, perf)
     got
+
+## Counts what lane request `w` sent and got, and stores the cookies it set.
+fn take_walked(w Walked, mut cj jar.Jar, perf ref Perf)
+    tally(perf, "requests", w.requests)
+    tally(perf, "bytes", w.bytes)
+    if w.failure != ""
+        tally(perf, "requests.failed", 1)
+    for c in w.cookies
+        parts := c.split(" ", 2)
+        if parts.len() == 2
+            cj.set_cookie(parts[0], parts[1])
 
 ## Adds the requests a batch sent again after a TLS failure
 ## (`images.request`) to the load's counters.
@@ -533,6 +548,121 @@ fn text_lane(
         with out as mut results
             results[i] = got
 
+# ---- Fetching in the background (the window) ---------------------------------
+#
+# In the window a load does not wait for its scripts and pictures after the
+# first frame (plan-speed W3). Once its render-blocking sheets are in, its
+# scripts go to one `fetcher` task; once the first frame is laid out, the
+# pictures near the window go to another, a batch at a time. Each task fetches as
+# `fetch_many` and `images.prefetch_list` do, keeps the result in
+# `Background.done` and posts a `fetched` event, so the window applies it
+# between script slices (`Garlic.take_fetched`). A job carries plain values
+# only (a copy of the jar): the window keeps the cache and the jar and
+# applies cookies and cache entries itself, in document order, as
+# `fetch_gots` does. Results are matched to their load by serial; those of
+# a load that was left are dropped.
+
+## A background fetch: the page's scripts (`kind` 0, `wants`) or a batch of
+## pictures (`kind` 1, `urls`) for the page `from`, with the jar as it was.
+struct BgJob
+    serial int
+    kind int
+    wants List[Want]
+    urls List[str]
+    from str
+    cj jar.Jar
+
+## What a background fetch got: per want for scripts, and for pictures
+## their sizes and decoded bitmaps (`images.prefetch_list`).
+struct Fetched
+    serial int
+    kind int
+    walked List[Walked]
+    urls List[str]
+    sizes Map[str, List[int]]
+    bits Map[str, images.Bitmap]
+    retries int
+
+## The window's background fetches: a queue of script jobs and one of
+## picture jobs, each emptied by a `fetcher` task, what came back, and the
+## last serial given out. `on` is false headless, where loads fetch inline.
+struct Background
+    on bool
+    scripts Channel[BgJob]
+    pictures Channel[BgJob]
+    done Mutex[List[Fetched]]
+    serials Mutex[List[int]]
+
+fn no_background() Background
+    Background(
+        on: false,
+        scripts: Channel[BgJob](1),
+        pictures: Channel[BgJob](1),
+        done: Mutex(List[Fetched]()),
+        serials: Mutex([0]),
+    )
+
+## A background for `app_main`, whose `fetcher` tasks it starts.
+fn new_background() Background
+    Background(
+        on: true,
+        scripts: Channel[BgJob](8),
+        pictures: Channel[BgJob](8),
+        done: Mutex(List[Fetched]()),
+        serials: Mutex([0]),
+    )
+
+## A serial no other job of this window has.
+fn Background.next(self) int
+    cell := self.serials
+    mut n := 0
+    with cell as mut v
+        v[0] += 1
+        n = v[0]
+    n
+
+## Takes the results that came back so far.
+fn Background.take(self) List[Fetched]
+    cell := self.done
+    mut out := List[Fetched]()
+    with cell as mut v
+        out = v
+        v = []
+    out
+
+## Gives back results nobody took yet (`Browser.collect`).
+fn Background.give(self, rest List[Fetched])
+    if rest.len() == 0
+        return
+    cell := self.done
+    with cell as mut v
+        v.extend(rest)
+
+## A fetcher task: runs each job of `jobs`, keeps what it got in `done` and
+## tells the window, until `jobs` closes.
+fn fetcher(jobs Channel[BgJob], done Mutex[List[Fetched]], inbox app.Inbox)
+    for job in jobs
+        got := run_job(job)
+        cell := done
+        with cell as mut v
+            v.push(got)
+        inbox.post(app.external("fetched", ""))
+
+## Fetches what `job` asks for.
+fn run_job(job BgJob) Fetched
+    mut sizes := Map[str, List[int]]()
+    mut bits := Map[str, images.Bitmap]()
+    mut walked := List[Walked]()
+    mut retries := 0
+    if job.kind == 0
+        mut cj := job.cj
+        walked = fetch_many(job.wants, mut cj, new_perf())
+    else
+        nt := images.new_tally()
+        images.prefetch_list(job.urls, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
+        retries = nt.retries()
+    Fetched(serial: job.serial, kind: job.kind, walked, urls: job.urls, sizes, bits, retries)
+
 ## A file read as a `Walked`.
 fn file_walk(url str) Walked
     g := file_got(url)
@@ -558,6 +688,18 @@ fn fetch_gots(
     mut cache Map[str, Cached],
     perf ref Perf,
 ) List[Got]
+    fetch_gots_with(urls, from, mut cj, mut cache, perf, {})
+
+## `fetch_gots`, taking the answers fetched ahead in the background
+## (`Background`) from `pre` by address instead of asking again.
+fn fetch_gots_with(
+    urls List[str],
+    from str,
+    mut cj jar.Jar,
+    mut cache Map[str, Cached],
+    perf ref Perf,
+    pre Map[str, Walked],
+) List[Got]
     now := time.now_ms()
     mut out := [Got(url: u, text: "", ok: false, status: 0) for u in urls]
     mut wants := List[Want]()
@@ -577,7 +719,21 @@ fn fetch_gots(
         wants.push(Want(url: u, from: from, cond: cond_headers(have, u)))
         slots.push(i)
         haves.push(have)
-    got := fetch_many(wants, mut cj, perf)
+    mut got := List[Walked]()
+    mut asked := List[Want]()
+    mut at := List[int]()
+    for k in 0..wants.len()
+        if w := pre.get(wants[k].url)
+            take_walked(w, mut cj, perf)
+            tally(perf, "fetched.ahead", 1)
+            got.push(w)
+        else
+            got.push(not_fetched(wants[k].url))
+            asked.push(wants[k])
+            at.push(k)
+    fresh := fetch_many(asked, mut cj, perf)
+    for j in 0..at.len()
+        got[at[j]] = fresh[j]
     for k in 0..slots.len()
         u := urls[slots[k]]
         s := page.scheme(u)
@@ -1430,6 +1586,14 @@ struct Loading
     ## When the page's scripts stop for good (`time.now_ms()`, 0 for never):
     ## `script_ms` after its engine starts (`jsdom.Session.limit_time`).
     deadline int
+    ## The page's scripts fetched in the background from its first frame
+    ## on (`Browser.send_scripts`): the batch's serial, whether it was sent and
+    ## when, whether it came back, and what came by address.
+    serial int
+    pre_sent bool
+    pre_since int
+    pre_got bool
+    pre Map[str, Walked]
 
 ## `Loading.stage`: no load; fetch and parse a hop; fetch the parsed page's
 ## scripts and start its engine; run its load in slices; answer what its
@@ -1460,9 +1624,15 @@ SCRIPT_SLICE_MS := 40
 REPAINT_MS := 250
 
 ## Whether the page should be laid out again after a slice: the scripts
-## changed it, and the last layout was at least `REPAINT_MS` before `now`.
-fn repaint_due(changed bool, last int, now int) bool
-    changed and now - last >= REPAINT_MS
+## changed it, and the last layout was at least `gap` ms before `now`.
+fn repaint_due(changed bool, last int, now int, gap int) bool
+    changed and now - last >= gap
+
+## The time between repaints during a load when a pixel layout takes
+## `layout_ms`: `REPAINT_MS`, or four layouts' time when that is more, so
+## laying the page out never takes more than a quarter of the load.
+fn repaint_gap(layout_ms int) int
+    REPAINT_MS.max(layout_ms * 4)
 
 ## No load in progress.
 fn idle_load() Loading
@@ -1485,6 +1655,11 @@ fn idle_load() Loading
         last_paint: 0,
         changed: false,
         deadline: 0,
+        serial: 0,
+        pre_sent: false,
+        pre_since: 0,
+        pre_got: false,
+        pre: {},
     )
 
 ## The page's external scripts and the modules they import, by engine
@@ -1496,27 +1671,49 @@ fn page_scripts(
     mut cj jar.Jar,
     mut cache Map[str, Cached],
     perf ref Perf,
+    pre Map[str, Walked],
 ) Map[str, str]
     mut scripts := Map[str, str]()
     t_scripts := time.now_ms()
+    urls := script_addresses(d, at)
+    tally(perf, "scripts", urls.len())
+    got := fetch_gots_with(urls, at, mut cj, mut cache, perf, pre)
+    for k in 0..urls.len()
+        scripts[script_url(urls[k])] = if got[k].ok then got[k].text else ""
+    spent(perf, "fetch.scripts", t_scripts)
+    t_modules := time.now_ms()
+    prefetch_module_graph(d, at, mut scripts, mut cj, mut cache, perf, pre)
+    spent(perf, "fetch.modules", t_modules)
+    scripts
+
+## The addresses of the page's `<script src>`s, each once, in document order.
+fn script_addresses(d html.Doc, at str) List[str]
     mut urls := List[str]()
-    mut keys := List[str]()
+    mut keys := Set[str]()
     for s in d.all("script")
         if src := d.attr(s, "src")
             u := page.resolve(page.base_of(d, at), src)
-            key := script_url(u)
-            if not keys.contains(key)
-                tally(perf, "scripts", 1)
-                keys.push(key)
+            if keys.add(script_url(u))
                 urls.push(u)
-    got := fetch_gots(urls, at, mut cj, mut cache, perf)
-    for k in 0..keys.len()
-        scripts[keys[k]] = if got[k].ok then got[k].text else ""
-    spent(perf, "fetch.scripts", t_scripts)
-    t_modules := time.now_ms()
-    prefetch_module_graph(d, at, mut scripts, mut cj, mut cache, perf)
-    spent(perf, "fetch.modules", t_modules)
-    scripts
+    urls
+
+## The `<link rel=modulepreload>` addresses of a page with module scripts
+## (the first level of its module graph, `prefetch_module_graph`), as
+## `fetch_gots` is asked for them.
+fn preload_addresses(d html.Doc, at str) List[str]
+    mut modules := false
+    for s in d.all("script")
+        if (d.attr(s, "type") else "").to_lower().trim() == "module"
+            modules = true
+    if not modules
+        return []
+    mut out := List[str]()
+    for l in d.all("link")
+        rel := (d.attr(l, "rel") else "").to_lower().split(" ")
+        if rel.contains("modulepreload")
+            if href := d.attr(l, "href")
+                out.push(local_url(script_url(page.resolve(page.base_of(d, at), href))))
+    out
 
 ## Fetches the static imports of the page's module scripts, and theirs, into
 ## `scripts` by engine address: a level of the graph at a time, each level
@@ -1531,6 +1728,7 @@ fn prefetch_module_graph(
     mut cj jar.Jar,
     mut cache Map[str, Cached],
     perf ref Perf,
+    pre Map[str, Walked],
 )
     mut level := List[str]()
     mut queued := Set[str]()
@@ -1562,7 +1760,7 @@ fn prefetch_module_graph(
     while level.len() > 0 and count < MAX_MODULES
         batch := level[0..level.len().min(MAX_MODULES - count)]
         count += batch.len()
-        got := fetch_gots([local_url(u) for u in batch], at, mut cj, mut cache, perf)
+        got := fetch_gots_with([local_url(u) for u in batch], at, mut cj, mut cache, perf, pre)
         mut deeper := List[str]()
         for k in 0..batch.len()
             tally(perf, "modules", 1)
@@ -1966,6 +2164,10 @@ fn Browser.empty(url str, width int, height int) Browser
         cells: true,
         pics_due: false,
         pics_left: false,
+        dark: false,
+        bg: no_background(),
+        pic_serial: 0,
+        pixel_ms: 0,
     )
     b
 
@@ -1996,7 +2198,7 @@ fn Browser.lay_cells(mut self)
 fn Browser.lay_pixels(mut self, width float) gfx.Scene
     self.whole_sheet()
     high := (width * 5.0 / 8.0).max(1.0)
-    sheet := css.for_size(self.whole, width.to_int().max(1), high.to_int().max(1), true)
+    sheet := css.for_size(self.whole, width.to_int().max(1), high.to_int().max(1), self.dark)
     gfx.layout_env(self.doc, self.url, width, high, sheet, self.sizes, {}, -1)
 
 ## Rows of page the window shows: all but the status row.
@@ -2137,6 +2339,22 @@ fn Browser.viewport(
     s.viewport(w, h, dpr, page_height, screen_w, screen_h)
     self.js = s
 
+## Switches the system colour scheme the page sees to dark (`dark`) or
+## light: its scripts are told, and the next frame lays it out again.
+fn Browser.set_dark(mut self, dark bool)
+    if dark == self.dark
+        return
+    self.dark = dark
+    self.stamp += 1
+    if s0 := self.js
+        mut s := s0
+        s.scheme(dark)
+        self.js = s
+    if l0 := self.ld.live
+        mut live := l0
+        live.scheme(dark)
+        self.ld.live = live
+
 ## Remembers what the page logged and requested, for the page model.
 fn Browser.record(mut self, out jsdom.Outcome)
     self.console_log.extend(out.console)
@@ -2234,6 +2452,8 @@ fn Browser.loading(self) bool
 fn Browser.complete(mut self)
     while self.ld.stage != LOAD_IDLE
         self.step()
+        if self.waiting()
+            time.sleep_ms(5)
 
 ## The next step of the load in progress, if any.
 fn Browser.step(mut self)
@@ -2279,6 +2499,70 @@ fn Browser.stop_load(mut self)
 ## in the window, else no limit (0), so a headless load runs at once.
 fn Browser.slice_ms(self) int
     if self.ld.paint then SCRIPT_SLICE_MS else 0
+
+## How long a load waits for its scripts from the background before it
+## fetches them itself (ms).
+PRE_WAIT_MS := 30000
+
+## Sends the page's scripts (and module preloads) not fresh in the cache
+## to the background (`Background`), so they come while the first frame is
+## laid out and drawn; `script_step` takes them.
+fn Browser.send_scripts(mut self)
+    if not self.bg.on
+        return
+    at := self.ld.at
+    mut urls := script_addresses(self.ld.d, at)
+    urls.extend(preload_addresses(self.ld.d, at))
+    now := time.now_ms()
+    mut wants := List[Want]()
+    mut seen := Set[str]()
+    for u in urls
+        s := page.scheme(u)
+        if (s != "http" and s != "https") or not seen.add(u)
+            continue
+        have := self.cache.get(u)
+        if h := have
+            if h.fresh_until > now
+                continue
+        wants.push(Want(url: u, from: at, cond: cond_headers(have, u)))
+    if wants.len() == 0
+        return
+    self.ld.serial = self.bg.next()
+    self.ld.pre_sent = true
+    self.ld.pre_since = now
+    self.bg.scripts.send(BgJob(
+        serial: self.ld.serial,
+        kind: 0,
+        wants,
+        urls: [w.url for w in wants],
+        from: at,
+        cj: self.cj,
+    ))
+
+## Whether the load waits for its scripts from the background.
+fn Browser.waiting(self) bool
+    self.ld.stage == LOAD_SCRIPTS
+        and self.ld.pre_sent
+        and not self.ld.pre_got
+        and time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
+
+## Takes this load's scripts from the background if they came; the rest
+## stays for the window (`Garlic.take_fetched`).
+fn Browser.collect(mut self)
+    mut rest := List[Fetched]()
+    for f in self.bg.take()
+        if not self.got_scripts(f)
+            rest.push(f)
+    self.bg.give(rest)
+
+## Keeps `f` when it is this load's scripts; says whether it was.
+fn Browser.got_scripts(mut self, f Fetched) bool
+    if f.kind != 0 or f.serial != self.ld.serial or not self.ld.pre_sent or self.ld.pre_got
+        return false
+    for k in 0..f.urls.len().min(f.walked.len())
+        self.ld.pre[f.urls[k]] = f.walked[k]
+    self.ld.pre_got = true
+    true
 
 ## One hop: fetches and parses `ld.at`. With `--no-js` a `<meta
 ## http-equiv=refresh>` leads to the next hop, else the page is done; with
@@ -2347,8 +2631,12 @@ fn Browser.fetch_step(mut self)
 ## by side, and starts its engine; `load_run_step` runs the load. A page with no
 ## scripts is done here.
 fn Browser.script_step(mut self)
+    if self.ld.pre_sent and not self.ld.pre_got
+        self.collect()
+        if self.waiting()
+            return
     at := self.ld.at
-    scripts := page_scripts(self.ld.d, at, mut self.cj, mut self.cache, self.perf)
+    scripts := page_scripts(self.ld.d, at, mut self.cj, mut self.cache, self.perf, self.ld.pre)
     ## A page with no scripts has nothing to run, and starting the engine
     ## costs about 0.2 s.
     if self.ld.d.all("script").len() == 0
@@ -2358,7 +2646,7 @@ fn Browser.script_step(mut self)
         return
     now := time.now_ms().to_float()
     t_run := time.now_ms()
-    self.ld.live = jsdom.begin(
+    mut live := jsdom.begin(
         self.ld.d,
         script_url(at),
         scripts,
@@ -2369,6 +2657,8 @@ fn Browser.script_step(mut self)
         5000000,
         self.workers,
     )
+    live.scheme(self.dark)
+    self.ld.live = live
     spent(self.perf, "script.run", t_run)
     limit := script_ms()
     self.ld.deadline = if limit > 0 then time.now_ms() + limit else 0
@@ -2441,7 +2731,7 @@ fn Browser.paint_progress(mut self)
     if not self.ld.paint
         return
     now := time.now_ms()
-    if not repaint_due(self.ld.changed, self.ld.last_paint, now)
+    if not repaint_due(self.ld.changed, self.ld.last_paint, now, repaint_gap(self.pixel_ms))
         return
     self.ld.last_paint = now
     self.ld.changed = false
@@ -2456,6 +2746,7 @@ fn Browser.paint_progress(mut self)
         spent(self.perf, "layout.cells", t_cells)
     self.stamp += 1
     self.scroll_to(self.scroll)
+    self.pics_due = true
     tally(self.perf, "repaints.during.load", 1)
 
 ## The page's load has run and its asks are answered (`serving.done`):
@@ -2522,10 +2813,18 @@ fn Browser.first_paint(mut self)
         self.perf,
         mut self.ld.sheets,
     )
+    ## The render-blocking sheets first, alone; the scripts come while the
+    ## first frame is laid out and drawn.
+    self.send_scripts()
     self.sheet_gen += 1
-    t_cells := time.now_ms()
-    self.lay_cells()
-    spent(self.perf, "layout.cells", t_cells)
+    if self.cells
+        t_cells := time.now_ms()
+        self.lay_cells()
+        spent(self.perf, "layout.cells", t_cells)
+    else
+        ## The pixel window draws `gfx` scenes; the text cells wait for
+        ## `finish`, and until then the page model has the title alone.
+        self.pg = untitled_page(self.doc, self.url, self.width)
     self.stamp += 1
     self.scroll = 0
     self.focus = 0
@@ -2534,6 +2833,19 @@ fn Browser.first_paint(mut self)
     self.ld.painted = true
     spent(self.perf, "paint.first", t0)
     self.ld.last_paint = time.now_ms()
+
+## The page model of `d` before its text cells are laid out: its title alone.
+fn untitled_page(d html.Doc, url str, width int) page.Page
+    page.Page(
+        url,
+        title: d.title(),
+        width,
+        rows: [],
+        boxes: [],
+        links: [],
+        targets: [],
+        changed: [],
+    )
 
 ## The load is done: the page its last hop left (`loaded`) is shown with its
 ## style sheets (those the first frame fetched are not fetched again).
@@ -3539,6 +3851,9 @@ struct Gui
     ## version and size, not on every relayout (review-speed 3.6).
     page_sheet css.Sheet
     sheet_key str
+    ## The cascades of the last layout, kept for the next one while the
+    ## sheet (`sheet_key`) is the same (`gfx.layout_kept`).
+    casc gfx.Cascades
     ## The text found by the last find-in-page, drawn highlighted; the
     ## match shown (0-based) and how many there are.
     found str
@@ -3568,6 +3883,8 @@ struct Gui
     ## Where the page was scrolled (`top`) when the pictures near the window
     ## were last chosen (`picture_step`).
     pics_top float
+    ## Whether the host has reported the page area's size (a `Resize`).
+    sized bool
 
 fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
     mut g := Gui(
@@ -3591,6 +3908,7 @@ fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
             bg: 0xffffff,
             probes: [],
             bits: {},
+            wants: [],
         ),
         scene_stamp: -1,
         scene_w: 0.0,
@@ -3599,6 +3917,7 @@ fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
         scene_h: 0.0,
         page_sheet: css.parse("", 0),
         sheet_key: "",
+        casc: gfx.no_cascades(),
         found: "",
         find_k: 0,
         find_n: 0,
@@ -3615,6 +3934,7 @@ fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
         ids: false,
         icon: "",
         pics_top: 0.0,
+        sized: false,
     )
     g.resize(w, h, cell_w, cell_h)
     g
@@ -3641,7 +3961,106 @@ fn Gui.resize(mut self, w float, h float, cw float, ch float)
 fn Gui.picture_step(mut self)
     self.pics_top = self.top
     picked := self.pictures_near(PICTURE_BATCH)
-    self.b.pictures_for(picked.urls, picked.far)
+    if picked.urls.len() == 0
+        self.b.pics_due = false
+        self.b.pics_left = picked.far
+        return
+    t0 := time.now_ms()
+    f := run_job(BgJob(
+        serial: -1,
+        kind: 1,
+        wants: [],
+        urls: picked.urls,
+        from: self.b.url,
+        cj: self.b.cj,
+    ))
+    spent(self.b.perf, "fetch.images", t0)
+    self.b.pic_serial = -1
+    self.got_pictures(f)
+
+## Pictures fetched per batch in the background: as many as the fetch
+## lanes take at once.
+PICTURE_LIST := 16
+
+## With a background (`Browser.bg`), sends the next batch of pictures near
+## the window to it, once the page's first frame is laid out and while no
+## batch is on its way; `got_pictures` takes them, between script slices
+## too. With none near, the pictures' steps end until a scroll.
+fn Gui.send_pictures(mut self)
+    if not self.pixel or not self.b.lazy_pics or not self.b.bg.on
+        return
+    if not self.b.pics_due or self.b.pic_serial != 0 or self.scene_url != self.b.url
+        return
+    if self.b.loading() and not self.b.ld.painted
+        return
+    self.pics_top = self.top
+    picked := self.pictures_near(PICTURE_LIST)
+    if picked.urls.len() == 0
+        self.b.pics_due = false
+        self.b.pics_left = picked.far
+        return
+    self.b.pic_serial = self.b.bg.next()
+    self.b.bg.pictures.send(BgJob(
+        serial: self.b.pic_serial,
+        kind: 1,
+        wants: [],
+        urls: picked.urls,
+        from: self.b.url,
+        cj: self.b.cj,
+    ))
+
+## Keeps the pictures of batch `f` when it is the one on its way, and says
+## whether it was. The page is laid out again only when a picture's room
+## changes: one drawn already in a box of its own shape (the `width` and
+## `height` it reserved) is drawn there, so the scene stays. During a load
+## that relayout waits for the next repaint (`paint_progress`).
+fn Gui.got_pictures(mut self, f Fetched) bool
+    if f.kind != 1 or f.serial != self.b.pic_serial
+        return false
+    self.b.pic_serial = 0
+    mut shapes := Map[str, float]()
+    for op in self.scene.ops
+        match op
+            Clip(_, _, _, _) | Unclip => continue
+            Pic(_, _, w, h, src) =>
+                if not shapes.contains(src)
+                    shapes[src] = if w > 0.0 and h > 0.0 then w / h else -1.0
+            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) => continue
+    mut moved := false
+    mut known := 0
+    for k in f.sizes.keys()
+        size := f.sizes[k]
+        self.b.sizes[k] = size
+        if size.len() < 2 or size[0] <= 0 or size[1] <= 0
+            continue
+        known += 1
+        ratio := size[0].to_float() / size[1].to_float()
+        drawn := shapes.get(k) else -1.0
+        if drawn <= 0.0 or (drawn - ratio).abs() > ratio * 0.01
+            moved = true
+    for k in f.bits.keys()
+        self.b.bits[k] = f.bits[k]
+    tally(self.b.perf, "images", f.urls.len())
+    tally(self.b.perf, "net.retries", f.retries)
+    if known > 0
+        note_late(self.b.perf, "first.picture.ms")
+    if moved
+        tally(self.b.perf, "pictures.relayouts", 1)
+        if self.b.loading()
+            self.b.ld.changed = true
+        else
+            self.b.stamp += 1
+    true
 
 ## Pictures `Gui.pictures_near` chose, and whether others wait for a scroll.
 struct Picked
@@ -3696,6 +4115,10 @@ fn Gui.pictures_near(self, limit int) Picked
             far = true
         elif out.len() < limit
             out.push(at)
+    ## Background pictures the layout asked for (`Scene.wants`).
+    for at in self.scene.wants
+        if out.len() < limit and not self.b.sizes.contains(at) and seen.add(at)
+            out.push(at)
     Picked(urls: out, far: far)
 
 ## Lays the page out in pixels again when the page or the window width has
@@ -3726,27 +4149,31 @@ fn Gui.refresh(mut self)
             spent(self.b.perf, "fetch.images", t_images)
         t_pixels := time.now_ms()
         high := self.area_h.max(1.0)
-        key := "{self.b.whole_sheet()}:{self.area_w}:{high}"
+        key := "{self.b.whole_sheet()}:{self.area_w}:{high}:{self.b.dark}"
         if key != self.sheet_key
             self.page_sheet = css.for_size(
                 self.b.whole,
                 self.area_w.to_int().max(1),
                 high.to_int().max(1),
-                true,
+                self.b.dark,
             )
             self.sheet_key = key
-        self.scene = gfx.layout_env(
+        self.scene = gfx.layout_kept(
             self.b.doc,
             self.b.url,
             self.area_w,
             high,
             self.page_sheet,
+            self.sheet_key,
             self.b.sizes,
             self.meas,
             self.b.editing(),
+            mut self.casc,
         )
         spent(self.b.perf, "layout.pixels", t_pixels)
+        self.b.pixel_ms = time.now_ms() - t_pixels
         tally(self.b.perf, "layouts.pixels", 1)
+        tally(self.b.perf, "cascade.calls", self.casc.calls)
         self.scene_edit = self.b.editing()
         self.scene_stamp = self.b.stamp
         self.scene_w = self.area_w
@@ -3779,7 +4206,13 @@ fn Gui.mark_fresh(mut self)
         return
     for op in self.display()
         src := pic_src(op)
-        if src != "" and self.b.bits.contains(src) and not self.sent.contains(src)
+        ## A mask, or an SVG file at its shown size, is made from its decoded
+        ## picture (`images.derive`).
+        if src != "" and images.derive(
+            src,
+            mut self.b.sizes,
+            mut self.b.bits,
+        ) and not self.sent.contains(src)
             self.fresh.add(src)
 
 ## The address of picture `op`, "" for any other operation.
@@ -3787,6 +4220,7 @@ fn pic_src(op draw.Op) str
     match op
         Pic(_, _, _, _, src) => src
         Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => ""
+        Clip(_, _, _, _) | Unclip => ""
 
 ## A click at (`x`, `y`) points in the page area: uses the target there.
 fn Gui.click(mut self, x float, y float)
@@ -3859,10 +4293,10 @@ fn Gui.typed(mut self, key str, alt bool, shift bool) bool
 fn address(text str) str
     t := text.trim()
     if t == "" or page.scheme(t) != "" or t.starts_with("/") or fs.exists(t)
-        return t
+        return page.ascii_host(t)
     if is_query(t)
         return search_url(t)
-    "https://{t}"
+    page.ascii_host("https://{t}")
 
 ## The search engines the address field knows: prefix word, results URL.
 ## DuckDuckGo's HTML endpoint is the default because it needs no script.
@@ -3923,6 +4357,11 @@ fn Gui.learn(mut self, runs List[app.Measure], widths List[float])
     for k in 0..runs.len()
         r := runs[k]
         self.meas[gfx.probe_key(r.text, r.size, r.bold, r.italic, r.font)] = widths[k]
+    ## During a load they go with the next repaint (`paint_progress`), or
+    ## `finish`.
+    if self.b.loading()
+        self.b.ld.changed = true
+        return
     self.scene_stamp = -1
     self.refresh()
 
@@ -3965,7 +4404,15 @@ fn Gui.marked(self) List[draw.Op]
                 ))
                 i += 1
                 out.push(op)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => out.push(op)
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => out.push(op)
     out
 
 ## Scrolls to the next line of the page with `needle` in it (case does not
@@ -3991,7 +4438,15 @@ fn Gui.find_step(mut self, needle str, dir int)
         match op
             Str(_, y, t, _, _, _, _, _, _) => if t.to_lower().contains(want)
                 ys.push(y)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => ys = ys
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => ys = ys
     self.find_n = ys.len()
     if ys.len() == 0
         self.b.message = "`{needle}` not found"
@@ -4059,7 +4514,15 @@ fn Gui.selected(self) Map[int, (int, int)]
                     to = tmp
                 if from < to
                     out[k - 1] = (from, to)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => k = k
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => k = k
     out
 
 ## The top and bottom of the text line at height `py` of the page: the
@@ -4076,7 +4539,15 @@ fn Gui.line_at(self, py float)(float, float)
                 if d < best_d
                     best_d = d
                     best = (y, y + h)
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => best = best
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => best = best
     best
 
 ## The horizontal extent of the column of text at `px` on the line
@@ -4090,7 +4561,15 @@ fn Gui.column_at(self, px float, line (float, float))(float, float)
                 mid := y + size * 0.65
                 if mid >= line.0 - 2.0 and mid <= line.1 + 2.0
                     runs.push((x, x + gfx.text_width(t, size, bold, font == "mono")))
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => runs = runs
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => runs = runs
     if runs.len() == 0
         return (px, px)
     mut seed := runs[0]
@@ -4172,7 +4651,15 @@ fn Gui.selection(self) str
                     last_top = y
                     last_bottom = y + size * 1.3
                     last_piece = piece
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => k = k
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => k = k
     parts.join("")
 
 ## A press on the page starts a drag at (`x`, `y`) of the view and drops
@@ -4205,7 +4692,15 @@ fn Gui.text_at(self, x float, y float) str
                 w := gfx.text_width(t, size, bold, font == "mono")
                 if x >= ox and x < ox + w and y >= oy and y < oy + size * 1.3
                     hit = t
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => hit = hit
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => hit = hit
     hit
 
 ## What the page area shows, as drawing operations.
@@ -4315,8 +4810,9 @@ struct Garlic
     ## The widths the host measured for the chrome's own text, by
     ## `chrome.width_key`.
     cw Map[str, float]
-    ## Chromium's light look instead of the dark one (`--light`).
-    light bool
+    ## Whether `--light`, `--dark` or the menu chose the colour scheme, so
+    ## the host's appearance events no longer change it.
+    scheme_set bool
     ## Edge mode (std.app.25): the room the host's window controls take, and
     ## the `drag` / `zoom` lines queued for the host.
     inset_left float
@@ -4398,7 +4894,7 @@ fn Garlic.new(b Browser, w float, h float, cell_w float, cell_h float) Garlic
         page_x: -1.0,
         page_y: -1.0,
         cw: {},
-        light: false,
+        scheme_set: false,
         inset_left: 0.0,
         inset_top: 0.0,
         queue: [],
@@ -4566,6 +5062,10 @@ fn Garlic.tick(mut self)
     for k in 0..self.watches.len()
         if self.seconds < self.watches[k].due
             continue
+        ## The shown page mid-load has no text cells yet (`first_paint`):
+        ## its watch looks again once the load is done.
+        if self.watches[k].url == "" and self.g.b.loading() and not self.g.b.cells
+            continue
         text := if self.watches[k].url
             == "" then self.g.b.pg.text() else watched_text(self.watches[k].url)
         change := self.watches[k].look(text, self.seconds)
@@ -4587,9 +5087,12 @@ fn Garlic.new_tab(mut self)
     self.tabs[self.cur] = self.g
     mut fresh := Browser.empty("", self.g.b.width, self.g.b.height).with_workers(self.g.b.workers)
     fresh.zone = self.g.b.zone
+    fresh.dark = self.g.b.dark
     fresh.lazy_pics = self.g.b.lazy_pics
     fresh.cells = self.g.b.cells
+    fresh.bg = self.g.b.bg
     mut fresh_gui := Gui.new(fresh, self.g.area_w, self.g.area_h, self.g.cell_w, self.g.cell_h)
+    fresh_gui.sized = self.g.sized
     fresh_gui.pixel = self.g.pixel
     fresh_gui.refresh()
     self.tabs.push(fresh_gui)
@@ -4681,7 +5184,7 @@ fn Garlic.menu_rows(self) List[str]
         rows.push("Find in page")
         rows.push("Reload")
         rows.push(if self.g.ids then "Hide node ids" else "Show node ids")
-        rows.push(if self.light then "Dark theme" else "Light theme")
+        rows.push(if self.g.b.dark then "Light theme" else "Dark theme")
         rows.push("About Garlic")
         return rows
     if self.menu_tab == -3
@@ -4730,7 +5233,9 @@ fn Garlic.menu_pick(mut self, r int)
         "Forward" => self.start_load("forward")
         "Reload" => self.start_load("reload")
         "Show node ids" | "Hide node ids" => self.g.ids = not self.g.ids
-        "Light theme" | "Dark theme" => self.light = not self.light
+        "Light theme" | "Dark theme" =>
+            self.scheme_set = true
+            self.set_dark(not self.g.b.dark)
         "About Garlic" => self.g.b.message = if self.build
             == "" then "Garlic (not run from a checkout)" else self.build
         _ => self.menu_tab = -1
@@ -4865,7 +5370,8 @@ fn Garlic.do_load(mut self)
 
 ## Whether the shown tab has load or picture steps to run.
 fn Garlic.steps_left(self) bool
-    self.g.b.loading() or (self.g.pixel and self.g.b.lazy_pics and self.g.b.pics_due)
+    (self.g.b.loading() and not self.g.b.waiting())
+        or (self.g.pixel and self.g.b.lazy_pics and self.g.b.pics_due and not self.g.b.bg.on)
 
 ## Queues the next step of the shown tab's load (or of its pictures) as a
 ## `load-step` event, so a frame goes out and waiting events are handled
@@ -4885,8 +5391,19 @@ fn Garlic.load_step(mut self)
     self.step_posted = false
     if self.g.b.loading()
         self.g.b.step()
-    elif self.g.pixel and self.g.b.lazy_pics and self.g.b.pics_due
+    elif self.g.pixel and self.g.b.lazy_pics and self.g.b.pics_due and not self.g.b.bg.on
         self.g.picture_step()
+
+## A `fetched` event: hands each background result to the tab it is for
+## (scripts to its load, pictures to its window); a result for a load or
+## batch that was left goes.
+fn Garlic.take_fetched(mut self)
+    for f in self.g.b.bg.take()
+        if self.g.b.got_scripts(f) or self.g.got_pictures(f)
+            continue
+        for k in 0..self.tabs.len()
+            if k != self.cur and (self.tabs[k].b.got_scripts(f) or self.tabs[k].got_pictures(f))
+                break
 
 ## Starts the pictures' steps again when the page was scrolled about a
 ## quarter of the window or more since the near pictures were chosen and
@@ -5002,9 +5519,17 @@ fn Garlic.note_display(mut self, ev app.Event)
     if ev.scale > 0.0
         self.g.scale = ev.scale
 
-## The look: Chromium's, dark unless `--light`.
+## The look: Chromium's, light or dark as the pages are (`Browser.dark`).
 fn Garlic.theme(self) chrome.Theme
-    if self.light then chrome.light() else chrome.dark()
+    if self.g.b.dark then chrome.dark() else chrome.light()
+
+## Puts every tab and the chrome in the dark (`dark`) or light colour scheme.
+fn Garlic.set_dark(mut self, dark bool)
+    self.g.b.set_dark(dark)
+    for k in 0..self.tabs.len()
+        if k != self.cur
+            self.tabs[k].b.set_dark(dark)
+    self.g.refresh()
 
 ## The chrome: one canvas with the tabs, the toolbar and any infobar.
 fn Garlic.chrome_node(self) app.Node
@@ -5047,6 +5572,11 @@ impl app.App for Garlic
                 self.inset_left = ev.inset_left
                 self.inset_top = ev.inset_top
                 self.note_display(ev)
+            Appearance =>
+                ## The system's light or dark setting (std.app.30), unless a
+                ## flag or the menu chose one.
+                if not self.scheme_set
+                    self.set_dark(ev.text == "dark")
             Resize =>
                 self.note_display(ev)
                 if ev.inset_left > 0.0 or ev.inset_top > 0.0
@@ -5055,6 +5585,7 @@ impl app.App for Garlic
                 if ev.id == "chrome"
                     self.strip_w = ev.dx
                 elif ev.id == "page" or ev.id == ""
+                    self.g.sized = true
                     self.g.resize(ev.dx, ev.dy, ev.cell_w, ev.cell_h)
             Click =>
                 if ev.id == "chrome"
@@ -5182,6 +5713,8 @@ impl app.App for Garlic
                     self.do_load()
                 elif ev.id == "load-step"
                     self.load_step()
+                elif ev.id == "fetched"
+                    self.take_fetched()
                 elif ev.id == "mcp"
                     self.agent_call(ev.text)
                 elif ev.id == "tick"
@@ -5192,7 +5725,11 @@ impl app.App for Garlic
                 elif ev.id == "agent_deny"
                     self.decide(false)
             _ => self.menu_tab = self.menu_tab
-        self.g.refresh()
+        ## The first page is laid out once the host has said how big the
+        ## page area is (its size comes in the events right behind the
+        ## first load), not first at a guessed size; a second at most.
+        if self.g.sized or not self.g.pixel or time.now_ms() - self.g.b.perf.start > 1000
+            self.g.refresh()
         if not self.omni.editing
             self.omni = chrome.omni(self.g.b.url)
             self.pick_row = -1
@@ -5213,11 +5750,15 @@ impl app.App for Garlic
                 self.icon_fresh.add(self.g.icon)
         ## The first frame of a load goes out after this update once the
         ## page as it came is laid out.
-        note_frame(self.g.b.perf, self.g.b.ld.painted or not self.g.b.loading())
+        note_frame(
+            self.g.b.perf,
+            (self.g.b.ld.painted or not self.g.b.loading()) and self.g.scene_stamp == self.g.b.stamp,
+        )
         ## A load's timings once its first pixel layout is done, before the
         ## frame goes out.
         report_timings(self.g.b.perf)
         self.pictures_after_scroll()
+        self.g.send_pictures()
         self.continue_load()
 
     fn view(self) app.Node
@@ -5324,6 +5865,8 @@ impl app.App for Garlic
 ## A drawing operation of the page, as a `std.app` canvas operation.
 fn to_app(op draw.Op, g Gui) app.Op
     match op
+        Clip(x, y, w, h) => app.Op.Clip(x: x, y: y, w: w, h: h)
+        Unclip => app.Op.Unclip
         Rect(x, y, w, h, c) => app.draw_rect(x, y, w, h, c)
         Text(x, y, t, fg, bold, italic, underline) => app.Op.Str(
             x: x,
@@ -5384,7 +5927,7 @@ fn app_main(
     pixel bool,
     attached bool,
     sites str,
-    light bool,
+    scheme_set bool,
     inbox app.Inbox,
     first bool,
 ) !
@@ -5392,7 +5935,7 @@ fn app_main(
     a.first = first
     a.g.pixel = pixel
     a.g.b.cells = not pixel
-    a.light = light
+    a.scheme_set = scheme_set
     a.history_file = history.default_path()
     a.build = build_id()
     a.visits = history.load(a.history_file)
@@ -5403,12 +5946,20 @@ fn app_main(
     a.kick = kick
     a.has_kick = true
     a.g.b.lazy_pics = true
+    bg := new_background()
+    a.g.b.bg = bg
     steps := TaskGroup()
     steps.add(spawn step_poster(kick, inbox))
+    steps.add(spawn fetcher(bg.scripts, bg.done, inbox))
+    steps.add(spawn fetcher(bg.pictures, bg.done, inbox))
     window_main(mut a, attached, sites, inbox) else err
         kick.close()
+        bg.scripts.close()
+        bg.pictures.close()
         return err
     kick.close()
+    bg.scripts.close()
+    bg.pictures.close()
 
 ## The window of `app_main`, with the attach server when `attached`.
 fn window_main(mut a Garlic, attached bool, sites str, inbox app.Inbox) !
@@ -5521,7 +6072,7 @@ fn cli_target(t str) str
         and is_query(t)
         and not t.starts_with("/")
         return search_url(t)
-    t
+    page.ascii_host(t)
 
 fn target_of(args List[str]) str
     mut k := 0
@@ -5538,6 +6089,8 @@ fn target_of(args List[str]) str
 ## kind, position, size, colour and text.
 fn op_line(op draw.Op) str
     match op
+        Clip(x, y, w, h) => "clip {x.round()},{y.round()} {w.round()}x{h.round()}"
+        Unclip => "unclip"
         Rect(
             x,
             y,
@@ -5583,8 +6136,24 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     )
     spent(b.perf, "fetch.images", t_images)
     t_pixels := time.now_ms()
-    s := b.lay_pixels(width)
+    mut s := b.lay_pixels(width)
     spent(b.perf, "layout.pixels", t_pixels)
+    if s.wants.len() > 0
+        ## Background pictures: their sizes place them, so fetch and lay out again.
+        t_bg := time.now_ms()
+        _ := images.prefetch_list(
+            s.wants,
+            b.url,
+            b.cj,
+            image_options(),
+            mut b.sizes,
+            mut b.bits,
+            images.new_tally(),
+        )
+        spent(b.perf, "fetch.images", t_bg)
+        t_again := time.now_ms()
+        s = gfx.layout_with(b.doc, b.url, width, b.sheet, b.sizes)
+        spent(b.perf, "layout.pixels", t_again)
     print("canvas #{s.bg.to_hex().pad_left(6, '0')} height {s.height.round()} ops {s.ops.len()} links {s.hits.len()}")
     if ops
         for op in s.ops
@@ -5655,6 +6224,7 @@ fn marks_svg(s gfx.Scene, width float) str
     out.push("<rect width='100%' height='100%' fill='#{s.bg.to_hex().pad_left(6, '0')}'/>")
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => out = out
             Rect(
                 x,
                 y,
@@ -5745,6 +6315,7 @@ HEADLESS := [
 fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inbox) !
     mut b := Browser.empty(cli_target(target_of(args)), width, height)
     b.zone = tz.system()
+    b.dark = args.contains("--dark") and not args.contains("--light")
     b.workers = pool
     ## The window opens before its first page loads; everything else needs
     ## the page now.
@@ -5820,7 +6391,7 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
             not args.contains("--cells"),
             args.contains("--attach"),
             flag(args, "--allow") else "",
-            args.contains("--light"),
+            args.contains("--light") or args.contains("--dark"),
             inbox,
             not eager,
         ) else err
@@ -5962,6 +6533,11 @@ fn tree(src str) str
 fn lay(src str, width int) page.Page
     page.layout(html.parse(src), "https://example.com/docs/a.html", width)
 
+@test fn text_rows_break_where_uax14_allows()
+    assert_eq(lay("<p>aaa b c dddd</p>", 10).text(), "aaa b c\ndddd")
+    assert_eq(lay("<p>xx well-known</p>", 10).text(), "xx well-\nknown")
+    assert_eq(lay("<p>日本語の文章を書きます。</p>", 10).text(), "日本語の文章を書きま\nす。")
+
 @test fn paragraphs_wrap_at_the_width_with_one_blank_row_between()
     p := lay("<p>one two three four five</p><p>six</p>", 10)
     assert_eq(p.text(), "one two\nthree four\nfive\n\nsix")
@@ -6037,6 +6613,17 @@ fn lay(src str, width int) page.Page
     assert_eq(page.resolve(base, "mailto:x@y.z"), "mailto:x@y.z")
     assert_eq(page.resolve("https://a.org", "p"), "https://a.org/p")
     assert_eq(page.resolve("site/index.html", "b.html"), "site/b.html")
+
+@test fn non_ascii_hosts_resolve_to_their_ascii_form()
+    assert_eq(page.resolve("http://bücher.example/", "a"), "http://xn--bcher-kva.example/a")
+    assert_eq(
+        page.resolve("https://a.org/", "//Bücher.example:8080/ä?x=ü"),
+        "https://xn--bcher-kva.example:8080/ä?x=ü",
+    )
+    assert_eq(page.ascii_host("https://u:p@münchen。de/"), "https://u:p@xn--mnchen-3ya.de/")
+    assert_eq(page.ascii_host("https://a.org/ü"), "https://a.org/ü")
+    assert_eq(page.ascii_host("mailto:ü@x.y"), "mailto:ü@x.y")
+    assert_eq(address("bücher.example/x"), "https://xn--bcher-kva.example/x")
 
 ## `testdata`, from the repository root (the gate's directory).
 fn testdata() str
@@ -6170,8 +6757,8 @@ fn testdata() str
     assert(not css.media_matches("print", 800))
     assert(css.media_matches("not print", 800))
     assert(css.media_matches("(width >= 700px)", 800))
-    assert(css.media_matches("(prefers-color-scheme: dark)", 800))
-    assert(not css.media_matches("(prefers-color-scheme: light)", 800))
+    assert(css.media_matches("(prefers-color-scheme: light)", 800))
+    assert(not css.media_matches("(prefers-color-scheme: dark)", 800))
     src := """
         <style>.wide \{ display: none } @media (min-width: 640px) \{ .wide \{ display: block } .narrow \{ display: none } }</style>
         <p class=wide>Wide layout</p><p class=narrow>Narrow layout</p>
@@ -6184,6 +6771,7 @@ fn show_ops(ops List[draw.Op]) List[str]
     mut out := List[str]()
     for op in ops
         match op
+            Clip(_, _, _, _) | Unclip => out = out
             Rect(x, y, w, h, _) => out.push("rect@{x},{y} {w}x{h}")
             Text(x, y, text, _, _, _, _) => out.push("{text}@{x},{y}")
             Str(x, y, text, _, _, _, _, _, _) => out.push("{text}@{x},{y}")
@@ -6205,7 +6793,17 @@ fn show_ops(ops List[draw.Op]) List[str]
         Text(_, _, _, fg, _, _, underline) =>
             assert_eq(fg, draw.LINK_FG)
             assert(underline)
-        Rect(_, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) | Pic(_, _, _, _, _) => assert(false)
+        Rect(_, _, _, _, _) | Str(
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => assert(false)
     scrolled := show_ops(draw.display_list(p, 2, 2, 40, 0, 8.0, 16.0))
     assert_eq(scrolled[1], "one@0.0,0.0")
     assert(not scrolled.contains("# Hi@0.0,0.0"))
@@ -6808,6 +7406,7 @@ fn len_starting(ts List[str], prefix str) int
     mut pw := -1.0
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => pw = pw
             Pic(_, _, w, _, _) => pw = w
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
                 _,
@@ -6858,6 +7457,7 @@ fn len_starting(ts List[str], prefix str) int
     mut top := -1.0
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => top = top
             Pic(_, y, _, _, _) => top = y
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
                 _,
@@ -6888,7 +7488,15 @@ fn pixel_text(ops List[draw.Op]) List[str]
     for op in ops
         match op
             Str(x, y, text, _, _, _, _, _, _) => out.push("{text}@{x.round()},{y.round()}")
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => out = out
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => out = out
     out
 
 fn pixels(src str, width float) gfx.Scene
@@ -6911,8 +7519,8 @@ fn pixels(src str, width float) gfx.Scene
     assert_eq(gfx.number("calc(1.5 / 1)"), 1.5)
     assert_eq((gfx.number("calc(2.5 / 2.25)") else 0.0) > 1.1, true)
     assert_eq(gfx.number("calc(0.25rem * 4)"), none)
-    assert_eq(gfx.color("light-dark(#eee, #222)"), 0x222222)
-    assert_eq(gfx.color("light-dark(rgb(1, 2, 3), #fff)"), 0xffffff)
+    assert_eq(gfx.color("light-dark(#eee, #222)"), 0xeeeeee)
+    assert_eq(gfx.color("light-dark(rgb(1, 2, 3), #fff)"), 0x010203)
     assert_eq(gfx.color("#fff"), 0xffffff)
     assert_eq(gfx.color("rgb(255, 0, 0)"), 0xff0000)
     assert_eq(gfx.color("transparent"), none)
@@ -6971,7 +7579,7 @@ fn pixels(src str, width float) gfx.Scene
                 _,
                 _,
                 _,
-            ) | Pic(_, _, _, _, _) => found = found
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => found = found
     assert(found)
     h := s.hits[0]
     assert_eq(s.link_at(h.x + 1.0, h.y + 1.0), "https://x.test/go")
@@ -7041,6 +7649,35 @@ fn bench(args List[str])
             if dt < lo
                 lo = dt
         print("{names[phase]}: {lo} ms ({keep})")
+    bench_kept(d, pixels)
+
+## The pixel layout again after one attribute change on the last `<p>` (or
+## the last element), keeping the first layout's cascades: its time and the
+## cascades each layout worked out (`gfx.layout_kept`).
+fn bench_kept(d html.Doc, pixels css.Sheet)
+    mut kept := gfx.no_cascades()
+    t0 := time.now_ms()
+    _ := gfx.layout_kept(d, "https://x.test/", 1000.0, 625.0, pixels, "b", {}, {}, -1, mut kept)
+    first_ms := time.now_ms() - t0
+    first := kept.calls
+    mut changed := d
+    ps := changed.all("p")
+    leaf := if ps.len() > 0 then ps[ps.len() - 1] else changed.nodes.len() - 1
+    changed.set_attr(leaf, "class", "garlic-bench")
+    t1 := time.now_ms()
+    _ := gfx.layout_kept(
+        changed,
+        "https://x.test/",
+        1000.0,
+        625.0,
+        pixels,
+        "b",
+        {},
+        {},
+        -1,
+        mut kept,
+    )
+    print("gfx kept   : {first_ms} ms then {time.now_ms() - t1} ms (cascades {first} then {kept.calls})")
 
 @test fn voltare_page_gets_variables_logo_icon_link_and_gradient_text()
     s := pixels(fs.read_text("{testdata()}/voltare.html") else "", 900.0)
@@ -7049,7 +7686,15 @@ fn bench(args List[str])
     for op in s.ops
         match op
             Str(_, _, t, _, _, fg, _, _, _) => texts.push((t, fg))
-            Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => texts = texts
+            Rect(_, _, _, _, _) | Text(
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => texts = texts
     assert_eq(texts[0], ("Voltare", 0xf0f0f5))
     assert_eq(texts[1], ("Support", 0x6b6b80))
     assert_eq(texts[2], ("GitHub", 0x6b6b80))
@@ -7070,11 +7715,11 @@ fn bench(args List[str])
                 _,
                 _,
                 _,
-            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => dot = dot
+            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => dot = dot
     assert(dot)
 
 @test fn pictures_without_sizes_take_their_own_from_the_fetched_header()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     d := html.parse("<img src=gray8.png><img src=jpeg420.jpg height=58><img src=missing.png>")
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, images.Bitmap]()
@@ -7086,6 +7731,7 @@ fn bench(args List[str])
     mut got := List[List[float]]()
     for op in scene.ops
         match op
+            draw.Op.Clip(_, _, _, _) | draw.Op.Unclip => 0
             draw.Op.Pic(x, y, w, h, src) => got.push([w, h])
             draw.Op.Rect(_, _, _, _, _) => 0
             draw.Op.Text(_, _, _, _, _, _, _) => 0
@@ -7105,6 +7751,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     mut got := List[List[float]]()
     for op in scene.ops
         match op
+            draw.Op.Clip(_, _, _, _) | draw.Op.Unclip => 0
             draw.Op.Pic(x, y, w, h, src) => got.push([w, h])
             draw.Op.Rect(_, _, _, _, _) => 0
             draw.Op.Text(_, _, _, _, _, _, _) => 0
@@ -7145,7 +7792,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     assert_eq(b.message, "no page to go forward to")
 
 @test fn decoded_pictures_go_to_the_host_once()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 300.0, 8.0, 16.0)
     a.g.pixel = true
     a.g.b.doc = html.parse("<img src=gray8.png>")
@@ -7159,7 +7806,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     assert_eq(bitmap_data_lens(second)[0][2], 0)
 
 @test fn a_picture_scrolled_into_view_after_it_was_decoded_still_gets_its_data()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 100.0, 8.0, 16.0)
     a.g.pixel = true
     a.g.b.doc = html.parse("<div style='height: 600px'>top</div><img src=gray8.png>")
@@ -7210,6 +7857,7 @@ fn flat(s gfx.Scene) List[str]
     mut out := List[str]()
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => out = out
             Str(
                 x,
                 y,
@@ -7272,7 +7920,7 @@ fn flat(s gfx.Scene) List[str]
                 _,
                 _,
                 _,
-            ) | Pic(_, _, _, _, _) => max_right = max_right
+            ) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => max_right = max_right
     assert(max_right <= 200.0)
 
 @test fn rounded_corners_cut_the_rectangle_into_strips()
@@ -7307,7 +7955,7 @@ fn flat(s gfx.Scene) List[str]
                 _,
                 _,
                 _,
-            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) => starts = starts
+            ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => starts = starts
     assert_eq(starts.len(), 2)
     assert(starts[1] >= ends[0] + 5.0)
 
@@ -7992,6 +8640,7 @@ fn fwd_slashes(p str) str
     mut found := false
     for op in s.ops
         match op
+            Clip(_, _, _, _) | Unclip => found = found
             Pic(_, _, w, h, p) => if p.starts_with("svg:") and w == 16.0 and h == 16.0
                 found = true
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
@@ -8109,7 +8758,8 @@ fn fwd_slashes(p str) str
     menu.text = "left"
     a.update(menu)
     assert_eq(a.menu_tab, -2)
-    assert(a.menu_rows().contains("Light theme"))
+    ## The page and the chrome are light until the host says the system is dark.
+    assert(a.menu_rows().contains("Dark theme"))
     ## A second click on the button closes its menu.
     a.update(menu)
     assert_eq(a.menu_tab, -1)
@@ -8257,11 +8907,12 @@ fn fwd_slashes(p str) str
 ## The box of picture `op` (x, y, w, h); empty for any other operation.
 fn pic_box(op draw.Op) List[float]
     match op
+        Clip(_, _, _, _) | Unclip => []
         Pic(x, y, w, h, _) => [x, y, w, h]
         Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => []
 
 @test fn pictures_still_coming_keep_their_room_and_arrive_in_a_step()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 300.0, 8.0, 16.0)
     a.g.pixel = true
     a.g.b.lazy_pics = true
@@ -8286,6 +8937,73 @@ fn pic_box(op draw.Op) List[float]
     a.g.b.picture_step()
     assert(not a.g.b.pics_due)
     assert(not a.steps_left())
+
+@test fn pictures_in_the_room_they_reserved_need_no_new_layout()
+    dir := "{env.cwd()}/images/testdata"
+    for case in [("width=37 height=29", 0), ("width=20 height=20", 1)]
+        mut a := Garlic.new(
+            Browser.new("file://{dir}/missing.html", 100, 32),
+            400.0,
+            300.0,
+            8.0,
+            16.0,
+        )
+        a.g.pixel = true
+        a.g.b.lazy_pics = true
+        a.g.b.doc = html.parse("<img src=gray8.png {case.0}>")
+        a.g.b.url = "file://{dir}/page.html"
+        a.g.b.stamp += 1
+        a.g.b.pics_due = true
+        a.g.refresh()
+        before := a.g.b.stamp
+        ## gray8.png is 37 by 29: its own shape keeps the scene.
+        a.g.picture_step()
+        assert_eq(a.g.b.sizes["file://{dir}/gray8.png"], [37, 29])
+        assert_eq(a.g.b.stamp - before, case.1)
+        assert(a.g.b.perf.counts.contains("first.picture.ms"))
+
+@test fn scripts_fetched_ahead_are_used_without_asking_again()
+    mut b := Browser.empty("https://x.test/", 60, 12)
+    b.ld.d = html.parse("<script src=/a.js></script><script src=b.js></script>")
+    b.ld.at = "https://x.test/p/"
+    b.ld.stage = LOAD_SCRIPTS
+    b.ld.serial = 7
+    b.ld.pre_sent = true
+    b.ld.pre_since = time.now_ms()
+    assert(b.waiting())
+    walked := Walked(
+        url: "https://x.test/a.js",
+        failure: "",
+        status: 200,
+        headers: {},
+        text: "var a = 1",
+        cookies: ["https://x.test/a.js k=v"],
+        bytes: 9,
+        requests: 1,
+    )
+    mut other := walked
+    other.text = "var b = 2"
+    f := Fetched(
+        serial: 7,
+        kind: 0,
+        walked: [walked, other],
+        urls: ["https://x.test/a.js", "https://x.test/p/b.js"],
+        sizes: {},
+        bits: {},
+        retries: 0,
+    )
+    ## Another load's scripts are not this one's.
+    mut stale := f
+    stale.serial = 6
+    assert(not b.got_scripts(stale))
+    assert(b.got_scripts(f))
+    assert(not b.waiting())
+    scripts := page_scripts(b.ld.d, b.ld.at, mut b.cj, mut b.cache, b.perf, b.ld.pre)
+    assert_eq(scripts["https://x.test/a.js"], "var a = 1")
+    assert_eq(scripts["https://x.test/p/b.js"], "var b = 2")
+    assert_eq(b.perf.counts["fetched.ahead"], 2)
+    assert_eq(b.perf.counts["requests"], 2)
+    assert(b.cj.header("https://x.test/").contains("k=v"))
 
 @test fn the_window_queues_one_step_at_a_time_until_the_load_is_done()
     url := "{testdata()}/noscript-text.html"
@@ -8371,9 +9089,13 @@ fn pic_box(op draw.Op) List[float]
     assert_eq(sliced_doc.nodes.len(), whole_doc.nodes.len())
 
 @test fn repaints_during_a_sliced_load_wait_for_a_change_and_a_quarter_second()
-    assert(not repaint_due(false, 0, 100000))
-    assert(not repaint_due(true, 1000, 1000 + REPAINT_MS - 1))
-    assert(repaint_due(true, 1000, 1000 + REPAINT_MS))
+    assert(not repaint_due(false, 0, 100000, REPAINT_MS))
+    assert(not repaint_due(true, 1000, 1000 + REPAINT_MS - 1, REPAINT_MS))
+    assert(repaint_due(true, 1000, 1000 + REPAINT_MS, REPAINT_MS))
+    ## A layout of 200 ms spaces them 800 ms apart.
+    assert_eq(repaint_gap(200), 800)
+    assert_eq(repaint_gap(10), REPAINT_MS)
+    assert(not repaint_due(true, 1000, 1000 + 799, repaint_gap(200)))
     mut b := Browser.empty("about:blank", 60, 12)
     b.ld.paint = true
     b.ld.d = html.parse("<p>new text</p>")

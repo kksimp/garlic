@@ -51,7 +51,7 @@ url ─► fetch (std.net) ─► bytes ─► decode ─► HTML tokenizer ─�
 | Decode | `str` | gzip, deflate, br and zstd undone (`body_text`); charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
 | Tokenize | `html` | WHATWG tokenizer driven by the tree builder: data, RCDATA, RAWTEXT, script data (with its escaped states), PLAINTEXT, CDATA in foreign content, tags, attributes, comments, doctype with public and system ids, the full named-reference table (`html/entities.ail`, legacy names without `;`) | parse-error reporting; encoding sniffing is elsewhere |
 | Tree | `html` | WHATWG tree construction: every insertion mode, active formatting elements and the adoption agency algorithm, foster parenting, templates (contents are the template's children), foreign content (SVG, MathML namespaces in `TreeNode.ns`), quirks mode (`Doc.quirks`). html5lib-tests tree-construction (html5lib 1.1 data, no fragment or scripting-on cases): 1515/1516 through `html.parse(src).dump()`. Fragment parsing (13.4, `html.parse_fragment` with a context element) for `innerHTML`, `outerHTML` and `insertAdjacentHTML`, and `DOMParser` documents, through the JS engine's `HtmlParser` hook (`jsdom.PageParser`); tools/conformance h5 through DOMParser: 1583/1753. Shadow trees (DOM §4.8): a shadow root is an element named `#shadow-root` whose `parent` is its host (`TreeNode.shadow` links the host to it), declarative ones (`<template shadowrootmode>`) attached by `Doc.declarative_shadows` after a page parses; layout and `--print` walk the flat tree (`Doc.kids`: a host's shadow children, each `<slot>` replaced by its assigned nodes or its fallback) | `document.write` still uses the engine's small parser; the customizable `<select>` and processing-instruction rules; slot `display` other than `contents` |
-| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a dark screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`; no `::slotted`, `::part` or `:host-context` yet); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements, `@supports`, colors and margins on cells, then the box model in pixels |
+| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`; no `::slotted`, `::part` or `:host-context` yet); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements, `@supports`, colors and margins on cells, then the box model in pixels |
 | Layout | `page` | text cells: block flow, inline runs, whitespace collapsing, word wrap to the window's width, lists, block quotes, `pre`; data tables (one line of text and links per cell, no `colspan`, fits the width) as aligned columns, others as cells joined by ` | ` | CSS box model on the cell grid, then pixels (needs a pixel layer) |
 | Paint | `std.ui` | the text-cell window (`put_styled`), colors per run, link highlighting | pixels, images, fonts (see Dependencies) |
 | Script | none | no JavaScript (decision pending with the designer) | see below |
@@ -71,8 +71,14 @@ way the editor's screen does (ADR 0181).
 
 - **Fetch and follow**: `http`, `https` and local files (redirects followed
   by `std.net`); relative links resolved against the page URL (RFC 3986).
+  A non-ASCII host name (typed, in a link, or in JS `URL`) is sent in its
+  ASCII form, `bücher.example` as `xn--bcher-kva.example` (`page.ascii_host`).
 - **Read**: headings, paragraphs, lists, block quotes, `pre`, horizontal
   rules, simple tables and inline emphasis, wrapped to the window width.
+  Lines break at spaces and where UAX #14 allows inside a run (`unicode.line_segments`
+  via `page.line_pieces`, in text cells and pixels): after hyphens, between Chinese
+  and Japanese characters, never before `。` or `)`. Runs of ASCII letters, digits and
+  `.,:;'"` skip the tables.
   Links are numbered `[3]`, and the title is in the window title.
 - **Navigate**: Tab and Shift-Tab move between links, Enter or a click
   follows, Backspace goes back and Alt-Right forward (the last 16 pages left are kept, tree and scroll place, so neither fetches), Up/Down/PageUp/PageDown/Home/End and the
@@ -110,11 +116,15 @@ way the editor's screen does (ADR 0181).
   `repaints.during.load`, `relayouts`, `relayouts.skipped`, `sheet.builds`
   (page sheets built: one per style version, `css.style_version`, not one
   per layout),
-  `layouts.pixels`, `images` (pictures taken by the window's steps),
-  `first.picture.ms` and `load.complete.ms` (window only: from the start of
-  the load to the first batch of pictures, and to the step that found no
-  picture near the window missing, the counterpart of Chromium's `load`
-  event; these come after the other lines, each on its own line). Image
+  `layouts.pixels`, `cascade.calls` (element cascades the pixel layouts
+  worked out, not kept from an earlier layout), `images` (pictures taken
+  by the window's steps), `pictures.relayouts` (picture batches whose sizes
+  moved the layout), `fetched.ahead` (scripts taken from the background
+  fetch), `first.picture.ms` and `load.complete.ms` (window only: from the
+  start of the load to the first picture the window took, and to the step
+  that found no picture near the window missing, the counterpart of
+  Chromium's `load` event; these come after the other lines, each on its
+  own line). Image
   and favicon requests are timed but not counted as `requests` (they go
   through `images` and `favicon`). Clocks are `time.now_ms`, so phases
   under a millisecond show as 0.
@@ -133,16 +143,22 @@ way the editor's screen does (ADR 0181).
 - **Loading in steps** (the window): a load is a few steps, and the window
   sends a frame after each, handling the clicks, scrolls and keys that came
   meanwhile before the next: (1) the document is fetched and parsed, its
-  style sheets fetched, and it is laid out with `<noscript>` hidden: this
-  frame is the first paint; (2) its scripts and modules are fetched and its
-  engine started; (3) its load runs in slices of about 40 ms
+  style sheets fetched, its scripts sent to the background fetch, and it is
+  laid out with `<noscript>` hidden: this frame is the first paint (the
+  first page of a window waits for the host's page size, not laid out
+  first at a guessed one; the pixel window lays the text cells out only in
+  (5)); (2) its scripts come from the background (the step waits for the
+  `fetched` event, not blocking the window), its modules are fetched and
+  its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
   XMLHttpRequest replies, inserted scripts, modules, sockets, workers) is
   answered, in slices too; a refresh or a script navigation is another (1)
   to (4); (5) the page as the scripts left it is laid out with its sheets
-  (the ones (1) fetched are not fetched again); then the favicon, and the
-  pictures near the window, six per step, each step laying the page out
-  again. Until a picture arrives its `<img>` keeps the room its `width` and
+  (the ones (1) fetched are not fetched again); then the favicon. From the
+  first frame on, the pictures near the window go to the background a
+  batch of sixteen at a time and are taken between script slices; a batch
+  lays the page out again only when a picture's shape differs from the room
+  it was drawn in (during the load, with the next repaint). Until a picture arrives its `<img>` keeps the room its `width` and
   `height` (or CSS) give, drawn as a light placeholder, and one with neither
   has no room. `Browser.step` runs a step; `Garlic.continue_load` asks a
   small task (`step_poster`) to post the next `load-step` event, because
@@ -163,8 +179,10 @@ way the editor's screen does (ADR 0181).
   frame, and runs the next slice. Escape stops the load and keeps the page
   as its scripts left it, with its engine; a link or a typed address leaves
   it. Between slices the page is laid out again only when the scripts
-  changed it and at most every 250 ms (`REPAINT_MS`), with the first
-  frame's sheets. Not cut: one script or one timer callback that runs for
+  changed it and at most every 250 ms (`REPAINT_MS`), or every four
+  layouts' time when a layout takes longer (`repaint_gap`), with the first
+  frame's sheets. Text widths the host measures during a load are laid out
+  with the next repaint, or at the load's end, not in a layout of their own. Not cut: one script or one timer callback that runs for
   seconds, since the engine walks the syntax tree recursively and keeps no
   state a slice could resume from; a step budget inside a script needs a
   resumable interpreter (a bytecode loop or explicit frames). A canvas a
@@ -210,15 +228,39 @@ way the editor's screen does (ADR 0181).
   TLS handshake: MDN `fetch.sheets` 2.5-3.1 s, now about 50 ms; BBC lost
   6-11 of 52 requests per load, now none. Rejected: keeping the HTTP/1.1
   lanes (no HTTP/2, a handshake per origin per lane and batch).
+- **Background fetches** (the window): two tasks (`fetcher`) take jobs from
+  two queues, the page's scripts (with its module preloads) once its
+  render-blocking sheets are in, and the pictures near the window once its first frame
+  is laid out, and post a `fetched` event when one is done
+  (`Garlic.take_fetched`). A job carries plain values (a copy of the jar);
+  the window applies cookies and cache entries in document order, as a
+  side-by-side batch does (`fetch_gots_with`). Results carry their load's
+  serial; those of a load that was left are dropped. A load waits at most
+  30 s for its scripts before fetching them itself. Headless loads fetch
+  inline, as before. Wikipedia Web_browser: pictures used to wait for the
+  load's end (about 5 s); the first is now taken while the scripts run.
 - **Priorities**: render-blocking sheets are fetched first (with the first
-  frame), then the scripts in document order, then, after the load, the
-  pictures. Before a scroll the window fetches only the pictures near what
+  frame), the scripts beside them, then the pictures, during the load. Before a scroll the window fetches only the pictures near what
   it shows (from half a screen above the window to a screen below it, so
   the first two screens of a page not yet scrolled, `near_view`); a
   picture not laid out yet (no size known) takes the box of its element or
   nearest drawn ancestor. The rest keep their placeholders until a scroll
   of a quarter window or more brings them near (`Gui.picture_step`).
   Headless, every picture is fetched as before.
+- **Cascades kept across layouts** (`gfx.layout_kept`, `Gui.casc`): each
+  element's selector cascade and resolved style are kept for the next layout
+  with the same sheet and window size. A number per element (`gfx.prints`)
+  folds in everything matching reads: its type and attributes, its place
+  among its siblings and their types, whether it is empty, its parent's
+  number and its previous element sibling's; a cascade is reused when the
+  number is unchanged, so a change invalidates the node, its descendants
+  and its following siblings. `garlic --bench FILE` prints the second
+  layout after one attribute change (`gfx kept`): Wikipedia's Web_browser
+  page works out 23 of 3,760 cascades again. A class change on the root
+  (Wikipedia's `client-js`) still recomputes everything. Rejected: the
+  document's `changed` list (a node is listed once per load, and the window
+  lays out fresh copies of the load's tree), and Blink-style invalidation
+  sets per attribute (more code than the gain at this size).
 - **Style sharing across layouts**: the page's sheet (linked sheets plus
   `<style>` rules, all indexed) is built once per style version: the linked
   sheets' generation and a hash of every `<style>` element's `media`, text
@@ -346,7 +388,14 @@ a display list.
   host bright and path dimmed at rest), an Agent chip when `--attach` is on,
   a kebab menu, an infobar for an agent's Allow / Deny, and the status as a
   bubble over the page's bottom-left corner (the link under the pointer,
-  prompts, messages). Dark by default, `--light` for Chromium's light look.
+  prompts, messages). Light or dark as the system is (Kaleb, 2026-11-29,
+  like Chrome): light when it is not known (headless runs, and the window
+  until the host sends `appearance`, std.app.30), dark when the host says
+  so; `--light` and `--dark` (or the toolbar menu) fix it. One `dark` flag
+  on the browser drives the chrome, `prefers-color-scheme`, `matchMedia`
+  and `light-dark()`; a page whose root `color-scheme` allows dark (and the
+  system is dark, or it offers only dark) gets Chromium's dark canvas
+  (#121212) and text, any other page stays light.
   No native field: three hosts would give three looks, and the omnibox needs
   its own drawing for the dimmed path and, later, a suggestion dropdown.
   Rejected: copying Chrome's assets (Google branding); the icons are stroked.
@@ -397,12 +446,30 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`), grid
   tracks (`repeat`, `fr`, `minmax`), images with `width`/`height` attributes (an unsized one takes the size its
   header gives: `images.prefetch` fetches them side by side, see
-  "Side-by-side fetches", and `image.dims` reads PNG, JPEG or GIF headers; `image.decode` returns RGBA pixels
-  for a host that can take a bitmap, and the current host still draws `Pic` from the URL),
+  "Side-by-side fetches"). Pictures stay `bytes` from the response to the host: `image.dims` reads the
+  size from a PNG, JPEG, GIF or WebP header and `image.decode` (std.image, chosen by the first bytes, never
+  the address; a JPEG turned upright by its EXIF orientation) gives the RGBA pixels, sent as
+  `img.pixels.base64()`. AVIF and JPEG XL candidates are skipped while another remains. An SVG file is drawn
+  again at the size it is shown (`images.svg_key`). `background-image: url()` is drawn with
+  `background-size`, `background-position` and `background-repeat` (whole tiles only; `cover` is stretched,
+  since `draw.Op` has no clip); its picture is fetched after the first layout (`Scene.wants`) and the page is
+  laid out again. A `mask-image` icon is its picture's alpha in the background colour (`images.mask_key`).
+  Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Output**: `draw.Op.Str`/`Pic`/`Rect` in page pixels plus a rectangle for
-  each link (`Scene.link_at`); the window scrolls by points.
-- **Not yet**: floats, positioning, web fonts,
+  each link (`Scene.link_at`); the window scrolls by points. An `overflow`
+  that hides wraps its content in `Clip` ... `Unclip` (the host cuts at the
+  edge; what lies wholly outside, and words starting past the right edge,
+  are dropped from the scene).
+- **Positioning and stacking**: relative offsets, `translate()` (px and %,
+  also `translateX/Y`, `translate3d`, `matrix`) move a laid-out box; one moved
+  wholly off the page's side is not drawn (parked menus). Absolutes without
+  `width` shrink to fit; a percentage `top` is of the containing block's
+  height. Paint order: positioned and transformed boxes are layers, sorted
+  stably by `z-index` within stacking contexts after the display list is
+  built (`gfx.stacked`, a patch the box tree's paint walk will replace);
+  `auto` margins on flex items take the free space.
+- **Not yet**: floats (partly), relative offsets on inline boxes, web fonts,
   interactive form controls in pixel mode, page-model boxes with pixel
   rectangles, a host text-measuring call. Unverified on a real window.
 
