@@ -83,7 +83,8 @@ tools/garlic/js/
     date.ail        Date, in UTC
     inspect.ail     console.log's layout, as Node's util.inspect
     dom.ail         the DOM: nodes, the change log, selectors, events, timers, forms, location
-    markup.ail      innerHTML: an HTML fragment parser and serialiser
+    markup.ail      innerHTML: the hook to the browser's HTML parser, a fallback parser, the serialiser
+    shadow.ail      shadow trees: attachShadow, shadowRoot, slots and their assignment
     url.ail         URL and URLSearchParams
     docimpl.ail     document.implementation and DOMParser: detached documents
     collections.ail HTMLCollection and HTMLFormControlsCollection
@@ -343,9 +344,32 @@ arrays yet) are a RangeError, not an out-of-memory trap.
 - Selectors (Selectors L4, `vm/selectors.ail`): structural pseudo-classes
   (`:nth-child` family, `:first/last/only-of-type`), `:not`, `:is`, `:where`,
   `:has`, form states (`:checked`, `:disabled`, `:required`, ...), `:root`,
-  `:empty`, `:scope`, `:link`, `:focus`, `:lang`. The fragment parser closes
-  `<p>`, `<li>`, `<dd>`, `<option>`, cells and rows implicitly and inserts
-  `<tbody>`/`<tr>`.
+  `:empty`, `:scope`, `:link`, `:focus`, `:lang`.
+- HTML parsing (`vm/markup.ail`): a browser hands the engine its parser
+  as `Vm.html_parser` (`HtmlParser`; Garlic gives its WHATWG one,
+  html/html.ail), which `innerHTML`, `outerHTML`, `insertAdjacentHTML`
+  (the fragment parsing algorithm with the element, or its parent, as the
+  context) and `DOMParser` use. The nodes are built apart and inserted
+  whole; scripts in them are marked already started and never run, as in
+  Chrome. Without a parser (the engine's CLI) a small fallback parser
+  does the same; `document.write` still uses it.
+- Shadow DOM (DOM §4.8, `vm/shadow.ail`): `attachShadow` (open and closed,
+  the host-name and already-hosting checks), `shadowRoot`, `ShadowRoot`
+  with `host`, `mode`, `activeElement`, `getElementById`, `innerHTML` and
+  queries inside the root; `<slot>` `assignedNodes`/`assignedElements`
+  (`flatten`), `assignedSlot`, `slot`. A root is a node named
+  `#shadow-root` with no parent, linked to its host in `shadow_roots` and
+  `shadow_hosts` and logged as an `attach_shadow` change; nodes in it are
+  connected through the host, custom elements in it upgrade, `getRootNode`
+  stops at it unless `composed`, and composed events (the browser's mouse
+  and key events, or `composed: true`) leave it through the host, with
+  `target` retargeted to the host outside. Declarative roots the parser
+  attached are taken on at load (`Vm.adopt_shadow`). Not yet: manual slot
+  assignment, `slotchange`, `ShadowRoot.styleSheets`, `adoptedStyleSheets`.
+- The window's named properties (HTML §7.2.2.3): a name no script declared
+  finds the element with that id. Text and comments have
+  `next/previousElementSibling` and `remove`/`before`/`after`/
+  `replaceWith`; a DOMException has its legacy `code`.
 - `MutationObserver` (DOM §4.3, `vm/mutation.ail`): every logged change is
   offered to the observers; records for `childList`, `attributes` (with
   `attributeFilter`) and `characterData`, with `subtree`, reach the callback

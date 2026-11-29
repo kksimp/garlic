@@ -1,7 +1,8 @@
-## HTML text in and out of the script's node tree: a small fragment parser
-## for `innerHTML`, `insertAdjacentHTML`, `document.write` and `--page`, and
-## the serialisation `innerHTML` and `outerHTML` read (HTML §13.3). Garlic's
-## own parser builds the real page; this one handles markup scripts write.
+## HTML text in and out of the script's node tree: the hook to the
+## browser's HTML parser for `innerHTML`, `outerHTML`, `insertAdjacentHTML`
+## and DOMParser, a small fallback parser (and the one `document.write` and
+## `--page` use), and the serialisation `innerHTML` and `outerHTML` read
+## (HTML §13.3).
 
 VOID_TAGS := [
     "area",
@@ -81,6 +82,112 @@ pub fn decode_entities(s str) str
             out.push("&")
             i += 1
     out.join("")
+
+## The browser's HTML parser, which a browser hands the engine
+## (`Vm.html_parser`): Garlic's WHATWG parser (html/html.ail). Without one
+## the engine falls back to `parse_into`.
+pub trait HtmlParser
+    ## `src` parsed as a document when `context` is "", else as the
+    ## children of an element named `context` in namespace `ns` (0 HTML,
+    ## 1 SVG, 2 MathML): the fragment parsing algorithm (HTML §13.4).
+    fn parse_html(self, src str, context str, ns int) ParsedHtml
+
+## A parser that finds nothing. Never installed: the native build needs
+## an implementation of `HtmlParser` in every program that calls one (the
+## engine's own CLI has no other).
+pub struct NoHtmlParser
+    pub unused int
+
+impl HtmlParser for NoHtmlParser
+    fn parse_html(self, src str, context str, ns int) ParsedHtml
+        ParsedHtml(
+            nodes: [],
+            ns: [],
+            top: [],
+            doctype: "",
+            public_id: "",
+            system_id: "",
+            doctype_at: -1,
+        )
+
+## What `HtmlParser.parse_html` gives: nodes whose `parent` and `children`
+## index `nodes`, each one's namespace in `ns`, the result's top-level
+## nodes in `top`, and a document's doctype (`doctype_at` is its place
+## among the top nodes, -1 without one).
+pub struct ParsedHtml
+    pub nodes List[DomNode]
+    pub ns List[int]
+    pub top List[int]
+    pub doctype str
+    pub public_id str
+    pub system_id str
+    pub doctype_at int
+
+## Parses `src` as the children of element `context` (-1: a `body`) and
+## appends them to `parent` (HTML §13.4, for `innerHTML`, `outerHTML` and
+## `insertAdjacentHTML`). Scripts in it are marked already started, so
+## they never run (§4.12.1.1); the nodes are built apart and then
+## inserted, so custom elements see a whole tree.
+pub fn Vm.fragment_into(mut self, parent int, src str, context int)
+    mut tag := "body"
+    mut ns := 0
+    if context >= 0 and dom[context].kind == 1
+        host := shadow_hosts.get(context) else context
+        if not dom[host].tag.starts_with("#")
+            tag = dom[host].tag
+            space := self.namespace_of(host)
+            ns = if space == SVG_NS then 1 elif space == MATHML_NS then 2 else 0
+    for p in html_parser
+        got := p.parse_html(src, tag, ns)
+        ids := [self.graft(got, k) for k in got.top]
+        for c in ids
+            self.dom_append(parent, c)
+        return
+    holder := self.dom_create("#fragment", 1, "")
+    self.parse_into(holder, src)
+    for s in self.descendants_by_tag(holder, "script")
+        started_scripts.add(s)
+    for c in dom[holder].children
+        self.dom_append(parent, c)
+
+## Parses `src` as a whole document into the new document node `doc`
+## (DOMParser, HTML §8.5.1), scripting off; false without a page parser.
+pub fn Vm.document_into(mut self, doc int, src str) bool
+    for p in html_parser
+        got := p.parse_html(src, "", 0)
+        for k in 0..got.top.len() + 1
+            if k == got.doctype_at
+                if dt := node_id(self.doctype_node(got.doctype, got.public_id, got.system_id))
+                    self.dom_append(doc, dt)
+            if k < got.top.len()
+                self.dom_append(doc, self.graft(got, got.top[k]))
+        return true
+    false
+
+## Node `k` of a parsed result and its descendants as new nodes, apart
+## from the tree.
+fn Vm.graft(mut self, got ParsedHtml, k int) int
+    id := self.dom_create(got.nodes[k].tag, got.nodes[k].kind, got.nodes[k].text)
+    for a in got.nodes[k].attrs
+        self.set_attr(id, a.name, a.value)
+    if got.nodes[k].kind == 1
+        if got.nodes[k].tag == "script"
+            started_scripts.add(id)
+        up := got.nodes[k].parent
+        if got.ns[k] != 0 or (up >= 0 and got.ns[up] != 0)
+            ## The namespace is kept on the node's object (createElementNS):
+            ## a foreign element's, and an HTML one's in foreign content.
+            v := self.node_value(id)
+            if o := obj_of(v)
+                o.props.set(
+                    "{PRIVATE}ns",
+                    hidden(Str(if got.ns[k] == 1 then SVG_NS elif got.ns[k] == 2 then MATHML_NS else HTML_NS)),
+                )
+                if got.ns[k] == 1
+                    o.proto = proto_of(if got.nodes[k].tag == "svg" then "SVGSVGElement" else "SVGElement")
+    for c in got.nodes[k].children
+        self.dom_append(id, self.graft(got, c))
+    id
 
 ## Parse `src` and append its nodes to `parent`.
 pub fn Vm.parse_into(mut self, parent int, src str)

@@ -33,6 +33,10 @@ pub struct TreeNode
     pub parent int
     pub children List[int]
     pub ns int = 0
+    ## A shadow host's shadow root (DOM §4.8), else -1. A shadow root is an
+    ## element named "#shadow-root" whose `parent` is its host, though the
+    ## host's `children` do not hold it; `Doc.kids` walks the flat tree.
+    pub shadow int = -1
 
 ## A token, as the tokenizer emits it (13.2.5).
 pub enum Token
@@ -59,6 +63,9 @@ pub struct Doc
     pub doctype_at int = -1
     ## The document is in quirks mode (13.2.6.4.1).
     pub quirks bool = false
+    ## How many shadow roots are attached: 0 lets the flat-tree walks
+    ## (`Doc.kids`) and the cascade skip shadow work.
+    pub shadows int = 0
 
 ## Elements that never have content (13.1.2).
 pub VOID := {
@@ -1120,9 +1127,17 @@ struct Builder
     ## The tokenizer state the last token asks for (Data: no change).
     switch_to LexState
     switch_tag str
+    ## The context element of the fragment case (13.4), a node outside the
+    ## tree; -1 when parsing a document.
+    context int
 
 fn Builder.cur(self) int
     if self.stack.len() == 0 then -1 else self.stack[self.stack.len() - 1]
+
+## The adjusted current node (13.2.4.1): the context element while only
+## the root `html` is open in the fragment case, else the current node.
+fn Builder.adjusted(self) int
+    if self.context >= 0 and self.stack.len() == 1 then self.context else self.cur()
 
 ## Whether node `id` is the HTML element `tag`.
 fn Builder.is(self, id int, tag str) bool
@@ -1478,8 +1493,8 @@ fn Builder.adoption(mut self, subject str) bool
 fn Builder.reset_mode(mut self)
     mut k := self.stack.len() - 1
     while k >= 0
-        id := self.stack[k]
         last := k == 0
+        id := if last and self.context >= 0 then self.context else self.stack[k]
         t := if self.nodes[id].ns == 0 then self.nodes[id].tag else ""
         if t == "select"
             if not last
@@ -1576,7 +1591,7 @@ fn Builder.leading_space(mut self, s str, keep bool) str
 fn Builder.html_rules(self, tok Token) bool
     if self.stack.len() == 0
         return true
-    c := self.cur()
+    c := self.adjusted()
     if self.nodes[c].ns == 0
         return true
     match tok
@@ -2768,11 +2783,12 @@ fn Builder.foreign(mut self, tok Token)
         Note(s) => self.insert_comment(s, -1)
         Doctype => return
         Start(tag, attrs, sc) =>
+            ## Reprocessed by the insertion mode's rules for HTML content.
             if BREAKOUT.contains(tag) or (tag == "font" and has_font_attr(attrs))
                 self.leave_foreign()
-                self.process(tok)
+                self.by_mode(self.mode, tok)
                 return
-            c := self.cur()
+            c := self.adjusted()
             ns := self.nodes[c].ns
             mut name := tag
             if ns == 1
@@ -2783,7 +2799,7 @@ fn Builder.foreign(mut self, tok Token)
         End(tag) =>
             if tag == "br" or tag == "p"
                 self.leave_foreign()
-                self.process(tok)
+                self.by_mode(self.mode, tok)
                 return
             mut k := self.stack.len() - 1
             while k > 0
@@ -2825,8 +2841,7 @@ fn adjust_attrs(attrs List[Attr], svg bool) List[Attr]
     out
 
 ## Parses `src` with the tokenizer driven by the tree builder.
-fn parse_with(src str, scripting bool) Doc
-    text := if src.contains("\r") then src.replace("\r\n", "\n").replace("\r", "\n") else src
+fn new_builder(scripting bool) Builder
     root := TreeNode(
         kind: Document,
         tag: "#document",
@@ -2835,7 +2850,7 @@ fn parse_with(src str, scripting bool) Doc
         parent: -1,
         children: [],
     )
-    mut b := Builder(
+    Builder(
         nodes: [root],
         stack: [],
         afe: [],
@@ -2856,10 +2871,13 @@ fn parse_with(src str, scripting bool) Doc
         doctype_at: -1,
         switch_to: Data,
         switch_tag: "",
+        context: -1,
     )
-    mut lx := Lexer(cs: text.chars(), i: 0, state: Data, end_tag: "", cdata: false)
+
+## Feeds the tokens of `lx` to `b` until the end of the input.
+fn run(mut b Builder, mut lx Lexer)
     while true
-        c := b.cur()
+        c := b.adjusted()
         lx.cdata = c >= 0 and b.nodes[c].ns != 0
         tok := lx.next() else
             b.process(Eof)
@@ -2869,6 +2887,8 @@ fn parse_with(src str, scripting bool) Doc
             lx.state = b.switch_to
             lx.end_tag = b.switch_tag
             b.switch_to = Data
+
+fn finish(b Builder) Doc
     Doc(
         nodes: b.nodes,
         doctype: b.doctype,
@@ -2878,6 +2898,47 @@ fn parse_with(src str, scripting bool) Doc
         doctype_at: b.doctype_at,
         quirks: b.quirks,
     )
+
+fn clean_newlines(src str) str
+    if src.contains("\r") then src.replace("\r\n", "\n").replace("\r", "\n") else src
+
+fn parse_with(src str, scripting bool) Doc
+    mut b := new_builder(scripting)
+    mut lx := Lexer(cs: clean_newlines(src).chars(), i: 0, state: Data, end_tag: "", cdata: false)
+    run(mut b, mut lx)
+    finish(b)
+
+## Parses `src` as the children of an element named `context` in
+## namespace `ns` (0 HTML, 1 SVG, 2 MathML), for a document with scripting
+## on or off: the HTML fragment parsing algorithm (13.4) behind `innerHTML`,
+## `insertAdjacentHTML` and `outerHTML`. The nodes are the children of the
+## document's one `html` element (`fragment_root`); the context element is
+## a node outside the tree.
+pub fn parse_fragment(src str, context str, ns int, scripting bool) Doc
+    mut b := new_builder(scripting)
+    ctx := b.create(context, [], ns)
+    html := b.create("html", [], 0)
+    b.nodes[html].parent = 0
+    b.nodes[0].children.push(html)
+    b.stack.push(html)
+    b.context = ctx
+    if ns == 0 and context == "template"
+        b.templates.push(InTemplate)
+    b.reset_mode()
+    state := if ns != 0 then LexState.Data else match context
+        "title" | "textarea" => LexState.Rcdata
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" => LexState.Rawtext
+        "noscript" => if scripting then LexState.Rawtext else LexState.Data
+        "script" => LexState.ScriptData
+        "plaintext" => LexState.Plaintext
+        _ => LexState.Data
+    mut lx := Lexer(cs: clean_newlines(src).chars(), i: 0, state, end_tag: context, cdata: false)
+    run(mut b, mut lx)
+    finish(b)
+
+## The element whose children a `parse_fragment` result's nodes are.
+pub fn Doc.fragment_root(self) int
+    self.nodes[0].children[0]
 
 ## Parses an HTML document.
 pub fn parse(src str) Doc
@@ -3030,6 +3091,129 @@ pub fn Doc.enclosing(self, id int, tag str) int?
             return p
         p = self.nodes[p].parent
     none
+
+# ---- Shadow trees (DOM §4.2.2, §4.8) -------------------------------------
+
+## Attaches element `root` (named "#shadow-root") to `host` as its shadow
+## root: its parent is the host, which does not list it as a child.
+pub fn Doc.attach_shadow(mut self, host int, root int)
+    self.detach(root)
+    self.nodes[root].parent = host
+    self.nodes[host].shadow = root
+    self.shadows += 1
+    self.mark(host)
+
+## The shadow root whose tree holds node `id` (the root itself included),
+## or -1 for a node of the document tree.
+pub fn Doc.tree_scope(self, id int) int
+    if self.shadows == 0
+        return -1
+    mut p := id
+    while p >= 0
+        if self.nodes[p].tag == "#shadow-root"
+            return p
+        p = self.nodes[p].parent
+    -1
+
+## The children of node `id` in the flat tree (CSS Scoping 1 §2.1): a
+## shadow host's are its shadow root's; a `<slot>` of a shadow tree gives
+## way to the nodes assigned to it, or to its own children when it has
+## none (slots are `display: contents`). Without shadow roots, `children`.
+pub fn Doc.kids(self, id int) List[int]
+    if self.shadows == 0
+        return self.nodes[id].children
+    root := self.nodes[id].shadow
+    base := if root >= 0 then self.nodes[root].children else self.nodes[id].children
+    mut any_slot := false
+    for c in base
+        if self.nodes[c].kind == Element and self.nodes[c].tag == "slot"
+            any_slot = true
+            break
+    if not any_slot
+        return base
+    mut out := List[int]()
+    for c in base
+        self.flatten(c, mut out)
+    out
+
+fn Doc.flatten(self, c int, mut out List[int])
+    if self.nodes[c].kind != Element
+        or self.nodes[c].tag != "slot"
+        or self.nodes[c].ns != 0
+        or self.tree_scope(c) < 0
+        out.push(c)
+        return
+    got := self.assigned(c)
+    for k in (if got.len() > 0 then got else self.nodes[c].children)
+        self.flatten(k, mut out)
+
+## The nodes assigned to slot `slot` (DOM §4.2.2.3 "find slottables"): the
+## host's element children whose `slot` attribute is the slot's name, and
+## for the default slot its text children and unnamed elements too. Only
+## the first slot of a name in tree order gets them.
+pub fn Doc.assigned(self, slot int) List[int]
+    root := self.tree_scope(slot)
+    if root < 0
+        return []
+    host := self.nodes[root].parent
+    name := self.attr(slot, "name") else ""
+    if self.first_slot(root, name) != slot
+        return []
+    mut out := List[int]()
+    for c in self.nodes[host].children
+        k := self.nodes[c].kind
+        if (k == Element and (self.attr(c, "slot") else "") == name) or (k == Text and name == "")
+            out.push(c)
+    out
+
+## The first `<slot>` named `name` under node `id`, in tree order, or -1.
+fn Doc.first_slot(self, id int, name str) int
+    for c in self.nodes[id].children
+        if self.nodes[c].kind != Element
+            continue
+        if self.nodes[c].tag == "slot" and (self.attr(c, "name") else "") == name
+            return c
+        found := self.first_slot(c, name)
+        if found >= 0
+            return found
+    -1
+
+## Attaches the declarative shadow roots of a parsed page (HTML §13.2.6.4.4,
+## "a start tag whose tag name is template" with `shadowrootmode`): each
+## such `<template>` whose parent element has no shadow root yet becomes
+## that element's shadow root, holding the template's contents; the
+## template leaves the tree. The root keeps the mode as its `mode`
+## attribute. Nothing is marked changed.
+pub fn Doc.declarative_shadows(mut self)
+    n := self.nodes.len()
+    for t in 0..n
+        if self.nodes[t].kind != Element or self.nodes[t].tag != "template" or self.nodes[t].ns != 0
+            continue
+        mode := (self.attr(t, "shadowrootmode") else "").to_lower()
+        if mode != "open" and mode != "closed"
+            continue
+        host := self.nodes[t].parent
+        if host <= 0
+            or self.nodes[host].kind != Element
+            or self.nodes[host].tag == "#shadow-root"
+            or self.nodes[host].shadow >= 0
+            continue
+        root := self.nodes.len()
+        self.nodes.push(TreeNode(
+            kind: Element,
+            tag: "#shadow-root",
+            attrs: [Attr(name: "mode", value: mode)],
+            text: "",
+            parent: host,
+            children: self.nodes[t].children,
+        ))
+        for c in self.nodes[root].children
+            self.nodes[c].parent = root
+        self.nodes[t].children = []
+        self.nodes[host].children = [c for c in self.nodes[host].children if c != t]
+        self.nodes[t].parent = -1
+        self.nodes[host].shadow = root
+        self.shadows += 1
 
 ## Elements whose text is never shown: scripts, styles and templates.
 NOT_SHOWN := {"script", "style", "template"}
@@ -3295,3 +3479,45 @@ fn check_tree(src str, want List[str])
     assert_eq(d.text(p), "\u{ac}it; \u{a9}2 &")
     # in an attribute, a name without `;` before `=` or a letter stays
     assert_eq((d.attr(p, "title") else ""), "\u{ac} \u{ac}, &notit; &not=x")
+
+## The tags of the children of `id`, `#text` for text.
+fn tags_of(d Doc, ids List[int]) List[str]
+    [if d.nodes[c].kind == Text then "#text" else d.nodes[c].tag for c in ids]
+
+@test fn fragments_parse_in_the_context_element()
+    d := parse_fragment("<td>a<td>b", "tr", 0, true)
+    assert_eq(tags_of(d, d.nodes[d.fragment_root()].children), ["td", "td"])
+    t := parse_fragment("<b>x</b>&amp;", "textarea", 0, true)
+    root := t.fragment_root()
+    assert_eq(tags_of(t, t.nodes[root].children), ["#text"])
+    assert_eq(t.text(root), "<b>x</b>&")
+    s := parse_fragment("<circle/><p>out", "svg", 1, true)
+    kids := s.nodes[s.fragment_root()].children
+    assert_eq(tags_of(s, kids), ["circle", "p"])
+    assert_eq(s.nodes[kids[0]].ns, 1)
+    assert_eq(s.nodes[kids[1]].ns, 0)
+    n := parse_fragment("<noscript><p>x</p></noscript>", "div", 0, true)
+    ns := n.nodes[n.fragment_root()].children[0]
+    assert_eq(tags_of(n, n.nodes[ns].children), ["#text"])
+
+@test fn declarative_shadow_roots_attach_and_slots_flatten()
+    mut d := parse("<div id=h><template shadowrootmode=open><b>s</b><slot name=n></slot><slot>fallback</slot></template><i slot=n>named</i>light</div><p>after")
+    d.declarative_shadows()
+    h := d.first("div") else
+        assert(false)
+        return
+    root := d.nodes[h].shadow
+    assert_eq(d.nodes[root].tag, "#shadow-root")
+    assert_eq(d.nodes[root].parent, h)
+    assert_eq(d.nodes[d.all("template")[0]].parent, -1)
+    assert_eq(tags_of(d, d.nodes[h].children), ["i", "#text"])
+    assert_eq(tags_of(d, d.kids(h)), ["b", "i", "#text"])
+    assert_eq(d.tree_scope(d.nodes[root].children[0]), root)
+    assert_eq(d.tree_scope(h), -1)
+    ## A slot with nothing assigned shows its own children.
+    mut e := parse("<span><template shadowrootmode=closed><slot>fb</slot></template></span>")
+    e.declarative_shadows()
+    s := e.first("span") else
+        assert(false)
+        return
+    assert_eq(e.visible_text(e.kids(s)[0]), "fb")
