@@ -1,0 +1,260 @@
+## Property and binding tables: an object's own properties (`Props`) and a
+## scope's bindings (`Vars`), both in insertion order. A `Map[str, ...]`
+## costs about 700 bytes even for two keys; most objects and scopes hold a
+## few, so a table is two parallel lists searched in order, made on the
+## first key, sized exactly while it is small, and given a hash index of
+## positions once it passes `SMALL_TABLE` keys. Copies of a `Props` or
+## `Vars` value share the table (`copy` makes an independent one).
+
+## Keys a table searches in order before it builds an index.
+SMALL_TABLE := 8
+
+## A removed entry's key in an indexed table, until the table is compacted:
+## a symbol-like key (theirs are "\u{0}@ID:DESC") no script can make.
+DEAD_KEY := "\u{0}@dead"
+
+pub struct Props
+    t ref PropTable?
+
+pub struct PropTable
+    keys List[str]
+    vals List[Prop]
+    ## Each live key's position, once there are more than `SMALL_TABLE`.
+    index ref KeyIndex?
+    ## Removed entries still in the lists (indexed tables only).
+    dead int
+
+pub struct KeyIndex
+    at Map[str, int]
+
+## An object with no properties yet.
+pub fn no_props() Props
+    Props(t: none)
+
+fn index_of_keys(keys List[str]) ref KeyIndex
+    mut at := Map[str, int]()
+    for i in 0..keys.len()
+        if keys[i] != DEAD_KEY
+            at[keys[i]] = i
+    ref KeyIndex(at: at)
+
+## The position of `k` in the table's lists, or -1.
+pub fn Props.find(self, k str) int
+    t := self.t else return -1
+    if ix := t.index
+        return ix.at.get(k) else -1
+    for i in 0..t.keys.len()
+        if t.keys[i] == k
+            return i
+    -1
+
+pub fn Props.contains(self, k str) bool
+    self.find(k) >= 0
+
+pub fn Props.get(self, k str) Prop?
+    i := self.find(k)
+    if i < 0
+        return none
+    t := self.t else return none
+    t.vals[i]
+
+## The property `k`, or an undefined data property when there is none.
+pub fn Props.at(self, k str) Prop
+    self.get(k) else data(Undef)
+
+## The property at position `i` (from `find`), read in place.
+pub fn Props.value_at(self, i int) Value
+    t := self.t else return Undef
+    t.vals[i].value
+
+pub fn Props.is_accessor_at(self, i int) bool
+    t := self.t else return false
+    t.vals[i].accessor
+
+pub fn Props.getter_at(self, i int) Value
+    t := self.t else return Undef
+    t.vals[i].get
+
+pub fn Props.setter_at(self, i int) Value
+    t := self.t else return Undef
+    t.vals[i].set
+
+pub fn Props.writable_at(self, i int) bool
+    t := self.t else return false
+    t.vals[i].writable
+
+pub fn Props.set_value_at(self, i int, v Value)
+    t := self.t else return
+    t.vals[i].value = v
+
+## Add `k` or replace its property, keeping its position.
+pub fn Props.set(mut self, k str, p Prop)
+    t := self.t else
+        self.t = ref PropTable(keys: [k], vals: [p], index: none, dead: 0)
+        return
+    i := self.find(k)
+    if i >= 0
+        t.vals[i] = p
+        return
+    n := t.keys.len()
+    if n < SMALL_TABLE
+        # Exactly sized while small: a push would reserve 16 slots.
+        t.keys = t.keys.concat([k])
+        t.vals = t.vals.concat([p])
+        return
+    t.keys.push(k)
+    t.vals.push(p)
+    if ix := t.index
+        ix.at[k] = n
+    else
+        t.index = index_of_keys(t.keys)
+
+## Replace the value of `k`'s data property, keeping its attributes.
+pub fn Props.set_value(mut self, k str, v Value)
+    i := self.find(k)
+    if i < 0
+        self.set(k, data(v))
+        return
+    t := self.t else return
+    t.vals[i].value = v
+
+pub fn Props.remove(mut self, k str)
+    i := self.find(k)
+    if i < 0
+        return
+    t := self.t else return
+    if ix := t.index
+        ix.at.remove(k)
+        t.keys[i] = DEAD_KEY
+        t.vals[i] = data(Undef)
+        t.dead += 1
+        if t.dead * 2 > t.keys.len()
+            mut ks := List[str]()
+            mut vs := List[Prop]()
+            for j in 0..t.keys.len()
+                if t.keys[j] != DEAD_KEY
+                    ks.push(t.keys[j])
+                    vs.push(t.vals[j])
+            t.index = if ks.len() > SMALL_TABLE then index_of_keys(ks) else none
+            t.keys = ks
+            t.vals = vs
+            t.dead = 0
+        return
+    t.keys = [t.keys[j] for j in 0..t.keys.len() if j != i]
+    t.vals = [t.vals[j] for j in 0..t.vals.len() if j != i]
+
+## The number of properties.
+pub fn Props.len(self) int
+    t := self.t else return 0
+    t.keys.len() - t.dead
+
+pub fn Props.is_empty(self) bool
+    self.len() == 0
+
+## The keys in insertion order.
+pub fn Props.keys(self) List[str]
+    t := self.t else return []
+    if t.dead == 0
+        return t.keys
+    [k for k in t.keys if k != DEAD_KEY]
+
+## The properties in insertion order.
+pub fn Props.values(self) List[Prop]
+    t := self.t else return []
+    if t.dead == 0
+        return t.vals
+    [t.vals[i] for i in 0..t.keys.len() if t.keys[i] != DEAD_KEY]
+
+## An independent copy.
+pub fn Props.copy(self) Props
+    t := self.t else return no_props()
+    keys := self.keys()
+    Props(t: ref PropTable(
+        keys: keys,
+        vals: self.values(),
+        index: if keys.len() > SMALL_TABLE then index_of_keys(keys) else none,
+        dead: 0,
+    ))
+
+## A scope's bindings, as `Props` keeps properties; bindings are never removed.
+pub struct Vars
+    t ref VarTable?
+
+pub struct VarTable
+    names List[str]
+    binds List[Binding]
+    index ref KeyIndex?
+
+pub fn no_vars() Vars
+    Vars(t: none)
+
+## The position of `name` in the table's lists, or -1.
+pub fn Vars.find(self, name str) int
+    t := self.t else return -1
+    if ix := t.index
+        return ix.at.get(name) else -1
+    for i in 0..t.names.len()
+        if t.names[i] == name
+            return i
+    -1
+
+pub fn Vars.contains(self, name str) bool
+    self.find(name) >= 0
+
+pub fn Vars.get(self, name str) Binding?
+    i := self.find(name)
+    if i < 0
+        return none
+    t := self.t else return none
+    t.binds[i]
+
+## The binding at position `i` (from `find`), read in place.
+pub fn Vars.value_at(self, i int) Value
+    t := self.t else return Undef
+    t.binds[i].value
+
+pub fn Vars.ready_at(self, i int) bool
+    t := self.t else return false
+    t.binds[i].ready
+
+pub fn Vars.mutable_at(self, i int) bool
+    t := self.t else return false
+    t.binds[i].mutable
+
+pub fn Vars.set_value_at(self, i int, v Value)
+    t := self.t else return
+    t.binds[i].value = v
+
+## Add `name` or replace its binding.
+pub fn Vars.set(mut self, name str, b Binding)
+    t := self.t else
+        self.t = ref VarTable(names: [name], binds: [b], index: none)
+        return
+    i := self.find(name)
+    if i >= 0
+        t.binds[i] = b
+        return
+    n := t.names.len()
+    if n < SMALL_TABLE
+        t.names = t.names.concat([name])
+        t.binds = t.binds.concat([b])
+        return
+    t.names.push(name)
+    t.binds.push(b)
+    if ix := t.index
+        ix.at[name] = n
+    else
+        t.index = index_of_keys(t.names)
+
+pub fn Vars.len(self) int
+    t := self.t else return 0
+    t.names.len()
+
+## An independent copy (a per-iteration scope, §14.7.4.4).
+pub fn Vars.copy(self) Vars
+    t := self.t else return no_vars()
+    Vars(t: ref VarTable(
+        names: t.names,
+        binds: t.binds,
+        index: if t.names.len() > SMALL_TABLE then index_of_keys(t.names) else none,
+    ))
