@@ -63,8 +63,17 @@ enum Prompt
 struct Browser
     url str
     doc html.Doc
-    ## The page's linked style sheets (`<link rel=stylesheet>`), as one.
+    ## The page's linked style sheets (`<link rel=stylesheet>`), as one;
+    ## `sheet_gen` counts its changes.
     sheet css.Sheet
+    sheet_gen int
+    ## `sheet` and the document's `<style>` rules, all indexed, built once
+    ## per style version `whole_key` (`Browser.whole_sheet`); and the rules
+    ## of it the text cells use, for the key `cell_key`.
+    whole css.Sheet
+    whole_key str
+    cell_sheet css.Sheet
+    cell_key str
     pg page.Page
     scroll int
     focus int
@@ -264,6 +273,7 @@ TIMING_PHASES := [
     "fetch.replies",
     "fetch.sheets",
     "css.parse",
+    "sheet.build",
     "layout.cells",
     "fetch.images",
     "layout.pixels",
@@ -1840,6 +1850,11 @@ fn Browser.empty(url str, width int, height int) Browser
         url,
         doc: d,
         sheet,
+        sheet_gen: 0,
+        whole: sheet,
+        whole_key: "",
+        cell_sheet: sheet,
+        cell_key: "",
         pg: page.layout_with(d, url, width, sheet),
         scroll: 0,
         focus: 0,
@@ -1883,6 +1898,36 @@ fn Browser.empty(url str, width int, height int) Browser
     )
     b
 
+## The key of the page's style: the linked sheets' generation and the
+## document's `css.style_version`. `whole` is built again, and
+## `sheet.builds` counted, only when it changes.
+fn Browser.whole_sheet(mut self) str
+    key := "{self.sheet_gen}:{css.style_version(self.doc)}"
+    if key != self.whole_key
+        t0 := time.now_ms()
+        self.whole = self.sheet
+        css.append(mut self.whole, css.document_sheet(self.doc))
+        self.whole_key = key
+        spent(self.perf, "sheet.build", t0)
+        tally(self.perf, "sheet.builds", 1)
+    key
+
+## Lays the text cells out with the page's sheet for their width.
+fn Browser.lay_cells(mut self)
+    key := "{self.whole_sheet()}:{self.width}"
+    if key != self.cell_key
+        self.cell_sheet = page.for_cells(self.whole, self.width)
+        self.cell_key = key
+    self.pg = page.layout_prepared(self.doc, self.url, self.width, self.cell_sheet)
+
+## The pixel layout `width` pixels wide in a 16:10 window, as
+## `gfx.layout_with`, with the page's sheet (`whole_sheet`).
+fn Browser.lay_pixels(mut self, width float) gfx.Scene
+    self.whole_sheet()
+    high := (width * 5.0 / 8.0).max(1.0)
+    sheet := css.for_size(self.whole, width.to_int().max(1), high.to_int().max(1), true)
+    gfx.layout_env(self.doc, self.url, width, high, sheet, self.sizes, {}, -1)
+
 ## Rows of page the window shows: all but the status row.
 fn Browser.view(self) int
     (self.height - 1).max(1)
@@ -1897,7 +1942,7 @@ fn Browser.scroll_to(mut self, row int)
 fn Browser.relayout(mut self)
     if self.cells
         t0 := time.now_ms()
-        self.pg = page.layout_with(self.doc, self.url, self.width, self.sheet)
+        self.lay_cells()
         spent(self.perf, "layout.cells", t0)
     tally(self.perf, "relayouts", 1)
     self.stamp += 1
@@ -1938,7 +1983,8 @@ fn Browser.revisit(mut self, target str)
         self.url = target
         self.doc = k.doc
         self.sheet = k.sheet
-        self.pg = page.layout_with(self.doc, self.url, self.width, self.sheet)
+        self.sheet_gen += 1
+        self.lay_cells()
         self.stop_workers()
         self.js = none
         self.stamp += 1
@@ -2328,7 +2374,7 @@ fn Browser.paint_progress(mut self)
     self.doc = shown
     if self.cells
         t_cells := time.now_ms()
-        self.pg = page.layout_with(self.doc, self.url, self.width, self.sheet)
+        self.lay_cells()
         spent(self.perf, "layout.cells", t_cells)
     self.stamp += 1
     self.scroll_to(self.scroll)
@@ -2392,8 +2438,9 @@ fn Browser.first_paint(mut self)
         self.perf,
         mut self.ld.sheets,
     )
+    self.sheet_gen += 1
     t_cells := time.now_ms()
-    self.pg = page.layout_with(self.doc, self.url, self.width, self.sheet)
+    self.lay_cells()
     spent(self.perf, "layout.cells", t_cells)
     self.stamp += 1
     self.scroll = 0
@@ -2423,8 +2470,9 @@ fn Browser.finish(mut self, loaded Loaded)
         self.perf,
         mut self.ld.sheets,
     )
+    self.sheet_gen += 1
     t_cells := time.now_ms()
-    self.pg = page.layout_with(self.doc, self.url, self.width, self.sheet)
+    self.lay_cells()
     spent(self.perf, "layout.cells", t_cells)
     self.stamp += 1
     if self.ld.painted
@@ -3275,7 +3323,7 @@ fn Browser.tool(mut self, mut g Guard, name str, a Json) str
                 mut self.sizes,
                 mut self.bits,
             )
-            s := gfx.layout_with(self.doc, self.url, 960.0, self.sheet, self.sizes)
+            s := self.lay_pixels(960.0)
             if name == "screen"
                 return look_answer(look.of(s, 960.0, 640.0, 0.0), a)
             mut lines := ["canvas {s.bg.to_hex()} height {s.height.round()}"]
@@ -3583,9 +3631,14 @@ fn Gui.refresh(mut self)
             spent(self.b.perf, "fetch.images", t_images)
         t_pixels := time.now_ms()
         high := self.area_h.max(1.0)
-        key := "{self.b.stamp}:{self.area_w}:{high}"
+        key := "{self.b.whole_sheet()}:{self.area_w}:{high}"
         if key != self.sheet_key
-            self.page_sheet = gfx.page_sheet(self.b.doc, self.b.sheet, self.area_w, high, true)
+            self.page_sheet = css.for_size(
+                self.b.whole,
+                self.area_w.to_int().max(1),
+                high.to_int().max(1),
+                true,
+            )
             self.sheet_key = key
         self.scene = gfx.layout_env(
             self.b.doc,
@@ -5433,7 +5486,7 @@ fn pixels_dump(mut b Browser, width float)
     )
     spent(b.perf, "fetch.images", t_images)
     t_pixels := time.now_ms()
-    s := gfx.layout_with(b.doc, b.url, width, b.sheet, b.sizes)
+    s := b.lay_pixels(width)
     spent(b.perf, "layout.pixels", t_pixels)
     print("canvas #{s.bg.to_hex().pad_left(6, '0')} height {s.height.round()} ops {s.ops.len()} links {s.hits.len()}")
     for op in s.ops
@@ -5461,7 +5514,7 @@ fn write_marks(mut b Browser, path str, width float) !
         mut b.sizes,
         mut b.bits,
     )
-    s := gfx.layout_with(b.doc, b.url, width, b.sheet, b.sizes)
+    s := b.lay_pixels(width)
     fs.write_text(path, marks_svg(s, width))?
     print("wrote {path}: {s.hits.len()} boxes")
 
@@ -6311,6 +6364,53 @@ fn probe_font(style str) str
     d.detach(p)
     assert_eq(d.text(0), "x")
 
+## Every element's cascade with `css.prepare`'s matcher (ids and classes
+## read once, the ancestor filter, cached positions) equals the cascade
+## that reads the tree, on the test pages, the parity fixtures and a page
+## of sibling, structural and descendant selectors.
+@test fn css_prepared_matching_agrees_with_tree_matching()
+    mut pages := List[str]()
+    for dir in [testdata(), "{env.cwd()}/tools/parity/fixtures"]
+        for name in fs.list_dir(dir) else []
+            if name.ends_with(".html")
+                pages.push(fs.read_text("{dir}/{name}") else "")
+    pages.push(
+        [
+            "<style>.a .b span \{ color: red } div > .b \{ margin: 1px } #m .x ~ i \{ display: none } ",
+            "li:nth-child(2n+1) \{ color: blue } li:last-child \{ color: green } .q > * + * \{ margin-left: 2px } ",
+            ":is(.a, #m) p b \{ font-weight: bold } .zz span \{ color: red } html body .a \{ padding: 1px } ",
+            "ul:not(.a) li:first-of-type \{ color: gray } [data-k] .x \{ color: pink }</style>",
+            "<div class='a  top'><div class=b><span>1</span><p><b>2</b></p></div></div>",
+            "<div id=m data-k=1><p class=x>x</p><b></b><i>i</i><ul class=q><li>1</li><li>2</li><li>3</li></ul></div>",
+        ].join(""),
+    )
+    mut checked := 0
+    for src in pages
+        d := html.parse(src)
+        sheet := css.for_width(css.document_sheet(d), 1000)
+        m := css.prepare(d)
+        for id in 0..d.nodes.len()
+            if d.nodes[id].kind == html.Kind.Element
+                assert_eq(css.cascade_with(d, id, sheet, m), css.cascade(d, id, sheet))
+                checked += 1
+    assert(checked > 500)
+
+## The window builds the page's sheet once per style version, not per
+## layout: a relayout that changes no `<style>` builds none, and a script
+## that inserts a rule builds one.
+@test fn page_sheet_is_built_once_per_style_version()
+    mut b := Browser.empty("about:blank", 80, 24)
+    b.doc = html.parse("<style>p \{ color: red }</style><p>t</p>")
+    b.relayout()
+    b.relayout()
+    b.lay_pixels(400.0)
+    assert_eq(b.perf.counts.get("sheet.builds") else 0, 1)
+    s := b.doc.first("style") else 0
+    b.doc.set_attr(s, "data-garlic-rules", "p \{ color: blue }")
+    b.relayout()
+    assert_eq(b.perf.counts.get("sheet.builds") else 0, 2)
+    assert_eq(b.whole.rules.len(), 2)
+
 @test fn css_selectors_parse_and_match()
     d := html.parse("<div id=m class='a b'><p class=x>1</p><ul><li><a href=h>2</a></ul></div>")
     p := d.first("p")?
@@ -6739,14 +6839,20 @@ fn pixels(src str, width float) gfx.Scene
 #   ail build garlic.ail -o garlic && ./garlic --bench FILE [ROUNDS]
 # Each phase runs ROUNDS times (default 5); the lowest time is printed.
 
-fn bench_run(phase int, src str, d html.Doc, sheet css.Sheet) int
+## One timed phase of `bench`. The layouts take the page sheets built
+## before the rounds (`cells` for 100 columns, `pixels` for 1000 by 625),
+## as the window keeps them across layouts; the "page sheet" phase times
+## that build.
+fn bench_run(phase int, src str, d html.Doc, cells css.Sheet, pixels css.Sheet) int
     if phase == 0
         return html.parse(src).all("a").len()
     if phase == 1
         return css.document_sheet(d).rules.len()
     if phase == 2
-        return page.layout_with(d, "https://x.test/", 100, sheet).rows.len()
-    gfx.layout(d, "https://x.test/", 1000.0, sheet).ops.len()
+        return gfx.page_sheet(d, css.parse("", 0), 1000.0, 625.0, true).rules.len()
+    if phase == 3
+        return page.layout_prepared(d, "https://x.test/", 100, cells).rows.len()
+    gfx.layout_env(d, "https://x.test/", 1000.0, 625.0, pixels, {}, {}, -1).ops.len()
 
 ## `garlic --bench FILE [ROUNDS]`: `args` are the words after `--bench`.
 fn bench(args List[str])
@@ -6758,14 +6864,16 @@ fn bench(args List[str])
         return
     rounds := if args.len() > 1 then (args[1].to_int() else 5) else 5
     d := html.parse(src)
-    sheet := css.document_sheet(d)
-    names := ["html.parse ", "css sheet  ", "page.layout", "gfx.layout "]
-    for phase in 0..4
+    none_linked := css.parse("", 0)
+    cells := page.page_sheet(d, none_linked, 100)
+    pixels := gfx.page_sheet(d, none_linked, 1000.0, 625.0, true)
+    names := ["html.parse ", "css sheet  ", "page sheet ", "page.layout", "gfx.layout "]
+    for phase in 0..5
         mut lo := 1000000000
         mut keep := 0
         for _ in 0..rounds
             t0 := time.now_ms()
-            keep = bench_run(phase, src, d, sheet)
+            keep = bench_run(phase, src, d, cells, pixels)
             dt := time.now_ms() - t0
             if dt < lo
                 lo = dt
