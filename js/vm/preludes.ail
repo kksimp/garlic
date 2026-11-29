@@ -1,0 +1,264 @@
+## The built-in preludes (the web APIs written in JavaScript: netapi,
+## webapi, streams, canvas2d, webgl, platform, mediaapi, workers, esnext)
+## parsed once per process and run from the tree by every engine: pages,
+## workers and tabs. A syntax tree is a value no engine changes, so one
+## parse serves them all. WebGL, the largest (a third of the steps and
+## parse time of starting an engine), is installed on first touch.
+use syntax
+
+## Parsed preludes by name, shared by every engine made with `new_vm_with`
+## from one set: copies share the cache, threads included.
+pub struct Preludes
+    progs Mutex[Map[str, syntax.Program]]
+
+## An empty set.
+pub fn new_preludes() Preludes
+    Preludes(progs: Mutex(Map[str, syntax.Program]()))
+
+## Every prelude name, in the order an engine runs them.
+pub PRELUDE_NAMES := [
+    "esnext",
+    "net",
+    "web",
+    "streams",
+    "canvas",
+    "platform",
+    "media",
+    "clone",
+    "channel",
+    "worker",
+    "scope",
+    "webgl",
+]
+
+## The source of prelude `name`, "" for none.
+fn prelude_source(name str) str
+    match name
+        "esnext" => ESNEXT_PRELUDE
+        "net" => NET_PRELUDE
+        "web" => WEB_PRELUDE
+        "streams" => STREAMS_PRELUDE
+        "canvas" => CANVAS2D_PRELUDE
+        "webgl" => WEBGL_PRELUDE
+        "platform" => PLATFORM_PRELUDE
+        "media" => MEDIA_PRELUDE
+        "clone" => CLONE_PRELUDE
+        "channel" => CHANNEL_PRELUDE
+        "worker" => WORKER_PRELUDE
+        "scope" => SCOPE_PRELUDE
+        _ => ""
+
+## The tree of prelude `name`: parsed on the first ask in the process.
+## Two engines that ask at once may both parse it; either tree serves.
+pub fn Preludes.program(self, name str) syntax.Program ! syntax.JsError
+    with self.progs as mut m
+        if q := m.get(name)
+            return q
+    p := syntax.parse(prelude_source(name))?
+    with self.progs as mut m
+        m[name] = p
+    p
+
+## Parses every prelude not parsed yet (a pool thread does this at start,
+## so the first page finds them ready). It goes from the last an engine
+## runs to the first, so an engine that starts meanwhile parses the others
+## and the two meet in the middle; WebGL, run on first touch, comes last.
+pub fn Preludes.warm(self)
+    n := PRELUDE_NAMES.len()
+    for k in 1..n + 1
+        at := if k == n then n - 1 else n - 1 - k
+        _ := self.program(PRELUDE_NAMES[at]) else continue
+
+## How many preludes are parsed.
+pub fn Preludes.parsed(self) int
+    self.progs.get().len()
+
+## An engine's preludes: the shared trees, and the ones installed on first
+## touch (`defer_prelude`) by name.
+pub struct Boot
+    pub cache Preludes
+    ## Install WebGL on first touch; false runs it at once, as before.
+    pub lazy bool
+    pub groups Map[str, LazyGroup]
+
+## A prelude installed on first touch: the globals it defines, each an
+## accessor until then, and the method it wraps (`hook_key` on `hook_obj`),
+## replaced until then by a native that installs it and calls the wrapper.
+pub struct LazyGroup
+    pub globals List[str]
+    pub hook_obj Value
+    pub hook_key str
+    pub orig Prop
+    ## The method after the install: what the stand-in calls.
+    pub after Value
+    pub installed bool
+
+## An engine's preludes from `cache`, WebGL on first touch.
+pub fn new_boot(cache Preludes) ref Boot
+    ref Boot(cache: cache, lazy: true, groups: {})
+
+## Runs prelude `name` from its shared tree, as `run_script_text` runs a
+## script: its errors go to the console and its steps count.
+pub fn Vm.run_prelude(mut self, name str)
+    prog := self.boot.cache.program(name) else err
+        self.report("Uncaught SyntaxError: {err.msg}")
+        return
+    if v := run_program(prog)
+        v
+    else err
+        report_error(err)
+        if err.limit
+            stopped = true
+
+## Defines prelude `name`'s `globals` (in the order it assigns them) as
+## accessors that install it on first use, and stands in for method
+## `hook_key` of `hook_obj`, which it wraps. Each accessor is enumerable,
+## configurable and found by `in` and `typeof`, as the assigned property
+## is; only its descriptor tells it apart until the install.
+pub fn Vm.defer_prelude(mut self, name str, globals List[str], hook_obj Value, hook_key str)
+    o := obj_of(hook_obj) else return
+    orig := o.props.get(hook_key) else return
+    for g in globals
+        global_obj.props[g] = Prop(
+            value: Undef,
+            get: native_fn("prelude.get.{name}.{g}", "get {g}", 0),
+            set: native_fn("prelude.set.{name}.{g}", "set {g}", 1),
+            accessor: true,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        )
+    length := if f := obj_of(orig.value) then f.props.get("length") else none
+    stand_in := native_fn("prelude.hook.{name}", "", 0)
+    if l := length
+        if s := obj_of(stand_in)
+            s.props["length"] = l
+    o.props[hook_key] = Prop(
+        value: stand_in,
+        get: Undef,
+        set: Undef,
+        accessor: false,
+        enumerable: orig.enumerable,
+        writable: orig.writable,
+        configurable: orig.configurable,
+    )
+    boot.groups[name] = LazyGroup(
+        globals: globals,
+        hook_obj: hook_obj,
+        hook_key: hook_key,
+        orig: orig,
+        after: Undef,
+        installed: false,
+    )
+
+## Whether `p` is still the accessor `defer_prelude` made for `g`.
+fn deferred_accessor(p Prop, name str, g str) bool
+    if not p.accessor
+        return false
+    f := obj_of(p.get) else return false
+    c := f.call else return false
+    match c
+        Native(n) => n == "prelude.get.{name}.{g}"
+        Closure | Bound => false
+
+## Whether `v` is the stand-in method of prelude `name`.
+fn is_stand_in(v Value, name str) bool
+    f := obj_of(v) else return false
+    c := f.call else return false
+    match c
+        Native(n) => n == "prelude.hook.{name}"
+        Closure | Bound => false
+
+## Runs deferred prelude `name` now, once, leaving what the page did in the
+## meantime in place: a global it assigned, deleted or redefined, and its
+## own wrapper of the hooked method. Each global the page left alone gets
+## the same place in key order an eager run gives it. The steps are not the
+## page's, its step limit does not cut the install short, and the script
+## that touched it keeps its strictness.
+pub fn Vm.install_prelude(mut self, name str)
+    grp := boot.groups.get(name) else return
+    if grp.installed
+        return
+    hook := obj_of(grp.hook_obj) else return
+    boot.groups[name].installed = true
+    steps := step_count
+    limit := step_limit
+    strict := global_env.strict
+    step_limit = 0
+    mut kept := Map[str, Prop?]()
+    for g in grp.globals
+        cur := global_obj.props.get(g)
+        if p := cur
+            if deferred_accessor(p, name, g)
+                global_obj.props[g] = data(Undef)
+                continue
+        kept[g] = cur
+    page_hook := hook.props.get(grp.hook_key)
+    hook.props[grp.hook_key] = grp.orig
+    self.run_prelude(name)
+    boot.groups[name].after = if p := hook.props.get(grp.hook_key) then p.value else Value.Undef
+    if p := page_hook
+        if not is_stand_in(p.value, name)
+            hook.props[grp.hook_key] = p
+    else
+        hook.props.remove(grp.hook_key)
+    for g in grp.globals
+        if k := kept.get(g)
+            if p := k
+                global_obj.props[g] = p
+            else
+                global_obj.props.remove(g)
+        elif p := global_obj.props.get(g)
+            # The prelude failed before assigning it.
+            if not p.accessor and p.value == Value.Undef
+                global_obj.props.remove(g)
+    step_count = steps
+    step_limit = limit
+    global_env.strict = strict
+
+## The natives of deferred preludes: `get.NAME.GLOBAL`, `set.NAME.GLOBAL`
+## and `hook.NAME` (the stand-in method).
+pub fn Vm.prelude_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
+    parts := m.split(".")
+    if parts.len() < 2
+        return Undef
+    name := parts[1]
+    self.install_prelude(name)
+    match parts[0]
+        "get" => get(Obj(global_obj), if parts.len() > 2 then parts[2] else "")
+        "set" =>
+            put(Obj(global_obj), if parts.len() > 2 then parts[2] else "", arg_at(args, 0))?
+            Undef
+        _ =>
+            after := if g := boot.groups.get(name) then g.after else Value.Undef
+            call(after, this_val, args)
+
+## The globals WEBGL_PRELUDE assigns, in its order.
+WEBGL_GLOBALS := [
+    "WebGLBuffer",
+    "WebGLTexture",
+    "WebGLProgram",
+    "WebGLShader",
+    "WebGLFramebuffer",
+    "WebGLRenderbuffer",
+    "WebGLVertexArrayObject",
+    "WebGLSampler",
+    "WebGLQuery",
+    "WebGLSync",
+    "WebGLTransformFeedback",
+    "WebGLUniformLocation",
+    "WebGLActiveInfo",
+    "WebGLShaderPrecisionFormat",
+    "WebGLContextEvent",
+    "WebGLRenderingContext",
+    "WebGL2RenderingContext",
+]
+
+## WebGL on first touch: its globals, or a canvas's `getContext` (any kind,
+## since the WebGL wrapper also records a 2D context's kind).
+fn Vm.defer_webgl(mut self)
+    canvas := get(Obj(global_obj), "HTMLCanvasElement") else return
+    if not is_obj(canvas)
+        return
+    proto := get(canvas, "prototype") else return
+    self.defer_prelude("webgl", WEBGL_GLOBALS, proto, "getContext")
