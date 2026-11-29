@@ -1,0 +1,240 @@
+## AES (FIPS 197) and GCM (NIST SP 800-38D) over lists of bytes, and HMAC
+## (RFC 2104), for `crypto.subtle` encrypt, decrypt, sign and verify. Bytes
+## are ints 0..255; GHASH works on four 32-bit words.
+
+## The AES S-box: the inverse in GF(2^8), then the affine map (FIPS 197 §5.1.1).
+fn aes_sbox() List[int]
+    mut inv := [0 for _ in 0..256]
+    for a in 1..256
+        for b in 1..256
+            if gf_mul(a, b) == 1
+                inv[a] = b
+                break
+    mut out := List[int]()
+    for x in 0..256
+        b := inv[x]
+        mut s := b
+        for k in 1..5
+            s = s.bit_xor(b.shl(k).bit_or(b.shr(8 - k)).bit_and(255))
+        out.push(s.bit_xor(0x63))
+    out
+
+## Multiplication in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
+fn gf_mul(a int, b int) int
+    mut x := a
+    mut y := b
+    mut p := 0
+    while y > 0
+        if y.bit_and(1) == 1
+            p = p.bit_xor(x)
+        x = x.shl(1)
+        if x.bit_and(256) != 0
+            x = x.bit_xor(0x11b)
+        y = y.shr(1)
+    p
+
+fn xtime(x int) int
+    y := x.shl(1)
+    if y.bit_and(256) != 0
+        return y.bit_xor(0x11b)
+    y
+
+## A key expanded for encryption (FIPS 197 §5.2): the round keys, 16 bytes
+## each, one after another, and the S-box they were made with.
+pub struct AesKey
+    rounds List[int]
+    nr int
+    sbox List[int]
+
+## The expanded key for a 16-, 24- or 32-byte key; none for another length.
+pub fn aes_expand(key List[int]) AesKey?
+    nk := key.len() / 4
+    if key.len() != 16 and key.len() != 24 and key.len() != 32
+        return none
+    sbox := aes_sbox()
+    nr := nk + 6
+    mut w := key
+    mut rcon := 1
+    for i in nk..(4 * (nr + 1))
+        mut t := [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+        if i % nk == 0
+            t = [sbox[t[1]].bit_xor(rcon), sbox[t[2]], sbox[t[3]], sbox[t[0]]]
+            rcon = xtime(rcon)
+        elif nk > 6 and i % nk == 4
+            t = [sbox[t[0]], sbox[t[1]], sbox[t[2]], sbox[t[3]]]
+        for j in 0..4
+            w.push(w[4 * (i - nk) + j].bit_xor(t[j]))
+    AesKey(rounds: w, nr: nr, sbox: sbox)
+
+## One 16-byte block encrypted (FIPS 197 §5.1).
+pub fn aes_block(k AesKey, input List[int]) List[int]
+    mut s := [input[i].bit_xor(k.rounds[i]) for i in 0..16]
+    for r in 1..(k.nr + 1)
+        # SubBytes and ShiftRows: byte (row, col) is at 4 * col + row.
+        mut t := [0 for _ in 0..16]
+        for c in 0..4
+            for row in 0..4
+                t[4 * c + row] = k.sbox[s[4 * ((c + row) % 4) + row]]
+        if r < k.nr
+            for c in 0..4
+                a0 := t[4 * c]
+                a1 := t[4 * c + 1]
+                a2 := t[4 * c + 2]
+                a3 := t[4 * c + 3]
+                all := a0.bit_xor(a1).bit_xor(a2).bit_xor(a3)
+                t[4 * c] = a0.bit_xor(all).bit_xor(xtime(a0.bit_xor(a1)))
+                t[4 * c + 1] = a1.bit_xor(all).bit_xor(xtime(a1.bit_xor(a2)))
+                t[4 * c + 2] = a2.bit_xor(all).bit_xor(xtime(a2.bit_xor(a3)))
+                t[4 * c + 3] = a3.bit_xor(all).bit_xor(xtime(a3.bit_xor(a0)))
+        s = [t[i].bit_xor(k.rounds[16 * r + i]) for i in 0..16]
+    s
+
+fn words4(b List[int], at int) List[int]
+    mut out := List[int]()
+    for i in 0..4
+        j := at + 4 * i
+        out.push(b[j].shl(24) + b[j + 1].shl(16) + b[j + 2].shl(8) + b[j + 3])
+    out
+
+## X * Y in GF(2^128) with GCM's bit order (SP 800-38D §6.3, Algorithm 1).
+fn gcm_mul(x List[int], y List[int]) List[int]
+    mut z := [0, 0, 0, 0]
+    mut v := y
+    for i in 0..128
+        if x[i / 32].shr(31 - i % 32).bit_and(1) == 1
+            z = [z[0].bit_xor(v[0]), z[1].bit_xor(v[1]), z[2].bit_xor(v[2]), z[3].bit_xor(v[3])]
+        lsb := v[3].bit_and(1)
+        v = [
+            v[0].shr(1),
+            v[1].shr(1).bit_or(v[0].bit_and(1).shl(31)),
+            v[2].shr(1).bit_or(v[1].bit_and(1).shl(31)),
+            v[3].shr(1).bit_or(v[2].bit_and(1).shl(31)),
+        ]
+        if lsb == 1
+            v[0] = v[0].bit_xor(0xe1000000)
+    z
+
+## GHASH (SP 800-38D §6.4) over `data`, zero-padded to whole blocks.
+fn ghash_into(mut y List[int], h List[int], data List[int])
+    mut at := 0
+    while at < data.len()
+        mut blk := List[int]()
+        for i in 0..16
+            blk.push(if at + i < data.len() then data[at + i] else 0)
+        x := words4(blk, 0)
+        y = gcm_mul(
+            [y[0].bit_xor(x[0]), y[1].bit_xor(x[1]), y[2].bit_xor(x[2]), y[3].bit_xor(x[3])],
+            h,
+        )
+        at += 16
+
+fn len_block(a int, c int) List[int]
+    abits := a * 8
+    cbits := c * 8
+    [abits.shr(32), abits.bit_and(0xffffffff), cbits.shr(32), cbits.bit_and(0xffffffff)]
+
+fn word_bytes(ws List[int]) List[int]
+    mut out := List[int]()
+    for w in ws
+        out.push(w.shr(24).bit_and(255))
+        out.push(w.shr(16).bit_and(255))
+        out.push(w.shr(8).bit_and(255))
+        out.push(w.bit_and(255))
+    out
+
+fn inc32(cb List[int]) List[int]
+    mut out := cb
+    mut i := 15
+    while i >= 12
+        out[i] = (out[i] + 1).bit_and(255)
+        if out[i] != 0
+            break
+        i -= 1
+    out
+
+## The pre-counter block J0 (SP 800-38D §7.1 step 2).
+fn gcm_j0(k AesKey, h List[int], iv List[int]) List[int]
+    if iv.len() == 12
+        mut j := iv
+        j.extend([0, 0, 0, 1])
+        return j
+    mut y := [0, 0, 0, 0]
+    ghash_into(mut y, h, iv)
+    l := len_block(0, iv.len())
+    y = gcm_mul([y[0].bit_xor(l[0]), y[1].bit_xor(l[1]), y[2].bit_xor(l[2]), y[3].bit_xor(l[3])], h)
+    word_bytes(y)
+
+## GCTR (SP 800-38D §6.5) from counter block `icb`.
+fn gctr(k AesKey, icb List[int], data List[int]) List[int]
+    mut out := List[int]()
+    mut cb := icb
+    mut at := 0
+    while at < data.len()
+        ks := aes_block(k, cb)
+        for i in 0..16
+            if at + i < data.len()
+                out.push(data[at + i].bit_xor(ks[i]))
+        cb = inc32(cb)
+        at += 16
+    out
+
+fn gcm_tag(k AesKey, h List[int], j0 List[int], aad List[int], c List[int], tag_bytes int) List[int]
+    mut y := [0, 0, 0, 0]
+    ghash_into(mut y, h, aad)
+    ghash_into(mut y, h, c)
+    l := len_block(aad.len(), c.len())
+    y = gcm_mul([y[0].bit_xor(l[0]), y[1].bit_xor(l[1]), y[2].bit_xor(l[2]), y[3].bit_xor(l[3])], h)
+    t := gctr(k, j0, word_bytes(y))
+    t[0..tag_bytes]
+
+## AES-GCM authenticated encryption (SP 800-38D §7.1): the ciphertext with
+## the tag after it, as WebCrypto returns it.
+pub fn gcm_encrypt(
+    key List[int],
+    iv List[int],
+    aad List[int],
+    plain List[int],
+    tag_bytes int,
+) List[int]?
+    k := aes_expand(key) else return none
+    h := words4(aes_block(k, [0 for _ in 0..16]), 0)
+    j0 := gcm_j0(k, h, iv)
+    mut c := gctr(k, inc32(j0), plain)
+    tag := gcm_tag(k, h, j0, aad, c, tag_bytes)
+    c.extend(tag)
+    c
+
+## AES-GCM decryption (SP 800-38D §7.2): none when the tag does not match.
+pub fn gcm_decrypt(
+    key List[int],
+    iv List[int],
+    aad List[int],
+    sealed List[int],
+    tag_bytes int,
+) List[int]?
+    k := aes_expand(key) else return none
+    if sealed.len() < tag_bytes
+        return none
+    c := sealed[0..(sealed.len() - tag_bytes)]
+    h := words4(aes_block(k, [0 for _ in 0..16]), 0)
+    j0 := gcm_j0(k, h, iv)
+    tag := gcm_tag(k, h, j0, aad, c, tag_bytes)
+    if tag != sealed[(sealed.len() - tag_bytes)..]
+        return none
+    gctr(k, inc32(j0), c)
+
+## HMAC (RFC 2104) with SHA-1 or SHA-256 (block size 64).
+pub fn hmac(hash str, key List[int], msg List[int]) List[int]
+    mut k := if key.len() > 64 then hash_bytes(hash, key) else key
+    while k.len() < 64
+        k.push(0)
+    mut inner := [b.bit_xor(0x36) for b in k]
+    inner.extend(msg)
+    mut outer := [b.bit_xor(0x5c) for b in k]
+    outer.extend(hash_bytes(hash, inner))
+    hash_bytes(hash, outer)
+
+fn hash_bytes(hash str, msg List[int]) List[int]
+    if hash == "SHA-1"
+        return digest_sha1(msg)
+    digest_sha256(msg)

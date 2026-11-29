@@ -540,6 +540,24 @@ it comes later for speed, and these frames will move onto it).
   `FontFace` loads at once (Garlic draws with its own fonts).
   `elementFromPoint` is the last element in tree order whose box holds the
   point.
+- Web Crypto (webcrypto.ail, aesgcm.ail): `digest` (SHA-1, SHA-256) and
+  secret keys: `importKey`/`generateKey`/`exportKey` as "raw" for AES-GCM
+  (`encrypt`/`decrypt`, any IV length, `additionalData`, `tagLength`) and
+  HMAC with SHA-1 or SHA-256 (`sign`/`verify`). Other algorithms (RSA,
+  ECDSA, PBKDF2, AES-CBC/CTR) and formats reject with NotSupportedError.
+  `getRandomValues` reads the system's random bytes 4 KiB at a time.
+- Web Animations (platform.ail): `el.animate` returns an `Animation` that
+  runs on the virtual clock and finishes after delay + duration x
+  iterations (`finish` event, `finished` promise); a `forwards`/`both`
+  fill writes the last keyframe into the element's inline style, since
+  nothing interpolates in between. Infinite animations never finish.
+- A `<link rel=stylesheet|preload|modulepreload>` a script inserts fires
+  `load` on the next task without waiting for the fetch (the browser
+  fetches sheets when it lays out), so chunk loaders that wait for it
+  (Turbopack, webpack) go on; a sheet that fails still says `load`.
+- Request bodies cross to the host as text: FormData goes as
+  multipart/form-data and a Blob with its type, but bytes that are not
+  UTF-8 do not survive.
 - BigInt literals (`10n`).
 - Regular expression pattern syntax (§22.2.1): the literal's body and flags
   are checked, and the pattern is checked when the regex engine compiles it.

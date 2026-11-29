@@ -13,6 +13,9 @@ pub struct Outcome
     pub url str
     pub method str
     pub body str
+    ## Whether that navigation is `location.reload()`: the same address,
+    ## loaded again.
+    pub reload bool
     ## Console lines and uncaught errors, in order.
     pub console List[str]
     ## Classic scripts the page wanted that weren't in `scripts` (most often
@@ -245,6 +248,7 @@ pub fn Outcome.absorb(mut self, more Outcome)
         self.url = more.url
         self.method = more.method
         self.body = more.body
+        self.reload = more.reload
     self.console.extend(more.console)
     self.missing.extend(more.missing)
     self.changes += more.changes
@@ -261,6 +265,7 @@ fn Session.collect(mut self, mut d html.Doc) Outcome
         url: "",
         method: "",
         body: "",
+        reload: false,
         console: self.machine.console_out[self.console..],
         missing: [],
         mods: [],
@@ -279,7 +284,8 @@ fn Session.collect(mut self, mut d html.Doc) Outcome
         if r.kind == "navigate" and out.url == ""
             out.url = r.url
             out.method = r.method
-            out.body = r.text
+            out.reload = r.text == "reload"
+            out.body = if out.reload then "" else r.text
         if r.kind == "fetch-script"
             out.missing.push(ScriptAsk(node: r.node, url: r.url))
         if r.kind == "fetch-module"
@@ -899,3 +905,47 @@ fn parses(src str, module bool) bool
         assert(parses(src, false))
     assert(parses("let of = 1; export \{ of };", true))
     assert(not parses("for (let of x) ;", false))
+
+## `location.reload()` asks for the page's own address, marked as a reload
+## (a plain assignment of the same address is not one); and `fetch` sends a
+## FormData as multipart/form-data and a Blob with its type (Fetch §5).
+@test fn reload_is_a_navigation_and_bodies_carry_their_type()
+    src := "<script>location.reload()</script>"
+    mut d := html.parse_scripting(src)
+    s := start(mut d, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s.1.url, "https://r.test/p")
+    assert(s.1.reload)
+    mut d2 := html.parse_scripting("<script>location.href = 'https://r.test/q'</script>")
+    s2 := start(mut d2, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s2.1.reload, false)
+    page := "<script>var f = new FormData(); f.append('a', '1'); fetch('/x', \{method: 'POST', body: f}); fetch('/y', \{method: 'POST', body: new Blob(['\{}'], \{type: 'application/json'})});</script>"
+    mut d3 := html.parse_scripting(page)
+    s3 := start(mut d3, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s3.1.asks.len(), 2)
+    form := s3.1.asks[0].packed
+    assert(form.starts_with("multipart/form-data; boundary="))
+    assert(form.contains("Content-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n"))
+    assert_eq(s3.1.asks[1].packed, "application/json\n\{}")
+
+fn hex_of(bs List[int]) str
+    [b.to_hex().pad_left(2, '0') for b in bs].join("")
+
+fn ascii_of(s str) List[int]
+    bs := s.to_bytes()
+    [bs[i].to_int() for i in 0..bs.len()]
+
+## The engine's AES-GCM and HMAC (js/vm/aesgcm.ail) against SP 800-38D
+## test case 2, FIPS 197 C.3 and RFC 4231 test case 2.
+@test fn aes_gcm_and_hmac_match_their_test_vectors()
+    zero := [0 for _ in 0..16]
+    iv := [0 for _ in 0..12]
+    out := vm.gcm_encrypt(zero, iv, [], zero, 16) else []
+    assert_eq(hex_of(out), "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+    assert_eq(vm.gcm_decrypt(zero, iv, [], out, 16) else [], zero)
+    mut bad := out
+    bad[3] = bad[3].bit_xor(1)
+    assert_eq(vm.gcm_decrypt(zero, iv, [], bad, 16), none)
+    k := vm.aes_expand([i for i in 0..32]) else return
+    assert_eq(hex_of(vm.aes_block(k, [i * 17 for i in 0..16])), "8ea2b7ca516745bfeafc49904b496089")
+    mac := vm.hmac("SHA-256", ascii_of("Jefe"), ascii_of("what do ya want for nothing?"))
+    assert_eq(hex_of(mac), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
