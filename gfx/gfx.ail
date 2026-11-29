@@ -178,9 +178,10 @@ pub fn text_width(text str, size float, bold bool, mono bool) float
     for c in text.chars()
         k := c.code()
         units += if k >= 32 and k <= 126 then WIDTHS[k - 32] else 600
-    ## The host's sans font is wider than Helvetica, so estimates err a
-    ## little wide; lines draw as whole strings, so only wrapping depends on it.
-    scale := if bold then 1.1 else 1.06
+    ## Helvetica's (Arial's) advances, as Chromium measures the common sans
+    ## faces; bold runs about 7% wider. The window measures with the host's
+    ## own font (`Probe`), so these only place text before that and headless.
+    scale := if bold then 1.07 else 1.0
     units.to_float() * size * scale / 1000.0
 
 fn fmax(a float, b float) float
@@ -753,7 +754,13 @@ struct St
     serif bool
     pre bool
     align str
+    ## `line-height` as a multiple of the font size, or 0 when it is a length
+    ## (`lh_px`) or `normal` (both 0: `line_px` gives the font's own).
     lh float
+    lh_px float
+    ## The baseline shift above the parent's baseline in pixels (`sup`,
+    ## `sub`, `vertical-align: super | sub | <length>`).
+    raise float
     href str
     ## The node of the link this text is in, or -1.
     node int
@@ -812,6 +819,9 @@ struct Bx
     ## `overflow` (or `-x`/`-y`) is `hidden`, `clip`, `auto` or `scroll`: the
     ## content is cut at the padding box (CSS Overflow 3 §3).
     clips bool
+    ## `box-sizing: border-box`. The sizes above are border-box sizes either
+    ## way: `box_of` adds the padding and border to content-box ones.
+    border_box bool
 
 fn Bx.boxed(self) bool
     self.bg != none or self.bt > 0.0 or self.br > 0.0 or self.bb > 0.0 or self.bl > 0.0
@@ -892,7 +902,13 @@ fn text_style(tag str, cs Map[str, str], parent St) St
             st.mono = true
             st.pre = true
             st.size = parent.size * 0.9
-        "small" | "sub" | "sup" => st.size = parent.size * 0.83
+        "small" => st.size = parent.size * 0.83
+        "sup" =>
+            st.size = parent.size * 0.83
+            st.raise = parent.raise + ((parent.size / 3.0).floor() + 1.0)
+        "sub" =>
+            st.size = parent.size * 0.83
+            st.raise = parent.raise - ((parent.size / 5.0).floor() + 1.0)
         "big" => st.size = parent.size * 1.17
         "a" =>
             if h := cs.get("href")
@@ -902,18 +918,18 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         "u" | "ins" => st.underline = true
         "s" | "del" | "strike" => st.underline = st.underline
         _ => st.bold = st.bold
-    if tag == "a"
+    ## Only a link is drawn as one: an `a` with no `href` is plain text
+    ## (HTML §15.3.4 styles `a:any-link`).
+    if tag == "a" and cs.get("href") != none
         st.underline = true
         st.color = if st.color == 0xe8e8e8 then 0x9e9eff else LINK
+    if f := cs.get("font")
+        font_parts(f, parent, mut st)
     if fs := cs.get("font-size")
         if k := size_keyword(fs.trim())
             st.size = k
         elif x := length(fs, parent.size, parent.size)
             st.size = x
-    if f := cs.get("font")
-        shorthand := page.font_shorthand(f, st.italic, st.bold)
-        st.italic = shorthand.0
-        st.bold = shorthand.1
     if w := cs.get("font-weight")
         st.bold = page.font_bold(w, parent.bold)
     if s := cs.get("font-style")
@@ -951,11 +967,17 @@ fn text_style(tag str, cs Map[str, str], parent St) St
     if a := cs.get("text-align")
         st.align = a.trim()
     if l := cs.get("line-height")
-        t := l.trim()
-        if x := number(t)
-            st.lh = x
-        elif p := length(t, st.size, st.size)
-            st.lh = p / st.size
+        line_height(l, mut st)
+    if va := cs.get("vertical-align")
+        t := va.trim()
+        if t == "super"
+            st.raise = parent.raise + ((parent.size / 3.0).floor() + 1.0)
+        elif t == "sub"
+            st.raise = parent.raise - ((parent.size / 5.0).floor() + 1.0)
+        elif t == "baseline"
+            st.raise = parent.raise
+        elif x := length(t, st.size, line_px(st))
+            st.raise = parent.raise + x
     if ff := cs.get("font-family")
         low := ff.to_lower()
         if low.contains("mono") or low.contains("courier") or low.contains("consolas")
@@ -968,6 +990,62 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.pre = ws == "pre" or ws == "pre-wrap" or ws == "pre-line"
         st.nowrap = ws == "nowrap"
     st
+
+## `line-height: v` into `st`: a number is kept as a multiple, a length or
+## percentage as pixels (CSS 2.1 §10.8.1), `normal` as neither.
+fn line_height(v str, mut st St)
+    t := v.trim()
+    if t == "normal"
+        st.lh = 0.0
+        st.lh_px = 0.0
+    elif x := number(t)
+        st.lh = x
+        st.lh_px = 0.0
+    elif p := length(t, st.size, st.size)
+        st.lh = 0.0
+        st.lh_px = p
+
+## The `font` shorthand `v` into `st`: style and weight, the size, the
+## line height after a `/` (`normal` when none) and the family (CSS Fonts 4
+## §2.7). A system font keyword sets nothing.
+fn font_parts(v str, parent St, mut st St)
+    shorthand := page.font_shorthand(v, st.italic, st.bold)
+    st.italic = shorthand.0
+    st.bold = shorthand.1
+    ts := tokens(v.trim())
+    mut k := 0
+    while k < ts.len()
+        t := ts[k]
+        mut size_t := t
+        mut lh_t := ""
+        if i := t.find("/")
+            size_t = t.slice(0, i)
+            lh_t = t.slice(i + 1, t.chars().len())
+        mut size := size_keyword(size_t)
+        if size == none
+            and (size_t.ends_with("px") or size_t.ends_with("pt") or size_t.ends_with("em") or size_t.ends_with("%"))
+            size = length(size_t, parent.size, parent.size)
+        if px := size
+            st.size = px
+            mut rest := k + 1
+            if lh_t == "" and rest < ts.len() and ts[rest].starts_with("/")
+                lh_t = ts[rest].slice(1, ts[rest].chars().len())
+                rest += 1
+                if lh_t == "" and rest < ts.len()
+                    lh_t = ts[rest]
+                    rest += 1
+            line_height(if lh_t == "" then "normal" else lh_t, mut st)
+            family := ts[rest..ts.len()].join(" ").to_lower()
+            if family != ""
+                if family.contains("mono")
+                    or family.contains("courier")
+                    or family.contains("consolas")
+                    st.mono = true
+                else
+                    st.mono = false
+                    st.serif = first_family_is_serif(family)
+            return
+        k += 1
 
 ## The box of element `id`, from its tag defaults and cascaded values.
 fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
@@ -1003,6 +1081,7 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         max_height: none,
         aspect: 0.0,
         clips: overflow_clips(cs),
+        border_box: false,
     )
     size := st.size
     match tag
@@ -1193,6 +1272,26 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
                 b.bottom = length(four[2], size, avail)
             if cs.get("left") == none
                 b.left = length(four[3], size, avail)
+    ## `width`, `height` and their limits size the content box unless
+    ## `box-sizing: border-box` (CSS Sizing 3 §4.4); buttons and selects are
+    ## border-box in the UA sheet (HTML §15.5.4).
+    sizing := (cs.get("box-sizing") else "").trim()
+    b.border_box = sizing == "border-box" or (sizing == "" and (tag == "button" or tag == "select"))
+    if not b.border_box
+        dx := b.pl + b.pr + b.bl + b.br
+        dy := b.pt + b.pb + b.bt + b.bb
+        if v := b.width
+            b.width = v + dx
+        if v := b.max_width
+            b.max_width = v + dx
+        if v := b.min_width
+            b.min_width = v + dx
+        if v := b.height
+            b.height = v + dy
+        if v := b.min_height
+            b.min_height = v + dy
+        if v := b.max_height
+            b.max_height = v + dy
     b
 
 ## `aspect-ratio: w / h`, `w/h` or a number as width over height; 0 for
@@ -1359,6 +1458,12 @@ struct Ctx
     view_h float
     ## Whether each element is drawn at all (`Ctx.shows`), by node.
     shown Map[int, bool]
+    ## Narrowest-layout widths of nodes (`min_content`), by node.
+    mins Map[int, float]
+    ## The next `block` call lays its box out without painting its
+    ## background and borders: a table cell, whose row paints them at the
+    ## row's height.
+    bare bool
 
 CONTROLS := {"button", "input", "select", "textarea"}
 FLOW_FLEX := {"flex", "inline-flex"}
@@ -1499,7 +1604,8 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
         return Map[str, str]()
     if cached := self.styles.get(id)
         return cached
-    r := self.cascaded(id)
+    mut r := self.cascaded(id)
+    self.hints(id, mut r)
     owner := self.var_owner_of(id)
     none_own := Map[str, str]()
     mut out := Map[str, str]()
@@ -1619,10 +1725,153 @@ fn Ctx.is_block(mut self, id int, cs Map[str, str]) bool
         return false
     display.starts_with("inline") == false
 
+## Two adjoining margins as one: the larger when both are positive, the
+## more negative when both are negative, else their sum (CSS 2.1 §8.3.1).
+fn collapse(a float, b float) float
+    if a >= 0.0 and b >= 0.0
+        return fmax(a, b)
+    if a < 0.0 and b < 0.0
+        return fmin(a, b)
+    a + b
+
 ## Moves the pending margin into the flow.
 fn Ctx.settle(mut self)
     self.y += self.pend
     self.pend = 0.0
+
+## Sets `name: v` in `r` unless the author's cascade set it: presentational
+## hints rank below every author rule (CSS Cascade 4 §6.1).
+fn hint(mut r Map[str, str], name str, v str)
+    if not r.contains(name)
+        r[name] = v
+
+## A legacy length attribute (`width=85%`, `width=18`) as a CSS length.
+fn attr_length(v str) str?
+    t := v.trim()
+    if t.ends_with("%")
+        return if css_float(t.slice(0, t.chars().len() - 1)) != none then t else none
+    n := css_float(t.replace("px", ""))?
+    if n < 0.0 then none else "{n}px"
+
+## A legacy colour attribute (`bgcolor=ff6600`, `#f6f6ef`, `red`) as CSS.
+fn attr_color(v str) str
+    t := v.trim()
+    if t.chars().len() == 6 and not t.starts_with("#") and color("#{t}") != none
+        return "#{t}"
+    t
+
+## `align` on a block or cell as `text-align`: Chromium's `-webkit-` values
+## also place child blocks (HTML §15.3.3).
+fn attr_align(v str) str?
+    match v.trim().to_lower()
+        "center" | "middle" => "-webkit-center"
+        "right" => "-webkit-right"
+        "left" => "-webkit-left"
+        "justify" => "justify"
+        _ => none
+
+## The `<font size>` sizes 1 to 7 (HTML §15.3.4).
+FONT_SIZES := ["10px", "13px", "16px", "18px", "24px", "32px", "48px"]
+
+## The nearest `table` element above node `id`, or -1.
+fn Ctx.table_of(mut self, id int) int
+    mut p := self.d.nodes[id].parent
+    while p > 0
+        if self.d.nodes[p].tag == "table"
+            return p
+        p = self.d.nodes[p].parent
+    -1
+
+## The presentational hints of element `id`'s attributes (HTML §15.3:
+## `width`, `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`,
+## `border`, `nowrap`, `<center>`, `<font>`), added to its cascade `r`.
+fn Ctx.hints(mut self, id int, mut r Map[str, str])
+    n := self.d.nodes[id]
+    if n.attrs.len() == 0 and n.tag != "center" and n.tag != "td" and n.tag != "th"
+        return
+    tag := n.tag
+    match tag
+        "table" | "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "body" | "col" =>
+            if v := self.d.attr(id, "bgcolor")
+                hint(mut r, "background-color", attr_color(v))
+        _ => r = r
+    match tag
+        "table" | "td" | "th" | "col" | "img" | "hr" | "iframe" =>
+            if v := self.d.attr(id, "width")
+                if l := attr_length(v)
+                    hint(mut r, "width", l)
+        _ => r = r
+    match tag
+        "table" | "td" | "th" | "tr" =>
+            if v := self.d.attr(id, "height")
+                if l := attr_length(v)
+                    hint(mut r, "height", l)
+        _ => r = r
+    match tag
+        "table" =>
+            if v := self.d.attr(id, "align")
+                a := v.trim().to_lower()
+                if a == "center" and not r.contains("margin")
+                    hint(mut r, "margin-left", "auto")
+                    hint(mut r, "margin-right", "auto")
+                elif a == "left" or a == "right"
+                    hint(mut r, "float", a)
+            if v := self.d.attr(id, "cellspacing")
+                if l := attr_length(v)
+                    hint(mut r, "border-spacing", l)
+            if v := self.d.attr(id, "border")
+                bw := css_float(v.trim()) else 1.0
+                if bw > 0.0
+                    hint(mut r, "border", "{bw}px outset #808080")
+        "td" | "th" =>
+            if v := self.d.attr(id, "align")
+                if a := attr_align(v)
+                    hint(mut r, "text-align", a)
+            if v := self.d.attr(id, "valign")
+                hint(mut r, "vertical-align", v.trim().to_lower())
+            if self.d.attr(id, "nowrap") != none
+                hint(mut r, "white-space", "nowrap")
+            t := self.table_of(id)
+            if t >= 0
+                if v := self.d.attr(t, "cellpadding")
+                    if l := attr_length(v)
+                        if not r.contains("padding")
+                            for side in [
+                                "padding-top",
+                                "padding-right",
+                                "padding-bottom",
+                                "padding-left",
+                            ]
+                                hint(mut r, side, l)
+                if v := self.d.attr(t, "border")
+                    if (css_float(v.trim()) else 1.0) > 0.0 and not r.contains("border")
+                        hint(mut r, "border", "1px inset #808080")
+        "tr" | "thead" | "tbody" | "tfoot" =>
+            if v := self.d.attr(id, "align")
+                if a := attr_align(v)
+                    hint(mut r, "text-align", a)
+            if v := self.d.attr(id, "valign")
+                hint(mut r, "vertical-align", v.trim().to_lower())
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "caption" =>
+            if v := self.d.attr(id, "align")
+                if a := attr_align(v)
+                    hint(mut r, "text-align", a)
+        "center" => hint(mut r, "text-align", "-webkit-center")
+        "body" =>
+            if v := self.d.attr(id, "text")
+                hint(mut r, "color", attr_color(v))
+        "font" =>
+            if v := self.d.attr(id, "color")
+                hint(mut r, "color", attr_color(v))
+            if v := self.d.attr(id, "face")
+                hint(mut r, "font-family", v)
+            if v := self.d.attr(id, "size")
+                t := v.trim()
+                mut k := t.to_int() else 3
+                if t.starts_with("+") or t.starts_with("-")
+                    k = 3 + (t.replace("+", "").to_int() else 0)
+                hint(mut r, "font-size", FONT_SIZES[(k.max(1).min(7)) - 1])
+        _ => r = r
 
 ## `cs` plus what the attributes of `a` elements add: the resolved target
 ## and the label.
@@ -1690,19 +1939,13 @@ fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) floa
     text_width(text, size, bold, font == "mono")
 
 fn Ctx.word_atom(mut self, text str, st St) Atom
-    atom_of(
-        WORD,
-        text,
-        self.tw(text, st.size, st.bold, st.italic, font_of(st)),
-        st.size * st.lh,
-        st,
-    )
+    atom_of(WORD, text, self.tw(text, st.size, st.bold, st.italic, font_of(st)), line_px(st), st)
 
 fn Ctx.space_atom(mut self, st St) Atom
-    atom_of(SPACE, " ", self.tw(" ", st.size, st.bold, st.italic, font_of(st)), st.size * st.lh, st)
+    atom_of(SPACE, " ", self.tw(" ", st.size, st.bold, st.italic, font_of(st)), line_px(st), st)
 
 fn Ctx.break_atom(mut self, st St) Atom
-    atom_of(BREAK, "", 0.0, st.size * st.lh, st)
+    atom_of(BREAK, "", 0.0, line_px(st), st)
 
 ## Lays out the pending inline atoms as lines in the column from `x`, `w`
 ## wide.
@@ -1710,8 +1953,9 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
     if self.atoms.len() == 0
         return
     ## In the very wide column `max_content` measures in, nothing is centred
-    ## or pushed right: the extent would be the column's.
-    align := if w >= SHRINK_W then "left" else align0
+    ## or pushed right: the extent would be the column's; nor in the
+    ## one-pixel column `min_content` measures in.
+    align := if w >= SHRINK_W or w <= 1.0 then "left" else align0
     mut line := List[Atom]()
     mut lw := 0.0
     mut lx := x
@@ -1756,7 +2000,7 @@ fn Ctx.avail(self, x float, w float, top float, bottom float)(float, float)
                 right = fmin(right, f.x)
             else
                 left = fmax(left, f.x + f.w)
-    (left, fmax(right - left, 40.0))
+    (left, fmax(right - left, fmin(w, 40.0)))
 
 ## The host font family a style is drawn in.
 fn font_of(st St) str
@@ -1812,6 +2056,7 @@ fn same_look(a St, b St) bool
         and a.ghost == b.ghost
         and a.fade == b.fade
         and a.clear == b.clear
+        and a.raise == b.raise
 
 fn Ctx.has_content(mut self, line List[Atom]) bool
     for a in line
@@ -1823,8 +2068,33 @@ fn Ctx.has_content(mut self, line List[Atom]) bool
 ## text and controls are centred on the text's middle.
 fn atom_asc(a Atom) float
     if a.kind == IMAGE
-        return a.h
-    (a.h - a.size) / 2.0 + a.size * 0.9
+        return a.h + a.st.raise
+    (a.h - a.size) / 2.0 + a.size * 0.9 + a.st.raise
+
+## The height of a line of text in style `st`: its `line-height`, or for
+## `normal` the font's ascent, descent and line gap, each rounded to whole
+## pixels as Chromium does (Arial and Times metrics for sans and serif,
+## DejaVu Sans Mono's for mono; CSS 2.1 §10.8.1).
+fn line_px(st St) float
+    if st.lh_px > 0.0
+        return st.lh_px
+    if st.lh > 0.0
+        return st.size * st.lh
+    normal_line(st.size, font_of(st))
+
+fn normal_line(size float, font str) float
+    if font == "mono"
+        return (size * 0.928).round() + (size * 0.236).round()
+    if font == "serif"
+        return (size * 0.891).round() + (size * 0.216).round() + (size * 0.042).round()
+    (size * 0.905).round() + (size * 0.212).round() + (size * 0.033).round()
+
+## How far below its line box's top a run of text in `st` starts: half the
+## leading (the line height less the font's ascent and descent), as the
+## text's box sits in Chromium (CSS 2.1 §10.8.1); negative under a tight
+## `line-height`.
+fn half_leading(h float, st St) float
+    (h - normal_line(st.size, font_of(st)) + (st.size * 0.033).round()) / 2.0
 
 ## Draws one line of atoms at `y`; `empty` is the height of an empty
 ## line (a `<br>`).
@@ -1846,9 +2116,9 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         asc = fmax(asc, a_asc)
         desc = fmax(desc, a.h - a_asc)
     mut cx := x
-    if align == "center"
+    if align == "center" or align == "-webkit-center"
         cx = x + fmax((w - total) / 2.0, 0.0)
-    elif align == "right" or align == "end"
+    elif align == "right" or align == "end" or align == "-webkit-right"
         cx = x + fmax(w - total, 0.0)
     if self.marker != ""
         first := line[0]
@@ -1856,7 +2126,10 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         if inked(first.st)
             self.ops.push(draw.Op.Str(
                 x: self.marker_x - mw,
-                y: self.y + asc - atom_asc(first),
+                y: self.y
+                    + asc -
+                    atom_asc(first)
+                    + (if first.kind == WORD then half_leading(first.h, first.st) else 0.0),
                 text: self.marker,
                 font: "sans",
                 size: first.size,
@@ -1889,7 +2162,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 if not a.st.clear
                     self.ops.push(draw.Op.Str(
                         x: cx,
-                        y: top,
+                        y: top + half_leading(a.h, a.st),
                         text: text.trim_end(),
                         font: font_of(a.st),
                         size: a.size,
@@ -2287,7 +2560,9 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
                 ## under `line-height: 0` (a picture wrapper's), so it does
                 ## not pile onto its neighbours (review B6).
                 mut ast := st
-                ast.lh = fmax(ast.lh, 1.2)
+                if line_px(ast) < ast.size * 1.2
+                    ast.lh = 1.2
+                    ast.lh_px = 0.0
                 self.add_text(alt, ast)
         return
     if ATOMIC.contains(display) or (tag == "button" and styled_control(cs))
@@ -2305,6 +2580,21 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
     if bx.ml > 0.0 and display.starts_with("inline-")
         self.atoms.push(self.word_atom("", st))
     for c in self.d.nodes[id].children
+        if self.d.nodes[c].kind == Element and self.visible(c)
+            ccs := self.element_style(c)
+            pos := (ccs.get("position") else "").trim()
+            side := (ccs.get("float") else "").trim()
+            if self.is_block(c, ccs)
+                and (ccs.get("display") else "").trim() != "contents"
+                and pos != "absolute"
+                and pos != "fixed"
+                and side != "left"
+                and side != "right"
+                ## A block inside an inline breaks the line and takes the
+                ## column (CSS 2.1 §9.2.1.1).
+                self.flush(self.col_x, self.col_w, st.align)
+                self.block(c, st, self.col_x, self.col_w)
+                continue
         self.inline(c, st, avail)
 
 ## The `display` values laid out as one box on a line (CSS Display 3 §2).
@@ -2676,8 +2966,27 @@ fn Ctx.max_content(mut self, id int, st St) float
         w := text_width(html.collapse(self.d.nodes[id].text).trim(), st.size, st.bold, st.mono)
         self.contents[id] = w
         return w
+    extent := self.extent(id, st, 2.0 * SHRINK_W)
+    self.contents[id] = extent
+    extent
+
+## The width node `id` needs when it wraps wherever it can (its widest word,
+## picture or fixed-width box): laid out in a one-pixel column and measured,
+## then taken back (CSS Sizing 3 §5.1, min-content).
+fn Ctx.min_content(mut self, id int, st St) float
+    if cached := self.mins.get(id)
+        return cached
+    extent := self.extent(id, st, 1.0)
+    self.mins[id] = extent
+    extent
+
+## The right edge of what node `id` draws laid out in a column from 0, `w`
+## wide: its text, pictures, boxes and the element boxes it records. The
+## layout is taken back.
+fn Ctx.extent(mut self, id int, st St, col float) float
     o0 := self.ops.len()
     h0 := self.hits.len()
+    b0 := self.boxes.len()
     y0 := self.y
     p0 := self.pend
     m0 := self.marker
@@ -2686,7 +2995,7 @@ fn Ctx.max_content(mut self, id int, st St) float
     saved_reach := self.reach
     self.reach = 0.0
     f0 := self.floats.len()
-    self.block(id, st, 0.0, 2.0 * SHRINK_W)
+    self.block(id, st, 0.0, col)
     while self.floats.len() > f0
         self.floats.pop()
     mut extent := self.reach
@@ -2703,6 +3012,8 @@ fn Ctx.max_content(mut self, id int, st St) float
             Pic(x, _, w, _, _) => extent = fmax(extent, x + w)
             Text(_, _, _, _, _, _, _) => extent = extent
     self.drop_boxes(o0)
+    while self.boxes.len() > b0
+        self.boxes.pop()
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0
@@ -2713,7 +3024,6 @@ fn Ctx.max_content(mut self, id int, st St) float
     self.atoms = saved
     if extent > 50000.0
         extent = 0.0
-    self.contents[id] = extent
     extent
 
 ## The width of the text in `id` on one line, for shrink-to-fit items.
@@ -2726,6 +3036,8 @@ fn Ctx.intrinsic(mut self, id int, st St) float
 fn Ctx.block(mut self, id int, parent St, x float, w float)
     forced := self.force_h
     self.force_h = -1.0
+    bare := self.bare
+    self.bare = false
     tag := self.d.nodes[id].tag
     cs := self.element_style(id)
     display := cs.get("display") else ""
@@ -2738,14 +3050,30 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
         ## An icon is drawn; one that draws nothing is stood for by its link's label.
         st0 := text_style(tag, self.with_attrs(id, tag, cs), parent)
         if a := self.svg_atom(id, cs, st0, w)
+            bx0 := box_of(tag, cs, st0, w)
+            self.pend = collapse(self.pend, bx0.mt)
             self.atoms.push(a)
-            self.flush(x, w, parent.align)
+            self.flush(x, w, if bx0.ml_auto and bx0.mr_auto then "center" else parent.align)
+            self.pend = collapse(self.pend, bx0.mb)
         elif parent.alt != ""
             self.add_text(parent.alt, parent)
             self.flush(x, w, parent.align)
         return
     ecs := self.with_attrs(id, tag, cs)
-    mut st := text_style(tag, ecs, parent)
+    mut from := parent
+    if tag == "table" and self.d.doctype == ""
+        ## Quirks mode: a table does not inherit the text's size, weight,
+        ## alignment or line height (HTML §15.3.7).
+        from.size = 16.0
+        from.bold = false
+        from.italic = false
+        from.align = "left"
+        from.lh = 0.0
+        from.lh_px = 0.0
+        from.nowrap = false
+        from.pre = false
+    mut st := text_style(tag, ecs, from)
+    st.raise = 0.0
     mut bx := box_of(tag, cs, st, w)
     if forced >= 0.0
         bx.height = forced
@@ -2781,6 +3109,16 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
     if mw := bx.min_width
         if mw > (set_w else (if measuring then 0.0 else inner_w))
             set_w = mw
+    is_table := tag == "table"
+    if is_table
+        ## A table is as wide as its columns want, at most its column's
+        ## width; at least its columns' minimum (CSS 2.1 §17.5.2.2).
+        want := self.table_pref(id, st, cs)
+        frame := bx.pl + bx.pr + bx.bl + bx.br
+        if sw := set_w
+            set_w = fmax(sw, want.0 + frame)
+        else
+            set_w = fmax(fmin(want.1 + frame, inner_w), want.0 + frame)
     if sw := set_w
         if sw < inner_w
             free := inner_w - sw
@@ -2790,17 +3128,27 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
                 left += free / 2.0
             elif bx.ml_auto
                 left += free
+            elif bx.mr_auto
+                left += 0.0
+            elif parent.align == "-webkit-center"
+                left += free / 2.0
+            elif parent.align == "-webkit-right"
+                left += free
             inner_w = sw
-        elif bx.min_width != none
+        elif bx.min_width != none or is_table
             inner_w = sw
     border_w := inner_w
+    if set_w != none
+        ## A box with a set width counts in a measure with its right margin,
+        ## though it may draw nothing (an icon painted by a background).
+        self.reach = fmax(self.reach, left + border_w + bx.mr)
     ## `aspect-ratio` gives a box with no set height its height from its
     ## width (CSS Sizing 4 §5.1).
     if bx.aspect > 0.0 and bx.height == none and not measuring
         bx.height = border_w / bx.aspect
     content_x := left + bx.bl + bx.pl
     content_w := fmax(border_w - bx.bl - bx.br - bx.pl - bx.pr, 1.0)
-    self.pend = fmax(self.pend, bx.mt)
+    self.pend = collapse(self.pend, bx.mt)
     mut slot := -1
     mut top := self.y + self.pend
     positioned := bx.pos == "relative" or bx.pos == "absolute" or bx.pos == "fixed"
@@ -2813,7 +3161,7 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
     if boxed
         self.settle()
         top = self.y
-        if paints and (bx.bg != none or (bx.radius != 0.0 and bx.bt > 0.0))
+        if paints and not bare and (bx.bg != none or (bx.radius != 0.0 and bx.bt > 0.0))
             slot = self.ops.len()
             self.ops.push(draw.Op.Rect(x: left, y: top, w: border_w, h: 0.0, color: 0))
         self.y += bx.bt + bx.pt
@@ -2866,7 +3214,8 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
         ## height is not known here (its block's height is), so it cuts
         ## nothing either (html.duckduckgo.com: `html { height: 100%;
         ## overflow: hidden }` cut the whole page).
-        cuts := bx.clips and tag != "html" and tag != "body"
+        ## The one-pixel column `min_content` measures in cuts nothing.
+        cuts := bx.clips and tag != "html" and tag != "body" and w > 1.0
         sized := not (cs.get("height") else "").contains("%")
         if cuts
             if hh := bx.height
@@ -2934,7 +3283,7 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
                     h: bottom - top,
                     color: st.under,
                 )
-            if paints
+            if paints and not bare
                 ink := tint(bx.bcolor, st)
                 if bx.bt > 0.0
                     self.ops.push(draw.Op.Rect(x: left, y: top, w: border_w, h: bx.bt, color: ink))
@@ -2964,7 +3313,7 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
                     ))
         self.pend = bx.mb
     else
-        self.pend = fmax(self.pend, bx.mb)
+        self.pend = collapse(self.pend, bx.mb)
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -3378,13 +3727,15 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             and fx.basis != "content"
             and not (measuring and fx.basis.ends_with("%"))
             basis = length(fx.basis, ist.size, w)
-        if b := basis
+        if b0 := basis
+            ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
+            b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
             if measuring
                 sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0))
             else
                 sizes.push(b + extra)
         elif bw := ib.width
-            sizes.push(bw + extra)
+            sizes.push(bw + ib.ml + ib.mr)
         else
             sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0)
     mut k := 0
@@ -4137,47 +4488,448 @@ fn Ctx.grid_areas(
             cells.push(b)
     self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs))
 
-fn Ctx.table(mut self, id int, st St, x float, w float)
+## One cell of a table's grid: its node, first row and column, and how
+## many rows and columns it spans.
+struct Cell
+    node int
+    row int
+    col int
+    cols int
+    rows int
+
+## A table's rows (`tr` elements, in order) and its cells placed on the
+## grid (HTML §4.9.12, "forming a table"), `ncols` columns wide.
+struct Grid
+    rows List[int]
+    cells List[Cell]
+    ncols int
+
+## The columns' minimum and maximum widths, whether a cell set the width
+## in pixels, and the largest percentage width a cell gave (0 for none).
+struct Cols
+    mins List[float]
+    maxs List[float]
+    fixed List[bool]
+    pct List[float]
+
+## The cells of row `r`: its visible `td`, `th` and `display: table-cell`
+## children.
+fn Ctx.cells_of(mut self, r int) List[int]
+    mut out := List[int]()
+    for c in self.d.nodes[r].children
+        if self.d.nodes[c].kind == Element and self.visible(c)
+            tag := self.d.nodes[c].tag
+            display := (self.element_style(c).get("display") else "").trim()
+            if display != "none" and (tag == "td" or tag == "th" or display == "table-cell")
+                out.push(c)
+    out
+
+## A `colspan` or `rowspan` attribute as a count from 1 to `hi`; 0 for a
+## `rowspan` of 0 (to the end of the table).
+fn span_of(v str?, hi int) int
+    n := (v else "1").trim().to_int() else 1
+    if n == 0
+        return 0
+    n.max(1).min(hi)
+
+## The grid of table `id`: each cell at the first column its row leaves
+## free of cells spanning down from rows above.
+fn Ctx.grid_of(mut self, id int) Grid
     mut rows := List[int]()
     self.collect_rows(id, mut rows)
+    mut cells := List[Cell]()
+    mut taken := List[int]()
     mut ncols := 0
-    for r in rows
-        ncols = ncols.max(self.items(r).len())
-    if ncols == 0
-        return
-    mut natural := List[float]()
-    for k in 0..ncols
-        natural.push(20.0)
-    for r in rows
-        cells := self.items(r)
-        for k in 0..cells.len()
-            cs := self.element_style(cells[k])
-            cst := text_style(self.d.nodes[cells[k]].tag, cs, st)
-            natural[k] = fmax(natural[k], self.intrinsic(cells[k], cst) + 12.0)
-    mut sum := 0.0
-    for v in natural
-        sum += v
-    scale := if sum > w then w / sum else 1.0
-    mut extra := if sum < w then (w - sum) / ncols.to_float() else 0.0
-    mut widths := List[float]()
-    mut offsets := List[float]()
-    mut at := 0.0
-    for v in natural
-        cw := v * scale + extra
-        widths.push(cw)
-        offsets.push(at)
-        at += cw
-    for r in rows
-        cells := self.items(r)
-        self.row(cells, st, x, widths[0..cells.len()], offsets[0..cells.len()], false, 0.0)
+    for r in 0..rows.len()
+        mut col := 0
+        for c in self.cells_of(rows[r])
+            while col < taken.len() and taken[col] > 0
+                col += 1
+            span := span_of(self.d.attr(c, "colspan"), 1000).max(1)
+            mut down := span_of(self.d.attr(c, "rowspan"), 65534)
+            if down == 0 or down > rows.len() - r
+                down = rows.len() - r
+            while taken.len() < col + span
+                taken.push(0)
+            for k in col..col + span
+                taken[k] = down
+            cells.push(Cell(node: c, row: r, col, cols: span, rows: down))
+            col += span
+            ncols = ncols.max(col)
+        for k in 0..taken.len()
+            if taken[k] > 0
+                taken[k] -= 1
+    Grid(rows, cells, ncols)
 
+## Collects the rows of table `id` and of its row groups.
 fn Ctx.collect_rows(mut self, id int, mut out List[int])
     for c in self.d.nodes[id].children
+        if self.d.nodes[c].kind != Element or not self.visible(c)
+            continue
         tag := self.d.nodes[c].tag
-        if tag == "tr"
+        display := (self.element_style(c).get("display") else "").trim()
+        if display == "none"
+            continue
+        if tag == "tr" or display == "table-row"
             out.push(c)
-        elif tag == "thead" or tag == "tbody" or tag == "tfoot"
+        elif tag == "thead"
+            or tag == "tbody"
+            or tag == "tfoot"
+            or display == "table-row-group"
+            or display == "table-header-group"
+            or display == "table-footer-group"
             self.collect_rows(c, mut out)
+
+## The text style inside row `r` of a table whose style is `st`: through
+## its row group, then the row.
+fn Ctx.row_style(mut self, r int, st St) St
+    mut s := st
+    p := self.d.nodes[r].parent
+    ptag := self.d.nodes[p].tag
+    if ptag == "thead" or ptag == "tbody" or ptag == "tfoot"
+        s = text_style(ptag, self.element_style(p), s)
+    text_style("tr", self.element_style(r), s)
+
+## `border-spacing` (horizontal, vertical) of a table with cascaded values
+## `cs`: 2px by default (HTML §15.3.8), none when borders collapse.
+fn table_spacing(cs Map[str, str], size float) List[float]
+    if (cs.get("border-collapse") else "").trim() == "collapse"
+        return [0.0, 0.0]
+    ts := tokens((cs.get("border-spacing") else "2px").trim())
+    h := if ts.len() > 0 then (length(ts[0], size, 0.0) else 2.0) else 2.0
+    v := if ts.len() > 1 then (length(ts[1], size, 0.0) else h) else h
+    [h, v]
+
+## The minimum and maximum widths of the columns of grid `g` (CSS 2.1
+## §17.5.2.2, automatic layout): from the cells that span one column, then
+## the spanning cells' extra shared out over the columns they span.
+fn Ctx.table_cols(mut self, g Grid, st St, gap float) Cols
+    mut c := Cols(mins: [], maxs: [], fixed: [], pct: [])
+    for k in 0..g.ncols
+        c.mins.push(0.0)
+        c.maxs.push(0.0)
+        c.fixed.push(false)
+        c.pct.push(0.0)
+    mut spanning := List[(int, float, float)]()
+    for i in 0..g.cells.len()
+        cell := g.cells[i]
+        rst := self.row_style(g.rows[cell.row], st)
+        tag := self.d.nodes[cell.node].tag
+        cs := self.element_style(cell.node)
+        bx := box_of(tag, cs, text_style(tag, cs, rst), 2.0 * SHRINK_W)
+        mut lo := self.min_content(cell.node, rst) + bx.pr + bx.br
+        mut hi := fmax(self.max_content(cell.node, rst) + bx.pr + bx.br, lo)
+        if sw := bx.width
+            lo = fmax(lo, sw)
+            hi = lo
+        if cell.cols == 1
+            k := cell.col
+            c.mins[k] = fmax(c.mins[k], lo)
+            c.maxs[k] = fmax(c.maxs[k], hi)
+            if bx.width != none
+                c.fixed[k] = true
+            if p := (cs.get("width") else "").trim().strip_suffix("%")
+                c.pct[k] = fmax(c.pct[k], css_float(p) else 0.0)
+        else
+            spanning.push((i, lo, hi))
+    for sp in spanning
+        cell := g.cells[sp.0]
+        end := (cell.col + cell.cols).min(g.ncols)
+        gaps := gap * (end - cell.col - 1).to_float()
+        mut lo_sum := gaps
+        mut hi_sum := gaps
+        for k in cell.col..end
+            lo_sum += c.mins[k]
+            hi_sum += c.maxs[k]
+        if sp.1 > lo_sum
+            spread(mut c.mins, cell.col, end, sp.1 - lo_sum, c.maxs)
+        if sp.2 > hi_sum
+            spread(mut c.maxs, cell.col, end, sp.2 - hi_sum, c.maxs)
+        for k in cell.col..end
+            c.maxs[k] = fmax(c.maxs[k], c.mins[k])
+    c
+
+## Adds `extra` to `xs[from..to]` in proportion to `by` (equally when those
+## are all 0).
+fn spread(mut xs List[float], from int, to int, extra float, by List[float])
+    mut total := 0.0
+    for k in from..to
+        total += by[k]
+    for k in from..to
+        share := if total > 0.0 then by[k] / total else 1.0 / (to - from).to_float()
+        xs[k] = xs[k] + extra * share
+
+## The widths of columns `c` sharing `room` pixels (CSS 2.1 §17.5.2.2): a
+## percentage column takes its share of the room; below the columns'
+## maximum each column moves from its minimum toward its maximum in step;
+## above it the extra goes to the columns no cell sized (all of them when
+## every column is sized), in proportion to their maximum.
+fn table_fit(c Cols, room float) List[float]
+    n := c.mins.len()
+    mut mins := c.mins
+    mut maxs := c.maxs
+    for k in 0..n
+        if c.pct[k] > 0.0
+            mins[k] = fmax(mins[k], room * c.pct[k] / 100.0)
+            maxs[k] = mins[k]
+    mut lo := 0.0
+    mut hi := 0.0
+    for k in 0..n
+        lo += mins[k]
+        hi += maxs[k]
+    mut out := List[float]()
+    if room <= lo
+        return mins
+    if room < hi
+        t := (room - lo) / (hi - lo)
+        for k in 0..n
+            out.push(mins[k] + (maxs[k] - mins[k]) * t)
+        return out
+    mut auto_max := 0.0
+    mut autos := 0
+    for k in 0..n
+        if not c.fixed[k] and c.pct[k] <= 0.0
+            auto_max += maxs[k]
+            autos += 1
+    extra := room - hi
+    for k in 0..n
+        free := not c.fixed[k] and c.pct[k] <= 0.0
+        mut share := 0.0
+        if autos > 0
+            if free
+                share = if auto_max > 0.0 then maxs[k] / auto_max else 1.0 / autos.to_float()
+        elif hi > 0.0
+            share = maxs[k] / hi
+        else
+            share = 1.0 / n.to_float()
+        out.push(maxs[k] + extra * share)
+    out
+
+## The (minimum, maximum) width of table `id`'s columns and the spacing
+## around them: the width the table's content box wants.
+fn Ctx.table_pref(mut self, id int, st St, cs Map[str, str])(float, float)
+    g := self.grid_of(id)
+    if g.ncols == 0
+        return (0.0, 0.0)
+    sp := table_spacing(cs, st.size)
+    c := self.table_cols(g, st, sp[0])
+    frame := sp[0] * (g.ncols + 1).to_float()
+    mut lo := frame
+    mut hi := frame
+    for k in 0..g.ncols
+        lo += c.mins[k]
+        hi += fmax(c.maxs[k], c.mins[k])
+    (lo, hi)
+
+## Moves the operations, hit boxes and element boxes in the given index
+## ranges down by `dy`.
+fn Ctx.shift_ranges(mut self, o0 int, o1 int, h0 int, h1 int, b0 int, b1 int, dy float)
+    for o in o0..o1
+        self.ops[o] = shifted(self.ops[o], dy)
+    for h in h0..h1
+        hh := self.hits[h]
+        self.hits[h] = Hit(
+            x: hh.x,
+            y: hh.y + dy,
+            w: hh.w,
+            h: hh.h,
+            href: hh.href,
+            node: hh.node,
+            anchor: hh.anchor,
+        )
+    for k in b0..b1
+        b := self.boxes[k]
+        self.boxes[k] = Box(node: b.node, x: b.x, y: b.y + dy, w: b.w, h: b.h, at: b.at)
+
+## A cell laid out and waiting for its row's height: where its operations,
+## hits and boxes are, the slots kept for its background and borders, its
+## column box and its content's height.
+struct Laid
+    cell int
+    o0 int
+    o1 int
+    h0 int
+    h1 int
+    b0 int
+    b1 int
+    bg_slot int
+    edge_slot int
+    x float
+    w float
+    h float
+
+## Lays out table `id` (CSS 2.1 §17, automatic layout, separated borders;
+## collapsed borders as cells that overlap by a border) in its content box
+## from `x`, `w` wide: the caption, then the rows, each as tall as its
+## tallest cell; a cell spanning rows grows the last of them. Cells are
+## placed by `vertical-align` (middle by default) and their backgrounds and
+## borders fill the rows they span.
+fn Ctx.table(mut self, id int, st St, x float, w float)
+    tcs := self.element_style(id)
+    for c in self.d.nodes[id].children
+        if self.d.nodes[c].kind == Element and self.d.nodes[c].tag == "caption" and self.visible(c)
+            self.block(c, st, x, w)
+    g := self.grid_of(id)
+    self.settle()
+    if g.rows.len() == 0
+        return
+    collapsed := (tcs.get("border-collapse") else "").trim() == "collapse"
+    sp := table_spacing(tcs, st.size)
+    mut gap_x := sp[0]
+    mut gap_y := sp[1]
+    mut edge_x := sp[0]
+    mut edge_y := sp[1]
+    if collapsed and g.cells.len() > 0
+        ## Neighbouring cells share one border: they overlap by its width.
+        c0 := g.cells[0].node
+        tag0 := self.d.nodes[c0].tag
+        cs0 := self.element_style(c0)
+        b0 := box_of(tag0, cs0, text_style(tag0, cs0, st), w)
+        gap_x = 0.0 - b0.br
+        gap_y = 0.0 - b0.bb
+        edge_x = 0.0
+        edge_y = 0.0
+    n := g.ncols
+    mut widths := List[float]()
+    if n > 0
+        cols := self.table_cols(g, st, gap_x)
+        widths = table_fit(cols, w - 2.0 * edge_x - gap_x * (n - 1).to_float())
+    mut offsets := List[float]()
+    mut at := edge_x
+    for k in 0..n
+        offsets.push(at)
+        at += widths[k] + gap_x
+    mut tops := List[float]()
+    mut open := List[Laid]()
+    mut y := self.y + edge_y
+    mut next := 0
+    for r in 0..g.rows.len()
+        row := g.rows[r]
+        rst := self.row_style(row, st)
+        rcs := self.element_style(row)
+        rbx := box_of("tr", rcs, rst, w)
+        tops.push(y)
+        mut rh := rbx.height else 0.0
+        while next < g.cells.len() and g.cells[next].row == r
+            cell := g.cells[next]
+            end := (cell.col + cell.cols).min(n)
+            cx := x + offsets[cell.col]
+            mut cw := 0.0
+            for k in cell.col..end
+                cw += widths[k]
+            cw += gap_x * (end - cell.col - 1).to_float()
+            tag := self.d.nodes[cell.node].tag
+            cs := self.element_style(cell.node)
+            cst := text_style(tag, self.with_attrs(cell.node, tag, cs), rst)
+            bx := box_of(tag, cs, cst, cw)
+            mut bg_slot := -1
+            if inked(cst) and (bx.bg != none or rbx.bg != none)
+                bg_slot = self.ops.len()
+                self.ops.push(no_op())
+            mut edge_slot := -1
+            if inked(cst) and (bx.bt > 0.0 or bx.br > 0.0 or bx.bb > 0.0 or bx.bl > 0.0)
+                edge_slot = self.ops.len()
+                for k in 0..4
+                    self.ops.push(no_op())
+            o0 := self.ops.len()
+            h0 := self.hits.len()
+            b0 := self.boxes.len()
+            self.y = y
+            self.pend = 0.0
+            self.bare = true
+            self.block(cell.node, rst, cx, cw)
+            ch := self.y + self.pend - y
+            self.pend = 0.0
+            open.push(Laid(
+                cell: next,
+                o0,
+                o1: self.ops.len(),
+                h0,
+                h1: self.hits.len(),
+                b0,
+                b1: self.boxes.len(),
+                bg_slot,
+                edge_slot,
+                x: cx,
+                w: cw,
+                h: ch,
+            ))
+            if cell.rows == 1
+                rh = fmax(rh, ch)
+            next += 1
+        ## A cell spanning down to this row makes the rows it spans tall
+        ## enough together.
+        for l in open
+            cell := g.cells[l.cell]
+            if cell.rows > 1 and cell.row + cell.rows - 1 == r
+                rh = fmax(rh, l.h - (y - tops[cell.row]))
+        mut still := List[Laid]()
+        for l in open
+            cell := g.cells[l.cell]
+            if cell.row + cell.rows - 1 == r
+                self.finish_cell(l, g, st, tops[cell.row], y + rh - tops[cell.row])
+            else
+                still.push(l)
+        open = still
+        y += rh + gap_y
+    self.y = y - gap_y + edge_y
+    self.pend = 0.0
+
+## Places laid-out cell `l` in its rows: `top` and `tall` are the rows' top
+## and height together. Moves its content by `vertical-align` and paints
+## its background (or its row's) and borders over that height.
+fn Ctx.finish_cell(mut self, l Laid, g Grid, st St, top float, tall float)
+    cell := g.cells[l.cell]
+    row := g.rows[cell.row]
+    rst := self.row_style(row, st)
+    rcs := self.element_style(row)
+    tag := self.d.nodes[cell.node].tag
+    cs := self.element_style(cell.node)
+    cst := text_style(tag, self.with_attrs(cell.node, tag, cs), rst)
+    bx := box_of(tag, cs, cst, l.w)
+    mut va := (cs.get("vertical-align") else "").trim()
+    if va == ""
+        va = (rcs.get("vertical-align") else "middle").trim()
+    free := tall - l.h
+    dy := if va == "middle"
+        or va == "center" then free / 2.0 else (if va == "bottom" then free else 0.0)
+    if dy > 0.5
+        self.shift_ranges(l.o0, l.o1, l.h0, l.h1, l.b0, l.b1, dy)
+    for k in l.b0..l.b1
+        b := self.boxes[k]
+        if b.node == cell.node
+            self.boxes[k] = Box(node: b.node, x: b.x, y: top, w: b.w, h: tall, at: b.at)
+    if l.bg_slot >= 0
+        rbx := box_of("tr", rcs, rst, l.w)
+        mut fill := rbx.bg
+        if own := bx.bg
+            fill = own
+        if bg := fill
+            self.ops[l.bg_slot] = draw.Op.Rect(
+                x: l.x,
+                y: top,
+                w: l.w,
+                h: tall,
+                color: tint(bg, cst),
+            )
+    if l.edge_slot >= 0
+        ink := tint(bx.bcolor, cst)
+        self.ops[l.edge_slot] = draw.Op.Rect(x: l.x, y: top, w: l.w, h: bx.bt, color: ink)
+        self.ops[l.edge_slot + 1] = draw.Op.Rect(
+            x: l.x,
+            y: top + tall - bx.bb,
+            w: l.w,
+            h: bx.bb,
+            color: ink,
+        )
+        self.ops[l.edge_slot + 2] = draw.Op.Rect(x: l.x, y: top, w: bx.bl, h: tall, color: ink)
+        self.ops[l.edge_slot + 3] = draw.Op.Rect(
+            x: l.x + l.w - bx.br,
+            y: top,
+            w: bx.br,
+            h: tall,
+            color: ink,
+        )
 
 ## Lays `d` out in a column `width` pixels wide with `sheet` (the linked
 ## style sheets) before the document's own.
@@ -4255,7 +5007,9 @@ pub fn layout_env(
         serif: false,
         pre: false,
         align: "left",
-        lh: 1.3,
+        lh: 0.0,
+        lh_px: 0.0,
+        raise: 0.0,
         href: "",
         node: -1,
         upper: false,
@@ -4303,6 +5057,8 @@ pub fn layout_env(
         view_w: width,
         view_h: height,
         shown: {},
+        mins: {},
+        bare: false,
     )
     ## `color-scheme: ... dark` on the root: the screen is dark, so the
     ## default text is light (CSS Color Adjust 1). The root's cascade is kept
@@ -4623,7 +5379,8 @@ fn pics_in(s Scene) List[List[float]]
     assert_eq(text_at(s, "two").len(), 2)
     assert_eq(text_at(s, "three").len(), 0)
     assert_eq(text_at(s, "four").len(), 0)
-    assert_near(text_at(s, "after")[1], 40.0, 1.0)
+    ## 40 px down, plus half the leading of a 20 px line of 16 px text.
+    assert_near(text_at(s, "after")[1], 41.5, 1.0)
     assert_eq(text_at(s, "folded").len(), 0)
     wide := test_scene(
         "<style>body \{ margin: 0 } .n \{ width: 60px; overflow: hidden; white-space: nowrap }</style><div class=n>abcdefghijklmnopqrstuvwxyz</div>",
@@ -4769,3 +5526,90 @@ fn pics_in(s Scene) List[List[float]]
     assert_near(rect_in(s, 0x00ff00)[2], 300.0, 0.5)
     assert_near(rect_in(s, 0x0000ff)[3], 30.0, 0.5)
     assert_eq(text_at(s, "l3").len(), 0)
+
+@test fn width_sizes_the_content_box_unless_box_sizing_says_border_box()
+    src := """
+        <style>body \{ margin: 0 } div \{ width: 300px; padding: 20px; border: 5px solid #333333 } .c \{ background: #ff0000 } .b \{ box-sizing: border-box; background: #00ff00 } .m \{ max-width: 100px; border: 0; background: #0000ff }</style>
+        <div class=c>one</div><div class=b>two</div><div class=m>three</div>
+        """
+    s := test_scene(src, 800.0)
+    assert_near(rect_in(s, 0xff0000)[2], 350.0, 0.5)
+    assert_near(rect_in(s, 0x00ff00)[2], 300.0, 0.5)
+    assert_near(rect_in(s, 0x0000ff)[2], 140.0, 0.5)
+
+@test fn normal_line_height_follows_the_font_metrics()
+    s := test_scene("<style>body \{ margin: 0 } p \{ margin: 0 }</style><p>one<br>two</p>", 400.0)
+    assert_near(text_at(s, "two")[1] - text_at(s, "one")[1], 18.0, 0.01)
+    set := test_scene(
+        "<style>body \{ margin: 0; font: 20px/1.5 serif } p \{ margin: 0 } span \{ font-size: 10px }</style><p>one<br>two</p><p style='line-height: 30px'>x<br><span>y</span></p>",
+        400.0,
+    )
+    assert_near(text_at(set, "two")[1] - text_at(set, "one")[1], 30.0, 0.01)
+    ## A length line height is inherited as pixels, not as a ratio: the
+    ## small text's line is 30 px, its glyphs sit on the shared baseline.
+    assert_near(text_at(set, "y")[1] - text_at(set, "x")[1], 35.5, 1.0)
+    assert_near(normal_line(16.0, "sans"), 18.0, 0.01)
+    assert_near(normal_line(32.0, "sans"), 37.0, 0.01)
+    assert_near(normal_line(24.0, "serif"), 27.0, 0.01)
+    assert_near(normal_line(16.0, "mono"), 19.0, 0.01)
+
+@test fn sup_and_sub_shift_off_the_baseline_and_a_without_href_is_text()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><p>x<sup>up</sup>y<sub>down</sub></p><p><a name=n>plain</a> <a href=/l>link</a></p>",
+        600.0,
+    )
+    base := text_at(s, "x")[1]
+    assert(text_at(s, "up")[1] < base - 3.0)
+    assert(text_at(s, "down")[1] > base + 2.0)
+    assert_eq(ink_of(s, "plain"), INK)
+    assert_eq(ink_of(s, "link"), LINK)
+
+@test fn table_columns_shrink_to_their_content_and_cells_span()
+    src := """
+        <style>body \{ margin: 0 } td \{ padding: 0 }</style>
+        <table cellspacing=0><tr><td>aaaa</td><td>b</td><td>cc</td></tr><tr><td colspan=2 bgcolor=#ff0000>spanning both</td><td>c</td></tr><tr><td rowspan=2>tall</td><td>x</td><td>y</td></tr><tr><td>x2</td><td>y2</td></tr></table>
+        """
+    s := test_scene(src, 1000.0)
+    ## Shrink-to-fit: the table is as wide as its widest cells, not the page.
+    span := rect_in(s, 0xff0000)
+    assert(span[2] < 200.0)
+    assert_near(span[0], 0.0, 0.5)
+    ## The spanning cell covers two columns; the third starts after it.
+    assert_near(text_at(s, "c")[0], span[2], 1.0)
+    assert_near(text_at(s, "cc")[0], span[2], 1.0)
+    assert(text_at(s, "b")[0] > text_at(s, "aaaa")[0] + 20.0)
+    ## The cell spanning two rows sits beside both; the next row's cells
+    ## start in its second column.
+    assert_near(text_at(s, "x2")[0], text_at(s, "x")[0], 0.5)
+    assert(text_at(s, "x2")[1] > text_at(s, "x")[1] + 10.0)
+    assert_near(text_at(s, "tall")[1], (text_at(s, "x")[1] + text_at(s, "x2")[1]) / 2.0, 1.0)
+
+@test fn table_attributes_size_colour_and_centre_it()
+    src := """
+        <style>body \{ margin: 0 }</style>
+        <center><table width=50% bgcolor=#00ff00 cellpadding=4 cellspacing=0><tr><td>left</td><td align=right valign=top>right</td></tr><tr><td height=40>t</td><td></td></tr></table></center>
+        """
+    s := test_scene(src, 800.0)
+    t := rect_in(s, 0x00ff00)
+    assert_near(t[0], 200.0, 0.5)
+    assert_near(t[2], 400.0, 0.5)
+    assert_near(text_at(s, "left")[0], 204.0, 0.5)
+    r := text_at(s, "right")
+    assert(r[0] > 500.0)
+    assert(t[3] > 60.0)
+
+@test fn table_fit_shares_room_between_min_and_max()
+    c := Cols(mins: [10.0, 20.0], maxs: [50.0, 100.0], fixed: [false, false], pct: [0.0, 0.0])
+    assert_eq(table_fit(c, 20.0), [10.0, 20.0])
+    mid := table_fit(c, 90.0)
+    assert_near(mid[0], 30.0, 0.01)
+    assert_near(mid[1], 60.0, 0.01)
+    wide := table_fit(c, 300.0)
+    assert_near(wide[0], 100.0, 0.01)
+    assert_near(wide[1], 200.0, 0.01)
+    ## A fixed column keeps its width while others take the extra; a
+    ## percentage column takes its share.
+    f := Cols(mins: [18.0, 20.0], maxs: [18.0, 100.0], fixed: [true, false], pct: [0.0, 0.0])
+    assert_eq(table_fit(f, 300.0), [18.0, 282.0])
+    p := Cols(mins: [10.0, 10.0], maxs: [40.0, 40.0], fixed: [false, false], pct: [70.0, 0.0])
+    assert_near(table_fit(p, 1000.0)[0], 700.0, 0.01)

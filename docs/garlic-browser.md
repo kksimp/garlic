@@ -354,14 +354,30 @@ a display list.
 Kaleb chose a full pixel layout with sans fonts (2026-10-21). The `gfx`
 module lays the document out in CSS pixels, with no cells:
 
-- **Box model**: margins (adjoining ones collapse), borders, padding,
-  `width`, `max-width` with `auto` margins, backgrounds, canvas color from
-  `body`/`html`.
+- **Box model**: margins (adjoining ones collapse, negative ones subtract),
+  borders, padding, `width`, `max-width` with `auto` margins, backgrounds,
+  canvas color from `body`/`html`. `width`, `height` and their limits size
+  the content box unless `box-sizing: border-box` (buttons and selects are
+  border-box by default).
 - **Text**: proportional, sized by `font-size`, `line-height`, `text-align`,
   weight, style, color, underline; every word is drawn at its own x from a
   Helvetica advance-width table, because the host cannot measure text yet
-  (so drift between fonts never accumulates).
-- **Blocks**: lists with markers, tables (column widths from content),
+  (so drift between fonts never accumulates). `line-height: normal` is the
+  font's rounded ascent, descent and gap as Chromium has them (18 px for
+  16 px sans or serif, 19 px mono); a length or percentage is inherited as
+  pixels; text sits half its leading below the line top. `sup`, `sub` and
+  `vertical-align: super | sub | <length>` shift the baseline. An `a`
+  without `href` is plain text. The `font` shorthand sets size, line
+  height and family.
+- **Blocks**: lists with markers, tables (CSS 2.1 §17.5.2.2 automatic
+  layout: a cell grid with `colspan`/`rowspan`, column minimum and maximum
+  widths measured by laying cells out at 1 px and unbounded, shrink-to-fit
+  unless `width` is set, `border-spacing` (2 px default) or collapsed
+  borders, `vertical-align` middle by default, cell backgrounds and borders
+  filling their rows; the presentational attributes `width`, `height`,
+  `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`, `border`,
+  `nowrap`, `<center>` and `<font>` are hints below author CSS; quirks-mode
+  tables reset the inherited font size and alignment),
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`), grid
   tracks (`repeat`, `fr`, `minmax`), images with `width`/`height` attributes (an unsized one takes the size its
   header gives: `images.prefetch` fetches them side by side, see
