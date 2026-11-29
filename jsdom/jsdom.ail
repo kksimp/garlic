@@ -157,10 +157,16 @@ pub fn begin(
     machine.net_setup()
     machine.worker_setup()
     machine.dom = mirror(d)
+    machine.html_parser = [PageParser(scripting: true)]
     for id in 0..machine.dom.len()
         for a in machine.dom[id].attrs
             if a.name.starts_with("on")
                 machine.handler_set(id, a.name)
+    ## Declarative shadow roots the parser attached.
+    if d.shadows > 0
+        for id in 0..d.nodes.len()
+            if d.nodes[id].shadow >= 0
+                machine.adopt_shadow(id, d.nodes[id].shadow)
     machine.external_scripts = scripts
     machine.load_begin(url)
     order := machine.descendants_by_tag(0, "script")
@@ -629,6 +635,11 @@ pub fn Session.viewport(
 )
     self.machine.viewport(w, h, dpr, page_height, screen_w, screen_h)
 
+## Tells the page's scripts whether the system colour scheme is dark
+## (`matchMedia("(prefers-color-scheme: dark)")`).
+pub fn Session.scheme(mut self, dark bool)
+    self.machine.scheme(dark)
+
 ## How many timers the page still has waiting.
 pub fn Session.pending(self) int
     self.machine.timers.len()
@@ -712,6 +723,31 @@ fn mirror(d html.Doc) List[vm.DomNode]
     # Garlic's document node has parent -1, as the engine's does.
     nodes
 
+## Garlic's HTML parser as the engine's (`vm.HtmlParser`): DOMParser
+## documents (scripting off, HTML §8.5.1) and fragments for `innerHTML` and
+## its kin, in a document with scripting on.
+struct PageParser
+    scripting bool
+
+impl vm.HtmlParser for PageParser
+    fn parse_html(self, src str, context str, ns int) vm.ParsedHtml
+        d := if context == "" then html.parse(src) else html.parse_fragment(
+            src,
+            context,
+            ns,
+            self.scripting,
+        )
+        top := if context == "" then d.nodes[0].children else d.nodes[d.fragment_root()].children
+        vm.ParsedHtml(
+            nodes: mirror(d),
+            ns: [n.ns for n in d.nodes],
+            top,
+            doctype: d.doctype,
+            public_id: d.doctype_public else "",
+            system_id: d.doctype_system else "",
+            doctype_at: d.doctype_at,
+        )
+
 ## Apply the engine's log to `d`; new nodes get the same ids in both trees.
 fn replay(mut d html.Doc, log List[vm.Mutation]) int
     for m in log
@@ -722,6 +758,7 @@ fn replay(mut d html.Doc, log List[vm.Mutation]) int
             "append" => d.append(m.parent, m.node)
             "insert_before" => d.insert_before(m.parent, m.node, m.before)
             "detach" => d.detach(m.node)
+            "attach_shadow" => d.attach_shadow(m.parent, m.node)
             "set_text" => d.set_text(m.node, m.value)
             "set_attr" => d.set_attr(m.node, m.name, m.value)
             "remove_attr" => d.remove_attr(m.node, m.name)
@@ -815,6 +852,33 @@ document.getElementById('p').textContent = 'b';
     assert_eq(runs[1], runs[0])
     assert_eq(runs[2], runs[0])
     assert_eq(cache.parsed(), vm.PRELUDE_NAMES.len())
+
+## A page script long enough to be cached (vm `Preludes.script`): it counts
+## its runs on the page, so a cached tree must still run each time.
+CACHED_SCRIPT := r"""
+// A bundle that two script elements, or two tabs, load.
+var runs = (window.runs || 0) + 1; window.runs = runs;
+function pad(s, n) { while (s.length < n) s = ' ' + s; return s; }
+var parts = []; for (var i = 0; i < 3; i++) parts.push(pad(String(i * runs), 3));
+console.log('run ' + runs + ':' + parts.join(''));
+"""
+
+@test fn a_page_script_seen_again_is_parsed_once()
+    cache := vm.new_preludes()
+    mut src := CACHED_SCRIPT
+    while src.byte_len() < 600
+        src = "{src}// padding to pass the cache's minimum size\n"
+    page := "<html><body><script>{src}</script><script>{src}</script></body></html>"
+    for k in 0..2
+        mut d := html.parse(page)
+        mut pool := no_pool()
+        pool.preludes = cache
+        s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+        assert_eq(s.1.console, ["run 1:  0  1  2", "run 2:  0  2  4"])
+    assert_eq(cache.scripts_cached(), (1, 1))
+    ## Short scripts and engine-made events are not kept.
+    _ := probe(cache, true, "console.log(1)")
+    assert_eq(cache.scripts_cached(), (1, 1))
 
 ## Scripts that look at WebGL's globals and the canvas's `getContext`
 ## before and after WebGL is installed (one script per part between `//--` lines).

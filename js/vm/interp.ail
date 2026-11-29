@@ -28,6 +28,8 @@ pub struct Vm
     pub deadline int
     pub timed_out bool
     pub next_id int
+    ## The shape scripts' objects start from (props.ail).
+    pub root_shape ref Shape
     pub call_depth int
     ## The script calls in progress when `trace` is on, outermost first, for
     ## the stack an error records (`stack_text`).
@@ -63,6 +65,9 @@ pub struct Vm
     pub view_dpr float
     pub page_h float
     pub view_set bool
+    ## Whether the system colour scheme is dark, for `matchMedia` (dom.ail,
+    ## `Vm.scheme`); light until the browser says.
+    pub dark bool
     pub mutations List[Mutation]
     pub recording bool
     pub node_objs Map[int, Value]
@@ -78,6 +83,13 @@ pub struct Vm
     pub mo_held List[int]
     ## Template element id -> its content fragment.
     pub template_frags Map[int, int]
+    ## Shadow host -> its shadow root, root -> host, root -> "open" or
+    ## "closed" (shadow.ail).
+    pub shadow_roots Map[int, int]
+    pub shadow_hosts Map[int, int]
+    pub shadow_modes Map[int, str]
+    ## The browser's HTML parser (markup.ail), when it gave one.
+    pub html_parser List[any HtmlParser]
     pub timers List[Timer]
     pub timer_seq int
     pub timer_level int
@@ -254,16 +266,16 @@ pub fn Vm.stack_text(self) str
 ## A new error object of a built-in kind ("TypeError", ...).
 pub fn Vm.make_error(mut self, kind str, msg str) Value
     o := object("Error", proto_of(kind))
-    o.props["message"] = hidden(Str(msg))
-    o.props["stack"] = hidden(Str("{kind}: {msg}{self.stack_text()}"))
+    o.props.set("message", hidden(Str(msg)))
+    o.props.set("stack", hidden(Str("{kind}: {msg}{self.stack_text()}")))
     Obj(o)
 
 ## A new error of `kind` that happened at `at` ("url:line:col"), not where
 ## the script runs now: a syntax error in a module's own file.
 pub fn Vm.make_error_at(mut self, kind str, msg str, at str) Value
     o := object("Error", proto_of(kind))
-    o.props["message"] = hidden(Str(msg))
-    o.props["stack"] = hidden(Str("{kind}: {msg}\n    at {at}"))
+    o.props.set("message", hidden(Str(msg)))
+    o.props.set("stack", hidden(Str("{kind}: {msg}\n    at {at}")))
     Obj(o)
 
 pub fn Vm.throw_error(mut self, kind str, msg str) Thrown
@@ -467,7 +479,7 @@ pub fn Vm.declare_var(mut self, env ref Env, name str)
     scope := var_scope(env)
     if scope == self.global_env
         if not self.global_obj.props.contains(name)
-            self.global_obj.props[name] = Prop(
+            self.global_obj.props.set(name, Prop(
                 value: Undef,
                 get: Undef,
                 set: Undef,
@@ -475,14 +487,14 @@ pub fn Vm.declare_var(mut self, env ref Env, name str)
                 enumerable: true,
                 writable: true,
                 configurable: false,
-            )
+            ))
         return
     if not scope.vars.contains(name)
-        scope.vars[name] = Binding(value: Undef, mutable: true, ready: true)
+        scope.vars.set(name, Binding(value: Undef, mutable: true, ready: true))
 
 ## Give `name` its value in `env` itself (`let`, `const`, parameters).
 pub fn init_binding(env ref Env, name str, v Value, mutable bool)
-    env.vars[name] = Binding(value: v, mutable: mutable, ready: true)
+    env.vars.set(name, Binding(value: v, mutable: mutable, ready: true))
 
 ## The value of a name (§9.1.2.1 ResolveBinding, then GetValue). A binding
 ## is read in place (`vars[name].value`): binding it with `get` would copy
@@ -490,26 +502,30 @@ pub fn init_binding(env ref Env, name str, v Value, mutable bool)
 pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
     mut e := env
     while true
-        # One map lookup per scope on the way up (this runs for every name).
-        if b := e.vars.get(name)
-            if not b.ready
+        i := e.vars.find(name)
+        if i >= 0
+            if not e.vars.ready_at(i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            return b.value
+            return e.vars.value_at(i)
         if name == "arguments" and e.has_this and e.is_function and e != self.global_env
-            if is_obj(e.func)
+            if e.func != none
                 args := self.make_arguments(e.args)
-                e.vars["arguments"] = Binding(value: args, mutable: true, ready: true)
+                e.vars.set("arguments", Binding(value: args, mutable: true, ready: true))
                 return args
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             # The global object's own data properties: what has_property
             # and get_from would find, with one map lookup.
             if o.class == "global"
-                if p := o.props.get(name)
-                    if not p.accessor
-                        return p.value
+                j := o.props.find(name)
+                if j >= 0 and not o.props.is_accessor_at(j)
+                    return o.props.value_at(j)
             if has_property(o, name)
-                return get_from(o, name, e.object)
+                return get_from(o, name, env_object(e))
         e = e.parent else break
+    ## The window's named properties: an element by its id (HTML §7.2.2.3).
+    if self.dom.len() > 0
+        if found := self.named_element(name)
+            return found
     return self.reference_error("{name} is not defined")
 
 ## `typeof name`: "undefined" for a name that isn't declared (§13.5.3.1).
@@ -518,7 +534,7 @@ pub fn Vm.is_declared(self, name str, env ref Env) bool
     while true
         if e.vars.contains(name)
             return true
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             if has_property(o, name)
                 return true
         e = e.parent else return false
@@ -528,38 +544,40 @@ pub fn Vm.is_declared(self, name str, env ref Env) bool
 pub fn Vm.assign_name(mut self, name str, v Value, env ref Env) ! Thrown
     mut e := env
     while true
-        if b := e.vars.get(name)
-            if not b.ready
+        i := e.vars.find(name)
+        if i >= 0
+            if not e.vars.ready_at(i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            if not b.mutable
+            if not e.vars.mutable_at(i)
                 return self.type_error("Assignment to constant variable.")
             # Ready and mutable: only the value changes.
-            e.vars[name].value = v
+            e.vars.set_value_at(i, v)
             return
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             if has_property(o, name) or e.parent == none
                 if e.parent == none and not has_property(o, name) and env.strict
                     return self.reference_error("{name} is not defined")
-                put_obj(o, name, v, e.object)?
+                put_obj(o, name, v, env_object(e))?
                 return
         e = e.parent else break
     put_obj(self.global_obj, name, v, Obj(global_obj))?
 
 pub fn copy_env(e ref Env) ref Env
     ref Env(
-        vars: e.vars,
+        vars: e.vars.copy(),
         parent: e.parent,
         is_function: e.is_function,
         has_this: e.has_this,
         strict: e.strict,
-        object: e.object,
         this_val: e.this_val,
-        this_ready: e.this_ready,
-        new_target: e.new_target,
-        home: e.home,
         func: e.func,
         args: e.args,
+        extra: copy_extra(e.extra),
     )
+
+fn copy_extra(x ref EnvExtra?) ref EnvExtra?
+    y := x else return none
+    ref EnvExtra(object: y.object, this_ready: y.this_ready, new_target: y.new_target, home: y.home)
 
 pub fn Vm.make_arguments(mut self, args List[Value]) Value
     o := object("Arguments", proto_of("Object"))
@@ -649,14 +667,14 @@ fn Vm.declare_lexical(mut self, s syntax.Stmt, env ref Env) ! Thrown
             if d.kind != "var"
                 for decl in d.decls
                     for name in pattern_names(decl.target)
-                        env.vars[name] = Binding(
+                        env.vars.set(name, Binding(
                             value: Undef,
                             mutable: d.kind != "const",
                             ready: false,
-                        )
+                        ))
         ClassDecl(c) =>
             if name := c.name
-                env.vars[name] = Binding(value: Undef, mutable: true, ready: false)
+                env.vars.set(name, Binding(value: Undef, mutable: true, ready: false))
         FuncDecl(f) =>
             fv := self.make_function(f, env, Undef, "normal")
             name := f.name else ""
@@ -787,7 +805,7 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
         Labeled(label, body, _) => self.labeled(label, body, env, labels)
         With(object, body, _) =>
             w := new_env(env, false)
-            w.object = Obj(self.to_object(self.eval(object, env)?)?)
+            set_env_object(w, Obj(self.to_object(self.eval(object, env)?)?))
             self.exec_in(body, w, none)
 
 # The statements with loops or several steps run in functions of their own,
@@ -1048,7 +1066,7 @@ fn Vm.try_statement(
             catch_env := new_env(env, false)
             if p := param
                 for name in pattern_names(p)
-                    catch_env.vars[name] = Binding(value: Undef, mutable: true, ready: true)
+                    catch_env.vars.set(name, Binding(value: Undef, mutable: true, ready: true))
                 self.bind_pattern(p, err.value, catch_env, "let")?
             if f2 := self.exec_block(h, new_env(catch_env, false))
                 flow = f2
@@ -1139,7 +1157,7 @@ pub fn Vm.bind_pattern(mut self, p syntax.Pat, v Value, env ref Env, mode str) !
                 src := self.to_object(v)?
                 for k in enum_keys(src)
                     if not used.contains(k)
-                        copy.props[k] = data(get(v, k)?)
+                        copy.props.set(k, data(get(v, k)?))
                 self.bind_pattern(r, Obj(copy), env, mode)?
 
 ## Assign to an assignment target expression: a name or a property.
@@ -1194,7 +1212,7 @@ fn set_fn_name(v Value, name str)
         Obj(o) =>
             if p := o.props.get("name")
                 if p.value == Str("")
-                    o.props["name"] = Prop(
+                    o.props.set("name", Prop(
                         value: Str(name),
                         get: Undef,
                         set: Undef,
@@ -1202,7 +1220,7 @@ fn set_fn_name(v Value, name str)
                         enumerable: false,
                         writable: false,
                         configurable: true,
-                    )
+                    ))
         Undef | Null | Bool | Num | Str | Big | Sym => return
 
 pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
@@ -1265,7 +1283,7 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
             self.chain_shorted = false
             v
         Paren(inner, _) => self.eval(inner, env)
-        NewTarget => this_scope(env).new_target
+        NewTarget => env_new_target(this_scope(env))
         Super => return self.syntax_error("'super' keyword unexpected here")
         Spread => return self.syntax_error("Unexpected token '...'")
         PrivName(name, _) => Value.Str("{PRIVATE}{name}")
@@ -1306,7 +1324,7 @@ fn Vm.eval_tagged(
         raws.push(Value.Str(q.raw))
     strings := array(cooked)
     if so := obj_of(strings)
-        so.props["raw"] = hidden(array(raws))
+        so.props.set("raw", hidden(array(raws)))
     mut args := [strings]
     for x in exprs
         args.push(self.eval(x, env)?)
@@ -1449,7 +1467,7 @@ fn array_fast_get(base Value, kv Value) Value?
         Obj(o) =>
             if i < o.elems.len()
                 # A hole reads through the prototype: the slow path.
-                if o.holey and is_hole(o.elems[i])
+                if is_holey(o) and is_hole(o.elems[i])
                     return none
                 return o.elems[i]
             none
@@ -1463,7 +1481,7 @@ fn array_fast_get(base Value, kv Value) Value?
 ## writable data property, so no setter on the prototype chain can apply.
 fn array_fast_set(base Value, kv Value, v Value) bool
     o := obj_of(base) else return false
-    if o.frozen
+    if is_frozen(o)
         return false
     n := num_of(kv) else return false
     i := as_index(n) else return false
@@ -1474,7 +1492,7 @@ fn array_fast_set(base Value, kv Value, v Value) bool
 
 ## `super[key]` with the current `this` as the receiver.
 fn Vm.get_super(mut self, key str, env ref Env) Value ! Thrown
-    home := this_scope(env).home
+    home := env_home(this_scope(env))
     match home
         Obj(h) =>
             match h.proto
@@ -1485,7 +1503,7 @@ fn Vm.get_super(mut self, key str, env ref Env) Value ! Thrown
 ## `this` (§9.4.4 ResolveThisBinding).
 fn Vm.this_value(mut self, env ref Env) Value ! Thrown
     scope := this_scope(env)
-    if not scope.this_ready
+    if not env_this_ready(scope)
         return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
     scope.this_val
 
@@ -1926,7 +1944,7 @@ pub fn Vm.literal_prop(mut self, o ref JsObject, p syntax.Prop, env ref Env) ! T
                     acc.get = fv
                 else
                     acc.set = fv
-                o.props[k] = acc
+                o.props.set(k, acc)
             else
                 set_fn_name(fv, k)
                 define(o, k, data(fv))?
@@ -1955,50 +1973,66 @@ pub fn Vm.make_function(mut self, f syntax.Func, env ref Env, home Value, kind s
     if self.trace
         ## The script it was made in, for the stack of an error in it.
         o.prim = Str(self.cur_url)
-    o.props["length"] = Prop(
-        value: Num(param_count(f).to_float()),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    )
-    o.props["name"] = Prop(
-        value: Str(f.name else ""),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    )
-    if is_ctor
-        proto := plain()
-        proto.props["constructor"] = hidden(Obj(o))
-        o.props["prototype"] = Prop(
-            value: Obj(proto),
+    o.props.put(
+        "length",
+        Prop(
+            value: Num(param_count(f).to_float()),
             get: Undef,
             set: Undef,
             accessor: false,
             enumerable: false,
-            writable: true,
-            configurable: false,
+            writable: false,
+            configurable: true,
+        ),
+        self.root_shape,
+    )
+    o.props.put(
+        "name",
+        Prop(
+            value: Str(f.name else ""),
+            get: Undef,
+            set: Undef,
+            accessor: false,
+            enumerable: false,
+            writable: false,
+            configurable: true,
+        ),
+        self.root_shape,
+    )
+    if is_ctor
+        proto := plain()
+        proto.props.put("constructor", hidden(Obj(o)), self.root_shape)
+        o.props.put(
+            "prototype",
+            Prop(
+                value: Obj(proto),
+                get: Undef,
+                set: Undef,
+                accessor: false,
+                enumerable: false,
+                writable: true,
+                configurable: false,
+            ),
+            self.root_shape,
         )
     elif f.is_gen
         # Each generator function has its own prototype for the generators
         # it makes (§27.3.4.3, §27.4.4.3), with no `constructor`.
-        o.props["prototype"] = Prop(
-            value: Obj(object(
-                "Object",
-                proto_of(if f.is_async then "AsyncGenerator" else "Generator"),
-            )),
-            get: Undef,
-            set: Undef,
-            accessor: false,
-            enumerable: false,
-            writable: true,
-            configurable: false,
+        o.props.put(
+            "prototype",
+            Prop(
+                value: Obj(object(
+                    "Object",
+                    proto_of(if f.is_async then "AsyncGenerator" else "Generator"),
+                )),
+                get: Undef,
+                set: Undef,
+                accessor: false,
+                enumerable: false,
+                writable: true,
+                configurable: false,
+            ),
+            self.root_shape,
         )
     Obj(o)
 
@@ -2065,11 +2099,11 @@ fn Vm.function_env(
 ) ref Env
     env := new_env(scope, true)
     env.strict = fun.strict
-    env.func = Obj(fobj)
+    env.func = fobj
     if not fun.is_arrow
         env.has_this = true
-        env.home = home
-        env.new_target = new_target
+        set_env_home(env, home)
+        set_env_new_target(env, new_target)
         if fun.strict
             env.this_val = this_val
         else
@@ -2100,7 +2134,7 @@ fn Vm.run_traced(mut self, fun syntax.Func, env ref Env, args List[Value], saved
     outer_url := self.cur_url
     outer_stmt := self.cur_stmt
     self.calls.push(CallSite(name: fun.name else "<anonymous>", url: outer_url, stmt: outer_stmt))
-    if fo := obj_of(env.func)
+    if fo := env.func
         if u := str_of(fo.prim)
             self.cur_url = u
     if v := self.run_params_and_body(fun, env, args)
@@ -2160,7 +2194,7 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
                 if i := info
                     self.init_fields(this_obj, i)?
             env := self.function_env(o, fun, scope, home, this_obj, new_target)
-            env.this_ready = not derived
+            set_env_this_ready(env, not derived)
             mut result := Value.Undef
             if derived and info_implicit(info)
                 result = self.super_construct(env, args)?
@@ -2170,7 +2204,7 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
                 return result
             if derived and result != Value.Undef
                 return self.type_error("Derived constructors may only return object or undefined")
-            if not env.this_ready
+            if not env_this_ready(env)
                 return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
             env.this_val
 
@@ -2185,17 +2219,15 @@ fn Vm.super_call(mut self, args List[syntax.Expr], env ref Env) Value ! Thrown
     self.super_construct(this_scope(env), xs)
 
 fn Vm.super_construct(mut self, fenv ref Env, args List[Value]) Value ! Thrown
-    f := match fenv.func
-        Obj(x) => x
-        Undef | Null | Bool | Num | Str | Big | Sym => return self.syntax_error("'super' keyword unexpected here")
+    f := fenv.func else return self.syntax_error("'super' keyword unexpected here")
     parent := f.proto
     if not self.is_constructor(parent)
         return self.type_error("Super constructor {describe(parent)} of anonymous class is not a constructor")
-    result := self.construct(parent, args, fenv.new_target)?
-    if fenv.this_ready
+    result := self.construct(parent, args, env_new_target(fenv))?
+    if env_this_ready(fenv)
         return self.reference_error("Super constructor may only be called once")
     fenv.this_val = result
-    fenv.this_ready = true
+    set_env_this_ready(fenv, true)
     if c := f.call
         if i := class_info_of(c)
             self.init_fields(result, i)?
@@ -2209,7 +2241,7 @@ fn Vm.init_fields(mut self, obj Value, info ClassInfo) ! Thrown
     env := new_env(info.scope, true)
     env.has_this = true
     env.this_val = obj
-    env.home = info.home
+    set_env_home(env, info.home)
     env.strict = true
     for i in 0..info.fields.len()
         m := info.fields[i]
@@ -2228,7 +2260,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
     class_env.strict = true
     name := c.name else ""
     if name != ""
-        class_env.vars[name] = Binding(value: Undef, mutable: false, ready: false)
+        class_env.vars.set(name, Binding(value: Undef, mutable: false, ready: false))
     mut proto_parent := proto_of("Object")
     mut ctor_parent := proto_of("Function")
     derived := c.superclass != none
@@ -2287,7 +2319,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
             scope: class_env,
         ),
     )
-    ctor.props["length"] = Prop(
+    ctor.props.set("length", Prop(
         value: Num(param_count(ctor_fn).to_float()),
         get: Undef,
         set: Undef,
@@ -2295,8 +2327,8 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         enumerable: false,
         writable: false,
         configurable: true,
-    )
-    ctor.props["name"] = Prop(
+    ))
+    ctor.props.set("name", Prop(
         value: Str(name),
         get: Undef,
         set: Undef,
@@ -2304,8 +2336,8 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         enumerable: false,
         writable: false,
         configurable: true,
-    )
-    ctor.props["prototype"] = Prop(
+    ))
+    ctor.props.set("prototype", Prop(
         value: Obj(proto),
         get: Undef,
         set: Undef,
@@ -2313,8 +2345,8 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         enumerable: false,
         writable: false,
         configurable: false,
-    )
-    proto.props["constructor"] = hidden(Obj(ctor))
+    ))
+    proto.props.set("constructor", hidden(Obj(ctor)))
     for m in c.members
         if m.kind == "method" or m.kind == "get" or m.kind == "set"
             target := if m.is_static then ctor else proto
@@ -2323,7 +2355,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
             fv := self.make_function(f, class_env, Obj(target), "method")
             if m.kind == "method"
                 set_fn_name(fv, key)
-                target.props[key] = hidden(fv)
+                target.props.set(key, hidden(fv))
             else
                 set_fn_name(fv, "{m.kind} {key}")
                 mut acc := target.props.get(key) else Prop(
@@ -2349,14 +2381,14 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
                     acc.get = fv
                 else
                     acc.set = fv
-                target.props[key] = acc
+                target.props.set(key, acc)
     if name != ""
         init_binding(class_env, name, Obj(ctor), false)
     # Static fields and blocks run in order, with `this` the class.
     static_env := new_env(class_env, true)
     static_env.has_this = true
     static_env.this_val = Obj(ctor)
-    static_env.home = Obj(ctor)
+    set_env_home(static_env, Obj(ctor))
     static_env.strict = true
     for m in c.members
         if m.is_static and m.kind == "field"
@@ -2376,17 +2408,17 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
 ## the regex engine arrives.
 fn Vm.make_regexp(mut self, pattern str, flags str) Value
     o := object("RegExp", proto_of("RegExp"))
-    o.props["source"] = hidden(Str(pattern))
-    o.props["flags"] = hidden(Str(flags))
-    o.props["global"] = hidden(Bool(flags.contains("g")))
-    o.props["ignoreCase"] = hidden(Bool(flags.contains("i")))
-    o.props["multiline"] = hidden(Bool(flags.contains("m")))
-    o.props["dotAll"] = hidden(Bool(flags.contains("s")))
-    o.props["unicode"] = hidden(Bool(flags.contains("u")))
-    o.props["unicodeSets"] = hidden(Bool(flags.contains("v")))
-    o.props["sticky"] = hidden(Bool(flags.contains("y")))
-    o.props["hasIndices"] = hidden(Bool(flags.contains("d")))
-    o.props["lastIndex"] = Prop(
+    o.props.set("source", hidden(Str(pattern)))
+    o.props.set("flags", hidden(Str(flags)))
+    o.props.set("global", hidden(Bool(flags.contains("g"))))
+    o.props.set("ignoreCase", hidden(Bool(flags.contains("i"))))
+    o.props.set("multiline", hidden(Bool(flags.contains("m"))))
+    o.props.set("dotAll", hidden(Bool(flags.contains("s"))))
+    o.props.set("unicode", hidden(Bool(flags.contains("u"))))
+    o.props.set("unicodeSets", hidden(Bool(flags.contains("v"))))
+    o.props.set("sticky", hidden(Bool(flags.contains("y"))))
+    o.props.set("hasIndices", hidden(Bool(flags.contains("d"))))
+    o.props.set("lastIndex", Prop(
         value: Num(0.0),
         get: Undef,
         set: Undef,
@@ -2394,7 +2426,7 @@ fn Vm.make_regexp(mut self, pattern str, flags str) Value
         enumerable: false,
         writable: true,
         configurable: false,
-    )
+    ))
     Obj(o)
 
 # --------------------------------------------------------------- helpers

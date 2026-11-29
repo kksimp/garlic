@@ -55,6 +55,9 @@ pub struct Scene
     pub probes List[Probe]
     ## Pictures drawn by the layout itself (inline SVG), by the `src` of their `Pic`.
     pub bits Map[str, images.Bitmap]
+    ## Background pictures the layout would draw once their size is known
+    ## (not in `sizes` yet), by address: fetch them and lay out again.
+    pub wants List[str]
 
 ## A text run whose width the host can measure (docs/spec/std-app.md,
 ## std.app.13).
@@ -473,19 +476,10 @@ pub fn color(v str) int?
 ## `under` color it is drawn over.
 pub fn color_over(v str, under int) int?
     t := v.trim().to_lower()
-    if inner := t.strip_prefix("light-dark(")
-        ## The screen is dark (CSS Color 5): take the second color.
-        cs := inner.chars()
-        mut depth := 0
-        for k in 0..cs.len()
-            if cs[k] == '('
-                depth += 1
-            elif cs[k] == ')'
-                depth -= 1
-            elif cs[k] == ',' and depth == 0
-                last := inner.chars().len() - 1
-                return color_over(inner.slice(k + 1, last), under)
-        return none
+    if t.starts_with("light-dark(")
+        ## Out of a layout the used colour scheme is light (CSS Color 5):
+        ## `Ctx.element_style` picks for the element's own scheme first.
+        return color_over(scheme_pick(t, false), under)
     if t.starts_with("#")
         cs := t.chars()
         mut ds := List[int]()
@@ -549,6 +543,34 @@ pub fn color_over(v str, under int) int?
 
 ## The arguments of a colour function, legacy (`rgb(1, 2, 3, .5)`) or modern
 ## (`rgb(1 2 3 / 50%)`): the words split at commas, spaces and `/`.
+## `v` with each `light-dark(a, b)` replaced by `b` when `dark`, else by `a`
+## (CSS Color 5 §6.3).
+pub fn scheme_pick(v str, dark bool) str
+    mut out := v
+    mut guard := 0
+    while guard < 16
+        guard += 1
+        at := out.find("light-dark(") else break
+        cs := out.chars()
+        open := at + 11
+        mut depth := 1
+        mut k := open
+        mut comma := -1
+        while k < cs.len() and depth > 0
+            if cs[k] == '('
+                depth += 1
+            elif cs[k] == ')'
+                depth -= 1
+            elif cs[k] == ',' and depth == 1 and comma < 0
+                comma = k
+            k += 1
+        if depth != 0 or comma < 0
+            break
+        close := k - 1
+        pick := if dark then out.slice(comma + 1, close).trim() else out.slice(open, comma).trim()
+        out = "{out.slice(0, at)}{pick}{out.slice(close + 1, cs.len())}"
+    out
+
 fn color_args(inner str) List[str]
     [p for p in inner.replace(",", " ").replace("/", " ").split(" ") if p.trim() != ""]
 
@@ -833,6 +855,9 @@ fn Bx.padded(self) bool
 SHRINK_W := 50000.0
 LINK := 0x0000ee
 INK := 0x000000
+## Chromium's `Canvas` and `CanvasText` in the dark colour scheme.
+DARK_CANVAS := 0x121212
+DARK_INK := 0xffffff
 RULE := 0x9a9a9a
 
 ## `border` and `border-*` values: width (default 3px for a named style)
@@ -1207,7 +1232,8 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         if v.trim() == "none" or v.trim() == "transparent"
             b.bg = none
     ## An icon cut out by a mask picture (`mask-image: url(...)`) is not
-    ## drawn as the solid box under it (review W7) until masks are painted.
+    ## drawn as the solid box under it (review W7): `block` paints the mask
+    ## picture in the background colour instead (`mask_pics`).
     for name in ["mask-image", "-webkit-mask-image", "mask", "-webkit-mask"]
         if (cs.get(name) else "").contains("url(")
             b.bg = none
@@ -1402,9 +1428,20 @@ struct Float
     h float
     right bool
 
+## A positioned or transformed box's operations `o0` to `o1` and its
+## `z-index` (0 for `auto`); `ctx` when it starts a stacking context
+## (CSS 2.1 §9.9.1). `stacked` sorts the display list by them.
+struct Layer
+    o0 int
+    o1 int
+    z int
+    ctx bool
+
 struct Ctx
     d html.Doc
     svgs Map[str, images.Bitmap]
+    ## Background pictures whose size is not known yet (`Scene.wants`).
+    wants List[str]
     sheet css.Sheet
     ## The document's selector-matching facts (`css.prepare`).
     prep css.Matcher
@@ -1464,6 +1501,13 @@ struct Ctx
     ## background and borders: a table cell, whose row paints them at the
     ## row's height.
     bare bool
+    ## Whether the system colour scheme is dark (`css.Sheet.dark`).
+    dark bool
+    ## The positioned boxes laid out so far, in the order they ended.
+    layers List[Layer]
+    ## Selector cascades worked out by this layout (`css.cascade_with`
+    ## calls), not taken from `Cascades`.
+    calls int
 
 CONTROLS := {"button", "input", "select", "textarea"}
 FLOW_FLEX := {"flex", "inline-flex"}
@@ -1612,7 +1656,9 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
     for k in r.keys()
         if k.starts_with("--")
             continue
-        v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+        mut v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+        if v.contains("light-dark(")
+            v = scheme_pick(v, self.used_dark(id))
         t := v.trim()
         if k == "display"
             out[k] = v
@@ -1631,10 +1677,28 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
     self.styles[id] = out
     out
 
+## Whether element `id`'s used colour scheme is dark (CSS Color Adjust 1
+## §2.1): its inherited `color-scheme` lists `dark`, and either the system
+## is dark (`dark`) or the element does not offer `light` too. `normal`, or
+## no value anywhere above it, is light, as in Chromium.
+fn Ctx.used_dark(mut self, id int) bool
+    mut n := id
+    mut guard := 0
+    while n > 0 and guard < 4096
+        guard += 1
+        if self.d.nodes[n].kind == Element
+            if v := self.cascaded(n).get("color-scheme")
+                t := v.trim().to_lower()
+                if t != "inherit" and t != "unset"
+                    return t.contains("dark") and (self.dark or not t.contains("light"))
+        n = self.d.nodes[n].parent
+    false
+
 fn Ctx.cascaded(mut self, id int) Map[str, str]
     if cached := self.cascades.get(id)
         return cached
     r := css.cascade_with(self.d, id, self.sheet, self.prep)
+    self.calls += 1
     self.cascades[id] = r
     r
 
@@ -1801,8 +1865,10 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
                 if l := attr_length(v)
                     hint(mut r, "width", l)
         _ => r = r
+    ## `<img width height>` map to both sides (HTML 15.4.1), so a picture
+    ## whose own shape differs keeps the size the page asked for.
     match tag
-        "table" | "td" | "th" | "tr" =>
+        "table" | "td" | "th" | "tr" | "img" =>
             if v := self.d.attr(id, "height")
                 if l := attr_length(v)
                     hint(mut r, "height", l)
@@ -1897,35 +1963,33 @@ fn Ctx.add_text(mut self, raw str, st St)
                 self.atoms.push(self.word_atom(lines[k], st))
         return
     mut cur := List[char]()
-    mut gap := false
+    mut plain := true
     for c in text.chars()
         if c == ' ' or c == '\n' or c == '\t' or c == '\r'
             if cur.len() > 0
-                self.atoms.push(self.word_atom(cur.join(""), st))
+                self.word_atoms(cur, plain, st)
                 cur = []
-            gap = true
+                plain = true
             if self.atoms.len() == 0 or self.atoms[self.atoms.len() - 1].kind != SPACE
                 self.atoms.push(self.space_atom(st))
-        elif breaks_anywhere(c)
-            if cur.len() > 0
-                self.atoms.push(self.word_atom(cur.join(""), st))
-                cur = []
-            self.atoms.push(self.word_atom([c].join(""), st))
         else
             cur.push(c)
+            if plain and not page.plain_char(c)
+                plain = false
     if cur.len() > 0
-        self.atoms.push(self.word_atom(cur.join(""), st))
+        self.word_atoms(cur, plain, st)
 
-## Whether a line may break after `c` with no space: the ideographs, kana,
-## Hangul syllables and full-width forms (UAX 14 classes ID and similar).
-fn breaks_anywhere(c char) bool
-    k := c.code()
-    (k >= 0x3040 and k <= 0x30ff)
-        or (k >= 0x3400 and k <= 0x4dbf)
-        or (k >= 0x4e00 and k <= 0x9fff)
-        or (k >= 0xac00 and k <= 0xd7af)
-        or (k >= 0xff00 and k <= 0xffef)
-        or (k >= 0x20000 and k <= 0x3ffff)
+## The atoms of a run without white space: one word for a `plain` run, else
+## one per piece a line may break between (UAX #14, `page.line_pieces`), so
+## Chinese and Japanese wrap between characters and `well-known` after its
+## hyphen.
+fn Ctx.word_atoms(mut self, cs List[char], plain bool, st St)
+    text := cs.join("")
+    if plain
+        self.atoms.push(self.word_atom(text, st))
+        return
+    for p in page.line_pieces(text)
+        self.atoms.push(self.word_atom(p, st))
 
 ## The width of a run: the host's measure when there is one, else the
 ## estimate, which is then noted so the host can be asked.
@@ -2314,6 +2378,17 @@ fn fit_text_in(text str, size float, bold bool, mono bool, room float) str
         n += 1
     cs[0..n].join("")
 
+## The words of `text` that start within `room` pixels: `fit_text_in`
+## carried to the end of the word the edge falls in, which a `Clip` cuts.
+fn fit_words(text str, size float, bold bool, mono bool, room float) str
+    cs := text.chars()
+    mut n := fit_text_in(text, size, bold, mono, room).chars().len()
+    if n == 0
+        return ""
+    while n < cs.len() and cs[n] != ' ' and cs[n - 1] != ' '
+        n += 1
+    cs[0..n].join("")
+
 ## A picture (`img`, or a `canvas` a script drew) as an atom: CSS 2.1
 ## §10.3.2 and §10.6.2 with CSS Sizing 4 §5 (`aspect-ratio`). A side CSS sets
 ## wins over the `width`/`height` attributes, which only count when CSS sets
@@ -2409,7 +2484,266 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
                 k = fmin(k, 1.0)
             a.pw = nw * k
             a.ph = nh * k
+        ## An SVG file is drawn at the size it is shown, for a Retina
+        ## screen, not stretched from its own (`images.svg_key`).
+        if nat.len() > 2 and nat[2] == 1
+            a.src = images.svg_key(
+                at,
+                (a.pw * 2.0).round().to_int().max(1),
+                (a.ph * 2.0).round().to_int().max(1),
+            )
     a
+
+## The address in the first `url()` of `background-image`, else of the
+## `background` shorthand: the top layer (CSS Backgrounds 3 §2.2); "" when
+## neither names a picture.
+fn background_url(cs Map[str, str]) str
+    if v := cs.get("background-image")
+        return css_url(v)
+    css_url(cs.get("background") else "")
+
+## The address inside the first `url(...)` of `v`, unquoted; "" for none.
+pub fn css_url(v str) str
+    at := v.find("url(") else return ""
+    cs := v.chars()
+    mut i := at + 4
+    while i < cs.len() and cs[i].is_space()
+        i += 1
+    if i < cs.len() and (cs[i] == '"' or cs[i] == '\'')
+        q := cs[i]
+        mut j := i + 1
+        while j < cs.len() and cs[j] != q
+            j += 1
+        return cs[i + 1..j].join("")
+    mut j := i
+    while j < cs.len() and cs[j] != ')'
+        j += 1
+    cs[i..j].join("").trim()
+
+## The `Pic`s that paint background picture `raw` (as written) on the box
+## at (`x`, `y`), `w` by `h` (its border box), with `borders` top, right,
+## bottom, left: `background-size` (`cover`, `contain`, lengths,
+## percentages, `auto`) and `background-position` (keywords, lengths,
+## percentages) in the padding box (CSS Backgrounds 3 §3.6, §3.9).
+## `no-repeat` draws one picture, a repeat as many whole tiles as fit (the
+## partial tiles at the edges are left out). With no clip operation in
+## `draw.Op` a picture is only drawn where it stays inside the box, except
+## `cover`, which is stretched to the box. A picture whose size is not
+## known yet is put in `wants` and draws nothing this time. With `ink` 0
+## or more the picture is a mask (`mask_layer`): its `Pic` names the
+## picture painted in that colour (`images.mask_key`).
+fn Ctx.background_pics(
+    mut self,
+    raw str,
+    cs Map[str, str],
+    st St,
+    x float,
+    y float,
+    w float,
+    h float,
+    borders List[float],
+    ink int,
+) List[draw.Op]
+    at := if raw.starts_with("data:") then raw else page.resolve(self.url, raw)
+    src := if ink >= 0 then images.mask_key(at, ink) else at
+    nat := self.pics.get(at) else
+        if self.wants.len() < MAX_WANTS and not self.wants.contains(at)
+            self.wants.push(at)
+        return []
+    if nat[0] <= 0 or nat[1] <= 0 or w < 1.0 or h < 1.0
+        return []
+    nw := nat[0].to_float()
+    nh := nat[1].to_float()
+    px := x + borders[3]
+    py := y + borders[0]
+    pw := fmax(w - borders[1] - borders[3], 1.0)
+    ph := fmax(h - borders[0] - borders[2], 1.0)
+    size := background_size(cs)
+    if size == "cover"
+        return [draw.Op.Pic(x: px, y: py, w: pw, h: ph, src: src)]
+    mut dw := nw
+    mut dh := nh
+    if size == "contain"
+        k := fmin(pw / nw, ph / nh)
+        dw = nw * k
+        dh = nh * k
+    else
+        parts := tokens(size)
+        sw := if parts.len() > 0 then length(parts[0], st.size, pw) else none
+        sh := if parts.len() > 1 then length(parts[1], st.size, ph) else none
+        if bw := sw
+            dw = bw
+            dh = if bh := sh then bh else nh * bw / nw
+        elif bh := sh
+            dh = bh
+            dw = nw * bh / nh
+    if dw < 1.0 or dh < 1.0
+        return []
+    pos := background_position(cs, st.size, pw - dw, ph - dh)
+    rep := background_repeat(cs)
+    mut xs := [pos.0]
+    mut ys := [pos.1]
+    if rep.0 and dw < pw
+        xs = tiles(pos.0, dw, pw)
+    if rep.1 and dh < ph
+        ys = tiles(pos.1, dh, ph)
+    if xs.len() * ys.len() > MAX_TILES
+        return []
+    mut out := List[draw.Op]()
+    for ty in ys
+        for tx in xs
+            if tx >= -0.5 and ty >= -0.5 and tx + dw <= pw + 0.5 and ty + dh <= ph + 0.5
+                out.push(draw.Op.Pic(x: px + tx, y: py + ty, w: dw, h: dh, src: src))
+    out
+
+## The address in the first `url()` of `mask-image`, else of the `mask`
+## shorthand, with or without the `-webkit-` prefix; "" for none.
+fn mask_url(cs Map[str, str]) str
+    for name in ["mask-image", "-webkit-mask-image", "mask", "-webkit-mask"]
+        if v := cs.get(name)
+            return css_url(v)
+    ""
+
+## The mask properties of `cs` under the background names
+## `background_pics` reads (`mask-size` as `background-size`, and so on).
+fn mask_layer(cs Map[str, str]) Map[str, str]
+    mut out := Map[str, str]()
+    for part in ["size", "position", "repeat"]
+        for name in ["mask-{part}", "-webkit-mask-{part}"]
+            if v := cs.get(name)
+                out["background-{part}"] = v
+                break
+    for name in ["mask", "-webkit-mask"]
+        if v := cs.get(name)
+            out["background"] = v
+            break
+    out
+
+## The colour a mask paints in: the element's background colour (often
+## `currentColor`), else none.
+fn mask_color(cs Map[str, str], st St) int?
+    v := cs.get("background-color") else (cs.get("background") else "")
+    for t in tokens(with_current(v, st.color))
+        if k := color_over(t, st.under)
+            return k
+    none
+
+## `background-size`, else the size after the `/` in the `background`
+## shorthand, lowercase; `auto` when neither gives one.
+fn background_size(cs Map[str, str]) str
+    if v := cs.get("background-size")
+        return v.trim().to_lower()
+    mut out := List[str]()
+    mut after := false
+    for t in tokens((cs.get("background") else "").to_lower())
+        if after
+            if t == "cover" or t == "contain" or t == "auto" or t.ends_with("%") or length(
+                t,
+                16.0,
+                0.0,
+            ) != none
+                out.push(t)
+                if out.len() == 2 or t == "cover" or t == "contain"
+                    break
+                continue
+            break
+        if at := t.find("/")
+            after = true
+            rest := t.slice(at + 1, t.chars().len())
+            if rest != ""
+                out.push(rest)
+                if rest == "cover" or rest == "contain"
+                    break
+    if out.len() == 0 then "auto" else out.join(" ")
+
+## The most background pictures one layout asks for.
+MAX_WANTS := 32
+
+## The most tiles one repeated background is drawn with.
+MAX_TILES := 400
+
+## The offsets of the whole tiles `step` long that fit in `0..room` when one
+## tile starts at `start`.
+fn tiles(start float, step float, room float) List[float]
+    mut k := ((0.0 - start) / step).ceil()
+    mut out := List[float]()
+    while start + k * step + step <= room + 0.5 and out.len() <= MAX_TILES
+        out.push(start + k * step)
+        k += 1.0
+    out
+
+## `background-repeat` (or the shorthand's keyword) as whether the picture
+## repeats across and down; `repeat` when none is given.
+fn background_repeat(cs Map[str, str])(bool, bool)
+    v := cs.get("background-repeat") else (cs.get("background") else "")
+    ts := tokens(v.to_lower())
+    if ts.contains("no-repeat")
+        return (false, false)
+    if ts.contains("repeat-x")
+        return (true, false)
+    if ts.contains("repeat-y")
+        return (false, true)
+    (true, true)
+
+## `background-position` (or the shorthand's position) as the offset of the
+## picture in the padding box, given the room `fw` by `fh` left beside it:
+## keywords, percentages of that room, and lengths from the left and top
+## (CSS Backgrounds 3 §3.6; the four-value form's edge offsets are not
+## read yet).
+fn background_position(cs Map[str, str], size float, fw float, fh float)(float, float)
+    mut words := List[str]()
+    if v := cs.get("background-position")
+        words = tokens(v.to_lower())
+    else
+        ## The shorthand: the position is the keywords and lengths before
+        ## a `/` (which starts the size).
+        for t in tokens((cs.get("background") else "").to_lower())
+            if t.starts_with("/")
+                break
+            part := t.split("/")[0]
+            if part == "left" or part == "right" or part == "top" or part == "bottom"
+                words.push(part)
+            elif part == "center"
+                or (not part.starts_with("url(") and length(part, size, 0.0) != none)
+                words.push(part)
+            if t.contains("/")
+                break
+    if words.len() == 0
+        return (0.0, 0.0)
+    mut horiz := List[str]()
+    mut vert := List[str]()
+    mut free := List[str]()
+    for t in words
+        if t == "left" or t == "right"
+            horiz.push(t)
+        elif t == "top" or t == "bottom"
+            vert.push(t)
+        elif t != "/" and not t.contains("/")
+            free.push(t)
+    ## One value: the other is `center` (§3.6).
+    mut hx := if horiz.len() > 0 then horiz[0] else ""
+    mut vy := if vert.len() > 0 then vert[0] else ""
+    if hx == "" and free.len() > 0
+        hx = free[0]
+        free = free[1..free.len()]
+    if vy == "" and free.len() > 0
+        vy = free[0]
+    if hx == ""
+        hx = "center"
+    if vy == ""
+        vy = "center"
+    (position_part(hx, size, fw), position_part(vy, size, fh))
+
+## One side of a background position: a keyword, a percentage of the room
+## `free` beside the picture, or a length.
+fn position_part(t str, size float, free float) float
+    if t == "left" or t == "top"
+        return 0.0
+    if t == "right" or t == "bottom"
+        return free
+    if t == "center"
+        return free / 2.0
+    length(t, size, free) else free / 2.0
 
 fn Ctx.control_atom(mut self, id int, st St) Atom?
     tag := self.d.nodes[id].tag
@@ -2579,7 +2913,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
     bx := box_of(tag, cs, st, avail)
     if bx.ml > 0.0 and display.starts_with("inline-")
         self.atoms.push(self.word_atom("", st))
-    for c in self.d.nodes[id].children
+    for c in self.d.kids(id)
         if self.d.nodes[c].kind == Element and self.visible(c)
             ccs := self.element_style(c)
             pos := (ccs.get("position") else "").trim()
@@ -2685,7 +3019,7 @@ fn Ctx.children(mut self, id int, st St, x float, w float)
     saved_w := self.col_w
     self.col_x = x
     self.col_w = w
-    for c in self.d.nodes[id].children
+    for c in self.d.kids(id)
         self.flow_child(c, st, x, w)
     self.flush(x, w, st.align)
     self.col_x = saved_x
@@ -2703,7 +3037,7 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
         cs := self.element_style(c)
         if (cs.get("display") else "") == "contents"
             cst := text_style(n.tag, self.with_attrs(c, n.tag, cs), st)
-            for g in n.children
+            for g in self.d.kids(c)
                 self.flow_child(g, cst, x, w)
             return
         pos := (cs.get("position") else "").trim()
@@ -2781,6 +3115,8 @@ fn lowered(op draw.Op, dy float) draw.Op
             underline,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(x, y: y + dy, w, h, src)
+        Clip(x, y, w, h) => draw.Op.Clip(x, y: y + dy, w, h)
+        Unclip => draw.Op.Unclip
 
 ## Operation `op` moved right by `dx` and down by `dy`.
 fn moved(op draw.Op, dx float, dy float) draw.Op
@@ -2807,6 +3143,8 @@ fn moved(op draw.Op, dx float, dy float) draw.Op
             underline,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(x: x + dx, y: y + dy, w, h, src)
+        Clip(x, y, w, h) => draw.Op.Clip(x: x + dx, y: y + dy, w, h)
+        Unclip => draw.Op.Unclip
 
 ## The empty operation a clipped-away one is replaced by, so indexes into
 ## the list stay put: a rectangle of no size, which nothing draws.
@@ -2815,16 +3153,19 @@ fn no_op() draw.Op
 
 ## Cuts the operations from `o0` and the hit boxes from `h0` on to the
 ## rectangle (`cx`, `cy`, `cw`, `ch`), the padding box of an element whose
-## `overflow` hides what sticks out (CSS Overflow 3 §3). The display list
-## has no clip operation that every consumer knows yet, so the cut is done
-## here: rectangles are intersected, text whose line falls mostly outside is
-## dropped and text running past the right edge is shortened, pictures
-## mostly outside are dropped. A hit box outside goes, one across the edge is
+## `overflow` hides what sticks out (CSS Overflow 3 §3): operation `o0` (a
+## placeholder `block` keeps) becomes a `Clip` of the rectangle and an
+## `Unclip` follows the rest, so the host cuts text and pictures at the
+## edge. What lies wholly outside is dropped here too, and so are the words
+## of a run that start past the right edge, so the scene's other readers
+## (find, the page model, `--pixels-dump`) never meet them; rectangles are
+## cut to it. A hit box outside goes, one across the edge is
 ## cut, so nothing hidden can be clicked.
 fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch float)
     x1 := cx + cw
     y1 := cy + ch
-    for k in o0..self.ops.len()
+    self.ops[o0] = draw.Op.Clip(x: cx, y: cy, w: cw, h: ch)
+    for k in o0 + 1..self.ops.len()
         match self.ops[k]
             Rect(x, oy, w, h, c) =>
                 rl := fmax(x, cx)
@@ -2841,7 +3182,9 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                 if oy + size * 0.6 > y1 or oy + size * 0.4 < cy or x >= x1 or x + txt_w <= cx
                     self.ops[k] = no_op()
                 elif x + txt_w > x1 + 0.5
-                    cut := fit_text_in(txt, size, bold, font == "mono", x1 - x)
+                    ## The words past the edge go too; the host cuts the one
+                    ## across it.
+                    cut := fit_words(txt, size, bold, font == "mono", x1 - x)
                     self.ops[k] = if cut.trim() == "" then no_op() else draw.Op.Str(
                         x,
                         oy,
@@ -2854,9 +3197,10 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                         underline,
                     )
             Pic(x, oy, w, h, _) =>
-                if x + w / 2.0 < cx or x + w / 2.0 > x1 or oy + h / 2.0 < cy or oy + h / 2.0 > y1
+                if x >= x1 or x + w <= cx or oy >= y1 or oy + h <= cy
                     self.ops[k] = no_op()
-            Text(_, _, _, _, _, _, _) => continue
+            Text | Clip | Unclip => continue
+    self.ops.push(draw.Op.Unclip)
     mut kept := List[Hit]()
     for k in h0..self.hits.len()
         hh := self.hits[k]
@@ -2889,6 +3233,9 @@ fn Ctx.shift_boxes(mut self, o0 int, dy float)
 fn Ctx.drop_boxes(mut self, o0 int)
     kept := [b for b in self.boxes if b.at < o0]
     self.boxes = kept
+    ## The layers recorded since then lie wholly after `o0`, and last.
+    while self.layers.len() > 0 and self.layers[self.layers.len() - 1].o0 >= o0
+        self.layers.pop()
 
 ## Moves the operations and hit boxes from `o0` and `h0` on down by `dy`.
 fn Ctx.lower(mut self, o0 int, h0 int, dy float)
@@ -2910,7 +3257,7 @@ fn Ctx.lower(mut self, o0 int, h0 int, dy float)
 ## Lays out the absolutely positioned children of `id` against the
 ## positioned ancestor's box, out of the flow.
 fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
-    for c in self.d.nodes[id].children
+    for c in self.d.kids(id)
         if self.d.nodes[c].kind == Element and self.visible(c)
             cs := self.element_style(c)
             pos := (cs.get("position") else "").trim()
@@ -2919,16 +3266,28 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             tag := self.d.nodes[c].tag
             cst := text_style(tag, self.with_attrs(c, tag, cs), st)
             bx := box_of(tag, cs, cst, self.aw)
-            anchored := bx.bottom != none and bx.top == none
+            ## A percentage `top` is of the containing block's height, known
+            ## once its box ends: such a box waits for the late pass, as one
+            ## anchored by `bottom` does.
+            top_pc := (cs.get("top") else "").contains("%") and not pos.starts_with("f")
+            anchored := (bx.bottom != none and bx.top == none) or top_pc
             if anchored != late
                 continue
             fixed := pos == "fixed"
             ox := if fixed then 0.0 else self.ax
             oy := if fixed then 0.0 else self.ay
             ow := if fixed then self.page_w else self.aw
-            mut wide := fmin((bx.width else self.max_content(c, st)) + bx.ml + bx.mr, ow)
+            ## No `width`: shrink to fit, its content's widest line plus the
+            ## right padding, border and margin (the left ones are in the
+            ## measure), at most the room `left` and `right` leave (CSS 2.1
+            ## §10.3.7).
+            room := ow - (bx.left else 0.0) - (bx.right else 0.0)
+            mut wide := if bw := bx.width then fmin(bw + bx.ml + bx.mr, ow) else fmax(
+                fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room),
+                0.0,
+            )
             ## Both `left` and `right` with no `width` stretch the box between
-            ## them (CSS 2.1 §10.3.7).
+            ## them.
             if bx.width == none
                 if l := bx.left
                     if r := bx.right
@@ -2941,7 +3300,9 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             y0 := self.y
             p0 := self.pend
             self.settle()
-            if t := bx.top
+            if top_pc
+                self.y = oy + (length(cs.get("top") else "0", cst.size, boxh) else 0.0)
+            elif t := bx.top
                 self.y = oy + t
             elif late
                 self.y = oy
@@ -2950,7 +3311,7 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             h0 := self.hits.len()
             self.pend = 0.0
             self.block(c, st, at, wide)
-            if late
+            if late and not top_pc
                 bb := bx.bottom else 0.0
                 delta := oy + boxh - bb - (self.y + self.pend - start) - start
                 self.lower(o0, h0, delta)
@@ -3000,16 +3361,23 @@ fn Ctx.extent(mut self, id int, st St, col float) float
         self.floats.pop()
     mut extent := self.reach
     self.reach = saved_reach
+    ## What a clip cuts off counts only up to the clip's right edge.
+    mut edges := List[float]()
     for k in o0..self.ops.len()
+        cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
         match self.ops[k]
-            Rect(x, _, w, _, _) => extent = if x + w < SHRINK_W then fmax(extent, x + w) else extent
-            Str(x, _, t, _, size, _, bold, _, _) => extent = fmax(extent, x + text_width(
-                t,
-                size,
-                bold,
-                st.mono,
+            Rect(x, _, w, _, _) => extent = if x + w < SHRINK_W then fmax(
+                extent,
+                fmin(x + w, cut),
+            ) else extent
+            Str(x, _, t, _, size, _, bold, _, _) => extent = fmax(extent, fmin(
+                x + text_width(t, size, bold, st.mono),
+                cut,
             ))
-            Pic(x, _, w, _, _) => extent = fmax(extent, x + w)
+            Pic(x, _, w, _, _) => extent = fmax(extent, fmin(x + w, cut))
+            Clip(x, _, w, _) => edges.push(fmin(x + w, cut))
+            Unclip => if edges.len() > 0
+                edges.pop()
             Text(_, _, _, _, _, _, _) => extent = extent
     self.drop_boxes(o0)
     while self.boxes.len() > b0
@@ -3151,21 +3519,46 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
     self.pend = collapse(self.pend, bx.mt)
     mut slot := -1
     mut top := self.y + self.pend
-    positioned := bx.pos == "relative" or bx.pos == "absolute" or bx.pos == "fixed"
+    positioned := bx.pos == "relative"
+        or bx.pos == "absolute"
+        or bx.pos == "fixed"
+        or bx.pos == "sticky"
+    ## `transform: translate()` moves the box once it is laid out.
+    tf := translate_of(cs.get("transform") else "", st.size)
+    backdrop := background_url(cs)
+    masked := mask_url(cs)
     boxed := bx.boxed()
+        or backdrop != ""
+        or masked != ""
         or bx.padded()
         or bx.height != none
         or bx.min_height != none
         or positioned
         or bx.clips
+        or tf.4
+    ## Where this box's operations, links and element boxes start: what a
+    ## relative offset or a translation moves, and what `layers` sorts.
+    mut o_box := self.ops.len()
+    mut h_box := self.hits.len()
+    mut b_box := self.boxes.len()
     if boxed
         self.settle()
         top = self.y
+        o_box = self.ops.len()
+        h_box = self.hits.len()
+        b_box = self.boxes.len()
         if paints and not bare and (bx.bg != none or (bx.radius != 0.0 and bx.bt > 0.0))
             slot = self.ops.len()
             self.ops.push(draw.Op.Rect(x: left, y: top, w: border_w, h: 0.0, color: 0))
         self.y += bx.bt + bx.pt
-    o_in := self.ops.len()
+    ## A box that cuts its overflow keeps a place for its `Clip`
+    ## (`clip_from`). The root's and the body's overflow is the viewport's
+    ## (CSS Overflow 3 §3.3), which Garlic scrolls, and the one-pixel column
+    ## `min_content` measures in cuts nothing.
+    cuts := boxed and bx.clips and tag != "html" and tag != "body" and w > 1.0
+    clip_at := self.ops.len()
+    if cuts
+        self.ops.push(no_op())
     h_in := self.hits.len()
     if tag == "li"
         self.li_marker(id, st, content_x)
@@ -3214,8 +3607,6 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
         ## height is not known here (its block's height is), so it cuts
         ## nothing either (html.duckduckgo.com: `html { height: 100%;
         ## overflow: hidden }` cut the whole page).
-        ## The one-pixel column `min_content` measures in cuts nothing.
-        cuts := bx.clips and tag != "html" and tag != "body" and w > 1.0
         sized := not (cs.get("height") else "").contains("%")
         if cuts
             if hh := bx.height
@@ -3235,13 +3626,46 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
         if cuts
             cw := if border_w >= SHRINK_W then 4.0 * SHRINK_W else border_w - bx.bl - bx.br
             self.clip_from(
-                o_in,
+                clip_at,
                 h_in,
                 left + bx.bl,
                 top + bx.bt,
                 cw,
                 fmax(bottom - top - bx.bt - bx.bb, 0.0),
             )
+        if backdrop != "" and paints
+            ## The background picture goes over the background colour and
+            ## under the content (CSS Backgrounds 3 §2.11.1).
+            pics := self.background_pics(
+                backdrop,
+                cs,
+                st,
+                left,
+                top,
+                border_w,
+                bottom - top,
+                [bx.bt, bx.br, bx.bb, bx.bl],
+                -1,
+            )
+            for k in 0..pics.len()
+                self.ops.insert(clip_at + k, pics[k])
+            self.layers_moved(clip_at - 1, pics.len())
+        if masked != "" and paints
+            if ink := mask_color(cs, st)
+                pics := self.background_pics(
+                    masked,
+                    mask_layer(cs),
+                    st,
+                    left,
+                    top,
+                    border_w,
+                    bottom - top,
+                    [bx.bt, bx.br, bx.bb, bx.bl],
+                    ink,
+                )
+                for k in 0..pics.len()
+                    self.ops.insert(clip_at + k, pics[k])
+                self.layers_moved(clip_at - 1, pics.len())
         radius := if bx.radius < 0.0 then fmin(
             border_w,
             bottom - top,
@@ -3274,6 +3698,7 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
             self.ops[slot] = shape[0]
             for k in 1..shape.len()
                 self.ops.insert(slot + k, shape[k])
+            self.layers_moved(slot, shape.len() - 1)
         else
             if slot >= 0 and bx.bg != none
                 self.ops[slot] = draw.Op.Rect(
@@ -3326,6 +3751,147 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
         if bg := bx.bg
             if paints
                 self.canvas = bg
+    if positioned or tf.4
+        self.placed(id, cs, bx, tf, left, top, border_w, o_box, h_box, b_box, measuring)
+
+## Moves box `id`, laid out at (`left`, `top`) `border_w` wide with its
+## operations, links and element boxes from `o0`, `h0` and `b0` on, by its
+## relative offset (CSS 2.1 §9.4.3) and its translation `tf`
+## (`translate_of`; percentages of its border box, CSS Transforms 1 §6),
+## and records it as a layer for the paint order (`stacked`). A box moved
+## wholly off the page's left or right edge (or above its top), the way
+## sites park a closed menu, is not drawn and cannot be clicked.
+fn Ctx.placed(
+    mut self,
+    id int,
+    cs Map[str, str],
+    bx Bx,
+    tf (float, float, float, float, bool),
+    left float,
+    top float,
+    border_w float,
+    o0 int,
+    h0 int,
+    b0 int,
+    measuring bool,
+)
+    tall := fmax(self.y - top, 0.0)
+    ## In the wide column `max_content` measures in, a percentage of the
+    ## column would throw the box away: there it is laid out unmoved.
+    mut dx := if measuring then 0.0 else tf.0 + tf.2 * border_w / 100.0
+    mut dy := if measuring then 0.0 else tf.1 + tf.3 * tall / 100.0
+    if bx.pos == "relative" and not measuring
+        if l := bx.left
+            dx += l
+        elif r := bx.right
+            dx -= r
+        ## A percentage `top` is of the containing block's height, not known
+        ## here: it moves nothing.
+        if not (cs.get("top") else "").contains("%")
+            if t := bx.top
+                dy += t
+            elif b := bx.bottom
+                if not (cs.get("bottom") else "").contains("%")
+                    dy -= b
+    if dx != 0.0 or dy != 0.0
+        for k in o0..self.ops.len()
+            self.ops[k] = moved(self.ops[k], dx, dy)
+        for k in h0..self.hits.len()
+            h := self.hits[k]
+            self.hits[k] = Hit(
+                x: h.x + dx,
+                y: h.y + dy,
+                w: h.w,
+                h: h.h,
+                href: h.href,
+                node: h.node,
+                anchor: h.anchor,
+            )
+        for k in b0..self.boxes.len()
+            b := self.boxes[k]
+            self.boxes[k] = Box(node: b.node, x: b.x + dx, y: b.y + dy, w: b.w, h: b.h, at: b.at)
+        x1 := left + dx
+        off := x1 >= self.page_w or x1 + border_w <= 0.0 or top + dy + tall <= 0.0
+        if off and not measuring and border_w > 0.0
+            for k in o0..self.ops.len()
+                self.ops[k] = no_op()
+            while self.hits.len() > h0
+                self.hits.pop()
+    z := z_index(cs)
+    self.layers.push(Layer(
+        o0,
+        o1: self.ops.len(),
+        z: z else 0,
+        ctx: z != none or tf.4 or bx.pos == "fixed" or bx.pos == "sticky",
+    ))
+
+## Shifts the layers that start after operation `at` by `n` places, for `n`
+## operations inserted after it.
+fn Ctx.layers_moved(mut self, at int, n int)
+    if n <= 0
+        return
+    mut k := self.layers.len()
+    while k > 0 and self.layers[k - 1].o0 > at
+        k -= 1
+        l := self.layers[k]
+        self.layers[k] = Layer(o0: l.o0 + n, o1: l.o1 + n, z: l.z, ctx: l.ctx)
+
+## `z-index` as a number, or `none` for `auto`.
+fn z_index(cs Map[str, str]) int?
+    v := (cs.get("z-index") else "").trim()
+    if v == "" or v == "auto"
+        return none
+    v.to_int()
+
+## The translation in `transform` value `v` as (x px, y px, x %, y %, set):
+## the sum of its `translate()`, `translateX()`, `translateY()`,
+## `translate3d()` and `matrix()` parts; other functions move nothing here.
+## `size` is the font size, for `em`.
+fn translate_of(v str, size float)(float, float, float, float, bool)
+    t := v.trim().to_lower()
+    if t == "" or t == "none" or not (t.contains("translate") or t.contains("matrix("))
+        return (0.0, 0.0, 0.0, 0.0, false)
+    mut px := [0.0, 0.0]
+    mut pc := [0.0, 0.0]
+    mut set := false
+    mut rest := t
+    mut guard := 0
+    while guard < 16
+        guard += 1
+        open := rest.find("(") else break
+        close := rest.find(")") else break
+        if close < open
+            break
+        name := rest.slice(0, open).trim()
+        args := color_args(rest.slice(open + 1, close))
+        rest = rest.slice(close + 1, rest.len())
+        mut axes := List[int]()
+        mut vals := List[str]()
+        if name == "translate" or name == "translate3d"
+            for k in 0..args.len().min(2)
+                axes.push(k)
+                vals.push(args[k])
+        elif name == "translatex"
+            if args.len() > 0
+                axes.push(0)
+                vals.push(args[0])
+        elif name == "translatey"
+            if args.len() > 0
+                axes.push(1)
+                vals.push(args[0])
+        elif name == "matrix" and args.len() == 6
+            axes = [0, 1]
+            vals = [args[4], args[5]]
+        for k in 0..axes.len()
+            a := vals[k].trim()
+            if p := a.strip_suffix("%")
+                if n := number(p)
+                    pc[axes[k]] += n
+                    set = true
+            elif n := length(if name == "matrix" then "{a}px" else a, size, 0.0)
+                px[axes[k]] += n
+                set = true
+    (px[0], px[1], pc[0], pc[1], set)
 
 ## The `list-style-type` or `list-style` in `cs` as `none` or its first
 ## token, or "" when neither is set.
@@ -3369,7 +3935,7 @@ fn Ctx.li_marker(mut self, id int, st St, x float)
 ## The child elements that take part in a row, column or grid layout.
 fn Ctx.items(mut self, id int) List[int]
     mut out := List[int]()
-    for c in self.d.nodes[id].children
+    for c in self.d.kids(id)
         if self.d.nodes[c].kind == Text
             if html.collapse(self.d.nodes[c].text).trim() != "" and not page.closed_child(self.d, c)
                 out.push(c)
@@ -3551,6 +4117,8 @@ fn shifted(op draw.Op, dy float) draw.Op
             underline,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(x, y: y + dy, w, h, src)
+        Clip(x, y, w, h) => draw.Op.Clip(x, y: y + dy, w, h)
+        Unclip => draw.Op.Unclip
 
 ## A flex item's `flex-grow`, `flex-shrink` and `flex-basis`.
 struct FlexItem
@@ -3704,18 +4272,22 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut grows := List[float]()
     mut shrinks := List[float]()
     mut aligns := List[int]()
+    ## How many `auto` margins each item has before and after it.
+    mut autos := List[(int, int)]()
     for it in items
         if self.d.nodes[it].kind == Text
             sizes.push(self.max_content(it, st) + 2.0)
             grows.push(0.0)
             shrinks.push(1.0)
             aligns.push(align_of("", align_items))
+            autos.push((0, 0))
             continue
         tag := self.d.nodes[it].tag
         ics := self.element_style(it)
         ist := text_style(tag, ics, st)
         ib := box_of(tag, ics, ist, w)
         extra := ib.ml + ib.mr + ib.bl + ib.br + ib.pl + ib.pr
+        autos.push((if ib.ml_auto then 1 else 0, if ib.mr_auto then 1 else 0))
         fx := flex_of(ics)
         ## While measuring there is no free space to share: an item takes at
         ## least its content (a `flex: 1` item's 0 basis would hide it).
@@ -3773,7 +4345,15 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         mut start := 0.0
         mut between := gap
         count := (end - k).to_float()
-        if justify == "center"
+        ## `auto` margins take the free space before `justify-content` does
+        ## (CSS Flexbox 1 §8.1).
+        mut auto_n := 0
+        for j in k..end
+            auto_n += autos[j].0 + autos[j].1
+        share := if auto_n > 0 then slack / auto_n.to_float() else 0.0
+        if auto_n > 0
+            start = 0.0
+        elif justify == "center"
             start = slack / 2.0
         elif justify == "flex-end" or justify == "end" or justify == "right"
             start = slack
@@ -3788,8 +4368,9 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         mut offsets := List[float]()
         mut at := start
         for j in 0..widths.len()
+            at += share * autos[k + j].0.to_float()
             offsets.push(at)
-            at += widths[j] + between
+            at += widths[j] + between + share * autos[k + j].1.to_float()
         self.row_aligned(row_items, st, x, widths, offsets, row_aligns, min_h)
         if end < items.len()
             self.y += line_gap
@@ -3875,7 +4456,16 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
             self.flush(x, w, st.align)
         else
             ics := self.element_style(item)
-            al := align_of((ics.get("align-self") else "").trim(), align_items)
+            mut al := align_of((ics.get("align-self") else "").trim(), align_items)
+            ## `auto` margins on the cross axis align the item (CSS Flexbox 1 §8.1).
+            itag := self.d.nodes[item].tag
+            ib := box_of(itag, ics, text_style(itag, ics, st), w)
+            if ib.ml_auto and ib.mr_auto
+                al = ALIGN_CENTER
+            elif ib.ml_auto
+                al = ALIGN_END
+            elif ib.mr_auto
+                al = ALIGN_START
             mut ix := x
             mut iw := w
             if al != ALIGN_STRETCH and w < SHRINK_W
@@ -4950,7 +5540,7 @@ pub fn layout_with(
 ## `layout_with` using the run widths in `meas` (`probe_key`), drawing text
 ## field `editing` (a node, or -1) with a caret; the scene's `probes` are the
 ## runs that were estimated, for the host to measure. The window is taken to
-## be 16:10 and dark; `layout_env` takes the real one.
+## be 16:10 with a light colour scheme; `layout_env` takes the real one.
 pub fn layout_measured(
     d html.Doc,
     url str,
@@ -4966,7 +5556,7 @@ pub fn layout_measured(
         url,
         width,
         height,
-        page_sheet(d, sheet, width, height, true),
+        page_sheet(d, sheet, width, height, false),
         sizes,
         meas,
         editing,
@@ -4997,6 +5587,63 @@ pub fn layout_env(
     meas Map[str, float],
     editing int,
 ) Scene
+    mut fresh := no_cascades()
+    layout_kept(d, url, width, height, all, "", sizes, meas, editing, mut fresh)
+
+# ---- Cascades kept across layouts --------------------------------------------
+#
+# A window lays one page out many times (script changes, pictures, measured
+# text, a caret). Selector matching is most of a layout's style work, and an
+# element's cascade (`css.cascade_with`) depends only on the sheet and on
+# what the matcher reads of the tree: the element's type and attributes, its
+# ancestors', its earlier siblings', its place among its siblings and their
+# types, and whether it is empty. `prints` folds exactly those into one
+# number per element, top down, so a change to a node changes the number of
+# the node, its descendants and its following siblings (and theirs), and
+# nothing else. A layout keeps every cascade whose element's number and
+# sheet are unchanged (plan-efficiency item 8; Blink's style invalidation
+# does the same with dirty bits). The resolved styles (variables, viewport
+# units) are kept by the same rule: the window size is part of `key`.
+
+## The cascades of the last layout, valid for the sheet named by `key`:
+## each element's `prints` number and its cascade, and how many cascades
+## the last layout worked out (the rest it took from here).
+pub struct Cascades
+    pub key str
+    fps List[int]
+    cascades Map[int, Map[str, str]]
+    styles Map[int, Map[str, str]]
+    pub calls int
+
+## No kept cascades.
+pub fn no_cascades() Cascades
+    Cascades(key: "", fps: [], cascades: {}, styles: {}, calls: 0)
+
+## `layout_env`, taking the cascades of `kept` that still hold for the
+## sheet named `key` and leaving this layout's in it ("" keeps none).
+pub fn layout_kept(
+    d html.Doc,
+    url str,
+    width float,
+    height float,
+    all css.Sheet,
+    key str,
+    sizes Map[str, List[int]],
+    meas Map[str, float],
+    editing int,
+    mut kept Cascades,
+) Scene
+    fps := prints(d)
+    mut start := Map[int, Map[str, str]]()
+    mut start_styles := Map[int, Map[str, str]]()
+    if key != "" and key == kept.key
+        for id in kept.cascades.keys()
+            if id < fps.len() and id < kept.fps.len() and fps[id] != 0 and fps[id] == kept.fps[id]
+                start[id] = kept.cascades[id]
+                ## An unchanged number means unchanged ancestors, so the
+                ## variables and inherited values the style read are too.
+                if st := kept.styles.get(id)
+                    start_styles[id] = st
     base := St(
         color: INK,
         size: 16.0,
@@ -5023,6 +5670,7 @@ pub fn layout_env(
     mut c := Ctx(
         d,
         svgs: {},
+        wants: [],
         sheet: all,
         prep: css.prepare(d),
         url: page.base_of(d, url),
@@ -5035,8 +5683,8 @@ pub fn layout_env(
         marker: "",
         marker_x: 0.0,
         canvas: 0xffffff,
-        styles: {},
-        cascades: {},
+        styles: start_styles,
+        cascades: start,
         var_owner: {},
         var_vals: {},
         force_h: -1.0,
@@ -5059,25 +5707,209 @@ pub fn layout_env(
         shown: {},
         mins: {},
         bare: false,
+        dark: all.dark,
+        layers: [],
+        calls: 0,
     )
-    ## `color-scheme: ... dark` on the root: the screen is dark, so the
-    ## default text is light (CSS Color Adjust 1). The root's cascade is kept
-    ## for the layout that follows.
+    ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
+    ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
+    ## the page is light, whatever the system's scheme. The root's cascade
+    ## is kept for the layout that follows.
     mut st := base
     if root := d.first("html")
-        if (c.cascaded(root).get("color-scheme") else "").contains("dark")
-            st.color = 0xe8e8e8
+        if c.used_dark(root)
+            st.color = DARK_INK
+            st.under = DARK_CANVAS
+            c.canvas = DARK_CANVAS
     c.block(0, st, 0.0, width)
     c.settle()
+    kept = Cascades(key: key, fps: fps, cascades: c.cascades, styles: c.styles, calls: c.calls)
     Scene(
-        ops: c.ops,
+        ops: stacked(c.ops, c.layers),
         hits: c.hits,
         boxes: c.boxes,
         height: c.y,
         bg: c.canvas,
         probes: c.probes,
         bits: c.svgs,
+        wants: c.wants,
     )
+
+## Display list `ops` in paint order (CSS 2.1 Appendix E, simplified):
+## in each stacking context its own operations, with the layers of
+## negative `z-index` after its leading background rectangles, then its
+## positioned layers of `z-index` 0 or `auto` in tree order, then those of
+## positive `z-index` from low to high, ties in tree order. A layer that is
+## not a stacking context (`auto`) paints its own operations; the layers in
+## it join the enclosing context. A layer taken out of the clips around it
+## is drawn inside copies of them (`Clip` ... `Unclip`).
+fn stacked(ops List[draw.Op], layers List[Layer]) List[draw.Op]
+    n := layers.len()
+    if n == 0
+        return ops
+    ## Tree order: by start, the outer of two that start together first.
+    order := [i for i in 0..n].sorted(by: |i| (layers[i].o0, 0 - layers[i].o1))
+    mut parent := List[int]()
+    for _ in 0..n
+        parent.push(-1)
+    mut open := List[int]()
+    for i in order
+        while open.len() > 0
+            top := layers[open[open.len() - 1]]
+            if top.o0 <= layers[i].o0 and layers[i].o1 <= top.o1
+                break
+            open.pop()
+        if open.len() > 0
+            parent[i] = open[open.len() - 1]
+        open.push(i)
+    ## Each operation's innermost layer (-1: none).
+    mut owner := List[int]()
+    for _ in 0..ops.len()
+        owner.push(-1)
+    for i in order
+        for k in layers[i].o0..layers[i].o1.min(ops.len())
+            owner[k] = i
+    ## Each layer's stacking context (-1: the root), and the members of each.
+    mut members := List[List[int]]()
+    mut own := List[List[int]]()
+    for _ in 0..n + 1
+        members.push([])
+        own.push([])
+    for i in order
+        mut c := parent[i]
+        while c >= 0 and not layers[c].ctx
+            c = parent[c]
+        members[c + 1].push(i)
+    for k in 0..ops.len()
+        own[owner[k] + 1].push(k)
+    ## The clips open where each layer starts, by the index of their `Clip`.
+    mut clips := List[List[int]]()
+    for _ in 0..n
+        clips.push([])
+    mut stack := List[int]()
+    mut at := 0
+    for i in order
+        while at < layers[i].o0 and at < ops.len()
+            match ops[at]
+                Clip(_, _, _, _) => stack.push(at)
+                Unclip => if stack.len() > 0
+                    stack.pop()
+                Rect | Text | Str | Pic => at = at
+            at += 1
+        clips[i] = stack
+    mut out := List[draw.Op]()
+    stack_into(mut out, ops, layers, members, own, clips, -1)
+    out
+
+## Appends stacking context `c` (a layer, or -1 for the root) to `out` in
+## paint order (`stacked`).
+fn stack_into(
+    mut out List[draw.Op],
+    ops List[draw.Op],
+    layers List[Layer],
+    members List[List[int]],
+    own List[List[int]],
+    clips List[List[int]],
+    c int,
+)
+    ms := members[c + 1]
+    mine := own[c + 1]
+    ## The context's own background: the rectangles its range starts with
+    ## (the root's: the `html` and `body` ones), under negative layers.
+    from := if c >= 0 then layers[c].o0 else 0
+    most := if c >= 0 then 1 else 2
+    mut lead := 0
+    while lead < mine.len() and lead < most and mine[lead] == from + lead
+        match ops[mine[lead]]
+            Rect => lead += 1
+            Text | Str | Pic | Clip | Unclip => break
+    for k in 0..lead
+        out.push(ops[mine[k]])
+    below := [m for m in ms if layers[m].z < 0].sorted(by: |m| layers[m].z)
+    for m in below
+        layer_into(mut out, ops, layers, members, own, clips, c, m)
+    for k in lead..mine.len()
+        out.push(ops[mine[k]])
+    for m in ms
+        if layers[m].z == 0
+            layer_into(mut out, ops, layers, members, own, clips, c, m)
+    above := [m for m in ms if layers[m].z > 0].sorted(by: |m| layers[m].z)
+    for m in above
+        layer_into(mut out, ops, layers, members, own, clips, c, m)
+
+## Appends layer `m` of stacking context `c` to `out`: inside the clips
+## opened since `c` began, a context whole, else its own operations.
+fn layer_into(
+    mut out List[draw.Op],
+    ops List[draw.Op],
+    layers List[Layer],
+    members List[List[int]],
+    own List[List[int]],
+    clips List[List[int]],
+    c int,
+    m int,
+)
+    from := if c >= 0 then layers[c].o0 else 0
+    mut wrapped := 0
+    for k in clips[m]
+        if k >= from
+            out.push(ops[k])
+            wrapped += 1
+    if layers[m].ctx
+        stack_into(mut out, ops, layers, members, own, clips, m)
+    else
+        for k in own[m + 1]
+            out.push(ops[k])
+    for _ in 0..wrapped
+        out.push(draw.Op.Unclip)
+
+## Each node's number for `Cascades`, by node id: for an element reached
+## from the root, its type, attributes, place among its parent's elements,
+## the types of all of them, whether it has children or text, its parent's
+## number and its previous element sibling's; 0 for anything else.
+fn prints(d html.Doc) List[int]
+    n := d.nodes.len()
+    mut fp := [0 for _ in 0..n]
+    if n == 0
+        return fp
+    fp[0] = 1
+    mut seen := [false for _ in 0..n]
+    seen[0] = true
+    mut stack := [0]
+    while stack.len() > 0
+        p := stack.pop() else break
+        mut types := fp[p]
+        for c in d.nodes[p].children
+            if c >= 0 and c < n and d.nodes[c].kind == Element
+                types = fold(types, d.nodes[c].tag)
+        mut prev := 0
+        mut pos := 0
+        for c in d.nodes[p].children
+            if c < 0 or c >= n or seen[c] or d.nodes[c].kind != Element
+                continue
+            seen[c] = true
+            pos += 1
+            mut h := fold(types, d.nodes[c].tag).wrapping_mul(31) ^ prev
+            for a in d.nodes[c].attrs
+                h = fold(fold(h, a.name), a.value)
+            h = h.wrapping_mul(1099511628211) ^ pos
+            h = h.wrapping_mul(1099511628211) ^ fill_of(d, c)
+            fp[c] = if h == 0 then 1 else h
+            prev = fp[c]
+            stack.push(c)
+    fp
+
+## `h` with text `t` folded in, order mattering.
+fn fold(h int, t str) int
+    h.wrapping_mul(1099511628211) ^ hash.hash64(t)
+
+## What `:empty` reads of element `id`: 0 when it has no element and no
+## non-empty text, else its number of children.
+fn fill_of(d html.Doc, id int) int
+    for k in d.nodes[id].children
+        if d.nodes[k].kind == Element or (d.nodes[k].kind == Text and d.nodes[k].text != "")
+            return d.nodes[id].children.len()
+    0
 
 ## The link or control under point (`x`, `y`) of the page, if any.
 pub fn Scene.hit_at(self, x float, y float) Hit?
@@ -5102,6 +5934,104 @@ pub fn Scene.link_at(self, x float, y float) str?
 fn test_scene(src str, width float) Scene
     layout(html.parse(src), "file:///t.html", width, css.parse("", 0))
 
+## `src` laid out `width` wide in a system colour scheme that is dark when `dark`.
+fn scheme_scene(src str, width float, dark bool) Scene
+    d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), width, 600.0, dark)
+    layout_env(d, "file:///t.html", width, 600.0, all, {}, {}, -1)
+
+@test fn light_dark_follows_the_used_colour_scheme()
+    src := "<style>:root \{ color-scheme: light dark } p \{ color: light-dark(#eee, #222) }</style><p>word</p>"
+    assert_eq(ink_of(scheme_scene(src, 400.0, false), "word"), 0xeeeeee)
+    assert_eq(ink_of(scheme_scene(src, 400.0, true), "word"), 0x222222)
+    ## No `color-scheme`: the page is light even on a dark system, as in Chromium.
+    plain := "<p style='color: light-dark(#eee, #222)'>word</p>"
+    assert_eq(ink_of(scheme_scene(plain, 400.0, true), "word"), 0xeeeeee)
+    ## A dark used scheme darkens the canvas and lightens the default text.
+    dark := scheme_scene("<style>html \{ color-scheme: dark }</style><p>word</p>", 400.0, true)
+    assert_eq(dark.bg, DARK_CANVAS)
+    assert_eq(ink_of(dark, "word"), DARK_INK)
+    assert_eq(scheme_scene("<p>word</p>", 400.0, true).bg, 0xffffff)
+    ## Media queries follow the system's scheme, whatever the page's.
+    mq := "<style>p \{ color: #111 } @media (prefers-color-scheme: dark) \{ p \{ color: #999 } }</style><p>word</p>"
+    assert_eq(ink_of(scheme_scene(mq, 400.0, false), "word"), 0x111111)
+    assert_eq(ink_of(scheme_scene(mq, 400.0, true), "word"), 0x999999)
+
+## The index of the first rectangle drawn in `color`, or -1.
+fn rect_index(s Scene, want int) int
+    for k in 0..s.ops.len()
+        match s.ops[k]
+            Rect(_, _, _, _, c) =>
+                if c == want
+                    return k
+            Text | Str | Pic | Clip | Unclip => continue
+    -1
+
+@test fn z_index_orders_two_absolutes()
+    src := "<body style='margin:0'><div style='position:relative;height:100px'><div style='position:absolute;z-index:2;background:#ff0000;width:50px;height:50px'></div><div style='position:absolute;z-index:1;background:#00ff00;width:50px;height:50px'></div></div><p style='background:#0000ff'>flow</p></body>"
+    s := test_scene(src, 400.0)
+    ## The higher `z-index` paints later, over the other, whatever the tree order.
+    assert(rect_index(s, 0x00ff00) >= 0)
+    assert(rect_index(s, 0xff0000) > rect_index(s, 0x00ff00))
+    ## Positioned boxes paint over the flow that comes after them in the tree.
+    assert(rect_index(s, 0x00ff00) > rect_index(s, 0x0000ff))
+    ## Negative `z-index` paints under the flow.
+    neg := test_scene(
+        "<body style='margin:0'><div style='position:absolute;z-index:-1;background:#ff0000;width:9px;height:9px'></div><p style='background:#0000ff'>flow</p></body>",
+        400.0,
+    )
+    assert(rect_index(neg, 0xff0000) < rect_index(neg, 0x0000ff))
+
+@test fn relative_offsets_and_translations_move_the_box()
+    rel := test_scene(
+        "<body style='margin:0'><div style='position:relative;left:30px;top:10px'>moved</div></body>",
+        400.0,
+    )
+    assert_eq(text_at(rel, "moved"), [30.0, 10.5])
+    src := "<body style='margin:0'><div style='position:relative;height:200px'><div style='position:absolute;left:50%;top:50%;transform:translate(-50%, -50%);width:100px;height:40px;background:#ff0000'>c</div></div></body>"
+    assert_eq(rect_in(test_scene(src, 400.0), 0xff0000), [150.0, 80.0, 100.0, 40.0])
+    ## A menu parked off the page by a translation is not drawn.
+    off := test_scene(
+        "<body style='margin:0'><nav style='position:fixed;right:0;width:100px;transform:translateX(100%)'>menu</nav><p>page</p></body>",
+        400.0,
+    )
+    assert_eq(text_at(off, "menu"), [])
+    assert(text_at(off, "page").len() == 2)
+
+@test fn an_absolute_box_without_a_width_shrinks_to_fit()
+    src := "<body style='margin:0'><div style='position:relative;height:100px'><div style='position:absolute;right:10px;padding:4px;background:#ff0000'>top right</div></div></body>"
+    s := test_scene(src, 800.0)
+    r := rect_in(s, 0xff0000)
+    t := text_at(s, "top right")
+    ## One line: the box is its text plus its padding, against the right edge.
+    assert(t.len() == 2)
+    assert_eq(r[0] + r[2], 790.0)
+    assert(r[3] < 40.0)
+
+@test fn overflow_hidden_clips_with_clip_ops()
+    s := test_scene(
+        "<body style='margin:0'><div style='overflow:hidden;width:100px;height:20px'>one two three four five six seven eight nine ten</div><p>after</p></body>",
+        400.0,
+    )
+    mut clips := 0
+    mut unclips := 0
+    for op in s.ops
+        match op
+            Clip(x, y, w, h) =>
+                clips += 1
+                assert_eq([x, y, w, h], [0.0, 0.0, 100.0, 20.0])
+            Unclip => unclips += 1
+            Rect | Text | Str | Pic => continue
+    assert_eq(clips, 1)
+    assert_eq(unclips, 1)
+    assert_eq(text_at(s, "ten"), [])
+
+@test fn auto_margins_take_a_flex_rows_free_space()
+    src := "<body style='margin:0'><div style='display:flex;width:400px'><span>a</span><span style='margin-left:auto'>b</span></div></body>"
+    s := test_scene(src, 400.0)
+    b := text_at(s, "b")
+    assert(b[0] > 380.0)
+
 ## The first rectangle drawn in `color` as [x, y, w, h], or [].
 fn rect_in(s Scene, want int) List[float]
     for op in s.ops
@@ -5109,7 +6039,7 @@ fn rect_in(s Scene, want int) List[float]
             Rect(x, y, w, h, c) =>
                 if c == want
                     return [x, y, w, h]
-            Text | Str | Pic => continue
+            Text | Str | Pic | Clip | Unclip => continue
     []
 
 ## The first string drawn that starts with `word` as [x, y], or [].
@@ -5119,7 +6049,7 @@ fn text_at(s Scene, word str) List[float]
             Str(x, y, t, _, _, _, _, _, _) =>
                 if t.starts_with(word)
                     return [x, y]
-            Rect | Text | Pic => continue
+            Rect | Text | Pic | Clip | Unclip => continue
     []
 
 ## The first string drawn that contains `word` as [x, y], or [].
@@ -5129,7 +6059,7 @@ fn at_with(s Scene, word str) List[float]
             Str(x, y, t, _, _, _, _, _, _) =>
                 if t.contains(word)
                     return [x, y]
-            Rect | Text | Pic => continue
+            Rect | Text | Pic | Clip | Unclip => continue
     []
 
 ## The first string drawn that contains `word`, or "".
@@ -5139,7 +6069,7 @@ fn run_with(s Scene, word str) str
             Str(_, _, t, _, _, _, _, _, _) =>
                 if t.contains(word)
                     return t
-            Rect | Text | Pic => continue
+            Rect | Text | Pic | Clip | Unclip => continue
     ""
 
 ## BBC News: a 24-column page grid whose items each span 12 columns.
@@ -5297,7 +6227,7 @@ fn ink_of(s Scene, word str) int
             Str(_, _, t, _, _, fg, _, _, _) =>
                 if t.starts_with(word)
                     return fg
-            Rect | Text | Pic => continue
+            Rect | Text | Pic | Clip | Unclip => continue
     -1
 
 ## Every picture drawn as [x, y, w, h].
@@ -5306,7 +6236,7 @@ fn pics_in(s Scene) List[List[float]]
     for op in s.ops
         match op
             Pic(x, y, w, h, _) => out.push([x, y, w, h])
-            Rect | Text | Str => continue
+            Rect | Text | Str | Clip | Unclip => continue
     out
 
 @test fn viewport_units_take_the_window_size()
@@ -5386,8 +6316,14 @@ fn pics_in(s Scene) List[List[float]]
         "<style>body \{ margin: 0 } .n \{ width: 60px; overflow: hidden; white-space: nowrap }</style><div class=n>abcdefghijklmnopqrstuvwxyz</div>",
         400.0,
     )
-    cut := run_with(wide, "abc")
-    assert(cut.len() > 2 and cut.len() < 26)
+    ## The word across the edge is kept whole for the host's `Clip` to cut;
+    ## a word that starts past the edge is dropped.
+    assert_eq(run_with(wide, "abc"), "abcdefghijklmnopqrstuvwxyz")
+    two := test_scene(
+        "<style>body \{ margin: 0 } .n \{ width: 60px; overflow: hidden; white-space: nowrap }</style><div class=n>abcdef ghijklmnopqrstuvwxyz</div>",
+        400.0,
+    )
+    assert_eq(run_with(two, "abc").trim(), "abcdef")
 
 @test fn the_root_and_a_percentage_height_cut_no_overflow()
     s := test_scene(
@@ -5459,6 +6395,57 @@ fn pics_in(s Scene) List[List[float]]
     src := "<style>p \{ margin: 0 } .w \{ line-height: 0 }</style><div class=w><img src=\"https://x.test/none.webp\" alt=\"first picture\"></div><p>next</p>"
     s := test_scene(src, 400.0)
     assert(text_at(s, "next")[1] >= text_at(s, "first")[1] + 15.0)
+
+## The tops of the lines of text drawn, in order, without repeats.
+fn line_tops(s Scene) List[float]
+    mut out := List[float]()
+    for op in s.ops
+        match op
+            Str(_, y, _, _, _, _, _, _, _) =>
+                if not out.contains(y)
+                    out.push(y)
+            Rect | Text | Pic | Clip | Unclip => continue
+    out
+
+## The text drawn on the line at `y`, joined.
+fn line_text(s Scene, y float) str
+    mut out := List[str]()
+    for op in s.ops
+        match op
+            Str(_, y0, t, _, _, _, _, _, _) =>
+                if y0 == y
+                    out.push(t)
+            Rect | Text | Pic | Clip | Unclip => continue
+    out.join("")
+
+@test fn japanese_wraps_between_characters_and_not_before_closing_marks()
+    ja := "日本語の文章は空白を使わずに書かれるので、行は文字の間で折り返される。段落です。"
+    s := test_scene("<style>body \{ margin: 0 }</style><p style=\"width: 200px\">{ja}</p>", 800.0)
+    tops := line_tops(s)
+    assert(tops.len() >= 3)
+    mut all := List[str]()
+    for y in tops
+        line := line_text(s, y)
+        assert(not line.starts_with("、") and not line.starts_with("。"))
+        all.push(line)
+    assert_eq(all.join(""), ja)
+
+@test fn latin_text_wraps_at_spaces_and_after_hyphens()
+    one := test_scene("<style>body \{ margin: 0 }</style><p>a b c</p>", 400.0)
+    assert_eq(line_tops(one).len(), 1)
+    assert_eq(line_text(one, line_tops(one)[0]), "a b c")
+    narrow := test_scene(
+        "<style>body \{ margin: 0 }</style><p style=\"width: 1px\">aaaa bbbb cccc</p>",
+        400.0,
+    )
+    assert_eq(line_tops(narrow).len(), 3)
+    dash := test_scene(
+        "<style>body \{ margin: 0 }</style><p style=\"width: 60px\">well-known</p>",
+        400.0,
+    )
+    tops := line_tops(dash)
+    assert_eq(tops.len(), 2)
+    assert_eq(line_text(dash, tops[0]), "well-")
 
 @test fn inline_blocks_and_styled_buttons_draw_their_boxes_on_the_line()
     src := """
@@ -5613,3 +6600,92 @@ fn pics_in(s Scene) List[List[float]]
     assert_eq(table_fit(f, 300.0), [18.0, 282.0])
     p := Cols(mins: [10.0, 10.0], maxs: [40.0, 40.0], fixed: [false, false], pct: [70.0, 0.0])
     assert_near(table_fit(p, 1000.0)[0], 700.0, 0.01)
+
+## `layout_kept` of `d` 800 by 600 with its own `<style>` sheet, keeping `kept`.
+fn kept_scene(d html.Doc, mut kept Cascades) Scene
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+
+@test fn a_second_layout_keeps_the_cascades_a_change_leaves_alone()
+    mut src := "<style>p \{ color: #000000 } .hot \{ background: #ff0000 }</style>"
+    for k in 0..200
+        src = "{src}<div><p id=p{k}>para {k}</p></div>"
+    mut d := html.parse(src)
+    mut kept := no_cascades()
+    _ := kept_scene(d, mut kept)
+    first := kept.calls
+    assert(first > 400)
+    leaf := d.all("p")[150]
+    d.set_attr(leaf, "class", "hot")
+    s := kept_scene(d, mut kept)
+    assert(kept.calls * 20 < first)
+    assert_eq(rect_in(s, 0xff0000).len(), 4)
+
+@test fn kept_cascades_follow_sibling_and_place_changes()
+    src := "<style>.a ~ p \{ background: #00ff00 } p:last-child \{ background: #0000ff }</style><div><i id=i>x</i><p>one</p><p id=q>two</p></div>"
+    mut d := html.parse(src)
+    mut kept := no_cascades()
+    s0 := kept_scene(d, mut kept)
+    assert_eq(rect_in(s0, 0x00ff00).len(), 0)
+    i := d.first("i") else
+        assert(false)
+        return
+    d.set_attr(i, "class", "a")
+    s1 := kept_scene(d, mut kept)
+    assert_eq(rect_in(s1, 0x00ff00).len(), 4)
+    ## A new last child: the old one is no longer `:last-child`.
+    div := d.nodes[i].parent
+    d.append(div, d.create("b"))
+    s2 := kept_scene(d, mut kept)
+    assert_eq(rect_in(s2, 0x0000ff).len(), 0)
+
+@test fn background_pictures_take_their_size_position_and_repeat()
+    src := "<style>body \{ margin: 0 } div \{ width: 200px; height: 80px } .a \{ background: #eee url(p.png) no-repeat right top } .b \{ width: 100px; height: 40px; background-image: url('t.png') } .c \{ width: 100px; height: 50px; background: url(p.png) center / contain no-repeat } .d \{ background-image: url(new.png) }</style><div class=a></div><div class=b></div><div class=c></div><div class=d></div>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///p.png"] = [40, 20]
+    sizes["file:///t.png"] = [20, 20]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut pics := List[List[float]]()
+    for op in s.ops
+        match op
+            Pic(x, y, w, h, _) => pics.push([x, y, w, h])
+            _ => continue
+    assert_eq(pics[0], [160.0, 0.0, 40.0, 20.0])
+    assert_eq(pics.len(), 1 + 10 + 1)
+    assert_eq(pics[1], [0.0, 80.0, 20.0, 20.0])
+    assert_eq(pics[10], [80.0, 100.0, 20.0, 20.0])
+    assert_eq(pics[11], [0.0, 120.0, 100.0, 50.0])
+    assert_eq(s.wants, ["file:///new.png"])
+    assert_eq(css_url("url( \"a b.png\" ) no-repeat"), "a b.png")
+
+@test fn mask_icons_take_their_colour_and_svg_pictures_their_shown_size()
+    src := "<style>body \{ margin: 0; color: #ff0000 } i \{ display: block; width: 16px; height: 16px; background-color: currentColor; -webkit-mask: url(i.svg) no-repeat center / contain }</style><i></i><img src=a.svg width=40 height=20>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///i.svg"] = [8, 8, 1]
+    sizes["file:///a.svg"] = [8, 4, 1]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut pics := List[str]()
+    mut rects := List[List[float]]()
+    for op in s.ops
+        match op
+            Pic(x, y, w, h, at) =>
+                pics.push(at)
+                rects.push([x, y, w, h])
+            _ => continue
+    assert_eq(pics, [
+        images.mask_key("file:///i.svg", 0xff0000),
+        images.svg_key("file:///a.svg", 80, 40),
+    ])
+    assert_eq(rects[0], [0.0, 0.0, 16.0, 16.0])
+
+@test fn img_width_and_height_attributes_win_over_the_pictures_shape()
+    src := "<style>body \{ margin: 0 } img \{ display: block }</style><img src=a.png width=80 height=40><img src=a.png width=80><img src=a.png style=\"height: 10px\" width=80 height=40>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///a.png"] = [1, 1]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut got := List[List[float]]()
+    for op in s.ops
+        match op
+            Pic(_, _, w, h, _) => got.push([w, h])
+            _ => continue
+    assert_eq(got, [[80.0, 40.0], [80.0, 80.0], [80.0, 10.0]])

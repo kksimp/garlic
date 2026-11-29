@@ -6,7 +6,7 @@ const fs = require('fs');
 (async () => {
   const [name, url, out, w = '1280', h = '800'] = process.argv.slice(2);
   const browser = await chromium.launch();
-  const ctx = await browser.newContext({ viewport: { width: +w, height: +h }, colorScheme: process.env.PARITY_SCHEME || 'dark', deviceScaleFactor: 1 });
+  const ctx = await browser.newContext({ viewport: { width: +w, height: +h }, colorScheme: process.env.PARITY_SCHEME || 'light', deviceScaleFactor: 1 });
   const page = await ctx.newPage();
   let status = 0;
   try {

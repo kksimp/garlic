@@ -8,15 +8,12 @@ pub fn Vm.object(mut self, class str, proto Value) ref JsObject
     ref JsObject(
         class: class,
         proto: proto,
-        props: {},
+        props: no_props(),
         elems: [],
-        extensible: true,
         call: none,
         prim: Undef,
         id: next_id,
-        frozen: false,
-        coll: none,
-        holey: false,
+        extra: none,
     )
 
 ## A plain object: `{}`.
@@ -33,12 +30,12 @@ pub fn Vm.array(mut self, items List[Value]) Value
 pub fn Vm.holey_array(mut self, items List[Value], holey bool) Value
     mut a := self.object("Array", self.proto_of("Array"))
     a.elems = items
-    a.holey = holey
+    set_holey(a, holey)
     Obj(a)
 
 ## An array's elements as a script reads them, holes as undefined.
 pub fn dense_elems(o ref JsObject) List[Value]
-    if not o.holey
+    if not is_holey(o)
         return o.elems
     mut out := List[Value]()
     for x in o.elems
@@ -63,7 +60,7 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
-                if o.holey and is_hole(o.elems[i])
+                if is_holey(o) and is_hole(o.elems[i])
                     return none
                 return Prop(
                     value: o.elems[i],
@@ -71,8 +68,8 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
                     set: Undef,
                     accessor: false,
                     enumerable: true,
-                    writable: not o.frozen,
-                    configurable: not o.frozen,
+                    writable: not is_frozen(o),
+                    configurable: not is_frozen(o),
                 )
             return none
         if key == "length"
@@ -82,7 +79,7 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
                 set: Undef,
                 accessor: false,
                 enumerable: false,
-                writable: not o.frozen,
+                writable: not is_frozen(o),
                 configurable: false,
             )
     if o.class == "String"
@@ -122,6 +119,8 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
 ## array or string wrapper. Such a property is read in place, with no
 ## `Prop` copied.
 fn props_only(o ref JsObject, key str) bool
+    if o.class == "Object" or o.class == "Function"
+        return true
     if o.class == "Proxy" or o.class == "Module"
         return false
     if is_array_like(o) or o.class == "String" or is_view(o)
@@ -151,13 +150,14 @@ pub fn Vm.get_from(mut self, start ref JsObject, key str, receiver Value) Value 
         if o.class == "Proxy"
             return proxy_get(o, key, receiver)
         if props_only(o, key)
-            # One map lookup per object on the chain.
-            if p := o.props.get(key)
-                if p.accessor
-                    if is_callable(p.get)
-                        return self.call(p.get, receiver, [])
+            i := o.props.find(key)
+            if i >= 0
+                if o.props.is_accessor_at(i)
+                    getter := o.props.getter_at(i)
+                    if is_callable(getter)
+                        return self.call(getter, receiver, [])
                     return Undef
-                return p.value
+                return o.props.value_at(i)
         elif p := self.own(o, key)
             if p.accessor
                 if is_callable(p.get)
@@ -214,12 +214,14 @@ pub fn Vm.put_obj(mut self, target ref JsObject, key str, v Value, receiver Valu
         if o.class == "Proxy"
             return proxy_set(o, key, v, receiver)
         if props_only(o, key)
-            if p := o.props.get(key)
-                if p.accessor
-                    if is_callable(p.set)
-                        self.call(p.set, receiver, [v])?
+            i := o.props.find(key)
+            if i >= 0
+                if o.props.is_accessor_at(i)
+                    setter := o.props.setter_at(i)
+                    if is_callable(setter)
+                        self.call(setter, receiver, [v])?
                     return
-                if not p.writable
+                if not o.props.writable_at(i)
                     return
                 break
         elif p := self.own(o, key)
@@ -237,7 +239,7 @@ pub fn Vm.put_obj(mut self, target ref JsObject, key str, v Value, receiver Valu
 
 ## Write an own data property, keeping its attributes if it exists.
 pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
-    if o.frozen
+    if is_frozen(o)
         return
     if o.class == "CSSStyle"
         return style_write(o, key, v)
@@ -246,7 +248,7 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
     if o.class == "DataSet"
         id := int_of(num_of(o.prim) else -1.0)
         text := if is_nullish(v) then "null" else to_string(v)?
-        o.props[key] = data(Str(text))
+        o.props.set(key, data(Str(text)))
         if id >= 0
             set_attr(id, "data-{camel_to_css(key)}", text)
         return
@@ -260,7 +262,7 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
             if i >= MAX_DENSE
                 return range_error("Invalid array length")
             if o.elems.len() < i
-                o.holey = true
+                set_holey(o, true)
             while o.elems.len() <= i
                 o.elems.push(hole())
             o.elems[i] = v
@@ -273,17 +275,18 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
             while o.elems.len() > len
                 o.elems.pop()
             if o.elems.len() < len
-                o.holey = true
+                set_holey(o, true)
             while o.elems.len() < len
                 o.elems.push(hole())
             return
-    if p := o.props.get(key)
-        if p.accessor or not p.writable
+    i := o.props.find(key)
+    if i >= 0
+        if o.props.is_accessor_at(i) or not o.props.writable_at(i)
             return
-        o.props[key].value = v
+        o.props.set_value_at(i, v)
         return
-    if o.extensible
-        o.props[key] = data(v)
+    if is_extensible(o)
+        o.props.put(key, data(v), root_shape)
 
 ## Define a property outright (§10.1.6, simplified: no validation).
 pub fn Vm.define(mut self, o ref JsObject, key str, p Prop) ! Thrown
@@ -291,7 +294,7 @@ pub fn Vm.define(mut self, o ref JsObject, key str, p Prop) ! Thrown
         if index_of_key(key) != none or key == "length"
             self.set_own(o, key, p.value)?
             return
-    o.props[key] = p
+    o.props.put(key, p, root_shape)
 
 ## `key in o` (§7.3.12 HasProperty).
 pub fn Vm.has_property(self, start ref JsObject, key str) bool
@@ -309,13 +312,13 @@ pub fn Vm.has_property(self, start ref JsObject, key str) bool
 
 ## `delete o[key]` (§10.1.10).
 pub fn Vm.delete(mut self, o ref JsObject, key str) bool
-    if o.frozen
+    if is_frozen(o)
         return false
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
                 o.elems[i] = hole()
-                o.holey = true
+                set_holey(o, true)
             return true
         if key == "length"
             return false
@@ -333,7 +336,7 @@ pub fn Vm.own_keys(self, o ref JsObject) List[str]
     mut out := view_keys(o)
     if is_array_like(o)
         for i in 0..o.elems.len()
-            if not o.holey or not is_hole(o.elems[i])
+            if not is_holey(o) or not is_hole(o.elems[i])
                 out.push("{i}")
     if o.class == "String"
         s := match o.prim

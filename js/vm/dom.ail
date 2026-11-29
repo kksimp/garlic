@@ -101,15 +101,20 @@ pub fn Vm.viewport(
         ("outerHeight", h),
         ("devicePixelRatio", dpr),
     ]
-        global_obj.props[pair.0] = data(Num(pair.1))
+        global_obj.props.set(pair.0, data(Num(pair.1)))
     if sp := global_obj.props.get("screen")
         if so := obj_of(sp.value)
             sw := if screen_w > 0.0 then screen_w else w
             sh := if screen_h > 0.0 then screen_h else h
             for pair in [("width", sw), ("height", sh), ("availWidth", sw), ("availHeight", sh)]
-                so.props[pair.0] = data(Num(pair.1))
+                so.props.set(pair.0, data(Num(pair.1)))
     if changed
         self.fire(-1, "resize", false)
+
+## Sets the system colour scheme the page's scripts see (`matchMedia`):
+## dark when `is_dark`, else light.
+pub fn Vm.scheme(mut self, is_dark bool)
+    dark = is_dark
 
 ## A DOMRect of `id`'s border box, relative to the viewport.
 fn Vm.rect_value(mut self, id int) Value
@@ -131,7 +136,7 @@ fn Vm.rect_value(mut self, id int) Value
         ("width", b[2]),
         ("height", b[3]),
     ]
-        r.props[pair.0] = data(Num(pair.1))
+        r.props.set(pair.0, data(Num(pair.1)))
     Value.Obj(r)
 
 ## The border box of `id`: the layout's, or, for an element the layout
@@ -158,6 +163,9 @@ pub fn Vm.dom_reset(mut self)
     dom_gen += 1
     mutations = []
     node_objs = {}
+    shadow_roots = {}
+    shadow_hosts = {}
+    shadow_modes = {}
 
 ## Make a node; logged as a mutation once the page has loaded.
 pub fn Vm.dom_create(mut self, tag str, kind int, text str) int
@@ -279,29 +287,28 @@ fn Vm.img_settle(mut self, args List[Value]) Value ! Thrown
             size = image.dims(raw)
             ok = size[0] > 0 and size[1] > 0
     o := obj_of(self.node_value(id)) else return Undef
-    o.props["complete"] = data(Value.Bool(true))
-    o.props["naturalWidth"] = data(Value.Num(size[0].to_float()))
-    o.props["naturalHeight"] = data(Value.Num(size[1].to_float()))
+    o.props.set("complete", data(Value.Bool(true)))
+    o.props.set("naturalWidth", data(Value.Num(size[0].to_float())))
+    o.props.set("naturalHeight", data(Value.Num(size[1].to_float())))
     self.fire(id, if ok then "load" else "error", false)
     Undef
 
 ## The bytes of a base64 `data:` image URL, or none.
-fn data_image_bytes(src str) List[int]?
+fn data_image_bytes(src str) bytes?
     comma := src.find(",") else return none
     meta := src.slice(5, comma).to_lower()
     if not meta.ends_with(";base64")
         return none
     payload := src.slice(comma + 1, src.chars().len())
-    raw := bytes.from_base64(payload) else return none
-    [v.to_int() for v in raw.to_list()]
+    bytes.from_base64(payload)
 
 ## The attribute changed behind `el.style`: its declarations follow.
 fn Vm.refresh_style(mut self, id int, text str)
     v := style_objs.get(id) else return
     o := obj_of(v) else return
-    o.props = {}
+    o.props = no_props()
     for pair in style_pairs(text)
-        o.props[style_key(pair.name)] = data(Str(pair.value))
+        o.props.set(style_key(pair.name), data(Str(pair.value)))
 
 pub fn Vm.remove_attr(mut self, id int, name str)
     if name == "id"
@@ -339,11 +346,13 @@ fn Vm.collect_text(self, id int, mut out List[str])
         elif dom[c].kind == 1
             self.collect_text(c, mut out)
 
-## Whether `id` is inside the document.
+## Whether `id` is inside the document, through the hosts of shadow
+## trees (DOM §4.2.2.1 "connected").
 pub fn Vm.connected(self, id int) bool
     mut n := id
     while n > 0
-        n = dom[n].parent
+        p := dom[n].parent
+        n = if p >= 0 then p else (shadow_hosts.get(n) else -1)
     n == 0
 
 ## A script element put into the document runs (HTML §4.12.1.1).
@@ -499,9 +508,20 @@ pub fn Vm.elements_under(self, id int) List[int]
 ## Run script source as a classic script: an error is reported, as a
 ## browser reports it, and doesn't stop the page.
 pub fn Vm.run_script_text(mut self, source str)
+    prog := self.boot.cache.script(source, false) else err
+        self.report("Uncaught SyntaxError: {err.msg} (at {cur_url}:{err.line}:{err.col})")
+        return
+    self.run_parsed(prog)
+
+## Run source the engine made itself (an event delivered to the page's
+## scripts), which never repeats: as `run_script_text`, but not cached.
+pub fn Vm.run_script_once(mut self, source str)
     prog := syntax.parse(source) else err
         self.report("Uncaught SyntaxError: {err.msg} (at {cur_url}:{err.line}:{err.col})")
         return
+    self.run_parsed(prog)
+
+fn Vm.run_parsed(mut self, prog syntax.Program)
     if v := run_program(prog)
         v
     else err
@@ -526,7 +546,7 @@ pub fn Vm.node_value(mut self, id int) Value
         return v
     n := dom[id]
     proto := match n.kind
-        1 => proto_of(if n.tag == "svg" then "SVGSVGElement" elif n.tag == "#fragment" then "DocumentFragment" else (if n.parent >= 0 and self.namespace_of(n.parent) == SVG_NS then "SVGElement" else element_interface(n.tag)))
+        1 => proto_of(if n.tag == "svg" then "SVGSVGElement" elif n.tag == "#fragment" then "DocumentFragment" elif n.tag == "#shadow-root" then "ShadowRoot" else (if n.parent >= 0 and self.namespace_of(n.parent) == SVG_NS then "SVGElement" else element_interface(n.tag)))
         3 => proto_of("Text")
         8 => proto_of("Comment")
         10 => proto_of("DocumentType")
@@ -698,7 +718,7 @@ pub fn Vm.dom_setup(mut self)
     ]
         kv := item.split("=")
         constant(nf, kv[0], Num(string_to_number(kv[1])))
-    global_obj.props["NodeFilter"] = hidden(Obj(nf))
+    global_obj.props.set("NodeFilter", hidden(Obj(nf)))
     element_proto := object("Object", Obj(node_proto))
     protos["Element"] = Obj(element_proto)
     for name in [
@@ -786,7 +806,7 @@ pub fn Vm.dom_setup(mut self)
         if t.starts_with("touch")
             continue
         name := "on{t}"
-        html_element.props[name] = Prop(
+        html_element.props.set(name, Prop(
             value: Null,
             get: Undef,
             set: Undef,
@@ -794,9 +814,15 @@ pub fn Vm.dom_setup(mut self)
             enumerable: false,
             writable: true,
             configurable: true,
-        )
+        ))
     character_data := object("Object", Obj(node_proto))
     protos["CharacterData"] = Obj(character_data)
+    ## NonDocumentTypeChildNode (DOM §4.2.7): Lit's hydration reads a
+    ## marker comment's `nextElementSibling`.
+    getter(character_data, "nextElementSibling", "dom.get.nextElementSibling")
+    getter(character_data, "previousElementSibling", "dom.get.previousElementSibling")
+    ## ChildNode (DOM §4.2.8) is on text and comments too.
+    methods(character_data, "dom", "remove:0 before:0 after:0 replaceWith:0")
     protos["Text"] = Obj(object("Object", Obj(character_data)))
     protos["Comment"] = Obj(object("Object", Obj(character_data)))
     document_proto := object("Object", Obj(node_proto))
@@ -830,7 +856,7 @@ pub fn Vm.dom_setup(mut self)
     # `"oninput" in document`.
     for t in EVENT_TYPES
         if not t.starts_with("touch")
-            document_proto.props["on{t}"] = html_element.props["on{t}"]
+            document_proto.props.set("on{t}", html_element.props.at("on{t}"))
     self.accessor(document_proto, "title")
     self.accessor(document_proto, "cookie")
     self.accessor(document_proto, "location")
@@ -855,16 +881,17 @@ pub fn Vm.dom_setup(mut self)
     if c := obj_of((global_obj.props.get("Node") else hidden(Undef)).value)
         for k in node_proto.props.keys()
             if k.ends_with("_NODE") or k.starts_with("DOCUMENT_POSITION_")
-                c.props[k] = node_proto.props[k]
+                c.props.set(k, node_proto.props.at(k))
     element_interfaces()
     # Fragments are kept as elements named "#fragment", so their prototype
     # sits under HTMLElement's to keep querySelector, append and the rest.
     sub_interface("DocumentFragment", "HTMLElement")
+    self.shadow_setup()
     # SVG elements (SVG 2 §4.4): they have the event handlers too.
     svg := sub_interface("SVGElement", "Element")
     for t in EVENT_TYPES
         if not t.starts_with("touch")
-            svg.props["on{t}"] = html_element.props["on{t}"]
+            svg.props.set("on{t}", html_element.props.at("on{t}"))
     # getBBox belongs to SVGGraphicsElement; here every SVG element has it.
     methods(svg, "dom", "getBBox:0")
     sub_interface("SVGGraphicsElement", "SVGElement")
@@ -886,7 +913,7 @@ pub fn Vm.dom_setup(mut self)
     )
     for name in ["Event"]
         c := obj_of(native_fn("dom.Event", name, 1)) else continue
-        c.props["prototype"] = Prop(
+        c.props.set("prototype", Prop(
             value: Obj(event_proto),
             get: Undef,
             set: Undef,
@@ -894,19 +921,19 @@ pub fn Vm.dom_setup(mut self)
             enumerable: false,
             writable: false,
             configurable: false,
-        )
-        global_obj.props[name] = hidden(Obj(c))
-    event_proto.props["constructor"] = hidden(global_obj.props["Event"].value)
+        ))
+        global_obj.props.set(name, hidden(Obj(c)))
+    event_proto.props.set("constructor", hidden(global_obj.props.at("Event").value))
     event_interfaces()
     for t in EVENT_TYPES
         if not t.starts_with("touch")
-            global_obj.props["on{t}"] = hidden(Null)
+            global_obj.props.set("on{t}", hidden(Null))
 
     mo_proto := object("Object", object_proto)
     protos["MutationObserver"] = Obj(mo_proto)
     methods(mo_proto, "dom.mo", "observe:2 disconnect:0 takeRecords:0")
     if c := obj_of(native_fn("dom.MutationObserver", "MutationObserver", 1))
-        c.props["prototype"] = Prop(
+        c.props.set("prototype", Prop(
             value: Obj(mo_proto),
             get: Undef,
             set: Undef,
@@ -914,9 +941,9 @@ pub fn Vm.dom_setup(mut self)
             enumerable: false,
             writable: false,
             configurable: false,
-        )
-        mo_proto.props["constructor"] = hidden(Obj(c))
-        global_obj.props["MutationObserver"] = hidden(Obj(c))
+        ))
+        mo_proto.props.set("constructor", hidden(Obj(c)))
+        global_obj.props.set("MutationObserver", hidden(Obj(c)))
     style_proto := object("Object", object_proto)
     protos["CSSStyle"] = Obj(style_proto)
     self.accessor_named(style_proto, "cssText", "style.cssText")
@@ -938,7 +965,7 @@ pub fn Vm.dom_setup(mut self)
     exception_proto := object("Object", proto_of("Error"))
     protos["DOMException"] = Obj(exception_proto)
     if c := obj_of(native_fn("dom.illegal", "DOMException", 2))
-        c.props["prototype"] = Prop(
+        c.props.set("prototype", Prop(
             value: Obj(exception_proto),
             get: Undef,
             set: Undef,
@@ -946,11 +973,11 @@ pub fn Vm.dom_setup(mut self)
             enumerable: false,
             writable: false,
             configurable: false,
-        )
-        exception_proto.props["constructor"] = hidden(Obj(c))
-        global_obj.props["DOMException"] = hidden(Obj(c))
+        ))
+        exception_proto.props.set("constructor", hidden(Obj(c)))
+        global_obj.props.set("DOMException", hidden(Obj(c)))
     document := self.node_value(0)
-    global_obj.props["document"] = Prop(
+    global_obj.props.set("document", Prop(
         value: document,
         get: Undef,
         set: Undef,
@@ -958,15 +985,15 @@ pub fn Vm.dom_setup(mut self)
         enumerable: true,
         writable: false,
         configurable: false,
-    )
+    ))
     for name in ["window", "self", "top", "parent", "frames"]
-        global_obj.props[name] = hidden(Obj(global_obj))
+        global_obj.props.set(name, hidden(Obj(global_obj)))
     methods(
         global_obj,
         "dom.window",
         "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1",
     )
-    global_obj.props["location"] = Prop(
+    global_obj.props.set("location", Prop(
         value: Undef,
         get: native_fn("dom.get.location", "get location", 0),
         set: native_fn("dom.set.location", "set location", 1),
@@ -974,7 +1001,7 @@ pub fn Vm.dom_setup(mut self)
         enumerable: true,
         writable: true,
         configurable: false,
-    )
+    ))
     location_proto := object("Object", object_proto)
     protos["Location"] = Obj(location_proto)
     for name in [
@@ -996,9 +1023,12 @@ pub fn Vm.dom_setup(mut self)
     # so `Object.keys(navigator)` is empty. Values follow a desktop Chrome.
     nav_proto := object("Object", object_proto)
     protos["Navigator"] = Obj(nav_proto)
-    nav_proto.props[well_known("toStringTag")] = hidden(Str("Navigator"))
-    nav_proto.props["userAgent"] = data(Str(USER_AGENT))
-    nav_proto.props["appVersion"] = data(Str(USER_AGENT.strip_prefix("Mozilla/") else USER_AGENT))
+    nav_proto.props.set(well_known("toStringTag"), hidden(Str("Navigator")))
+    nav_proto.props.set("userAgent", data(Str(USER_AGENT)))
+    nav_proto.props.set(
+        "appVersion",
+        data(Str(USER_AGENT.strip_prefix("Mozilla/") else USER_AGENT)),
+    )
     for kv in [
         "appName=Netscape",
         "appCodeName=Mozilla",
@@ -1011,7 +1041,10 @@ pub fn Vm.dom_setup(mut self)
         "doNotTrack=",
     ]
         parts := kv.split("=")
-        nav_proto.props[parts[0]] = data(if parts[1] == "" and parts[0] == "doNotTrack" then Null else Str(parts[1]))
+        nav_proto.props.set(
+            parts[0],
+            data(if parts[1] == "" and parts[0] == "doNotTrack" then Null else Str(parts[1])),
+        )
     # User-Agent Client Hints: the same brands as the `sec-ch-ua` header.
     brands := array([
         self.hint_brand("Chromium", "141"),
@@ -1019,24 +1052,24 @@ pub fn Vm.dom_setup(mut self)
         self.hint_brand("Garlic", "0"),
     ])
     uad := object("NavigatorUAData", object_proto)
-    uad.props["brands"] = data(brands)
-    uad.props["mobile"] = data(Bool(false))
-    uad.props["platform"] = data(Str("macOS"))
+    uad.props.set("brands", data(brands))
+    uad.props.set("mobile", data(Bool(false)))
+    uad.props.set("platform", data(Str("macOS")))
     methods(uad, "dom.uad", "getHighEntropyValues:1 toJSON:0")
-    nav_proto.props["userAgentData"] = data(Obj(uad))
-    nav_proto.props["languages"] = data(array([Value.Str("en-US"), Value.Str("en")]))
+    nav_proto.props.set("userAgentData", data(Obj(uad)))
+    nav_proto.props.set("languages", data(array([Value.Str("en-US"), Value.Str("en")])))
     for kv in ["cookieEnabled=1", "onLine=1", "webdriver=0", "pdfViewerEnabled=1"]
         parts := kv.split("=")
-        nav_proto.props[parts[0]] = data(Bool(parts[1] == "1"))
+        nav_proto.props.set(parts[0], data(Bool(parts[1] == "1")))
     for kv in ["hardwareConcurrency=4", "maxTouchPoints=0", "deviceMemory=8"]
         parts := kv.split("=")
-        nav_proto.props[parts[0]] = data(Num(string_to_number(parts[1])))
+        nav_proto.props.set(parts[0], data(Num(string_to_number(parts[1]))))
     connection := plain()
-    connection.props["effectiveType"] = data(Str("4g"))
-    connection.props["rtt"] = data(Num(100.0))
-    connection.props["downlink"] = data(Num(10.0))
-    connection.props["saveData"] = data(Bool(false))
-    nav_proto.props["connection"] = data(Obj(connection))
+    connection.props.set("effectiveType", data(Str("4g")))
+    connection.props.set("rtt", data(Num(100.0)))
+    connection.props.set("downlink", data(Num(10.0)))
+    connection.props.set("saveData", data(Bool(false)))
+    nav_proto.props.set("connection", data(Obj(connection)))
     # The PDF viewer Chrome lists, five times, and its two MIME types.
     mut plugins := List[Value]()
     mut mimes := List[Value]()
@@ -1048,50 +1081,50 @@ pub fn Vm.dom_setup(mut self)
         "WebKit built-in PDF",
     ]
         p := object("Plugin", object_proto)
-        p.props["name"] = data(Str(name))
-        p.props["filename"] = data(Str("internal-pdf-viewer"))
-        p.props["description"] = data(Str("Portable Document Format"))
-        p.props["length"] = data(Num(2.0))
+        p.props.set("name", data(Str(name)))
+        p.props.set("filename", data(Str("internal-pdf-viewer")))
+        p.props.set("description", data(Str("Portable Document Format")))
+        p.props.set("length", data(Num(2.0)))
         plugins.push(Obj(p))
     for t in ["application/pdf", "text/pdf"]
         m := object("MimeType", object_proto)
-        m.props["type"] = data(Str(t))
-        m.props["suffixes"] = data(Str("pdf"))
-        m.props["description"] = data(Str("Portable Document Format"))
-        m.props["enabledPlugin"] = data(plugins[0])
+        m.props.set("type", data(Str(t)))
+        m.props.set("suffixes", data(Str("pdf")))
+        m.props.set("description", data(Str("Portable Document Format")))
+        m.props.set("enabledPlugin", data(plugins[0]))
         mimes.push(Obj(m))
     for pair in ["plugins:PluginArray", "mimeTypes:MimeTypeArray"]
         parts := pair.split(":")
         list := object(parts[1], object_proto)
         list.elems = if parts[0] == "plugins" then plugins else mimes
-        list.props["length"] = hidden(Num(list.elems.len().to_float()))
+        list.props.set("length", hidden(Num(list.elems.len().to_float())))
         for i in 0..list.elems.len()
-            list.props["{i}"] = data(list.elems[i])
+            list.props.set("{i}", data(list.elems[i]))
             if e := obj_of(list.elems[i])
                 key := if parts[0] == "plugins" then "name" else "type"
                 if n := e.props.get(key)
                     named := str_of(n.value) else "{i}"
-                    list.props[named] = hidden(list.elems[i])
+                    list.props.set(named, hidden(list.elems[i]))
         methods(list, "dom.plugins", "item:1 namedItem:1 refresh:0")
-        nav_proto.props[parts[0]] = data(Obj(list))
+        nav_proto.props.set(parts[0], data(Obj(list)))
     navigator_surface(nav_proto)
     methods(nav_proto, "dom.navigator", "sendBeacon:1 javaEnabled:0")
     navigator := object("Navigator", Obj(nav_proto))
-    global_obj.props["navigator"] = hidden(Obj(navigator))
-    global_obj.props["clientInformation"] = hidden(Obj(navigator))
-    global_obj.props["opener"] = data(Null)
-    global_obj.props["isSecureContext"] = data(Bool(true))
+    global_obj.props.set("navigator", hidden(Obj(navigator)))
+    global_obj.props.set("clientInformation", hidden(Obj(navigator)))
+    global_obj.props.set("opener", data(Null))
+    global_obj.props.set("isSecureContext", data(Bool(true)))
     tt := object("TrustedTypePolicyFactory", object_proto)
     methods(
         tt,
         "dom.tt",
         "createPolicy:2 isHTML:1 isScript:1 isScriptURL:1 getAttributeType:2 getPropertyType:2",
     )
-    tt.props["emptyHTML"] = hidden(Str(""))
-    tt.props["emptyScript"] = hidden(Str(""))
-    tt.props["defaultPolicy"] = hidden(Null)
-    global_obj.props["trustedTypes"] = hidden(Obj(tt))
-    global_obj.props["Image"] = hidden(native_fn("dom.Image", "Image", 0))
+    tt.props.set("emptyHTML", hidden(Str("")))
+    tt.props.set("emptyScript", hidden(Str("")))
+    tt.props.set("defaultPolicy", hidden(Null))
+    global_obj.props.set("trustedTypes", hidden(Obj(tt)))
+    global_obj.props.set("Image", hidden(native_fn("dom.Image", "Image", 0)))
     for item in [
         "innerWidth=1280",
         "innerHeight=800",
@@ -1108,7 +1141,7 @@ pub fn Vm.dom_setup(mut self)
         "screenTop=10",
     ]
         kv := item.split("=")
-        global_obj.props[kv[0]] = data(Num(string_to_number(kv[1])))
+        global_obj.props.set(kv[0], data(Num(string_to_number(kv[1]))))
     screen := plain()
     for item in [
         "width=1280",
@@ -1121,25 +1154,25 @@ pub fn Vm.dom_setup(mut self)
         "pixelDepth=24",
     ]
         kv := item.split("=")
-        screen.props[kv[0]] = data(Num(string_to_number(kv[1])))
-    global_obj.props["screen"] = hidden(Obj(screen))
+        screen.props.set(kv[0], data(Num(string_to_number(kv[1]))))
+    global_obj.props.set("screen", hidden(Obj(screen)))
     for name in ["localStorage", "sessionStorage"]
         storage := object("Storage", object_proto)
         methods(storage, "dom.storage", "getItem:1 setItem:2 removeItem:1 clear:0 key:1")
         getter(storage, "length", "dom.storage.length")
-        global_obj.props[name] = hidden(Obj(storage))
+        global_obj.props.set(name, hidden(Obj(storage)))
     history := plain()
     methods(history, "dom.history", "pushState:3 replaceState:3 back:0 forward:0 go:1")
-    history.props["length"] = data(Num(1.0))
-    history.props["state"] = data(Null)
-    global_obj.props["history"] = hidden(Obj(history))
+    history.props.set("length", data(Num(1.0)))
+    history.props.set("state", data(Null))
+    global_obj.props.set("history", hidden(Obj(history)))
     performance := plain()
     methods(
         performance,
         "dom.performance",
         "now:0 mark:1 measure:1 getEntries:0 getEntriesByType:1 getEntriesByName:1 clearMarks:0 clearMeasures:0 clearResourceTimings:0 setResourceTimingBufferSize:1 toJSON:0",
     )
-    performance.props["timeOrigin"] = data(Num(clock_ms))
+    performance.props.set("timeOrigin", data(Num(clock_ms)))
     # Navigation Timing: every moment is the page's start, as nothing is
     # measured.
     timing := plain()
@@ -1166,14 +1199,14 @@ pub fn Vm.dom_setup(mut self)
         "loadEventStart",
         "loadEventEnd",
     ]
-        timing.props[k] = data(Num(clock_ms))
-    performance.props["timing"] = data(Obj(timing))
+        timing.props.set(k, data(Num(clock_ms)))
+    performance.props.set("timing", data(Obj(timing)))
     memory := plain()
-    memory.props["jsHeapSizeLimit"] = data(Num(4294705152.0))
-    memory.props["totalJSHeapSize"] = data(Num(10000000.0))
-    memory.props["usedJSHeapSize"] = data(Num(8000000.0))
-    performance.props["memory"] = data(Obj(memory))
-    global_obj.props["performance"] = hidden(Obj(performance))
+    memory.props.set("jsHeapSizeLimit", data(Num(4294705152.0)))
+    memory.props.set("totalJSHeapSize", data(Num(10000000.0)))
+    memory.props.set("usedJSHeapSize", data(Num(8000000.0)))
+    performance.props.set("memory", data(Obj(memory)))
+    global_obj.props.set("performance", hidden(Obj(performance)))
     host_interfaces()
     cssom_interfaces()
     selection_setup()
@@ -1182,7 +1215,7 @@ fn Vm.accessor(mut self, target ref JsObject, name str)
     self.accessor_named(target, name, name)
 
 fn Vm.accessor_named(mut self, target ref JsObject, name str, native str)
-    target.props[name] = Prop(
+    target.props.set(name, Prop(
         value: Undef,
         get: native_fn("dom.get.{native}", "get {name}", 0),
         set: native_fn("dom.set.{native}", "set {name}", 1),
@@ -1190,7 +1223,7 @@ fn Vm.accessor_named(mut self, target ref JsObject, name str, native str)
         enumerable: true,
         writable: true,
         configurable: true,
-    )
+    ))
 
 # ------------------------------------------------------------ dispatch
 
@@ -1204,7 +1237,7 @@ fn Vm.ua_data_method(mut self, m str, this_val Value, args List[Value]) Value ! 
     out := plain()
     for key in ["brands", "mobile", "platform"]
         if p := uad.props.get(key)
-            out.props[key] = data(p.value)
+            out.props.set(key, data(p.value))
     if m == "toJSON"
         return Value.Obj(out)
     hints := arg_at(args, 0)
@@ -1212,7 +1245,7 @@ fn Vm.ua_data_method(mut self, m str, this_val Value, args List[Value]) Value ! 
         for h in iterate(hints)?
             hint := to_string(h)?
             v := self.hint_value(hint) else continue
-            out.props[hint] = data(v)
+            out.props.set(hint, data(v))
     Value.Obj(promise_resolve(Value.Obj(out)))
 
 ## The value of one high-entropy client hint, none for an unknown hint.
@@ -1246,7 +1279,7 @@ fn Vm.structured_clone(mut self, v Value, depth int) Value ! Thrown
     c.prim = o.prim
     if o.class == "Array"
         c.proto = proto_of("Array")
-        c.holey = o.holey
+        set_holey(c, is_holey(o))
         for x in o.elems
             if is_hole(x)
                 c.elems.push(x)
@@ -1259,22 +1292,22 @@ fn Vm.structured_clone(mut self, v Value, depth int) Value ! Thrown
         return Value.Obj(c)
     if o.class == "Date" or o.class == "RegExp"
         for k in o.props.keys()
-            c.props[k] = o.props[k]
+            c.props.set(k, o.props.at(k))
         return Value.Obj(c)
     c.proto = proto_of("Object")
     for k in o.props.keys()
-        p := o.props[k]
+        p := o.props.at(k)
         if not p.enumerable or k.starts_with(PRIVATE)
             continue
         value := if p.accessor then get(v, k)? else p.value
-        c.props[k] = data(self.structured_clone(value, depth + 1)?)
+        c.props.set(k, data(self.structured_clone(value, depth + 1)?))
     Value.Obj(c)
 
 ## One `{brand, version}` entry of `navigator.userAgentData.brands`.
 fn Vm.hint_brand(mut self, brand str, version str) Value
     b := plain()
-    b.props["brand"] = data(Str(brand))
-    b.props["version"] = data(Str(version))
+    b.props.set("brand", data(Str(brand)))
+    b.props.set("version", data(Str(version)))
     Value.Obj(b)
 
 ## The user agent Garlic's scripts see: the same string as its HTTP
@@ -1290,8 +1323,8 @@ fn Vm.trusted_types(mut self, m str, this_val Value, args List[Value]) Value ! T
     match m
         "createPolicy" =>
             policy := object("TrustedTypePolicy", proto_of("Object"))
-            policy.props["name"] = data(Str(to_string(arg_at(args, 0))?))
-            policy.props["{PRIVATE}rules"] = hidden(arg_at(args, 1))
+            policy.props.set("name", data(Str(to_string(arg_at(args, 0))?)))
+            policy.props.set("{PRIVATE}rules", hidden(arg_at(args, 1)))
             methods(policy, "dom.tt.policy", "createHTML:1 createScript:1 createScriptURL:1")
             Value.Obj(policy)
         "policy.createHTML" | "policy.createScript" | "policy.createScriptURL" =>
@@ -1381,6 +1414,7 @@ fn dom_route(m str) DomRoute
         "navigator.javaEnabled" => DomRoute(group: 29, rest: m)
         "navigator.sendBeacon" => DomRoute(group: 30, rest: m)
         "link.settle" => DomRoute(group: 31, rest: m)
+        "listener.drop" => DomRoute(group: 32, rest: m)
         _ => DomRoute(group: 0, rest: m)
 
 pub fn Vm.dom_native(
@@ -1419,10 +1453,10 @@ pub fn Vm.dom_native(
                 if arg_at(args, 2) != Undef
                     location_href = self.resolve_url(to_string(arg_at(args, 2))?)
                 if h := obj_of(this_val)
-                    h.props["state"] = data(state)
+                    h.props.set("state", data(state))
                     if p == "pushState"
                         n := num_of((h.props.get("length") else data(Num(1.0))).value) else 1.0
-                        h.props["length"] = data(Num(n + 1.0))
+                        h.props.set("length", data(Num(n + 1.0)))
             Undef
         11 =>
             if p == "now"
@@ -1450,6 +1484,7 @@ pub fn Vm.dom_native(
         29 => Value.Bool(false)
         30 => self.send_beacon(args)
         31 => self.link_settle(args)
+        32 => self.listener_drop(args)
         _ => self.dom_node_native(m, this_val, args)
 
 ## `navigator.plugins` and `mimeTypes`: `item`, `namedItem`, `refresh`.
@@ -1528,6 +1563,10 @@ fn Vm.send_beacon(mut self, args List[Value]) Value ! Thrown
 fn Vm.dom_node_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     match m
         "addEventListener" | "removeEventListener" | "dispatchEvent" =>
+            if m != "dispatchEvent"
+                if so := obj_of(this_val)
+                    if so.class == "AbortSignal"
+                        return self.abort_method(m, this_val, args)
             if this_val != Obj(global_obj) and node_id(this_val) == none
                 return self.plain_listener(m, this_val, args)
             target := if this_val
@@ -1550,13 +1589,21 @@ fn Vm.listener_method(mut self, m str, target int, args List[Value]) Value ! Thr
     opts := arg_at(args, 2)
     mut capture := false
     mut once := false
+    mut signal := Value.Undef
     if o := obj_of(opts)
         capture = truthy(get(Obj(o), "capture")?)
-        once = truthy(get(Obj(o), "once")?)
+        if m == "addEventListener"
+            # DOM §2.7 "flatten more": each option is read, as pages test.
+            once = truthy(get(Obj(o), "once")?)
+            _ := get(Obj(o), "passive")?
+            signal = get(Obj(o), "signal")?
     else
         capture = truthy(opts)
     if is_nullish(cb)
         return Undef
+    if so := obj_of(signal)
+        if so.class == "AbortSignal" and truthy(get(signal, "aborted")?)
+            return Undef
     for i in 0..listeners.len()
         l := listeners[i]
         if l.target == target
@@ -1574,6 +1621,34 @@ fn Vm.listener_method(mut self, m str, target int, args List[Value]) Value ! Thr
             capture: capture,
             once: once,
         ))
+        # The signal's abort removes the listener (DOM §2.7 step 6).
+        if so := obj_of(signal)
+            if so.class == "AbortSignal"
+                if lp := so.props.get("{PRIVATE}listeners")
+                    if lo := obj_of(lp.value)
+                        drop := object("Function", proto_of("Function"))
+                        drop.call = Bound(
+                            target: native_fn("dom.listener.drop", "", 0),
+                            this_val: Undef,
+                            args: [Num(target.to_float()), Str(type_name), cb, Bool(capture)],
+                        )
+                        lo.elems.push(Obj(drop))
+    Undef
+
+## Removes the listener an aborted signal was given for.
+fn Vm.listener_drop(mut self, args List[Value]) Value ! Thrown
+    target := (num_of(arg_at(args, 0)) else -2.0).to_int()
+    type_name := to_string(arg_at(args, 1))?
+    cb := arg_at(args, 2)
+    capture := truthy(arg_at(args, 3))
+    for i in 0..listeners.len()
+        l := listeners[i]
+        if l.target == target
+            and l.type_name == type_name
+            and l.callback == cb
+            and l.capture == capture
+            listeners.remove_at(i)
+            return Undef
     Undef
 
 # --------------------------------------------------------------- reads
@@ -1605,10 +1680,14 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
         return Value.Bool(false)
     if attr := reflected_attr(p)
         return Value.Str(self.attr_of(id, attr) else "")
+    if v := self.shadow_get(p, id)
+        return v
     match p
-        # A fragment is kept as an element named "#fragment".
-        "nodeType" => Value.Num(if n.tag == "#fragment" then 11.0 else n.kind.to_float())
-        "nodeName" if n.tag == "#fragment" => Value.Str("#document-fragment")
+        # A fragment is kept as an element named "#fragment", a shadow root
+        # as one named "#shadow-root".
+        "nodeType" => Value.Num(if n.tag == "#fragment" or n.tag == "#shadow-root" then 11.0 else n.kind.to_float())
+        "nodeName" if n.tag == "#fragment"
+            or n.tag == "#shadow-root" => Value.Str("#document-fragment")
         "nodeName" | "tagName" if n.kind == 1 => Value.Str(if self.namespace_of(id) == HTML_NS then n.tag.to_upper() else n.tag)
         "nodeName" => Value.Str(n.tag)
         "namespaceURI" => Value.Str(self.namespace_of(id))
@@ -1715,7 +1794,7 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             o.prim = Num(id.to_float())
             style_objs[id] = Obj(o)
             for pair in style_pairs(self.attr_of(id, "style") else "")
-                o.props[style_key(pair.name)] = data(Str(pair.value))
+                o.props.set(style_key(pair.name), data(Str(pair.value)))
             Value.Obj(o)
         "attributes" => self.attribute_map(id)
         "defaultValue" =>
@@ -1725,7 +1804,7 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             o.prim = Num(id.to_float())
             for a in n.attrs
                 if k := a.name.strip_prefix("data-")
-                    o.props[css_to_camel(k)] = data(Str(a.value))
+                    o.props.set(css_to_camel(k), data(Str(a.value)))
             Value.Obj(o)
         "form" =>
             mut up := n.parent
@@ -1837,7 +1916,7 @@ fn Vm.dom_set(mut self, p str, this_val Value, v Value) ! Thrown
             if parent < 0
                 return
             holder := self.dom_create("#fragment", 1, "")
-            parse_into(holder, to_string(v)?)
+            self.fragment_into(holder, to_string(v)?, parent)
             for c in dom[holder].children
                 self.insert_checked(parent, c, id)?
             self.dom_detach(id)
@@ -1854,8 +1933,8 @@ fn Vm.dom_set(mut self, p str, this_val Value, v Value) ! Thrown
         "innerHTML" =>
             for c in dom[id].children
                 self.dom_detach(c)
-            parse_into(id, to_string(v)?)
-        "id" | "title" | "lang" | "name" | "placeholder" | "alt" | "rel" | "target" | "type" | "href" | "src" | "action" | "method" | "content" | "srcdoc" =>
+            self.fragment_into(id, to_string(v)?, id)
+        "id" | "title" | "lang" | "name" | "placeholder" | "alt" | "rel" | "target" | "type" | "href" | "src" | "action" | "method" | "content" | "srcdoc" | "slot" =>
             self.set_attr(id, p, to_string(v)?)
         "className" => self.set_attr(id, "class", to_string(v)?)
         "htmlFor" => self.set_attr(id, "for", to_string(v)?)
@@ -1939,7 +2018,7 @@ fn Vm.document_method(mut self, m str, args List[Value], doc int) Value ! Thrown
                 if ns != HTML_NS
                     v := self.node_value(fresh)
                     if o := obj_of(v)
-                        o.props["{PRIVATE}ns"] = hidden(Str(ns))
+                        o.props.set("{PRIVATE}ns", hidden(Str(ns)))
                         if ns == SVG_NS
                             o.proto = proto_of(if tag == "svg" then "SVGSVGElement" else "SVGElement")
                     return v
@@ -2118,9 +2197,14 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             Value.Bool(false)
         "hasChildNodes" => Value.Bool(dom[id].children.len() > 0)
         "getRootNode" =>
+            ## `{composed: true}` goes on through shadow hosts (DOM §4.4).
+            composed := obj_of(a0) != none and truthy(get(a0, "composed")?)
             mut root := id
-            while dom[root].parent >= 0
-                root = dom[root].parent
+            while true
+                up := if composed then self.shadow_parent(root) else dom[root].parent
+                if up < 0
+                    break
+                root = up
             self.node_value(root)
         "click" =>
             ok := self.dispatch(id, mouse_event("click"))?
@@ -2137,7 +2221,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             if active == id
                 host_focus(-1)
             Undef
-        "select" | "scrollIntoView" | "reset" | "attachShadow" => Undef
+        "select" | "scrollIntoView" | "reset" => Undef
         "checkValidity" => Value.Bool(true)
         "getBoundingClientRect" | "getBBox" => self.rect_value(id)
         "getClientRects" => if self.rect_of(id)[2]
@@ -2146,7 +2230,8 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             pos := to_string(a0)?.to_lower()
             holder := self.dom_create("#fragment", 1, "")
             if m == "insertAdjacentHTML"
-                parse_into(holder, to_string(a1)?)
+                outside := pos == "beforebegin" or pos == "afterend"
+                self.fragment_into(holder, to_string(a1)?, if outside then dom[id].parent else id)
             elif m == "insertAdjacentText"
                 self.dom_append(holder, self.dom_create("#text", 3, to_string(a1)?))
             else
@@ -2164,7 +2249,10 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             if m == "insertAdjacentElement"
                 return a1
             Undef
-        _ => return type_error("{m} is not a function")
+        _ =>
+            if r := self.shadow_method(m, id, args)?
+                return r
+            return type_error("{m} is not a function")
 
 ## Node.normalize (DOM §4.4): drop empty text nodes and join adjacent ones.
 fn Vm.normalize_text(mut self, id int)
@@ -2307,7 +2395,7 @@ fn style_key(name str) str
 fn Vm.style_text(self, o ref JsObject) str
     mut parts := List[str]()
     for k in o.props.keys()
-        if s := str_of(o.props[k].value)
+        if s := str_of(o.props.at(k).value)
             if s != ""
                 parts.push("{camel_to_css(k)}: {s};")
     parts.join(" ")
@@ -2337,11 +2425,11 @@ fn camel_to_css(name str) str
 ## A write to `el.style.x`: the element's style attribute changes.
 pub fn Vm.style_write(mut self, o ref JsObject, key str, v Value) ! Thrown
     if key == "cssText"
-        o.props = {}
+        o.props = no_props()
         for pair in style_pairs(if is_nullish(v) then "" else to_string(v)?)
-            o.props[style_key(pair.name)] = data(Str(pair.value))
+            o.props.set(style_key(pair.name), data(Str(pair.value)))
     else
-        o.props[key] = data(Str(if is_nullish(v) then "" else to_string(v)?))
+        o.props.set(key, data(Str(if is_nullish(v) then "" else to_string(v)?)))
     id := int_of(num_of(o.prim) else -1.0)
     if id < 0
         return
@@ -2374,7 +2462,7 @@ fn Vm.make_event(mut self, type_name str, init Value) Value ! Thrown
 
 fn set_event_flag(ev Value, key str, v bool)
     if o := obj_of(ev)
-        o.props[key] = data(Bool(v))
+        o.props.set(key, data(Bool(v)))
 
 fn event_flag(ev Value, key str) bool
     if o := obj_of(ev)
@@ -2388,11 +2476,11 @@ fn Vm.event_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             # The legacy initialisers (DOM §2.6): type, bubbles, cancelable and,
             # for CustomEvent, detail.
             if o := obj_of(this_val)
-                o.props["type"] = data(Str(to_string(arg_at(args, 0))?))
-                o.props["bubbles"] = data(Bool(truthy(arg_at(args, 1))))
-                o.props["cancelable"] = data(Bool(truthy(arg_at(args, 2))))
+                o.props.set("type", data(Str(to_string(arg_at(args, 0))?)))
+                o.props.set("bubbles", data(Bool(truthy(arg_at(args, 1)))))
+                o.props.set("cancelable", data(Bool(truthy(arg_at(args, 2)))))
                 if m == "initCustomEvent"
-                    o.props["detail"] = data(arg_at(args, 3))
+                    o.props.set("detail", data(arg_at(args, 3)))
         "preventDefault" =>
             if event_flag(this_val, "cancelable")
                 set_event_flag(this_val, "defaultPrevented", true)
@@ -2420,25 +2508,42 @@ fn Vm.dispatch_run(mut self, target int, ev Value) bool ! Thrown
     o := obj_of(ev) else return true
     type_name := to_string(get(ev, "type")?)?
     mut path := List[int]()
+    ## The target each path entry sees: a shadow host stands in for the
+    ## nodes of its shadow tree outside it (DOM §2.5 "retarget").
+    mut seen := List[int]()
     if target >= 0
+        ## A composed event leaves a shadow tree through its host (DOM §2.9).
+        composed := event_flag(ev, "composed")
         mut e := target
+        mut shown := target
         while e >= 0
             path.push(e)
-            e = dom[e].parent
+            seen.push(shown)
+            up := dom[e].parent
+            if up < 0 and composed
+                if host := shadow_hosts.get(e)
+                    e = host
+                    shown = host
+                    continue
+            e = up
         if path[path.len() - 1] == 0
             path.push(-1)
+            seen.push(shown)
     else
         path.push(-1)
-    o.props["target"] = data(self.target_value(target))
-    o.props["{PRIVATE}stop"] = hidden(Bool(false))
-    o.props["{PRIVATE}path"] = hidden(array([self.target_value(e) for e in path]))
+        seen.push(-1)
+    o.props.set("target", data(self.target_value(target)))
+    o.props.set("{PRIVATE}stop", hidden(Bool(false)))
+    o.props.set("{PRIVATE}path", hidden(array([self.target_value(e) for e in path])))
     # Capture: outermost first, the target excluded.
     mut i := path.len() - 1
     while i > 0
+        o.props.set("target", data(self.target_value(seen[i])))
         self.invoke_listeners(path[i], ev, type_name, 1, true)?
         if event_flag(ev, "{PRIVATE}stop")
             return not event_flag(ev, "defaultPrevented")
         i -= 1
+    o.props.set("target", data(self.target_value(target)))
     self.invoke_listeners(path[0], ev, type_name, 2, true)?
     if not event_flag(ev, "{PRIVATE}stop")
         self.invoke_listeners(path[0], ev, type_name, 2, false)?
@@ -2446,9 +2551,10 @@ fn Vm.dispatch_run(mut self, target int, ev Value) bool ! Thrown
         for k in 1..path.len()
             if event_flag(ev, "{PRIVATE}stop")
                 break
+            o.props.set("target", data(self.target_value(seen[k])))
             self.invoke_listeners(path[k], ev, type_name, 3, false)?
-    o.props["currentTarget"] = data(Null)
-    o.props["eventPhase"] = data(Num(0.0))
+    o.props.set("currentTarget", data(Null))
+    o.props.set("eventPhase", data(Num(0.0)))
     not event_flag(ev, "defaultPrevented")
 
 fn Vm.target_value(mut self, id int) Value
@@ -2467,8 +2573,8 @@ fn Vm.invoke_listeners(
     capture bool,
 ) ! Thrown
     o := obj_of(ev) else return
-    o.props["currentTarget"] = data(self.target_value(target))
-    o.props["eventPhase"] = data(Num(phase.to_float()))
+    o.props.set("currentTarget", data(self.target_value(target)))
+    o.props.set("eventPhase", data(Num(phase.to_float())))
     snapshot := listeners
     for l in snapshot
         if l.target != target or l.type_name != type_name or l.capture != capture
@@ -2658,15 +2764,15 @@ fn Vm.plain_listener(mut self, m str, this_val Value, args List[Value]) Value ! 
     o := obj_of(this_val) else return Undef
     key := "{PRIVATE}listeners"
     if o.props.get(key) == none
-        o.props[key] = hidden(array([]))
-    list := obj_of(o.props[key].value) else return Undef
+        o.props.set(key, hidden(array([])))
+    list := obj_of(o.props.at(key).value) else return Undef
     if m == "dispatchEvent"
         ev := arg_at(args, 0)
         eo := obj_of(ev) else return type_error("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.")
         type_name := to_string(get(ev, "type")?)?
-        eo.props["target"] = data(this_val)
-        eo.props["currentTarget"] = data(this_val)
-        eo.props["eventPhase"] = data(Num(2.0))
+        eo.props.set("target", data(this_val))
+        eo.props.set("currentTarget", data(this_val))
+        eo.props.set("eventPhase", data(Num(2.0)))
         snapshot := list.elems[0..list.elems.len()]
         for entry in snapshot
             e := obj_of(entry) else continue
@@ -2690,8 +2796,8 @@ fn Vm.plain_listener(mut self, m str, this_val Value, args List[Value]) Value ! 
         handler := get(this_val, "on{type_name}")?
         if is_callable(handler)
             _ := call(handler, this_val, [ev]) else Undef
-        eo.props["currentTarget"] = data(Null)
-        eo.props["eventPhase"] = data(Num(0.0))
+        eo.props.set("currentTarget", data(Null))
+        eo.props.set("eventPhase", data(Num(0.0)))
         return Value.Bool(not truthy(get(ev, "defaultPrevented")?))
     type_name := to_string(arg_at(args, 0))?
     cb := arg_at(args, 1)
@@ -2766,7 +2872,7 @@ fn Vm.event_handler(mut self, target int, type_name str) Value ! Thrown
     source := self.attr_of(target, key) else return Undef
     f := function_constructor([Value.Str("event"), Value.Str(source)])?
     if o := obj_of(t)
-        o.props[key] = hidden(f)
+        o.props.set(key, hidden(f))
     f
 
 ## What a click does when no listener prevented it: links navigate, submit
@@ -2898,6 +3004,14 @@ fn Vm.first_match(self, id int, sel List[List[Compound]]) int
 
 ## The first element in the page with id `want` (DOM §4.2.4), from an index
 ## rebuilt when the tree or an `id` attribute changed since it was made.
+## The element a name no script declared finds on the window (HTML
+## §7.2.2.3 named properties): the first with that id, or none.
+pub fn Vm.named_element(mut self, name str) Value?
+    found := self.element_by_id(name)
+    if found < 0
+        return none
+    self.node_value(found)
+
 fn Vm.element_by_id(mut self, want str) int
     if id_gen != dom_gen or id_len != dom.len()
         mut index := Map[str, int]()
@@ -3179,22 +3293,28 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
             id := node_id(a0) else return Value.Obj(plain())
             o := object("CSSStyle", proto_of("CSSStyle"))
             for pair in style_pairs(self.attr_of(id, "style") else "")
-                o.props[css_to_camel(pair.name)] = data(Str(pair.value))
+                o.props.set(css_to_camel(pair.name), data(Str(pair.value)))
             if o.props.get("display") == none
-                o.props["display"] = data(Str(if dom[id].tag == "span" or dom[id].tag == "a" then "inline" else "block"))
+                o.props.set(
+                    "display",
+                    data(Str(if dom[id].tag == "span" or dom[id].tag == "a" then "inline" else "block")),
+                )
             if o.props.get("visibility") == none
-                o.props["visibility"] = data(Str("visible"))
+                o.props.set("visibility", data(Str("visible")))
             Value.Obj(o)
         "matchMedia" =>
             o := plain()
             q := to_string(a0)?
-            ## Garlic's screen is dark, like `css.media_matches` says.
-            dark := q.to_lower().replace(" ", "").contains("(prefers-color-scheme:dark)")
-            o.props["matches"] = data(Bool(dark and not q.to_lower().contains("not")))
-            o.props["media"] = data(Str(q))
+            ## The colour scheme is the browser's (`Vm.scheme`), as `css.media_matches_env` says.
+            low := q.to_lower().replace(" ", "")
+            asks_dark := low.contains("(prefers-color-scheme:dark)")
+            asks_light := low.contains("(prefers-color-scheme:light)")
+            hit := (asks_dark and dark) or (asks_light and not dark)
+            o.props.set("matches", data(Bool(hit != low.starts_with("not"))))
+            o.props.set("media", data(Str(q)))
             noop := native_fn("dom.window.noop", "", 0)
             for k in ["addListener", "removeListener", "addEventListener", "removeEventListener"]
-                o.props[k] = hidden(noop)
+                o.props.set(k, hidden(noop))
             Value.Obj(o)
         "alert" | "confirm" | "prompt" =>
             host_requests.push(HostRequest(
@@ -3232,7 +3352,8 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
         "__imageDims" =>
             # `createImageBitmap(blob)` (webapi.ail): the picture's size from
             # its header, "0,0" for bytes no decoder knows.
-            size := image.dims(bytes_of(a0)?)
+            raw := bytes_of(a0)?
+            size := image.dims(bytes.from_list([v.to_u8() for v in raw]))
             Value.Str("{size[0]},{size[1]}")
         "__hostClipboard" =>
             # `navigator.clipboard.writeText` (platform.ail): the browser puts
@@ -3521,7 +3642,7 @@ fn Vm.storage_method(mut self, m str, this_val Value, args List[Value]) Value ! 
                 return p.value
             Null
         "setItem" =>
-            o.props[key] = hidden(Str(to_string(arg_at(args, 1))?))
+            o.props.set(key, hidden(Str(to_string(arg_at(args, 1))?)))
             Undef
         "removeItem" =>
             o.props.remove(key)
@@ -3572,7 +3693,10 @@ pub fn Vm.load_page(mut self, url str, budget_ms float)
 ## The start of a page load: the address, and the tree goes on recording.
 pub fn Vm.load_begin(mut self, url str)
     location_href = url
-    global_obj.props["isSecureContext"] = data(Bool(url.starts_with("https:") or url.starts_with("file:") or url.starts_with("http://localhost")))
+    global_obj.props.set(
+        "isSecureContext",
+        data(Bool(url.starts_with("https:") or url.starts_with("file:") or url.starts_with("http://localhost"))),
+    )
     page_start_ms = clock_ms
     recording = true
     ready_state = "loading"
@@ -3686,8 +3810,37 @@ pub fn Vm.host_submit(mut self, id int)
         report_error(err)
 
 ## A DOMException (WebIDL §2.8.1) named `name`, e.g. "NotFoundError".
+## The legacy `code` of a DOMException name (WebIDL §2.8.1), 0 for newer
+## names.
+fn exception_code(name str) int
+    match name
+        "IndexSizeError" => 1
+        "HierarchyRequestError" => 3
+        "WrongDocumentError" => 4
+        "InvalidCharacterError" => 5
+        "NoModificationAllowedError" => 7
+        "NotFoundError" => 8
+        "NotSupportedError" => 9
+        "InUseAttributeError" => 10
+        "InvalidStateError" => 11
+        "SyntaxError" => 12
+        "InvalidModificationError" => 13
+        "NamespaceError" => 14
+        "InvalidAccessError" => 15
+        "TypeMismatchError" => 17
+        "SecurityError" => 18
+        "NetworkError" => 19
+        "AbortError" => 20
+        "URLMismatchError" => 21
+        "QuotaExceededError" => 22
+        "TimeoutError" => 23
+        "InvalidNodeTypeError" => 24
+        "DataCloneError" => 25
+        _ => 0
+
 fn Vm.dom_exception(mut self, name str, msg str) Thrown
     o := object("Error", proto_of("DOMException"))
-    o.props["message"] = hidden(Str(msg))
-    o.props["name"] = hidden(Str(name))
+    o.props.set("message", hidden(Str(msg)))
+    o.props.set("name", hidden(Str(name)))
+    o.props.set("code", hidden(Num(exception_code(name).to_float())))
     Thrown(value: Obj(o), text: "{name}: {msg}", limit: false)

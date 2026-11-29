@@ -83,13 +83,15 @@ tools/garlic/js/
     date.ail        Date, in UTC
     inspect.ail     console.log's layout, as Node's util.inspect
     dom.ail         the DOM: nodes, the change log, selectors, events, timers, forms, location
-    markup.ail      innerHTML: an HTML fragment parser and serialiser
+    markup.ail      innerHTML: the hook to the browser's HTML parser, a fallback parser, the serialiser
+    shadow.ail      shadow trees: attachShadow, shadowRoot, slots and their assignment
     url.ail         URL and URLSearchParams
     docimpl.ail     document.implementation and DOMParser: detached documents
     collections.ail HTMLCollection and HTMLFormControlsCollection
     streams.ail     ReadableStream, WritableStream, TransformStream (a JavaScript prelude)
-    preludes.ail    the JavaScript preludes parsed once per process, and WebGL installed on first touch
-    segmenter.ail   Intl.Segmenter, an approximation of UAX #29
+    preludes.ail    the JavaScript preludes and pages' scripts parsed once per process, and WebGL installed on first touch
+    props.ail       objects' property tables with shared shapes, and scopes' binding tables
+    segmenter.ail   Intl.Segmenter: UAX #29 from std.unicode
   testdata/
     syntax/         NAME.js with NAME.ast (tree) or NAME.err (SyntaxError)
     tokens/         a lexer sample and its tokens
@@ -130,6 +132,13 @@ match an eager install; only `Object.getOwnPropertyDescriptor` shows the
 accessor before then. The install's steps are not the page's. On example.com
 `script.run` went from about 110 ms to about 10-30 ms and `js.steps` from
 9,307 to 2,143.
+
+Pages' classic scripts and modules of 512 bytes or more are parsed once per
+process too (`Preludes.script`, keyed by source text, classic and module
+apart, the oldest dropped past 32 MB of source): a bundle in two script
+elements, a reload or another tab reuses the tree. Code the engine writes to
+deliver events (`run_script_once`) is not kept. A page loading one 600 KB
+bundle twice: `script.run` 150 to 95 ms, peak RSS 106 to 85 MB.
 
 ```sh
 ./ail run tools/garlic/js --ast page.js          # ESTree JSON, one line
@@ -292,8 +301,8 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   (base64 or percent-encoded, RFC 2397) with no host request.
   `createImageBitmap(blob)` asks `__imageDims` (`image.dims`, the header's
   size) and resolves an `ImageBitmap`; unknown bytes reject
-  `InvalidStateError`. It reads sizes only, not pixels, and WebP and AVIF
-  succeed once `vendor/image` `dims` knows them.
+  `InvalidStateError`. It reads sizes only, not pixels: PNG, JPEG, GIF and
+  WebP (std.image); AVIF rejects.
 - **WebSocket** is a JavaScript class over `__hostWs` (open, send, close).
   The browser (`ws/ws.ail`, RFC 6455 over `net.connect`/`net.connect_tls`)
   makes the connection with the page's origin and cookies, and delivers
@@ -335,9 +344,32 @@ arrays yet) are a RangeError, not an out-of-memory trap.
 - Selectors (Selectors L4, `vm/selectors.ail`): structural pseudo-classes
   (`:nth-child` family, `:first/last/only-of-type`), `:not`, `:is`, `:where`,
   `:has`, form states (`:checked`, `:disabled`, `:required`, ...), `:root`,
-  `:empty`, `:scope`, `:link`, `:focus`, `:lang`. The fragment parser closes
-  `<p>`, `<li>`, `<dd>`, `<option>`, cells and rows implicitly and inserts
-  `<tbody>`/`<tr>`.
+  `:empty`, `:scope`, `:link`, `:focus`, `:lang`.
+- HTML parsing (`vm/markup.ail`): a browser hands the engine its parser
+  as `Vm.html_parser` (`HtmlParser`; Garlic gives its WHATWG one,
+  html/html.ail), which `innerHTML`, `outerHTML`, `insertAdjacentHTML`
+  (the fragment parsing algorithm with the element, or its parent, as the
+  context) and `DOMParser` use. The nodes are built apart and inserted
+  whole; scripts in them are marked already started and never run, as in
+  Chrome. Without a parser (the engine's CLI) a small fallback parser
+  does the same; `document.write` still uses it.
+- Shadow DOM (DOM §4.8, `vm/shadow.ail`): `attachShadow` (open and closed,
+  the host-name and already-hosting checks), `shadowRoot`, `ShadowRoot`
+  with `host`, `mode`, `activeElement`, `getElementById`, `innerHTML` and
+  queries inside the root; `<slot>` `assignedNodes`/`assignedElements`
+  (`flatten`), `assignedSlot`, `slot`. A root is a node named
+  `#shadow-root` with no parent, linked to its host in `shadow_roots` and
+  `shadow_hosts` and logged as an `attach_shadow` change; nodes in it are
+  connected through the host, custom elements in it upgrade, `getRootNode`
+  stops at it unless `composed`, and composed events (the browser's mouse
+  and key events, or `composed: true`) leave it through the host, with
+  `target` retargeted to the host outside. Declarative roots the parser
+  attached are taken on at load (`Vm.adopt_shadow`). Not yet: manual slot
+  assignment, `slotchange`, `ShadowRoot.styleSheets`, `adoptedStyleSheets`.
+- The window's named properties (HTML §7.2.2.3): a name no script declared
+  finds the element with that id. Text and comments have
+  `next/previousElementSibling` and `remove`/`before`/`after`/
+  `replaceWith`; a DOMException has its legacy `code`.
 - `MutationObserver` (DOM §4.3, `vm/mutation.ail`): every logged change is
   offered to the observers; records for `childList`, `attributes` (with
   `attributeFilter`) and `characterData`, with `subtree`, reach the callback
@@ -457,9 +489,10 @@ it comes later for speed, and these frames will move onto it).
   compiler for the whole interpreter will remove this.
 - Import maps and `<link rel=modulepreload>`; module workers.
 - `Intl` knows one locale, en-US. `Intl.Segmenter` (`vm/segmenter.ail`)
-  approximates UAX #29 without break tables: graphemes join combining
-  marks, ZWJ emoji, modifiers and flag pairs; words have no dictionary
-  (each Han or kana character is a word). Local time is the system zone in the
+  takes graphemes and words from std.unicode (UAX #29); words have no
+  dictionary (each Han or kana character is a word) and sentences are an
+  approximation. `String.prototype.normalize` is std.unicode's NFC, NFD,
+  NFKC or NFKD. Local time is the system zone in the
   app (`Vm.zone`, offsets from std.tz) and UTC in tests and `jsdom.run`.
   Zone names are IANA names: `Date.prototype.toString` ends in
   "(America/New_York)" and `timeZoneName: "short"` gives "GMT-5", where
@@ -657,13 +690,31 @@ reports 1,324 constructs outside the native subset: `?` 342, `==` on `str`
 string methods. These are the same groups the native lanes are closing for
 self-compilation.
 
+**Small objects and scopes** (2026-11-29, props.ail). A `Map[str, ...]`
+costs about 700 bytes even for two keys, so properties and bindings live in
+small tables: parallel lists searched in order, made on the first key,
+exactly sized while small, with a hash index of positions past 8 keys. An
+object's keys and attributes are a `Shape` (a hidden class) shared by every
+object that gained the same keys in the same order through assignments,
+literals or `make_function`, found by transitions from `Vm.root_shape`;
+the object keeps only a list of values (an accessor's getter there, its
+setter in `sets`). A shared shape never changes: an attribute change, a
+delete or a built-in's `props.set` gives the object a shape of its own.
+Shared shapes stop at 32 keys, 64 transitions per shape and 50,000 per
+engine. Rare object fields (extensible, frozen, holey, a collection's
+index) and scope fields (`with` object, `this_ready`, `new.target`, home
+object) sit in one optional record each (`ObjExtra`, `EnvExtra`, read
+through `is_frozen`, `env_home`, ...). `js --run`: 100,000 `{x, y}` objects
+152 to 62 MB, 100,000 closures 366 to 130 MB, 100,000 `new P` and 300,000
+method calls 1.33 to 0.88 s (447 to 159 MB).
+
 **Fast paths in the walker** (2026-11-16). Native AIL copies structs, lists
 and maps when they are bound from a place, so the hot paths read in place:
 
-- Bindings and properties are read and written through `vars[name]` and
-  `props[key]` (no `Binding` or `Prop` copied); `props_only` says when an
-  object's own property is just its map entry. A name that doesn't start with
-  a digit is never parsed as an index.
+- Bindings and properties are found once (`vars.find`, `props.find`) and
+  read and written by position (no `Binding` or `Prop` copied); `props_only`
+  says when an object's own property is just its table entry. A name that
+  doesn't start with a digit is never parsed as an index.
 - `a[i]` and `a[i] = v` (and `op=`) on an array with a number index use the
   element itself; on ASCII text `s[i]`, `length` and the indexing string
   methods use `slice`, which is O(1) there, instead of a list of UTF-16
