@@ -80,10 +80,30 @@ fn translate(pattern str, flags str) str
         i += 1
     out.join("")
 
+## Compiled patterns by "{flags}/{source}" (`regexp_parts`), shared by
+## copies of the Vm: each pattern is compiled once per page, and its matcher
+## (with its program and tables) is only ever passed by `ref`, never copied.
+pub struct RegexCache
+    pub at Map[str, ref Matcher]
+
+## Patterns kept at most; past it the cache starts again empty.
+REGEX_CACHE_MAX := 2000
+
 fn Vm.regexp_parts(mut self, v Value) RegexParts ! Thrown
     o := obj_of(v) else return type_error("not a regular expression")
     src := plain_string(o, "source") else ""
     fl := plain_string(o, "flags") else ""
+    global := fl.contains('g') or fl.contains('y')
+    key := "{fl}/{src}"
+    if m := self.rx.at.get(key)
+        return RegexParts(o: o, re: m, global: global)
+    m := self.compile_matcher(src, fl)?
+    if self.rx.at.len() >= REGEX_CACHE_MAX
+        self.rx.at = {}
+    self.rx.at[key] = m
+    RegexParts(o: o, re: m, global: global)
+
+fn Vm.compile_matcher(mut self, src str, fl str) ref Matcher ! Thrown
     re := regex.compile(translate(src, fl)) else err
         # Lookaround and backreferences need the backtracking engine.
         bp := bt_compile(src, fl)
@@ -92,21 +112,23 @@ fn Vm.regexp_parts(mut self, v Value) RegexParts ! Thrown
                 "SyntaxError",
                 "Invalid regular expression: /{src}/{fl}: {err.message}",
             )
-        return RegexParts(
-            o: o,
-            re: Matcher(re: none, bt: bp),
-            global: fl.contains('g') or fl.contains('y'),
+        blank := regex.compile("") else return throw_error(
+            "SyntaxError",
+            "Invalid regular expression: /{src}/{fl}",
         )
-    RegexParts(o: o, re: Matcher(re: re, bt: none), global: fl.contains('g') or fl.contains('y'))
+        return ref Matcher(re: blank, bt: bp, use_bt: true)
+    ref Matcher(re: re, bt: bt_compile("", ""), use_bt: false)
 
-## A compiled pattern: std.regex when it can run it, else the backtracker.
-struct Matcher
-    re regex.Regex?
-    bt BtProg?
+## A compiled pattern: std.regex when it can run it, else the backtracker
+## (`use_bt`); the other field holds an empty pattern.
+pub struct Matcher
+    re regex.Regex
+    bt BtProg
+    use_bt bool
 
 struct RegexParts
     o ref JsObject
-    re Matcher
+    re ref Matcher
     global bool
 
 ## One match: where it is in code units, and its groups.
@@ -117,19 +139,22 @@ struct Found
     named Map[str, str]
 
 ## The first match at or after code unit `from`.
-fn find_from(m Matcher, s str, from int) Found?
-    us := units(s)
-    if from > us.len()
+## ASCII text needs no UTF-16 copy: its code units are its characters.
+fn find_from(m ref Matcher, s str, from int) Found?
+    ascii := is_ascii_text(s)
+    n := if ascii then s.len() else unit_len(s)
+    if from > n
         return none
-    if prog := m.bt
-        c2 := bt_find(prog, s, from) else return none
+    if m.use_bt
+        c2 := bt_find(m.bt, s, from) else return none
         return Found(start: c2.start, end: c2.end, groups: c2.groups, named: c2.named)
-    re := m.re else return none
-    tail := from_units(us[from..])
-    c := regex.captures(re, tail) else return none
+    tail := if ascii then s.slice(from, n) else from_units(units(s)[from..])
+    c := regex.captures(m.re, tail) else return none
+    groups := if c.groups.len() > 1 then c.groups[1..] else List[str?]()
+    if ascii
+        return Found(start: from + c.start, end: from + c.end, groups: groups, named: c.named)
     before := unit_len(tail.slice(0, c.start))
     len := unit_len(tail.slice(c.start, c.end))
-    groups := if c.groups.len() > 1 then c.groups[1..] else List[str?]()
     Found(start: from + before, end: from + before + len, groups: groups, named: c.named)
 
 ## Whether a RegExp has the `d` flag, whose matches carry `indices`.
@@ -228,7 +253,7 @@ fn Vm.regexp_method(mut self, m str, this_val Value, args List[Value]) Value ! T
         _ => return type_error("RegExp.prototype.{m} is not supported yet")
 
 ## Every match from the start, as `g` finds them (§22.2.6.8 step 6).
-fn all_matches(re Matcher, s str) List[Found]
+fn all_matches(re ref Matcher, s str) List[Found]
     mut out := List[Found]()
     mut from := 0
     n := unit_len(s)

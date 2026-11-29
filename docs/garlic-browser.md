@@ -104,8 +104,8 @@ way the editor's screen does (ADR 0181).
   no connection or handshake counts, `AIL_NET_DEBUG=1` prints them),
   `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
   `scripts.inserted`, `modules`, `replies`, `dom.nodes.parsed`,
-  `dom.mutations`, `js.steps`, `js.stopped` (the step limit ended the page's
-  scripts), `script.slices` and `script.slice.max.ms` (the slices the
+  `dom.mutations`, `js.steps`, `js.stopped` (the step limit or the time
+  limit ended the page's scripts), `js.timed_out` (the time limit did), `script.slices` and `script.slice.max.ms` (the slices the
   scripts ran in and the longest; headless, the run is one or two slices),
   `repaints.during.load`, `relayouts`, `relayouts.skipped`, `sheet.builds`
   (page sheets built: one per style version, `css.style_version`, not one
@@ -154,9 +154,17 @@ way the editor's screen does (ADR 0181).
   resumable interpreter (a bytecode loop or explicit frames). A canvas a
   script draws on is published at each slice's end, so a sliced load may
   show a canvas's intermediate drawings. Headless, a slice has no time
-  limit, so the load runs in one call. Rejected: a wall-clock check in the
-  engine's statement counter (`Vm.tick`) that throws out of a long script,
-  since the script could not be resumed and the page would break.
+  limit, so the load runs in one call. Rejected for slicing: a wall-clock
+  check in the engine's statement counter (`Vm.tick`) that throws out of a
+  long script, since the script could not be resumed and the page would
+  break.
+- **Time limit**: the same check is the load's watchdog. A page's scripts
+  get 10 s of wall-clock time per load (`SCRIPT_MS`, `--script-ms N`, 0 for
+  none), in the window and headless; the engine reads the clock every
+  4,096 statements (`Vm.deadline`), and past it the scripts stop for good
+  as the 5,000,000-step limit stops them: `js.stopped` and `js.timed_out`
+  in `--timings`, and the status line says "scripts stopped". Script
+  callbacks after the load (clicks, input) have no time limit.
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at
   a time), its `<script src>`, its module graph (a level at a time, with its
   `<link rel=modulepreload>` addresses in the first) and its pictures go out

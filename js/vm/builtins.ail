@@ -40,6 +40,8 @@ pub fn new_vm_with(cache Preludes) Vm
         cur_stmt: syntax.Stmt.Empty(pos: syntax.Pos(line: 0, col: 0, offset: 0)),
         step_count: 0,
         step_limit: 0,
+        deadline: 0,
+        timed_out: false,
         next_id: 1,
         call_depth: 0,
         max_depth: MAX_DEPTH,
@@ -102,6 +104,8 @@ pub fn new_vm_with(cache Preludes) Vm
         cvs: new_canvas_state(),
         routes: new_native_routes(),
         boot: new_boot(cache),
+        ucache: ref UnitCache(texts: [], units: [], next: 0),
+        rx: ref RegexCache(at: {}),
     )
     vm.setup()
     vm
@@ -552,7 +556,30 @@ fn Vm.native_group(
         _ => return self.type_error("{name} is not a native group")
 
 ## Run the native function `name`. `new_target` is Undef for a plain call.
+## Call native `name`. A native that calls back into script (`map`,
+## iterators, getters, `call`) takes more of the native stack than a script
+## call, so it counts NATIVE_DEPTH toward `call_depth` (interp.ail
+## MAX_DEPTH): deep recursion through natives throws RangeError before the
+## native stack runs out.
 pub fn Vm.native(
+    mut self,
+    name str,
+    f ref JsObject,
+    this_val Value,
+    args List[Value],
+    new_target Value,
+) Value ! Thrown
+    saved := self.call_depth
+    if saved >= self.max_depth
+        return self.range_error("Maximum call stack size exceeded")
+    self.call_depth = saved + NATIVE_DEPTH
+    r := self.native_body(name, f, this_val, args, new_target) else err
+        self.call_depth = saved
+        return err
+    self.call_depth = saved
+    r
+
+fn Vm.native_body(
     mut self,
     name str,
     f ref JsObject,
@@ -972,6 +999,8 @@ fn Vm.object_function(mut self, m str, args List[Value]) Value ! Thrown
             if not is_obj(proto) and proto != Null
                 return type_error("Object prototype may only be an Object or null: {describe(proto)}")
             if o := obj_of(a0)
+                if proto_cycle(o, proto)
+                    return type_error("Cyclic __proto__ value")
                 o.proto = proto
             a0
         "defineProperty" =>
@@ -1194,6 +1223,8 @@ fn Vm.object_proto_method(mut self, m str, this_val Value, args List[Value]) Val
         "__proto__set" =>
             if o := obj_of(this_val)
                 if is_obj(a0) or a0 == Null
+                    if proto_cycle(o, a0)
+                        return type_error("Cyclic __proto__ value")
                     o.proto = a0
             Undef
         _ => return type_error("Object.prototype.{m} is not supported yet")

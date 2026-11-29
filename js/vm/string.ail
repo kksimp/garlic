@@ -2,6 +2,62 @@
 ## Indexes count UTF-16 code units, as JavaScript does.
 use syntax
 
+## The UTF-16 units of the last few long non-ASCII strings that were
+## indexed, so that `s.charCodeAt(i)`, `s[i]` and `s.length` in a loop over
+## one cost O(1) each instead of a walk of `s` (which is UTF-8). Slot `k`
+## holds `texts[k]` and its `units[k]`; `next` is the slot to reuse.
+pub struct UnitCache
+    pub texts List[str]
+    pub units List[List[int]]
+    pub next int
+
+## Slots in `Vm.ucache`: a loop may index a few strings at once.
+UNIT_SLOTS := 4
+
+## Shorter strings (in bytes) are walked, not cached.
+UNIT_MIN := 64
+
+## The slot of `s` (non-ASCII, at least UNIT_MIN bytes) in `ucache`, filled
+## when it is missing. A hit compares the text, which is one pointer
+## comparison when it is the same string.
+fn Vm.unit_slot(mut self, s str) int
+    c := self.ucache
+    for k in 0..c.texts.len()
+        if c.texts[k] == s
+            return k
+    us := units(s)
+    if c.texts.len() < UNIT_SLOTS
+        c.texts.push(s)
+        c.units.push(us)
+        return c.texts.len() - 1
+    k := c.next
+    c.next = (k + 1) % UNIT_SLOTS
+    c.texts[k] = s
+    c.units[k] = us
+    k
+
+## The length of `s` in UTF-16 code units (`unit_len`), O(1) on ASCII text
+## and on a cached string.
+pub fn Vm.unit_count(mut self, s str) int
+    if is_ascii_text(s) or s.byte_len() < UNIT_MIN
+        return unit_len(s)
+    k := self.unit_slot(s)
+    self.ucache.units[k].len()
+
+## The UTF-16 code unit of `s` at `i`, or -1 outside it.
+pub fn Vm.unit_at(mut self, s str, i int) int
+    if i < 0
+        return -1
+    if is_ascii_text(s)
+        return if i < s.len() then ascii_unit(s, i) else -1
+    if s.byte_len() < UNIT_MIN
+        us := units(s)
+        return if i < us.len() then us[i] else -1
+    k := self.unit_slot(s)
+    if i < self.ucache.units[k].len()
+        return self.ucache.units[k][i]
+    -1
+
 ## `this` as a string (§22.1.3 RequireObjectCoercible, then ToString).
 fn Vm.this_string(mut self, v Value, m str) str ! Thrown
     match v
@@ -51,6 +107,27 @@ fn Vm.integer_arg(mut self, v Value, default int) int ! Thrown
 fn clamp(i int, lo int, hi int) int
     i.max(lo).min(hi)
 
+## charAt, charCodeAt, codePointAt and at on non-ASCII text, one code unit
+## at a time through `ucache`, with no copy of the string's units.
+fn Vm.unit_method(mut self, m str, s str, a0 Value) Value ! Thrown
+    k := self.integer_arg(a0, 0)?
+    i := if m == "at" and k < 0 then self.unit_count(s) + k else k
+    c := self.unit_at(s, i)
+    if c < 0
+        return match m
+            "charAt" => Value.Str("")
+            "charCodeAt" => Value.Num(nan())
+            _ => Value.Undef
+    match m
+        "charCodeAt" => Value.Num(c.to_float())
+        "codePointAt" =>
+            if c >= 0xD800 and c <= 0xDBFF
+                d := self.unit_at(s, i + 1)
+                if d >= 0xDC00 and d <= 0xDFFF
+                    return Value.Num((0x10000 + (c - 0xD800) * 0x400 + (d - 0xDC00)).to_float())
+            Value.Num(c.to_float())
+        _ => Value.Str(from_units([c]))
+
 fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     a0 := arg_at(args, 0)
     a1 := arg_at(args, 1)
@@ -67,6 +144,8 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
         return self.ascii_string_method(m, s, a0, a1)
     if m == "split"
         return self.split_string(s, a0, a1)
+    if m == "charAt" or m == "charCodeAt" or m == "codePointAt" or m == "at"
+        return self.unit_method(m, s, a0)
     us := units(s)
     n := us.len()
     match m
@@ -159,6 +238,8 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
             fill := if a1 == Undef then " " else to_string(a1)?
             if target <= n or fill == ""
                 return Value.Str(s)
+            if target > MAX_STRING
+                return range_error("Invalid string length")
             fu := units(fill)
             mut pad := List[int]()
             while pad.len() < target - n
@@ -169,6 +250,8 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
             k := to_number(a0)?
             if k < 0.0 or not is_finite(k)
                 return range_error("Invalid count value: {syntax.number_to_string(k)}")
+            if k * s.byte_len().to_float() > MAX_STRING.to_float()
+                return range_error("Invalid string length")
             Value.Str(s.repeat(trunc(k).to_int()))
         "concat" =>
             mut out := s

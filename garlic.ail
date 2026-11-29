@@ -1371,6 +1371,9 @@ struct Loading
     ## and whether the scripts changed it since.
     last_paint int
     changed bool
+    ## When the page's scripts stop for good (`time.now_ms()`, 0 for never):
+    ## `script_ms` after its engine starts (`jsdom.Session.limit_time`).
+    deadline int
 
 ## `Loading.stage`: no load; fetch and parse a hop; fetch the parsed page's
 ## scripts and start its engine; run its load in slices; answer what its
@@ -1380,6 +1383,17 @@ LOAD_FETCH := 1
 LOAD_SCRIPTS := 2
 LOAD_RUN := 3
 LOAD_SERVE := 4
+
+## How long a page's load may run its scripts, in wall-clock ms, before they
+## are stopped for good as the step limit stops them (`js.stopped`, and the
+## status line says so); `--script-ms N` changes it, 0 for no limit. A
+## watchdog for a page that loops or runs too slowly, not a speed fix.
+SCRIPT_MS := 10000
+
+fn script_ms() int
+    if v := flag(env.args(), "--script-ms")
+        return v.to_int() else SCRIPT_MS
+    SCRIPT_MS
 
 ## About how long one slice of a page's scripts runs in the window (ms)
 ## before the window handles its events and draws a frame.
@@ -1414,6 +1428,7 @@ fn idle_load() Loading
         serving: serving(quiet()),
         last_paint: 0,
         changed: false,
+        deadline: 0,
     )
 
 ## The page's external scripts and the modules they import, by engine
@@ -2298,6 +2313,8 @@ fn Browser.script_step(mut self)
         self.workers,
     )
     spent(self.perf, "script.run", t_run)
+    limit := script_ms()
+    self.ld.deadline = if limit > 0 then time.now_ms() + limit else 0
     self.ld.out = quiet()
     self.ld.stage = LOAD_RUN
 
@@ -2312,7 +2329,9 @@ fn Browser.load_run_step(mut self)
     self.ld.live = none
     t0 := time.now_ms()
     slice := self.slice_ms()
+    live.limit_time(self.ld.deadline)
     more := live.load_some(mut self.ld.d, slice, 0)
+    live.limit_time(0)
     spent(self.perf, "script.run", t0)
     note_slice(self.perf, t0)
     self.ld.out.absorb(more)
@@ -2335,6 +2354,7 @@ fn Browser.serve_step(mut self)
     slice := self.slice_ms()
     at := self.ld.at
     before := self.ld.serving.out.changes
+    live.limit_time(self.ld.deadline)
     while not self.ld.serving.done
         self.ld.serving.turn(
             mut live,
@@ -2347,6 +2367,7 @@ fn Browser.serve_step(mut self)
         )
         if slice > 0 and time.now_ms() - t0 >= slice
             break
+    live.limit_time(0)
     note_slice(self.perf, t0)
     if self.ld.serving.out.changes > before
         self.ld.changed = true
@@ -2389,10 +2410,14 @@ fn Browser.scripts_done(mut self)
     out := self.ld.serving.out
     session := self.ld.live
     self.ld.live = none
+    mut stop_note := ""
     if live := session
         tally(self.perf, "js.steps", live.steps())
         if live.stopped()
             tally(self.perf, "js.stopped", 1)
+            if live.timed_out()
+                tally(self.perf, "js.timed_out", 1)
+            stop_note = if live.timed_out() then "scripts stopped: the page ran them past {script_ms() / 1000} s" else "scripts stopped: the page ran past the step limit"
         tally(self.perf, "dom.mutations", out.changes)
     for line in out.cookies
         self.cj.set_from_script(at, line)
@@ -2407,6 +2432,8 @@ fn Browser.scripts_done(mut self)
         if next == ""
             hide_noscript(mut d)
             self.finish(Loaded(url: at, doc: d, js: session, out: out, status: self.ld.status))
+            if self.message == ""
+                self.message = stop_note
             return
         self.ld.method = "GET"
         self.ld.body = ""
@@ -5396,7 +5423,7 @@ fn flag(args List[str], name str) str?
     if at + 1 < args.len() then args[at + 1] else none
 
 fn usage()
-    print("usage: ail run garlic.ail [--width N] [--height N] [--follow N | --find TEXT | --do ACTION:ARG]... [--viewport] [--budget TOKENS] [--diff] [--no-js] [--console] [--timings] [--print | --json | --links | --session | --pixels-dump [--pixel-width N] | --marks FILE.svg [--pixel-width N] | --keys] URL|FILE (options may come before or after it)")
+    print("usage: ail run garlic.ail [--width N] [--height N] [--follow N | --find TEXT | --do ACTION:ARG]... [--viewport] [--budget TOKENS] [--diff] [--no-js] [--script-ms N] [--console] [--timings] [--print | --json | --links | --session | --pixels-dump [--pixel-width N] | --marks FILE.svg [--pixel-width N] | --keys] URL|FILE (options may come before or after it)")
 
 ## Flags that take a value, so the address is the first argument that is
 ## neither a flag nor a value.
@@ -5414,6 +5441,7 @@ VALUE_FLAGS := {
     "--do",
     "--budget",
     "--pixel-width",
+    "--script-ms",
 }
 
 ## The command-line target: words (`"ddg ail language"`) search like the

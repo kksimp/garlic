@@ -206,7 +206,10 @@ order. Scopes are `ref Env` cells with a parent, so closures share them.
 
 **Strings stay AIL strings.** `length`, indexes and `charCodeAt` count UTF-16
 code units by converting on demand (`units`, `from_units`); a lone surrogate
-becomes U+FFFD. Pages almost never rely on lone surrogates, and keeping
+becomes U+FFFD. ASCII text indexes in O(1) with `slice`; a long non-ASCII
+string's units are kept in a small cache (`Vm.ucache`, 4 strings), so
+`s[i]`, `s.length`, `charAt`, `charCodeAt`, `codePointAt` and `at` in a
+loop are O(1) too. Pages almost never rely on lone surrogates, and keeping
 AIL's `str` keeps every string operation in AIL's own (fast) library. This
 closes the question left open in slice 1.
 
@@ -232,8 +235,19 @@ series; they are within an ulp or two of V8, not always the same last bit.
 
 **RegExp uses std.regex.** Patterns are translated to RE2 syntax
 (`(?<name>` to `(?P<name>`, `\uXXXX`, `[^]`) with the flags as inline
-groups. Backreferences and lookaround are a SyntaxError until a JavaScript
-regex engine is written.
+groups; what RE2 can't run (backreferences, lookaround) runs on the
+backtracker (`btregex.ail`). Each pattern is compiled once per engine and
+kept by "flags/source" (`Vm.rx`, up to 2,000), and its matcher is passed by
+`ref`, never copied; `lastIndex` stays on each RegExp object.
+
+**A script can't take the browser down.** A prototype cycle is a TypeError
+("Cyclic __proto__ value"; `Reflect.setPrototypeOf` gives false). Calls in
+progress are limited to 4,000 (`MAX_DEPTH`), a native that calls back into
+script (`map`, `sort`, iterators, `call`) counting 2, so deep recursion is
+a RangeError before the native stack ends (an exact limit needs the stack
+pointer, which AIL does not expose). Strings longer than 2^29 - 24 bytes
+(`repeat`, `padStart`, `+`) and arrays longer than 2^26 elements (no sparse
+arrays yet) are a RangeError, not an out-of-memory trap.
 
 ## The DOM
 
