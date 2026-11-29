@@ -225,9 +225,19 @@ struct Perf
     pending bool
     ## Whether the load's first frame went out (`note_frame`).
     framed bool
+    ## Whether the load's `--timings` lines were printed, so counters that
+    ## come later (`note_late`) print on their own.
+    reported bool
 
 fn new_perf() ref Perf
-    ref Perf(start: time.now_ms(), ms: {}, counts: {}, pending: false, framed: false)
+    ref Perf(
+        start: time.now_ms(),
+        ms: {},
+        counts: {},
+        pending: false,
+        framed: false,
+        reported: false,
+    )
 
 ## Starts a new record for the load beginning now.
 fn restart(p ref Perf)
@@ -236,6 +246,7 @@ fn restart(p ref Perf)
     p.counts = {}
     p.pending = false
     p.framed = false
+    p.reported = false
 
 ## Adds the time since `since` (a `time.now_ms()`) to phase `name`.
 fn spent(p ref Perf, name str, since int)
@@ -261,6 +272,17 @@ fn note_frame(p ref Perf, painted bool)
     if painted and not p.framed
         p.framed = true
         tally(p, "first.frame.ms", time.now_ms() - p.start)
+
+## Records counter `name` as the ms since the load began, once per load:
+## the window's pictures come after the load's `--timings` lines, so once
+## those are out it prints its own line.
+fn note_late(p ref Perf, name str)
+    if p.counts.contains(name)
+        return
+    n := time.now_ms() - p.start
+    tally(p, name, n)
+    if p.reported and timings_on()
+        io.eprint("timings: {name} {n}")
 
 ## The phases `--timings` prints, in the order a load runs them.
 TIMING_PHASES := [
@@ -300,6 +322,7 @@ fn report_timings(p ref Perf)
     if not p.pending
         return
     p.pending = false
+    p.reported = true
     if not timings_on()
         return
     for line in timing_lines(p, time.now_ms() - p.start)
@@ -502,7 +525,9 @@ fn text_lane(
         mut got := not_fetched(w.url)
         s := page.scheme(w.url)
         if s == "http" or s == "https"
+            t0 := time.now_ms()
             got = walk_on("GET", w.url, "", "", w.from, false, true, w.cond, true, mut own, nt)
+            trace_net("GET", w.url, got, t0)
         else
             got = file_walk(w.url)
         with out as mut results
@@ -634,7 +659,9 @@ fn walk(
     perf ref Perf,
 ) Walked
     nt := images.new_tally()
+    t0 := time.now_ms()
     w := walk_on(method, url, body, ctype, from, navigation, creds, extra, false, mut cj, nt)
+    trace_net(method, url, w, t0)
     count_retries(perf, nt)
     tally(perf, "requests", w.requests)
     tally(perf, "bytes", w.bytes)
@@ -739,6 +766,35 @@ fn walk_on(
         bytes: got,
         requests: sent,
     )
+
+## Whether `--trace-net` (or `GARLIC_TRACE_NET=1`) asks for a line per request.
+fn trace_net_on() bool
+    env.args().contains("--trace-net") or (env.get("GARLIC_TRACE_NET") else "") == "1"
+
+## The `--trace-net` line for request `method` `url` that began at `t0` and
+## got `w`: "net: GET 200 5120B 87ms URL", then " -> FINAL" after
+## redirects and " failed: WHY" when no response came or the status was 400
+## or more. Printed to standard error as the request ends (lanes too).
+fn trace_net(method str, url str, w Walked, t0 int)
+    if trace_net_on()
+        io.eprint(net_line(method, url, w, time.now_ms() - t0))
+
+fn net_line(method str, url str, w Walked, ms int) str
+    status := if w.status > 0 then "{w.status}" else "---"
+    went := if w.url != url and w.url != "" then " -> {w.url}" else ""
+    why := if w.failure
+        != "" then " failed: {short_failure(w.failure)}" else (if w.status >= 400 then " failed: HTTP status {w.status}" else "")
+    "net: {method} {status} {w.bytes}B {ms}ms {url}{went}{why}"
+
+## A std.net error as "Kind: message" (`net.NetError(url: ..., kind:
+## net.NetKind.Tls, message: "...")` prints whole), other failures as given.
+fn short_failure(f str) str
+    k := f.find("kind: net.NetKind.") else return f
+    m := f.find("message: \"") else return f
+    rest := f.slice(k + 18, f.chars().len())
+    kind := rest.slice(0, rest.find(",") else rest.chars().len())
+    msg := f.slice(m + 10, f.chars().len())
+    "{kind}: {msg.slice(0, msg.find("\"") else msg.chars().len())}"
 
 ## The connect and read limits of a sub-resource fetched in a lane (ms).
 SUB_CONNECT_MS := 3000
@@ -2550,6 +2606,10 @@ fn Browser.pictures_for(mut self, urls List[str], far bool)
     if urls.len() == 0
         self.pics_due = false
         self.pics_left = far
+        ## The pictures near the window are in: what Chromium's `load`
+        ## event waits for (the far ones wait for a scroll here).
+        if not self.loading()
+            note_late(self.perf, "load.complete.ms")
         return
     t0 := time.now_ms()
     nt := images.new_tally()
@@ -2565,6 +2625,13 @@ fn Browser.pictures_for(mut self, urls List[str], far bool)
     spent(self.perf, "fetch.images", t0)
     count_retries(self.perf, nt)
     tally(self.perf, "images", n)
+    if trace_net_on()
+        for at in urls
+            dims := self.sizes.get(at) else [0, 0]
+            io.eprint(if dims[0] * dims[1] == 0 then "net: image failed {at}" else "net: image {dims[0]}x{dims[1]} {at}")
+    if n > 0 and not self.loading()
+        ## Drawn in the frame after this step.
+        note_late(self.perf, "first.picture.ms")
     self.stamp += 1
 
 ## How many screens below the window's bottom, and above its top, the
@@ -5423,7 +5490,7 @@ fn flag(args List[str], name str) str?
     if at + 1 < args.len() then args[at + 1] else none
 
 fn usage()
-    print("usage: ail run garlic.ail [--width N] [--height N] [--follow N | --find TEXT | --do ACTION:ARG]... [--viewport] [--budget TOKENS] [--diff] [--no-js] [--script-ms N] [--console] [--timings] [--print | --json | --links | --session | --pixels-dump [--pixel-width N] | --marks FILE.svg [--pixel-width N] | --keys] URL|FILE (options may come before or after it)")
+    print("usage: ail run garlic.ail [--width N] [--height N] [--follow N | --find TEXT | --do ACTION:ARG]... [--viewport] [--budget TOKENS] [--diff] [--no-js] [--script-ms N] [--console] [--timings] [--trace-net] [--print | --json | --links | --session | --pixels-dump [--boxes-dump] [--pixel-width N] | --marks FILE.svg [--pixel-width N] | --keys] URL|FILE (options may come before or after it)")
 
 ## Flags that take a value, so the address is the first argument that is
 ## neither a flag nor a value.
@@ -5500,8 +5567,9 @@ fn op_line(op draw.Op) str
         Pic(x, y, w, h, src) => "pic {x.round()},{y.round()} {w.round()}x{h.round()} {src}"
 
 ## `--pixels-dump`: the pixel layout of the page, one operation per line,
-## after the canvas colour and height.
-fn pixels_dump(mut b Browser, width float)
+## after the canvas colour and height. `--boxes-dump` prints the element boxes
+## (`box_line`) instead, and both flags print both, ops first.
+fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     t_images := time.now_ms()
     images.prefetch(
         b.doc,
@@ -5517,13 +5585,47 @@ fn pixels_dump(mut b Browser, width float)
     s := b.lay_pixels(width)
     spent(b.perf, "layout.pixels", t_pixels)
     print("canvas #{s.bg.to_hex().pad_left(6, '0')} height {s.height.round()} ops {s.ops.len()} links {s.hits.len()}")
-    for op in s.ops
-        print(op_line(op))
+    if ops
+        for op in s.ops
+            print(op_line(op))
+    if boxes
+        for bx in s.boxes
+            if bx.node > 0
+                print(box_line(b.doc, bx))
+    if not ops
+        return
     for at in b.sizes.keys()
         dims := b.sizes[at]
         state := if dims[0] * dims[1]
             == 0 then "failed" else (if b.bits.contains(at) then "decoded" else "too big to decode")
         print("image {at} {dims[0]}x{dims[1]} {state}")
+
+## One element box of `--boxes-dump`: "box ID TAG X,Y WxH PATH", the border
+## box in page pixels and the element's `tag_path`, which the parity harness
+## matches with Chromium's `getBoundingClientRect` (tools/parity/score.py).
+fn box_line(d html.Doc, bx gfx.Box) str
+    tag := if bx.node >= 0 and bx.node < d.nodes.len() then d.nodes[bx.node].tag else "?"
+    "box {bx.node} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}"
+
+## Where element `id` sits in the tree as tags from the root element down,
+## each with its place among the siblings of that tag: `html[1]/body[1]/div[2]`.
+fn tag_path(d html.Doc, id int) str
+    mut parts := List[str]()
+    mut n := id
+    while n >= 0 and n < d.nodes.len() and d.nodes[n].kind == html.Kind.Element
+        tag := d.nodes[n].tag
+        parent := d.nodes[n].parent
+        mut k := 1
+        if parent >= 0
+            for c in d.nodes[parent].children
+                if c == n
+                    break
+                if d.nodes[c].kind == html.Kind.Element and d.nodes[c].tag == tag
+                    k += 1
+        parts.push("{tag}[{k}]")
+        n = parent
+    parts.reverse()
+    parts.join("/")
 
 ## Text for an XML attribute or element.
 fn xml_esc(t str) str
@@ -5624,6 +5726,7 @@ fn main() !
 HEADLESS := [
     "--marks",
     "--pixels-dump",
+    "--boxes-dump",
     "--session",
     "--print",
     "--tables",
@@ -5673,8 +5776,13 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
             flag(args, "--marks") else "marks.svg",
             (flag(args, "--pixel-width") else "960").to_float() else 960.0,
         )?
-    elif args.contains("--pixels-dump")
-        pixels_dump(mut b, (flag(args, "--pixel-width") else "960").to_float() else 960.0)
+    elif args.contains("--pixels-dump") or args.contains("--boxes-dump")
+        pixels_dump(
+            mut b,
+            (flag(args, "--pixel-width") else "960").to_float() else 960.0,
+            args.contains("--pixels-dump"),
+            args.contains("--boxes-dump"),
+        )
     elif args.contains("--session")
         b.session()
     elif args.contains("--print")
@@ -7451,6 +7559,93 @@ fn flat(s gfx.Scene) List[str]
     assert_eq(b.net_log.len(), 2)
     assert(b.net_log[1].ends_with("no-such-script.js (script, failed)"))
 
+@test fn boxes_dump_names_each_element_by_its_tag_path()
+    d := html.parse("<div></div><p>a</p><div><span>b</span><span>c</span></div>")
+    spans := d.all("span")
+    assert_eq(tag_path(d, spans[1]), "html[1]/body[1]/div[2]/span[2]")
+    assert_eq(tag_path(d, d.all("p")[0]), "html[1]/body[1]/p[1]")
+    src := "<div style='width:300px;height:40px;padding:10px'></div><p>x</p>"
+    page_doc := html.parse(src)
+    divs := [
+        box_line(page_doc, bx)
+        for bx in pixels(src, 800.0).boxes if bx.node == page_doc.all("div")[0]
+    ]
+    assert(divs.len() > 0)
+    assert(divs[0].starts_with("box {page_doc.all("div")[0]} div "))
+    assert(divs[0].ends_with(" html[1]/body[1]/div[1]"))
+
+@test fn trace_net_lines_name_the_status_size_time_and_failure()
+    ok := Walked(
+        url: "https://a.test/b",
+        failure: "",
+        status: 200,
+        headers: {},
+        text: "",
+        cookies: [],
+        bytes: 512,
+        requests: 2,
+    )
+    assert_eq(
+        net_line("GET", "https://a.test/a", ok, 7),
+        "net: GET 200 512B 7ms https://a.test/a -> https://a.test/b",
+    )
+    gone := Walked(
+        url: "https://a.test/x.js",
+        failure: "connection refused",
+        status: 0,
+        headers: {},
+        text: "",
+        cookies: [],
+        bytes: 0,
+        requests: 1,
+    )
+    assert_eq(
+        net_line("GET", "https://a.test/x.js", gone, 3),
+        "net: GET --- 0B 3ms https://a.test/x.js failed: connection refused",
+    )
+    assert_eq(
+        short_failure("net.NetError(url: \"https://a.test/\", kind: net.NetKind.Tls, message: \"bad record (mac)\")"),
+        "Tls: bad record (mac)",
+    )
+    missing := Walked(
+        url: "https://a.test/y.js",
+        failure: "",
+        status: 404,
+        headers: {},
+        text: "",
+        cookies: [],
+        bytes: 9,
+        requests: 1,
+    )
+    assert(
+        net_line("GET", "https://a.test/y.js", missing, 1).ends_with("y.js failed: HTTP status 404"),
+    )
+
+@test fn uncaught_errors_carry_the_script_stack_and_syntax_errors_their_place()
+    b := Browser.new("{testdata()}/stack.html", 80, 12)
+    errs := [l for l in b.console_log if l.starts_with("Uncaught ")]
+    assert_eq(errs.len(), 2)
+    frames := errs[0].split("\n    at ")
+    assert(frames[0].starts_with("Uncaught TypeError: "))
+    assert(frames[1].starts_with("inner (") and frames[1].ends_with("stack.js:1:20)"))
+    assert(frames[2].starts_with("outer (") and frames[2].ends_with("stack.js:2:20)"))
+    assert(frames[3].starts_with("go (") and frames[3].ends_with("stack.html:2:17)"))
+    assert(frames[4].ends_with("stack.html:3:1"))
+    assert(errs[1].starts_with("Uncaught SyntaxError: "))
+    assert(errs[1].ends_with("stack.html:1:17)"))
+
+@test fn late_counters_are_taken_once_per_load()
+    p := new_perf()
+    p.start = time.now_ms() - 50
+    note_late(p, "load.complete.ms")
+    first := p.counts["load.complete.ms"]
+    assert(first >= 50)
+    p.start = 0
+    note_late(p, "load.complete.ms")
+    assert_eq(p.counts["load.complete.ms"], first)
+    restart(p)
+    assert(not p.counts.contains("load.complete.ms"))
+
 @test fn error_statuses_show_the_body_as_sent()
     assert_eq(failed_body("https://a.org/", 403, "<h1>Blocked</h1>"), "<h1>Blocked</h1>")
     assert(failed_body("https://a.org/x", 404, "  ").contains("HTTP status 404"))
@@ -7462,6 +7657,7 @@ fn flat(s gfx.Scene) List[str]
         counts: {"requests": 3},
         pending: false,
         framed: false,
+        reported: false,
     )
     assert_eq(timing_lines(p, 9), [
         "timings: nav.total 9 ms",
