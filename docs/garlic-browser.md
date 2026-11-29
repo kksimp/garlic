@@ -109,10 +109,26 @@ way the editor's screen does (ADR 0181).
   scripts), `script.slices` and `script.slice.max.ms` (the slices the
   scripts ran in and the longest; headless, the run is one or two slices),
   `repaints.during.load`, `relayouts`, `relayouts.skipped`,
-  `layouts.pixels`, `images` (pictures taken by the window's steps). Image
+  `layouts.pixels`, `images` (pictures taken by the window's steps),
+  `first.picture.ms` and `load.complete.ms` (window only: from the start of
+  the load to the first batch of pictures, and to the step that found no
+  picture near the window missing, the counterpart of Chromium's `load`
+  event; these come after the other lines, each on its own line). Image
   and favicon requests are timed but not counted as `requests` (they go
   through `images` and `favicon`). Clocks are `time.now_ms`, so phases
   under a millisecond show as 0.
+- **Net trace**: `--trace-net` (or `GARLIC_TRACE_NET=1`) prints one line
+  per request to standard error as it ends: `net: GET 200 5120B 87ms URL`,
+  then ` -> FINAL` after redirects and ` failed: WHY` (a std.net error as
+  `Kind: message`, or `HTTP status N`); a window's picture batch adds
+  `net: image WxH URL` or `net: image failed URL`.
+- **Script errors**: `--console` prints the page's console lines and
+  uncaught errors with their stack, innermost first, as Chrome shows it
+  (`at f (url:line:col)`, ten frames at most); a frame's address is the
+  script the function was made in. A script that does not parse reports
+  `Uncaught SyntaxError: ... (at url:line:col)` with its own address (a
+  module's too). Lines of an inline script count from the start of the
+  script, not of the document.
 - **Loading in steps** (the window): a load is a few steps, and the window
   sends a frame after each, handling the clicks, scrolls and keys that came
   meanwhile before the next: (1) the document is fetched and parsed, its

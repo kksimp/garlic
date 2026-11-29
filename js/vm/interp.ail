@@ -23,6 +23,9 @@ pub struct Vm
     pub step_limit int
     pub next_id int
     pub call_depth int
+    ## The script calls in progress when `trace` is on, outermost first, for
+    ## the stack an error records (`stack_text`).
+    pub calls List[CallSite]
     ## Past this many script calls in progress, a call throws RangeError
     ## "Maximum call stack size exceeded", which scripts can catch.
     pub max_depth int
@@ -135,6 +138,16 @@ pub enum Flow
     Brk(label str)
     Cont(label str)
 
+## A script call in progress (when tracing): the function's name, and where
+## its caller was (script and statement) when it called.
+pub struct CallSite
+    name str
+    url str
+    stmt syntax.Stmt
+
+## How many frames an error's `stack` lists, as V8 does by default.
+STACK_FRAMES := 10
+
 ## A function to call and the `this` it gets.
 struct Callee
     f Value
@@ -168,11 +181,41 @@ pub fn Vm.at_text(self) str
             return "{self.cur_url}:{p.line}:{p.col}"
     "<anonymous>"
 
+## The frames of an error's `stack` below its first line, innermost first,
+## as V8 writes them: "\n    at f (url:line:col)", a script's top level as
+## "\n    at url:line:col". Without tracing, one "<anonymous>" frame.
+pub fn Vm.stack_text(self) str
+    if not self.trace or self.calls.len() == 0
+        return "\n    at {self.at_text()}"
+    mut out := List[str]()
+    mut url := self.cur_url
+    mut stmt := self.cur_stmt
+    mut k := self.calls.len()
+    while out.len() < STACK_FRAMES
+        p := stmt_pos(stmt)
+        place := if p.line > 0 then "{url}:{p.line}:{p.col}" else "<anonymous>"
+        if k == 0
+            out.push("\n    at {place}")
+            break
+        out.push("\n    at {self.calls[k - 1].name} ({place})")
+        url = self.calls[k - 1].url
+        stmt = self.calls[k - 1].stmt
+        k -= 1
+    out.join("")
+
 ## A new error object of a built-in kind ("TypeError", ...).
 pub fn Vm.make_error(mut self, kind str, msg str) Value
     o := object("Error", proto_of(kind))
     o.props["message"] = hidden(Str(msg))
-    o.props["stack"] = hidden(Str("{kind}: {msg}\n    at {self.at_text()}"))
+    o.props["stack"] = hidden(Str("{kind}: {msg}{self.stack_text()}"))
+    Obj(o)
+
+## A new error of `kind` that happened at `at` ("url:line:col"), not where
+## the script runs now: a syntax error in a module's own file.
+pub fn Vm.make_error_at(mut self, kind str, msg str, at str) Value
+    o := object("Error", proto_of(kind))
+    o.props["message"] = hidden(Str(msg))
+    o.props["stack"] = hidden(Str("{kind}: {msg}\n    at {at}"))
     Obj(o)
 
 pub fn Vm.throw_error(mut self, kind str, msg str) Thrown
@@ -197,7 +240,9 @@ pub fn Vm.uncaught_text(self, err Thrown) str
         return err.text
     "Uncaught {self.error_text(err.value)}{self.error_where(err.value)}"
 
-## " (at url:line:col)" for an error made while tracing.
+## Where an error made while tracing came from: " (at url:line:col)" for a
+## script's top level, else its stack a frame a line, innermost first
+## ("\n    at f (url:line:col)"), as Chrome's console shows it.
 pub fn Vm.error_where(self, v Value) str
     if not self.trace
         return ""
@@ -208,7 +253,10 @@ pub fn Vm.error_where(self, v Value) str
     parts := stack.split("\n    at ")
     if parts.len() < 2 or parts[1] == "<anonymous>"
         return ""
-    " (at {parts[1]})"
+    rest := ["\n    at {parts[k]}" for k in 2..parts.len()].join("")
+    if parts[1].ends_with(")")
+        return "\n    at {parts[1]}{rest}"
+    " (at {parts[1]}){rest}"
 
 ## "TypeError: x is not a function" for an error, the value otherwise; reads
 ## data properties only, so it can't run code.
@@ -1842,6 +1890,9 @@ pub fn Vm.make_function(mut self, f syntax.Func, env ref Env, home Value, kind s
     o := object("Function", proto_of("Function"))
     is_ctor := kind == "normal" and not f.is_gen and not f.is_async
     o.call = Closure(f: f, env: env, home: home, is_ctor: is_ctor, class_info: none)
+    if self.trace
+        ## The script it was made in, for the stack of an error in it.
+        o.prim = Str(self.cur_url)
     o.props["length"] = Prop(
         value: Num(param_count(f).to_float()),
         get: Undef,
@@ -1971,12 +2022,37 @@ fn Vm.run_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value !
     if self.call_depth >= self.max_depth
         return self.range_error("Maximum call stack size exceeded")
     self.call_depth += 1
+    if self.trace
+        return self.run_traced(fun, env, args, saved)
     if v := self.run_params_and_body(fun, env, args)
         self.call_depth = saved
         return v
     else err
         self.call_depth = saved
         return err
+
+## `run_body` while tracing: the call is on `calls` while it runs, in the
+## script that made the function (`make_function` keeps it), and the
+## caller's script and statement are back when it ends.
+fn Vm.run_traced(mut self, fun syntax.Func, env ref Env, args List[Value], saved int) Value ! Thrown
+    outer_url := self.cur_url
+    outer_stmt := self.cur_stmt
+    self.calls.push(CallSite(name: fun.name else "<anonymous>", url: outer_url, stmt: outer_stmt))
+    if fo := obj_of(env.func)
+        if u := str_of(fo.prim)
+            self.cur_url = u
+    if v := self.run_params_and_body(fun, env, args)
+        self.end_traced(outer_url, outer_stmt, saved)
+        return v
+    else err
+        self.end_traced(outer_url, outer_stmt, saved)
+        return err
+
+fn Vm.end_traced(mut self, url str, stmt syntax.Stmt, saved int)
+    self.calls.pop()
+    self.cur_url = url
+    self.cur_stmt = stmt
+    self.call_depth = saved
 
 fn Vm.run_params_and_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value ! Thrown
     # Kept for `arguments` (`lookup`), which an arrow's scope never answers
