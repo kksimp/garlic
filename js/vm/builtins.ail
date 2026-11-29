@@ -17,6 +17,7 @@ pub fn new_vm() Vm
         id: 1,
         frozen: false,
         coll: none,
+        holey: false,
     )
     env := new_env(none, true)
     env.has_this = true
@@ -36,6 +37,7 @@ pub fn new_vm() Vm
         step_limit: 0,
         next_id: 1,
         call_depth: 0,
+        max_depth: MAX_DEPTH,
         closures_made: 0,
         chain_shorted: false,
         rand_state: 88172645463325252,
@@ -245,7 +247,7 @@ fn Vm.setup(mut self)
     self.methods(
         array_proto,
         "Array.prototype",
-        "push:1 pop:0 shift:0 unshift:1 slice:2 splice:2 concat:1 join:1 reverse:0 indexOf:1 lastIndexOf:1 includes:1 find:1 findIndex:1 findLast:1 findLastIndex:1 filter:1 map:1 forEach:1 reduce:1 reduceRight:1 some:1 every:1 sort:1 fill:1 flat:0 flatMap:1 toString:0 at:1 keys:0 values:0 entries:0 copyWithin:2 toReversed:0 toSorted:1 with:2",
+        "push:1 pop:0 shift:0 unshift:1 slice:2 splice:2 concat:1 join:1 reverse:0 indexOf:1 lastIndexOf:1 includes:1 find:1 findIndex:1 findLast:1 findLastIndex:1 filter:1 map:1 forEach:1 reduce:1 reduceRight:1 some:1 every:1 sort:1 fill:1 flat:0 flatMap:1 toString:0 at:1 keys:0 values:0 entries:0 copyWithin:2 toReversed:0 toSorted:1 toSpliced:2 with:2",
     )
 
     string_ctor := self.constructor("String", 1)
@@ -385,8 +387,9 @@ fn Vm.setup(mut self)
     self.methods(
         global_obj,
         "dom.window",
-        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 queueMicrotask:1",
+        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 queueMicrotask:1 structuredClone:1",
     )
+    esnext_setup()
 
 ## Natives that `new` may call.
 pub fn native_is_ctor(name str) bool
@@ -401,9 +404,12 @@ pub fn native_is_ctor(name str) bool
 pub struct NativeRoutes
     pub group Map[str, int]
     pub rest Map[str, str]
+    ## The same for `dom.` natives (dom.ail `dom_route`).
+    pub dom_group Map[str, int]
+    pub dom_rest Map[str, str]
 
 pub fn new_native_routes() ref NativeRoutes
-    ref NativeRoutes(group: {}, rest: {})
+    ref NativeRoutes(group: {}, rest: {}, dom_group: {}, dom_rest: {})
 
 struct NativeRoute
     group int
@@ -445,7 +451,7 @@ fn native_route(name str) NativeRoute
     if m := name.strip_prefix("intl.")
         return NativeRoute(group: 16, rest: m)
     if m := name.strip_prefix("Array.prototype.")
-        return NativeRoute(group: 17, rest: m)
+        return NativeRoute(group: if is_callback_method(m) then 34 else 17, rest: m)
     if m := name.strip_prefix("String.prototype.")
         return NativeRoute(group: 18, rest: m)
     if m := name.strip_prefix("Number.prototype.")
@@ -533,6 +539,7 @@ fn Vm.native_group(
         31 => self.weak_method("FinalizationRegistry", m, this_val, args)?
         32 => self.date_method(m, this_val, args)?
         33 => self.regexp_method(m, this_val, args)?
+        34 => self.array_callback_method(m, this_val, args)?
         _ => return self.type_error("{name} is not a native group")
 
 ## Run the native function `name`. `new_target` is Undef for a plain call.
@@ -733,8 +740,21 @@ pub fn Vm.native(
             new_target,
         )
         "RegExp" =>
-            src := if a0 == Undef then "(?:)" else to_string(a0)?
-            flags := if arg_at(args, 1) == Undef then "" else to_string(arg_at(args, 1))?
+            # `new RegExp(re)` copies a RegExp's source, and its flags unless
+            # others are given (§22.2.4.1).
+            mut src := if a0 == Undef then "(?:)" else to_string(a0)?
+            mut flags := if arg_at(args, 1) == Undef then "" else to_string(arg_at(args, 1))?
+            if ro := obj_of(a0)
+                if ro.class == "RegExp"
+                    src = plain_string(ro, "source") else src
+                    if arg_at(args, 1) == Undef
+                        flags = plain_string(ro, "flags") else ""
+            mut seen := Set[char]()
+            for c in flags.chars()
+                if not "dgimsuvy".contains(c) or not seen.add(c)
+                    return throw_error("SyntaxError", "Invalid flags supplied to RegExp constructor '{flags}'")
+            if seen.contains('u') and seen.contains('v')
+                return throw_error("SyntaxError", "Invalid flags supplied to RegExp constructor '{flags}'")
             make_regexp(src, flags)
         "Date" => date_constructor(args, new_target)
         "Date.now" => Value.Num(clock_ms)

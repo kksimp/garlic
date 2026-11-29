@@ -1,8 +1,9 @@
 ## Image sizes for the pixel window (docs/design/garlic-browser.md).
 ##
-## `prefetch` fetches the pictures a page shows, over the same keep-alive
-## pool as the page, and keeps each one's pixel size, so `gfx` can reserve
-## the room before the host draws the picture. The size comes from the
+## `prefetch` fetches the pictures a page shows, side by side over the
+## lanes' own keep-alive connections (conns.ail), and keeps each one's
+## pixel size, so `gfx` can reserve the room before the host draws the
+## picture. The size comes from the
 ## header alone (`image.dims`); `image.decode` gives the pixels when a host
 ## can take them. SVG files are parsed with `html` and drawn by `svg`.
 ## `source_of` picks the address an `<img>` shows from `srcset` and
@@ -85,6 +86,38 @@ pub fn prefetch_some(
     for p in fetch_all(jobs)
         p.keep(mut sizes, mut bits)
     jobs.len()
+
+## Fetches and decodes the pictures at `urls` (resolved addresses, or
+## `data:` ones) for the page `from`, side by side, into `sizes` and `bits`,
+## adding the connections it opened to `nt`; the window's batches of the
+## pictures near what it shows (garlic `Gui.picture_step`). Returns how many
+## were taken.
+pub fn prefetch_list(
+    urls List[str],
+    from str,
+    cj jar.Jar,
+    o net.Options,
+    mut sizes Map[str, List[int]],
+    mut bits Map[str, Bitmap],
+    nt NetTally,
+) int
+    mut jobs := List[Job]()
+    for at in urls
+        if at.starts_with("data:")
+            jobs.push(Job(at: at, o: o))
+        else
+            jobs.push(job(at, o, from, cj))
+    for p in fetch_all_counted(jobs, nt)
+        p.keep(mut sizes, mut bits)
+    jobs.len()
+
+## The address `prefetch` keys the picture of `<img>` `id` by: its source
+## resolved against `url` (a `data:` source is its own key), or none.
+pub fn picture_key(d html.Doc, id int, url str) str?
+    src := source_of(d, id) else return none
+    if src.starts_with("data:")
+        return src
+    page.resolve(url, src)
 
 ## The pictures of the `<canvas>` elements scripts drew on, decoded for the
 ## host, and the pictures of earlier redraws forgotten.
@@ -219,9 +252,10 @@ pub fn load(at str, base net.Options, from str, cj jar.Jar) List[int]?
 # std.net keeps idle connections in one pool for the whole program, and that
 # pool has no lock (ail compiler/rt/native/net_http.ail, `pool_take` and
 # `pool_put`, global slot 41): two tasks that request at once can take the
-# same connection or tear its entries. So a request made in a lane uses a
-# connection of its own (`fetch_alone`), which never enters the pool; only
-# the window's own thread uses the pool, and never while lanes run.
+# same connection or tear its entries. So a request made in a lane goes over
+# the lane's own connections (`Conns`, conns.ail), which never enter the
+# pool and live for one batch; only the window's own thread uses the pool,
+# and never while lanes run.
 
 ## Requests in flight at once in `fetch_all`, and in garlic's text lanes.
 pub LANES := 6
@@ -262,20 +296,27 @@ pub fn Pic.keep(self, mut sizes Map[str, List[int]], mut got Map[str, Bitmap])
 
 ## Fetches and decodes job `j`; safe in a lane (no keep-alive pool).
 pub fn fetch_job(j Job) Pic
+    mut lone := Conns.new()
+    p := fetch_job_on(j, mut lone)
+    lone.close_all()
+    p
+
+## `fetch_job` over a lane's own connections (`Conns`).
+fn fetch_job_on(j Job, mut conns Conns) Pic
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, Bitmap]()
-    raw := job_bytes(j) else return Pic(at: j.at, size: [0, 0], bits: none)
+    raw := job_bytes(j, mut conns) else return Pic(at: j.at, size: [0, 0], bits: none)
     keep_picture(raw, j.at, mut sizes, mut bits)
     Pic(at: j.at, size: sizes.get(j.at) else [0, 0], bits: bits.get(j.at))
 
 ## The bytes job `j` names: a `data:` address's own, a file's, or a
-## response's on a connection of its own; none when there are none.
-fn job_bytes(j Job) List[int]?
+## response's over the lane's connections; none when there are none.
+fn job_bytes(j Job, mut conns Conns) List[int]?
     if j.at.starts_with("data:")
         return data_image(j.at)
     s := page.scheme(j.at)
     if s == "http" or s == "https"
-        r := fetch_alone("GET", j.at, j.o) else return none
+        r := conns.get_follow(j.at, j.o) else return none
         if r.status >= 400 or r.data.len() > MAX_BYTES
             return none
         return [v.to_int() for v in r.data.to_list()]
@@ -285,37 +326,60 @@ fn job_bytes(j Job) List[int]?
     [v.to_int() for v in raw.to_list()]
 
 ## What every job brought, in the jobs' order whatever order they finish
-## in, fetched and decoded `LANES` at a time on the task pool. One job runs
-## on the caller's thread.
+## in, fetched and decoded `LANES` at a time on the task pool.
 pub fn fetch_all(jobs List[Job]) List[Pic]
+    fetch_all_counted(jobs, new_tally())
+
+## `fetch_all`, adding the connections it opened to `nt`. The jobs are
+## dealt to the lanes in runs by origin (`host_runs`), so a lane sends a
+## run's requests over one kept connection; one job runs on the caller's
+## thread.
+pub fn fetch_all_counted(jobs List[Job], nt NetTally) List[Pic]
     n := jobs.len()
     if n == 0
         return []
     if n == 1
-        return [fetch_job(jobs[0])]
-    queue := Channel[int](n)
-    for i in 0..n
-        queue.send(i)
+        mut lone := Conns.new()
+        p := fetch_job_on(jobs[0], mut lone)
+        lone.close_all()
+        nt.add(lone)
+        return [p]
+    runs := host_runs([j.at for j in jobs], LANES)
+    queue := Channel[int](runs.len())
+    for k in 0..runs.len()
+        queue.send(k)
     queue.close()
     out := Mutex([Pic(at: j.at, size: [0, 0], bits: none) for j in jobs])
-    run_lanes(jobs, queue, out, n.min(LANES))
+    run_lanes(jobs, runs, queue, out, runs.len().min(LANES), nt)
     out.get()
 
 ## Runs `lanes` lanes over `queue` and returns when all have ended. A lane
 ## that traps leaves its jobs as failures (`[0, 0]`).
-fn run_lanes(jobs List[Job], queue Channel[int], out Mutex[List[Pic]], lanes int)
+fn run_lanes(
+    jobs List[Job],
+    runs List[List[int]],
+    queue Channel[int],
+    out Mutex[List[Pic]],
+    lanes int,
+    nt NetTally,
+)
     g := TaskGroup()
     for _ in 0..lanes
-        g.add(spawn lane(jobs, queue, out))
+        g.add(spawn lane(jobs, runs, queue, out, nt))
     g.wait_all() else return
 
-## One lane (a task): takes the next job's index from `queue` and stores
-## what it brought at that index of `out`, until `queue` is empty.
-fn lane(jobs List[Job], queue Channel[int], out Mutex[List[Pic]])
-    for i in queue
-        p := fetch_job(jobs[i])
-        with out as mut got
-            got[i] = p
+## One lane (a task): takes the next run's index from `queue` and stores
+## what each of its jobs brought at that job's index of `out`, until
+## `queue` is empty; then closes its connections.
+fn lane(jobs List[Job], runs List[List[int]], queue Channel[int], out Mutex[List[Pic]], nt NetTally)
+    mut conns := Conns.new()
+    for k in queue
+        for i in runs[k]
+            p := fetch_job_on(jobs[i], mut conns)
+            with out as mut got
+                got[i] = p
+    conns.close_all()
+    nt.add(conns)
 
 ## `net.request_bytes` on a connection of its own, closed after the response
 ## and never put in std.net's keep-alive pool, so tasks can call it at once:

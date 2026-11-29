@@ -10,8 +10,8 @@ fn Vm.array_constructor(mut self, args List[Value]) Value ! Thrown
                 return range_error("Invalid array length")
             mut items := List[Value]()
             for _ in 0..len
-                items.push(Undef)
-            return array(items)
+                items.push(hole())
+            return holey_array(items, len > 0)
     array(args)
 
 ## Array.from(items, mapFn, thisArg) (§23.1.2.1).
@@ -35,12 +35,48 @@ fn Vm.array_from(mut self, args List[Value]) Value ! Thrown
 fn Vm.elements_of(mut self, this_val Value) List[Value] ! Thrown
     o := to_object(this_val)?
     if o.class == "Array" or o.class == "Arguments"
-        return o.elems
+        return dense_elems(o)
     n := self.length_of(Obj(o))?
     mut out := List[Value]()
     for i in 0..n
         out.push(get(Obj(o), "{i}")?)
     out
+
+## The elements of `this` with its holes kept (`hole()`), for the methods
+## that skip them (§23.1.3: "If kPresent"): an array's own list, or an
+## array-like's indexed properties, a missing one a hole.
+fn Vm.items_of(mut self, this_val Value) List[Value] ! Thrown
+    o := to_object(this_val)?
+    if o.class == "Array" or o.class == "Arguments"
+        return o.elems
+    n := self.length_of(Obj(o))?
+    mut out := List[Value]()
+    for i in 0..n
+        key := "{i}"
+        if has_property(o, key)
+            out.push(get(Obj(o), key)?)
+        else
+            out.push(hole())
+    out
+
+## Element `i` of `this` for a method that skips holes, read when it is
+## visited (a callback may change the array): a hole when it is missing.
+fn Vm.item_at(mut self, this_val Value, i int) Value ! Thrown
+    if o := obj_of(this_val)
+        if o.class == "Array" or o.class == "Arguments"
+            return if i < o.elems.len() then o.elems[i] else hole()
+        key := "{i}"
+        if not has_property(o, key)
+            return hole()
+        return get(this_val, key)
+    get(this_val, "{i}")
+
+## Whether any of the values is a hole.
+fn has_hole(xs List[Value]) bool
+    for x in xs
+        if is_hole(x)
+            return true
+    false
 
 fn Vm.length_of(mut self, v Value) int ! Thrown
     n := to_number(get(v, "length")?)?
@@ -119,6 +155,8 @@ fn Vm.array_like_method(mut self, m str, this_val Value, args List[Value]) Value
     if r == tmp then Value.Obj(o) else r
 
 fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
+    if is_callback_method(m)
+        return self.array_callback_method(m, this_val, args)
     if is_array_mutator(m) and not is_array_this(this_val)
         return self.array_like_method(m, this_val, args)
     a0 := arg_at(args, 0)
@@ -130,12 +168,12 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             Value.Num(o.elems.len().to_float())
         "pop" =>
             o := self.this_array(this_val, m)?
-            o.elems.pop() else Undef
+            unhole(o.elems.pop() else Undef)
         "shift" =>
             o := self.this_array(this_val, m)?
             if o.elems.len() == 0
                 return Undef
-            o.elems.remove_at(0)
+            unhole(o.elems.remove_at(0))
         "unshift" =>
             o := self.this_array(this_val, m)?
             mut items := args
@@ -143,12 +181,13 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             o.elems = items
             Value.Num(o.elems.len().to_float())
         "slice" =>
-            xs := self.elements_of(this_val)?
+            xs := self.items_of(this_val)?
             start := self.relative(a0, xs.len(), 0)?
             end := self.relative(a1, xs.len(), xs.len())?
             if start >= end
                 return array([])
-            array(xs[start..end])
+            part := xs[start..end]
+            holey_array(part, has_hole(part))
         "splice" =>
             o := self.this_array(this_val, m)?
             len := o.elems.len()
@@ -166,15 +205,31 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
                 out.extend(args[2..])
             out.extend(o.elems[start + count..])
             o.elems = out
-            array(removed)
+            holey_array(removed, o.holey and has_hole(removed))
+        "toSpliced" =>
+            xs := self.elements_of(this_val)?
+            len := xs.len()
+            start := self.relative(a0, len, 0)?
+            mut count := 0
+            if args.len() == 1
+                count = len - start
+            elif args.len() > 1
+                n := trunc(to_number(a1)?)
+                count = if is_nan(n)
+                    or n < 0.0 then 0 else (if n > (len - start).to_float() then len - start else n.to_int())
+            mut out := xs[0..start]
+            if args.len() > 2
+                out.extend(args[2..])
+            out.extend(xs[start + count..])
+            array(out)
         "concat" =>
-            mut out := self.elements_of(this_val)?
+            mut out := self.items_of(this_val)?
             for a in args
                 if is_array(a)
-                    out.extend(self.elements_of(a)?)
+                    out.extend(self.items_of(a)?)
                 else
                     out.push(a)
-            array(out)
+            holey_array(out, has_hole(out))
         "join" | "toString" =>
             if m == "toString" and not is_array(this_val)
                 return Value.Str("[object Object]")
@@ -203,7 +258,9 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             xs.reverse()
             array(xs)
         "indexOf" | "lastIndexOf" | "includes" =>
-            xs := self.elements_of(this_val)?
+            # A hole is never equal to the value, so indexOf skips holes;
+            # includes reads them as undefined (§23.1.3.16).
+            xs := if m == "includes" then self.elements_of(this_val)? else self.items_of(this_val)?
             if m == "lastIndexOf"
                 mut i := if args.len() > 1 then self.relative(
                     a1,
@@ -223,72 +280,25 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
                 if found
                     return if m == "includes" then Value.Bool(true) else Value.Num(i.to_float())
             if m == "includes" then Value.Bool(false) else Value.Num(-1.0)
-        "find" | "findIndex" | "findLast" | "findLastIndex" =>
-            f := self.callback(a0)?
-            xs := self.elements_of(this_val)?
-            backwards := m == "findLast" or m == "findLastIndex"
-            for k in 0..xs.len()
-                i := if backwards then xs.len() - 1 - k else k
-                if truthy(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
-                    return if m == "find" or m == "findLast" then xs[i] else Value.Num(i.to_float())
-            if m == "find" or m == "findLast" then Undef else Value.Num(-1.0)
-        "filter" =>
-            f := self.callback(a0)?
-            xs := self.elements_of(this_val)?
-            mut out := List[Value]()
-            for i in 0..xs.len()
-                if truthy(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
-                    out.push(xs[i])
-            array(out)
-        "map" =>
-            f := self.callback(a0)?
-            xs := self.elements_of(this_val)?
-            mut out := List[Value]()
-            for i in 0..xs.len()
-                out.push(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
-            array(out)
-        "forEach" =>
-            f := self.callback(a0)?
-            # The length is read once; later pushes are not visited (§23.1.3.15).
-            n := self.elements_of(this_val)?.len()
-            for i in 0..n
-                xs := self.elements_of(this_val)?
-                if i < xs.len()
-                    call(f, a1, [xs[i], Num(i.to_float()), this_val])?
-            Undef
-        "some" | "every" =>
-            f := self.callback(a0)?
-            xs := self.elements_of(this_val)?
-            want := m == "some"
-            for i in 0..xs.len()
-                if truthy(call(f, a1, [xs[i], Num(i.to_float()), this_val])?) == want
-                    return Value.Bool(want)
-            Value.Bool(not want)
-        "reduce" | "reduceRight" =>
-            f := self.callback(a0)?
-            xs := self.elements_of(this_val)?
-            n := xs.len()
-            mut k := 0
-            mut acc := a1
-            if args.len() < 2
-                if n == 0
-                    return type_error("Reduce of empty array with no initial value")
-                acc = if m == "reduce" then xs[0] else xs[n - 1]
-                k = 1
-            while k < n
-                i := if m == "reduce" then k else n - 1 - k
-                acc = call(f, Undef, [acc, xs[i], Num(i.to_float()), this_val])?
-                k += 1
-            acc
         "sort" | "toSorted" =>
             if a0 != Undef and not is_callable(a0)
                 return type_error("The comparison function must be either a function or undefined")
-            xs := self.elements_of(this_val)?
-            sorted_xs := self.merge_sort(xs, a0)?
             if m == "toSorted"
-                return array(sorted_xs)
+                return array(self.merge_sort(self.elements_of(this_val)?, a0)?)
+            # Holes go after the undefineds, at the end (§23.1.3.30).
+            items := self.items_of(this_val)?
+            mut xs := List[Value]()
+            for x in items
+                if not is_hole(x)
+                    xs.push(x)
+            mut sorted_xs := self.merge_sort(xs, a0)?
+            holes := items.len() - xs.len()
+            for _ in 0..holes
+                sorted_xs.push(hole())
             o := self.this_array(this_val, m)?
             o.elems = sorted_xs
+            if holes > 0
+                o.holey = true
             this_val
         "fill" =>
             o := self.this_array(this_val, m)?
@@ -300,13 +310,14 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             this_val
         "flat" =>
             depth := if a0 == Undef then 1 else int_of(to_number(a0)?)
-            array(self.flatten(self.elements_of(this_val)?, depth)?)
+            array(self.flatten(self.items_of(this_val)?, depth)?)
         "flatMap" =>
             f := self.callback(a0)?
-            xs := self.elements_of(this_val)?
+            xs := self.items_of(this_val)?
             mut mapped := List[Value]()
             for i in 0..xs.len()
-                mapped.push(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
+                if not is_hole(xs[i])
+                    mapped.push(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
             array(self.flatten(mapped, 1)?)
         "at" =>
             xs := self.elements_of(this_val)?
@@ -346,11 +357,106 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             this_val
         _ => return type_error("Array.prototype.{m} is not supported yet")
 
+## The methods that call a function per element, which a script's
+## recursion often passes through (`native_route` group 34).
+pub fn is_callback_method(m str) bool
+    match m
+        "find" | "findIndex" | "findLast" | "findLastIndex" | "filter" | "map" | "forEach" | "some" | "every" | "reduce" | "reduceRight" => true
+        _ => false
+
+## The methods of `is_callback_method`, apart from `array_method`'s large
+## match so that each callback nests in a small native frame.
+fn Vm.array_callback_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
+    a0 := arg_at(args, 0)
+    a1 := arg_at(args, 1)
+    match m
+        "find" | "findIndex" | "findLast" | "findLastIndex" =>
+            f := self.callback(a0)?
+            xs := self.elements_of(this_val)?
+            backwards := m == "findLast" or m == "findLastIndex"
+            for k in 0..xs.len()
+                i := if backwards then xs.len() - 1 - k else k
+                if truthy(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
+                    return if m == "find" or m == "findLast" then xs[i] else Value.Num(i.to_float())
+            if m == "find" or m == "findLast" then Undef else Value.Num(-1.0)
+        "filter" =>
+            # The length is read once and each element when it is visited;
+            # holes are skipped (§23.1.3.8).
+            f := self.callback(a0)?
+            n := self.items_of(this_val)?.len()
+            mut out := List[Value]()
+            for i in 0..n
+                x := self.item_at(this_val, i)?
+                if not is_hole(x)
+                    if truthy(call(f, a1, [x, Num(i.to_float()), this_val])?)
+                        out.push(x)
+            array(out)
+        "map" =>
+            # A hole stays a hole in the result (§23.1.3.21).
+            f := self.callback(a0)?
+            n := self.items_of(this_val)?.len()
+            mut out := List[Value]()
+            mut holes := false
+            for i in 0..n
+                x := self.item_at(this_val, i)?
+                if is_hole(x)
+                    out.push(x)
+                    holes = true
+                else
+                    out.push(call(f, a1, [x, Num(i.to_float()), this_val])?)
+            holey_array(out, holes)
+        "forEach" =>
+            f := self.callback(a0)?
+            # The length is read once; later pushes are not visited (§23.1.3.15).
+            n := self.items_of(this_val)?.len()
+            for i in 0..n
+                x := self.item_at(this_val, i)?
+                if not is_hole(x)
+                    call(f, a1, [x, Num(i.to_float()), this_val])?
+            Undef
+        "some" | "every" =>
+            f := self.callback(a0)?
+            n := self.items_of(this_val)?.len()
+            want := m == "some"
+            for i in 0..n
+                x := self.item_at(this_val, i)?
+                if not is_hole(x)
+                    if truthy(call(f, a1, [x, Num(i.to_float()), this_val])?) == want
+                        return Value.Bool(want)
+            Value.Bool(not want)
+        "reduce" | "reduceRight" =>
+            f := self.callback(a0)?
+            n := self.items_of(this_val)?.len()
+            mut k := 0
+            mut acc := a1
+            if args.len() < 2
+                # The first element present is the start (§23.1.3.24 step 8).
+                mut found := false
+                while k < n and not found
+                    at := if m == "reduce" then k else n - 1 - k
+                    first := self.item_at(this_val, at)?
+                    if not is_hole(first)
+                        acc = first
+                        found = true
+                    k += 1
+                if not found
+                    return type_error("Reduce of empty array with no initial value")
+            while k < n
+                i := if m == "reduce" then k else n - 1 - k
+                x := self.item_at(this_val, i)?
+                if not is_hole(x)
+                    acc = call(f, Undef, [acc, x, Num(i.to_float()), this_val])?
+                k += 1
+            acc
+        _ => return type_error("Array.prototype.{m} is not supported yet")
+
 fn Vm.flatten(mut self, xs List[Value], depth int) List[Value] ! Thrown
     mut out := List[Value]()
     for x in xs
+        if is_hole(x)
+            continue
         if depth > 0 and is_array(x)
-            out.extend(self.flatten(self.elements_of(x)?, depth - 1)?)
+            out.extend(self.flatten(self.items_of(x)?, depth - 1)?)
         else
             out.push(x)
     out

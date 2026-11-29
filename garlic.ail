@@ -133,6 +133,9 @@ struct Browser
     ## draws `gfx` scenes, so it keeps the cells of the last load.
     cells bool
     pics_due bool
+    ## Pictures left for later in the window: far from what it shows, they
+    ## are fetched when a scroll brings them near (`Gui.picture_step`).
+    pics_left bool
 
 ## A page as it was left: its tree, style sheets and place.
 struct Kept
@@ -206,9 +209,11 @@ struct Perf
     counts Map[str, int]
     ## Set when a load finishes, cleared when its lines are printed.
     pending bool
+    ## Whether the load's first frame went out (`note_frame`).
+    framed bool
 
 fn new_perf() ref Perf
-    ref Perf(start: time.now_ms(), ms: {}, counts: {}, pending: false)
+    ref Perf(start: time.now_ms(), ms: {}, counts: {}, pending: false, framed: false)
 
 ## Starts a new record for the load beginning now.
 fn restart(p ref Perf)
@@ -216,6 +221,7 @@ fn restart(p ref Perf)
     p.ms = {}
     p.counts = {}
     p.pending = false
+    p.framed = false
 
 ## Adds the time since `since` (a `time.now_ms()`) to phase `name`.
 fn spent(p ref Perf, name str, since int)
@@ -224,6 +230,23 @@ fn spent(p ref Perf, name str, since int)
 ## Adds `n` to counter `name`.
 fn tally(p ref Perf, name str, n int)
     p.counts[name] = (p.counts.get(name) else 0) + n
+
+## Keeps the largest `n` seen in counter `name`.
+fn peak(p ref Perf, name str, n int)
+    p.counts[name] = (p.counts.get(name) else 0).max(n)
+
+## Counts one script slice (`Browser.run_step`, `Browser.serve_step`) that
+## began at `since` (a `time.now_ms()`), and keeps the longest.
+fn note_slice(p ref Perf, since int)
+    tally(p, "script.slices", 1)
+    peak(p, "script.slice.max.ms", time.now_ms() - since)
+
+## Records when the first frame of the load went out (ms after it began),
+## once per load: the window calls this as each frame is about to go out.
+fn note_frame(p ref Perf, painted bool)
+    if painted and not p.framed
+        p.framed = true
+        tally(p, "first.frame.ms", time.now_ms() - p.start)
 
 ## The phases `--timings` prints, in the order a load runs them.
 TIMING_PHASES := [
@@ -369,8 +392,11 @@ fn settle(
 # load makes it. A lane gets plain values only (addresses, headers, a copy
 # of the jar) and gives back a `Walked`; the cache and the jar stay with the
 # window, which applies what came back. std.net's keep-alive pool has no
-# lock, so lanes never use it (`images.fetch_alone`); one request alone goes
-# through the pool on the caller's thread as before.
+# lock, so lanes never use it: each lane holds its own keep-alive connection
+# per origin for the batch (`images.Conns`), and the batch is dealt to the
+# lanes in runs by origin (`images.host_runs`), so requests to one host
+# queue on a few connections instead of each paying a handshake. One
+# request alone goes through the pool on the caller's thread as before.
 
 ## One sub-resource GET for `fetch_many`: its address, the page it is for,
 ## and the conditional headers for a kept copy.
@@ -406,14 +432,17 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
         if s == "http" or s == "https"
             return [walk("GET", w.url, "", "", w.from, false, true, w.cond, mut cj, perf)]
         return [file_walk(w.url)]
-    queue := Channel[int](n)
-    for i in 0..n
-        queue.send(i)
+    runs := images.host_runs([w.url for w in wants], images.LANES)
+    queue := Channel[int](runs.len())
+    for k in 0..runs.len()
+        queue.send(k)
     queue.close()
     out := Mutex([not_fetched(w.url) for w in wants])
-    run_text_lanes(wants, queue, out, cj, n.min(images.LANES))
+    nt := images.new_tally()
+    run_text_lanes(wants, runs, queue, out, cj, nt, runs.len().min(images.LANES))
     got := out.get()
     tally(perf, "fetch.batches", 1)
+    count_connections(perf, nt)
     for w in got
         tally(perf, "requests", w.requests)
         tally(perf, "bytes", w.bytes)
@@ -425,33 +454,68 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
                 cj.set_cookie(parts[0], parts[1])
     got
 
-## Runs `lanes` text lanes over `queue` and returns when all have ended.
+## Adds the connections and TLS handshakes a batch's lanes made, and the
+## requests that went over a kept connection, to the load's counters.
+fn count_connections(perf ref Perf, nt images.NetTally)
+    tally(perf, "net.connections", nt.opened())
+    tally(perf, "net.handshakes", nt.handshakes())
+    tally(perf, "net.reused", nt.reused())
+
+## Runs `lanes` text lanes over `queue` (indexes into `runs`) and returns
+## when all have ended.
 fn run_text_lanes(
     wants List[Want],
+    runs List[List[int]],
     queue Channel[int],
     out Mutex[List[Walked]],
     cj jar.Jar,
+    nt images.NetTally,
     lanes int,
 )
     g := TaskGroup()
     for _ in 0..lanes
-        g.add(spawn text_lane(wants, queue, out, cj))
+        g.add(spawn text_lane(wants, runs, queue, out, cj, nt))
     g.wait_all() else return
 
-## One text lane (a task): takes the next want's index from `queue` and
-## stores what came back at that index of `out`, until `queue` is empty.
-fn text_lane(wants List[Want], queue Channel[int], out Mutex[List[Walked]], cj jar.Jar)
+## One text lane (a task): takes the next run from `queue` and sends its
+## requests one after another over the lane's own connections, storing what
+## came back at each want's index of `out`, until `queue` is empty; then
+## closes its connections and counts them in `nt`.
+fn text_lane(
+    wants List[Want],
+    runs List[List[int]],
+    queue Channel[int],
+    out Mutex[List[Walked]],
+    cj jar.Jar,
+    nt images.NetTally,
+)
     mut own := cj
-    for i in queue
-        w := wants[i]
-        mut got := not_fetched(w.url)
-        s := page.scheme(w.url)
-        if s == "http" or s == "https"
-            got = walk_on("GET", w.url, "", "", w.from, false, true, w.cond, true, mut own)
-        else
-            got = file_walk(w.url)
-        with out as mut results
-            results[i] = got
+    mut conns := images.Conns.new()
+    for k in queue
+        for i in runs[k]
+            w := wants[i]
+            mut got := not_fetched(w.url)
+            s := page.scheme(w.url)
+            if s == "http" or s == "https"
+                got = walk_on(
+                    "GET",
+                    w.url,
+                    "",
+                    "",
+                    w.from,
+                    false,
+                    true,
+                    w.cond,
+                    true,
+                    mut own,
+                    mut conns,
+                )
+            else
+                got = file_walk(w.url)
+            with out as mut results
+                results[i] = got
+    conns.close_all()
+    nt.add(conns)
 
 ## A file read as a `Walked`.
 fn file_walk(url str) Walked
@@ -578,15 +642,28 @@ fn walk(
     mut cj jar.Jar,
     perf ref Perf,
 ) Walked
-    w := walk_on(method, url, body, ctype, from, navigation, creds, extra, false, mut cj)
+    mut pooled := images.Conns.new()
+    w := walk_on(
+        method,
+        url,
+        body,
+        ctype,
+        from,
+        navigation,
+        creds,
+        extra,
+        false,
+        mut cj,
+        mut pooled,
+    )
     tally(perf, "requests", w.requests)
     tally(perf, "bytes", w.bytes)
     if w.failure != ""
         tally(perf, "requests.failed", 1)
     w
 
-## `walk`, on connections of its own when `alone` (a lane: see
-## `images.fetch_alone`), else through std.net's keep-alive pool. The
+## `walk`, over the lane's own connections `conns` when `alone` (a lane:
+## see `images.Conns`), else through std.net's keep-alive pool. The
 ## cookies each hop sets go into `cj` and into `Walked.cookies`.
 fn walk_on(
     method str,
@@ -599,6 +676,7 @@ fn walk_on(
     extra Map[str, str],
     alone bool,
     mut cj jar.Jar,
+    mut conns images.Conns,
 ) Walked
     mut o := options()
     o.max_redirects = 0
@@ -630,7 +708,7 @@ fn walk_on(
         else
             o.headers.remove("cookie")
         sent += 1
-        r := request_once(m, cur, o, alone) else err
+        r := request_once(m, cur, o, alone, mut conns) else err
             return Walked(
                 url: cur,
                 failure: "{err}",
@@ -686,11 +764,17 @@ fn walk_on(
 SUB_CONNECT_MS := 3000
 SUB_TIMEOUT_MS := 10000
 
-## One request with no redirects followed: on a connection of its own when
-## `alone`, else through the keep-alive pool.
-fn request_once(method str, url str, o net.Options, alone bool) net.RawResponse ! net.NetError
+## One request with no redirects followed: over the lane's connections
+## `conns` when `alone`, else through the keep-alive pool.
+fn request_once(
+    method str,
+    url str,
+    o net.Options,
+    alone bool,
+    mut conns images.Conns,
+) net.RawResponse ! net.NetError
     if alone
-        return images.fetch_alone(method, url, o)
+        return conns.request(method, url, o)
     net.request_bytes(method, url, o)
 
 ## The labels that name windows-1252, which HTML reads `iso-8859-1` and
@@ -1258,6 +1342,24 @@ fn hide_noscript(mut d html.Doc)
 #
 # Headless (`--print`, `--json`, `--pixels-dump`, tests) and for an agent,
 # `Browser.load` runs every step at once, as before.
+#
+# Scripts in slices. The scripts step used to run a page's whole load (every
+# script, DOMContentLoaded, load, its timers, then what they asked for) in
+# one step: YouTube held the window for 7.5 s, X for 14 s. Now the window
+# runs it in slices of about `SCRIPT_SLICE_MS` (`run_step`, `serve_step`),
+# and a `load-step` event between slices lets input, resizes, scrolls and
+# frames through; Escape stops the load and a link or a typed address
+# leaves it. The cuts are where the interpreter can stop: between scripts,
+# between the load's events, between timer tasks (`jsdom.Session.load_some`,
+# `Vm.load_page`'s pieces), and between the requests `serve_page` answers.
+# One script that runs for seconds is not cut: the engine walks the syntax
+# tree recursively and keeps no state a slice could resume from, so a
+# step budget inside a script would need a resumable interpreter. The
+# pieces run in the same order as one call runs them, so a sliced load ends
+# with the page an unsliced one does (`sliced_and_whole_loads_run_scripts_
+# and_timers_in_one_order`). While slices run, the page as the scripts left
+# it is laid out again only when they changed it and at most every
+# `REPAINT_MS` (`paint_progress`).
 
 ## A load in progress: what `Browser.step` does next.
 struct Loading
@@ -1279,14 +1381,42 @@ struct Loading
     ## Style sheet texts this load fetched, by address (`linked_sheets`).
     sheets Map[str, str]
     ## Whether a first frame is laid out before the scripts run (the
-    ## window), and whether it was.
+    ## window), and whether it was. With `paint` the scripts also run in
+    ## slices (`slice_ms`).
     paint bool
     painted bool
+    ## The page's engine while its load runs (`LOAD_RUN`, `LOAD_SERVE`),
+    ## what the load's slices reported (`LOAD_RUN`), and the answering of
+    ## what they asked for (`LOAD_SERVE`).
+    live jsdom.Session?
+    out jsdom.Outcome
+    serving Serving
+    ## When the page was last laid out during the slices (ms since 1970),
+    ## and whether the scripts changed it since.
+    last_paint int
+    changed bool
 
-## `Loading.stage`: no load; fetch and parse a hop; run the parsed page's scripts.
+## `Loading.stage`: no load; fetch and parse a hop; fetch the parsed page's
+## scripts and start its engine; run its load in slices; answer what its
+## scripts asked for, in slices.
 LOAD_IDLE := 0
 LOAD_FETCH := 1
 LOAD_SCRIPTS := 2
+LOAD_RUN := 3
+LOAD_SERVE := 4
+
+## About how long one slice of a page's scripts runs in the window (ms)
+## before the window handles its events and draws a frame.
+SCRIPT_SLICE_MS := 40
+
+## The shortest time between two layouts of a page while its scripts run
+## in slices (ms): about four a second.
+REPAINT_MS := 250
+
+## Whether the page should be laid out again after a slice: the scripts
+## changed it, and the last layout was at least `REPAINT_MS` before `now`.
+fn repaint_due(changed bool, last int, now int) bool
+    changed and now - last >= REPAINT_MS
 
 ## No load in progress.
 fn idle_load() Loading
@@ -1303,6 +1433,11 @@ fn idle_load() Loading
         sheets: {},
         paint: false,
         painted: false,
+        live: none,
+        out: quiet(),
+        serving: serving(quiet()),
+        last_paint: 0,
+        changed: false,
     )
 
 ## The page's external scripts and the modules they import, by engine
@@ -1412,97 +1547,143 @@ fn serve_page(
     mut cache Map[str, Cached],
     perf ref Perf,
 ) jsdom.Outcome
-    mut out := first
-    mut asks := first.asks
-    mut ops := first.sockets
-    mut mods := first.mods
-    mut wanted := first.missing
-    out.asks = []
-    out.sockets = []
-    out.mods = []
-    out.missing = []
-    mut work := 0
-    mut late := 0
-    mut polled := false
-    mut worked := false
-    while work < MAX_REPLIES
-        mut more := quiet()
-        if wanted.len() > 0 and late < MAX_LATE_SCRIPTS
-            ## A classic script the page inserted (HTML §4.12.1.1): fetched
-            ## like a parser's script, then run, then `load` or `error` fires
-            ## on its element. These have their own cap, not `MAX_REPLIES`.
-            want := wanted.remove_at(0)
-            late += 1
-            t0 := time.now_ms()
-            src := script_source(local_url(want.url), at, mut cj, mut cache, perf)
-            spent(perf, "fetch.scripts", t0)
-            tally(perf, "scripts.inserted", 1)
-            out.net.push(if src != none then "GET {want.url} (script)" else "GET {want.url} (script, failed)")
-            t1 := time.now_ms()
-            more = live.script(mut d, want.node, want.url, src else "", src != none, 1000.0)
-            spent(perf, "script.run", t1)
-        elif mods.len() > 0
-            ## A module the page imports: fetched with CORS, handed to the
-            ## engine, which goes on with the imports waiting for it.
-            want := mods.remove_at(0)
-            t0 := time.now_ms()
-            src := module_source(want, at, mut cj, perf)
-            spent(perf, "fetch.modules", t0)
-            out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
-            t1 := time.now_ms()
-            more = live.module(mut d, want, src else "", src != none, 1000.0)
-            spent(perf, "script.run", t1)
-            work += 1
-        elif asks.len() > 0
-            ask := asks.remove_at(0)
-            out.net.push("{ask.method} {ask.url}")
-            t0 := time.now_ms()
-            reply := script_reply(ask, at, mut cj, perf)
-            spent(perf, "fetch.replies", t0)
-            tally(perf, "replies", 1)
-            t1 := time.now_ms()
-            more = live.reply(mut d, ask.id, reply, 1000.0)
-            spent(perf, "script.run", t1)
-            work += 1
-        elif ops.len() > 0
-            op := ops.remove_at(0)
-            more = socket_op(mut live, mut d, op, at, mut cj, mut socks)
-            work += 1
-        elif not polled and socks.len() > 0
-            ## A moment for the server to speak after an open or a send.
-            polled = true
-            more = deliver_received(mut live, mut d, mut socks, if work > 0 then 50 else 1)
-            work += 1
-            if more.changes == 0 and more.sockets.len() == 0 and more.asks.len() == 0
-                break
-        elif not worked and live.workers_live()
-            ## What the page's Web Workers sent since the last time.
-            worked = true
-            more = live.workers_poll(mut d, 1000.0)
-            work += 1
-        else
-            break
-        if out.url == ""
-            out.url = more.url
-            out.method = more.method
-            out.body = more.body
-        out.console.extend(more.console)
-        out.net.extend(more.net)
-        out.cookies.extend(more.cookies)
-        out.clips.extend(more.clips)
-        out.changes += more.changes
-        asks.extend(more.asks)
-        ops.extend(more.sockets)
-        mods.extend(more.mods)
-        wanted.extend(more.missing)
-        if more.changes > 0
-            or more.asks.len() > 0
-            or more.sockets.len() > 0
-            or more.mods.len() > 0
-            or more.missing.len() > 0
-            polled = false
-            worked = false
-    out
+    mut sv := serving(first)
+    while not sv.done
+        sv.turn(mut live, mut d, at, mut cj, mut socks, mut cache, perf)
+    sv.out
+
+## `serve_page` in progress, so the window can answer a page's asks a few
+## at a time (`Browser.serve_step`): what was reported so far (`out`), the
+## asks, socket operations, modules and inserted scripts still waiting, the
+## counts that cap them, and whether it is `done`.
+struct Serving
+    out jsdom.Outcome
+    asks List[jsdom.Ask]
+    ops List[jsdom.SockOp]
+    mods List[str]
+    wanted List[jsdom.ScriptAsk]
+    work int
+    late int
+    polled bool
+    worked bool
+    done bool
+
+## The answering of what `first` reported.
+fn serving(first jsdom.Outcome) Serving
+    mut o := first
+    o.asks = []
+    o.sockets = []
+    o.mods = []
+    o.missing = []
+    Serving(
+        out: o,
+        asks: first.asks,
+        ops: first.sockets,
+        mods: first.mods,
+        wanted: first.missing,
+        work: 0,
+        late: 0,
+        polled: false,
+        worked: false,
+        done: false,
+    )
+
+## One turn of `serve_page`: the next inserted script, module, request,
+## socket operation, socket poll or worker poll, with what it reported
+## added to `out`; `done` once nothing is left or `MAX_REPLIES` is reached.
+fn Serving.turn(
+    mut self,
+    mut live jsdom.Session,
+    mut d html.Doc,
+    at str,
+    mut cj jar.Jar,
+    mut socks Map[int, ws.Sock],
+    mut cache Map[str, Cached],
+    perf ref Perf,
+)
+    if self.done or self.work >= MAX_REPLIES
+        self.done = true
+        return
+    mut more := quiet()
+    if self.wanted.len() > 0 and self.late < MAX_LATE_SCRIPTS
+        ## A classic script the page inserted (HTML §4.12.1.1): fetched
+        ## like a parser's script, then run, then `load` or `error` fires
+        ## on its element. These have their own cap, not `MAX_REPLIES`.
+        want := self.wanted.remove_at(0)
+        self.late += 1
+        t0 := time.now_ms()
+        src := script_source(local_url(want.url), at, mut cj, mut cache, perf)
+        spent(perf, "fetch.scripts", t0)
+        tally(perf, "scripts.inserted", 1)
+        self.out.net.push(if src != none then "GET {want.url} (script)" else "GET {want.url} (script, failed)")
+        t1 := time.now_ms()
+        more = live.script(mut d, want.node, want.url, src else "", src != none, 1000.0)
+        spent(perf, "script.run", t1)
+    elif self.mods.len() > 0
+        ## A module the page imports: fetched with CORS, handed to the
+        ## engine, which goes on with the imports waiting for it.
+        want := self.mods.remove_at(0)
+        t0 := time.now_ms()
+        src := module_source(want, at, mut cj, perf)
+        spent(perf, "fetch.modules", t0)
+        self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
+        t1 := time.now_ms()
+        more = live.module(mut d, want, src else "", src != none, 1000.0)
+        spent(perf, "script.run", t1)
+        self.work += 1
+    elif self.asks.len() > 0
+        ask := self.asks.remove_at(0)
+        self.out.net.push("{ask.method} {ask.url}")
+        t0 := time.now_ms()
+        reply := script_reply(ask, at, mut cj, perf)
+        spent(perf, "fetch.replies", t0)
+        tally(perf, "replies", 1)
+        t1 := time.now_ms()
+        more = live.reply(mut d, ask.id, reply, 1000.0)
+        spent(perf, "script.run", t1)
+        self.work += 1
+    elif self.ops.len() > 0
+        op := self.ops.remove_at(0)
+        more = socket_op(mut live, mut d, op, at, mut cj, mut socks)
+        self.work += 1
+    elif not self.polled and socks.len() > 0
+        ## A moment for the server to speak after an open or a send.
+        self.polled = true
+        more = deliver_received(mut live, mut d, mut socks, if self.work > 0 then 50 else 1)
+        self.work += 1
+        if more.changes == 0 and more.sockets.len() == 0 and more.asks.len() == 0
+            self.done = true
+            return
+    elif not self.worked and live.workers_live()
+        ## What the page's Web Workers sent since the last time.
+        self.worked = true
+        more = live.workers_poll(mut d, 1000.0)
+        self.work += 1
+    else
+        self.done = true
+        return
+    if self.out.url == ""
+        self.out.url = more.url
+        self.out.method = more.method
+        self.out.body = more.body
+    self.out.console.extend(more.console)
+    self.out.net.extend(more.net)
+    self.out.cookies.extend(more.cookies)
+    self.out.clips.extend(more.clips)
+    self.out.changes += more.changes
+    self.asks.extend(more.asks)
+    self.ops.extend(more.sockets)
+    self.mods.extend(more.mods)
+    self.wanted.extend(more.missing)
+    if more.changes > 0
+        or more.asks.len() > 0
+        or more.sockets.len() > 0
+        or more.mods.len() > 0
+        or more.missing.len() > 0
+        self.polled = false
+        self.worked = false
+    if self.work >= MAX_REPLIES
+        self.done = true
 
 ## Classic scripts a page may insert and have run, per `serve_page` call.
 MAX_LATE_SCRIPTS := 64
@@ -1732,6 +1913,7 @@ fn Browser.empty(url str, width int, height int) Browser
         lazy_pics: false,
         cells: true,
         pics_due: false,
+        pics_left: false,
     )
     b
 
@@ -1785,7 +1967,7 @@ fn Browser.keep(mut self)
 fn Browser.revisit(mut self, target str)
     if k := self.kept.get(target)
         ## A load still in progress is abandoned.
-        self.ld = idle_load()
+        self.drop_load()
         self.pics_due = true
         self.url = target
         self.doc = k.doc
@@ -1946,20 +2128,14 @@ fn Browser.load(mut self, target str, method str, body str)
     self.stop_workers()
     ## The old page's engine must not touch the new page between steps.
     self.js = none
-    self.ld = Loading(
-        stage: LOAD_FETCH,
-        at: target,
-        method: method,
-        body: body,
-        via: self.refer,
-        reload: self.reloading,
-        hops: 0,
-        status: 0,
-        d: html.parse(""),
-        sheets: {},
-        paint: self.stepped,
-        painted: false,
-    )
+    self.drop_load()
+    self.ld.stage = LOAD_FETCH
+    self.ld.at = target
+    self.ld.method = method
+    self.ld.body = body
+    self.ld.via = self.refer
+    self.ld.reload = self.reloading
+    self.ld.paint = self.stepped
     self.reloading = false
     self.refer = ""
     if self.stepped
@@ -1982,6 +2158,44 @@ fn Browser.step(mut self)
         self.fetch_step()
     elif self.ld.stage == LOAD_SCRIPTS
         self.script_step()
+    elif self.ld.stage == LOAD_RUN
+        self.run_step()
+    elif self.ld.stage == LOAD_SERVE
+        self.serve_step()
+
+## Ends the load in progress, if any, without finishing it: the workers its
+## engine started are stopped.
+fn Browser.drop_load(mut self)
+    stop_session(self.ld.live)
+    self.ld = idle_load()
+
+## Stops the Web Workers of engine `s`, if there is one.
+fn stop_session(s jsdom.Session?)
+    mut live := s else return
+    live.stop_workers()
+
+## Stops the load in progress (Escape in the window): before the page came,
+## the shown page stays; after, the page is finished as its scripts have
+## left it so far, its engine kept, and nothing more of the load runs.
+fn Browser.stop_load(mut self)
+    if not self.loading()
+        return
+    if self.ld.stage == LOAD_FETCH
+        self.drop_load()
+        self.message = "stopped"
+        return
+    mut d := self.ld.d
+    hide_noscript(mut d)
+    mut out := self.ld.out
+    if self.ld.stage == LOAD_SERVE
+        out = self.ld.serving.out
+    self.finish(Loaded(url: self.ld.at, doc: d, js: self.ld.live, out: out, status: self.ld.status))
+    self.message = "stopped"
+
+## How long a slice of the page's scripts may run (ms): `SCRIPT_SLICE_MS`
+## in the window, else no limit (0), so a headless load runs at once.
+fn Browser.slice_ms(self) int
+    if self.ld.paint then SCRIPT_SLICE_MS else 0
 
 ## One hop: fetches and parses `ld.at`. With `--no-js` a `<meta
 ## http-equiv=refresh>` leads to the next hop, else the page is done; with
@@ -2045,49 +2259,129 @@ fn Browser.fetch_step(mut self)
     if self.ld.paint
         self.first_paint()
 
-## Runs the scripts of the page `fetch_step` parsed, after fetching its
-## scripts and modules side by side, and answers what they asked for
-## (`serve_page`); then the page is done, or the navigation the scripts or a
-## refresh asked for is the next hop.
+## Fetches the scripts and modules of the page `fetch_step` parsed, side
+## by side, and starts its engine; `run_step` runs the load. A page with no
+## scripts is done here.
 fn Browser.script_step(mut self)
-    mut d := self.ld.d
     at := self.ld.at
-    scripts := page_scripts(d, at, mut self.cj, mut self.cache, self.perf)
-    now := time.now_ms().to_float()
+    scripts := page_scripts(self.ld.d, at, mut self.cj, mut self.cache, self.perf)
     ## A page with no scripts has nothing to run, and starting the engine
     ## costs about 0.2 s.
-    mut session := none
-    mut out := quiet()
-    if d.all("script").len() > 0
-        t_run := time.now_ms()
-        ran := jsdom.start(
-            mut d,
-            script_url(at),
-            scripts,
-            self.cj.for_script(at),
-            now,
-            self.zone,
-            1000.0,
-            5000000,
-            self.workers,
-        )
-        spent(self.perf, "script.run", t_run)
-        mut live := ran.0
-        out = serve_page(
+    if self.ld.d.all("script").len() == 0
+        self.ld.serving = serving(quiet())
+        self.ld.serving.done = true
+        self.scripts_done()
+        return
+    now := time.now_ms().to_float()
+    t_run := time.now_ms()
+    self.ld.live = jsdom.begin(
+        self.ld.d,
+        script_url(at),
+        scripts,
+        self.cj.for_script(at),
+        now,
+        self.zone,
+        1000.0,
+        5000000,
+        self.workers,
+    )
+    spent(self.perf, "script.run", t_run)
+    self.ld.out = quiet()
+    self.ld.stage = LOAD_RUN
+
+## A slice of the page's load: its scripts in document order, its load
+## events and timers (`jsdom.Session.load_some`), for `slice_ms`; then, once
+## the load has run, answering what it asked for (`serve_step`).
+fn Browser.run_step(mut self)
+    mut live := self.ld.live else
+        self.ld.stage = LOAD_SERVE
+        return
+    ## Taken out while it runs, so the engine is not copied.
+    self.ld.live = none
+    t0 := time.now_ms()
+    slice := self.slice_ms()
+    more := live.load_some(mut self.ld.d, slice, 0)
+    spent(self.perf, "script.run", t0)
+    note_slice(self.perf, t0)
+    self.ld.out.absorb(more)
+    if more.changes > 0
+        self.ld.changed = true
+    if not live.loading()
+        self.ld.serving = serving(self.ld.out)
+        self.ld.stage = LOAD_SERVE
+    self.ld.live = live
+    self.paint_progress()
+
+## A slice of answering what the page's scripts asked for (`serve_page`,
+## a turn at a time), for `slice_ms`; then the load's end (`scripts_done`).
+fn Browser.serve_step(mut self)
+    mut live := self.ld.live else
+        self.scripts_done()
+        return
+    self.ld.live = none
+    t0 := time.now_ms()
+    slice := self.slice_ms()
+    at := self.ld.at
+    before := self.ld.serving.out.changes
+    while not self.ld.serving.done
+        self.ld.serving.turn(
             mut live,
-            mut d,
-            ran.1,
+            mut self.ld.d,
             at,
             mut self.cj,
             mut self.socks,
             mut self.cache,
             self.perf,
         )
+        if slice > 0 and time.now_ms() - t0 >= slice
+            break
+    note_slice(self.perf, t0)
+    if self.ld.serving.out.changes > before
+        self.ld.changed = true
+    self.ld.live = live
+    if self.ld.serving.done
+        self.scripts_done()
+    else
+        self.paint_progress()
+
+## While the scripts run in slices, lays out the page as they have left it
+## so far when they changed it (`repaint_due`), with the style sheets of the
+## first frame; the window draws it in the frame after the slice.
+fn Browser.paint_progress(mut self)
+    if not self.ld.paint
+        return
+    now := time.now_ms()
+    if not repaint_due(self.ld.changed, self.ld.last_paint, now)
+        return
+    self.ld.last_paint = now
+    self.ld.changed = false
+    mut shown := self.ld.d
+    hide_noscript(mut shown)
+    if not env.args().contains("--noisy")
+        hush.apply(mut shown)
+    self.doc = shown
+    if self.cells
+        t_cells := time.now_ms()
+        self.pg = page.layout_with(self.doc, self.url, self.width, self.sheet)
+        spent(self.perf, "layout.cells", t_cells)
+    self.stamp += 1
+    self.scroll_to(self.scroll)
+    tally(self.perf, "repaints.during.load", 1)
+
+## The page's load has run and its asks are answered (`serving.done`):
+## the cookies its scripts set are kept, and the page is done, or the
+## navigation the scripts or a refresh asked for is the next hop.
+fn Browser.scripts_done(mut self)
+    mut d := self.ld.d
+    at := self.ld.at
+    out := self.ld.serving.out
+    session := self.ld.live
+    self.ld.live = none
+    if live := session
         tally(self.perf, "js.steps", live.steps())
         if live.stopped()
             tally(self.perf, "js.stopped", 1)
         tally(self.perf, "dom.mutations", out.changes)
-        session = live
     for line in out.cookies
         self.cj.set_from_script(at, line)
     if env.args().contains("--console")
@@ -2107,6 +2401,8 @@ fn Browser.script_step(mut self)
     else
         self.ld.method = out.method
         self.ld.body = out.body
+    ## The engine of a page left for the next hop goes, with its workers.
+    stop_session(session)
     self.ld.at = next
     self.ld.stage = LOAD_FETCH
 
@@ -2140,7 +2436,7 @@ fn Browser.first_paint(mut self)
     self.pics_due = true
     self.ld.painted = true
     spent(self.perf, "paint.first", t0)
-    tally(self.perf, "first.frame.ms", time.now_ms() - self.perf.start)
+    self.ld.last_paint = time.now_ms()
 
 ## The load is done: the page its last hop left (`loaded`) is shown with its
 ## style sheets (those the first frame fetched are not fetched again).
@@ -2205,6 +2501,40 @@ fn Browser.picture_step(mut self)
         return
     tally(self.perf, "images", n)
     self.stamp += 1
+
+## A batch of the pictures at `urls` (`Gui.picture_step` chose them): fetched
+## and decoded side by side over the lanes' own connections. With none to
+## fetch the pictures' steps end, and `far` says some wait for a scroll.
+fn Browser.pictures_for(mut self, urls List[str], far bool)
+    if urls.len() == 0
+        self.pics_due = false
+        self.pics_left = far
+        return
+    t0 := time.now_ms()
+    nt := images.new_tally()
+    n := images.prefetch_list(
+        urls,
+        self.url,
+        self.cj,
+        image_options(),
+        mut self.sizes,
+        mut self.bits,
+        nt,
+    )
+    spent(self.perf, "fetch.images", t0)
+    count_connections(self.perf, nt)
+    tally(self.perf, "images", n)
+    self.stamp += 1
+
+## How many screens below the window's bottom, and above its top, the
+## pictures fetched before a scroll reach: about the first two screens.
+NEAR_BELOW := 1.0
+NEAR_ABOVE := 0.5
+
+## Whether a picture laid out from `y` to `y + h` (page points) is near a
+## window `area_h` high scrolled to `top`.
+fn near_view(y float, h float, top float, area_h float) bool
+    y < top + area_h * (1.0 + NEAR_BELOW) and y + h > top - area_h * NEAR_ABOVE
 
 ## Whether there is a page to go back or forward to.
 fn Browser.can_back(self) bool
@@ -3126,6 +3456,9 @@ struct Gui
     ids bool
     ## The address of the page's favicon in `Garlic.icons`, "" for none.
     icon str
+    ## Where the page was scrolled (`top`) when the pictures near the window
+    ## were last chosen (`picture_step`).
+    pics_top float
 
 fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
     mut g := Gui(
@@ -3172,6 +3505,7 @@ fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
         meas: {},
         ids: false,
         icon: "",
+        pics_top: 0.0,
     )
     g.resize(w, h, cell_w, cell_h)
     g
@@ -3190,6 +3524,70 @@ fn Gui.resize(mut self, w float, h float, cw float, ch float)
     self.b.height = self.rows + 1
     self.b.relayout()
     self.refresh()
+
+## One step of the window's pictures (`lazy_pics`): the next
+## `PICTURE_BATCH` of those still missing that are near what the window
+## shows (`near_view`), in document order. Far ones wait: a scroll that
+## brings them near starts the steps again (`Garlic.update`).
+fn Gui.picture_step(mut self)
+    self.pics_top = self.top
+    picked := self.pictures_near(PICTURE_BATCH)
+    self.b.pictures_for(picked.urls, picked.far)
+
+## Pictures `Gui.pictures_near` chose, and whether others wait for a scroll.
+struct Picked
+    urls List[str]
+    far bool
+
+## The addresses of the pictures still missing near what the window shows,
+## at most `limit`, in document order, and whether missing ones far from it
+## are left. A picture's place is its `Pic` in the scene; one not drawn yet
+## (no size known) takes the box of its element or its nearest drawn
+## ancestor, so it is fetched when that box is near.
+fn Gui.pictures_near(self, limit int) Picked
+    mut tops := Map[str, float]()
+    mut ends := Map[str, float]()
+    for op in self.scene.ops
+        match op
+            Pic(_, y, _, h, src) =>
+                if y < (tops.get(src) else y + 1.0)
+                    tops[src] = y
+                ends[src] = (ends.get(src) else y + h).max(y + h)
+            _ => continue
+    mut box_top := Map[int, float]()
+    mut box_h := Map[int, float]()
+    for bx in self.scene.boxes
+        if not box_top.contains(bx.node)
+            box_top[bx.node] = bx.y
+            box_h[bx.node] = bx.h
+    d := self.b.doc
+    base := page.base_of(d, self.b.url)
+    mut out := List[str]()
+    mut far := false
+    mut seen := Set[str]()
+    for id in d.all("img")
+        at := images.picture_key(d, id, base) else continue
+        if self.b.sizes.contains(at) or not seen.add(at)
+            continue
+        mut near := false
+        if y := tops.get(at)
+            near = near_view(y, (ends.get(at) else y) - y, self.top, self.area_h)
+        else
+            mut n := id
+            mut hit := false
+            while n >= 0 and not hit
+                if by := box_top.get(n)
+                    hit = true
+                    near = near_view(by, box_h.get(n) else 0.0, self.top, self.area_h)
+                else
+                    n = d.nodes[n].parent
+            if not hit
+                near = true
+        if not near
+            far = true
+        elif out.len() < limit
+            out.push(at)
+    Picked(urls: out, far: far)
 
 ## Lays the page out in pixels again when the page or the window width has
 ## changed since the last time.
@@ -4367,13 +4765,24 @@ fn Garlic.continue_load(mut self)
         self.step_posted = true
         self.kick.send(1)
 
-## One `load-step`: the load's next step, else a batch of pictures.
+## One `load-step`: the load's next step (a slice of its scripts at most),
+## else a batch of the pictures near the window.
 fn Garlic.load_step(mut self)
     self.step_posted = false
     if self.g.b.loading()
         self.g.b.step()
     elif self.g.pixel and self.g.b.lazy_pics and self.g.b.pics_due
-        self.g.b.picture_step()
+        self.g.picture_step()
+
+## Starts the pictures' steps again when the page was scrolled about a
+## quarter of the window or more since the near pictures were chosen and
+## some were left for later (`Gui.picture_step`).
+fn Garlic.pictures_after_scroll(mut self)
+    if not self.g.b.pics_left or self.g.b.pics_due
+        return
+    moved := self.g.top - self.g.pics_top
+    if moved.max(0.0 - moved) * 4.0 >= self.g.area_h
+        self.g.b.pics_due = true
 
 ## The omnibox dropdown's rows for what is typed (none while it shows the
 ## address as it is).
@@ -4628,6 +5037,9 @@ impl app.App for Garlic
                     self.close_find()
                 elif ev.text == "escape" and self.g.sel_on
                     self.g.sel_on = false
+                elif ev.text == "escape" and self.g.b.loading()
+                    ## Chromium's Escape: stop the load where it is.
+                    self.g.b.stop_load()
                 elif (ev.meta and ev.text == "l") or (ev.text == "g" and self.g.b.reading())
                     self.omni.start()
                     self.want = "chrome"
@@ -4685,9 +5097,13 @@ impl app.App for Garlic
             spent(self.g.b.perf, "fetch.favicon", t_icon)
             if self.g.icon != "" and not self.icon_sent.contains(self.g.icon)
                 self.icon_fresh.add(self.g.icon)
+        ## The first frame of a load goes out after this update once the
+        ## page as it came is laid out.
+        note_frame(self.g.b.perf, self.g.b.ld.painted or not self.g.b.loading())
         ## A load's timings once its first pixel layout is done, before the
         ## frame goes out.
         report_timings(self.g.b.perf)
+        self.pictures_after_scroll()
         self.continue_load()
 
     fn view(self) app.Node
@@ -4823,8 +5239,9 @@ fn to_app(op draw.Op, g Gui) app.Op
             if env.get("GARLIC_PICS_BY_URL") != none
                 return app.Op.Pic(x: x, y: y, w: w, h: h, src: src)
             ## A picture still to come: a placeholder of the room it keeps.
-            ## Once the steps are done, one that never came is drawn as before.
-            if g.b.lazy_pics and g.b.pics_due and not g.b.sizes.contains(src)
+            ## Once the steps are done, one that never came is drawn as before;
+            ## one waiting for a scroll to bring it near keeps its placeholder.
+            if g.b.lazy_pics and (g.b.pics_due or g.b.pics_left) and not g.b.sizes.contains(src)
                 return app.draw_rect(x, y, w, h, PICTURE_PLACEHOLDER)
             bm := g.b.bits.get(src) else return app.Op.Pic(x: x, y: y, w: w, h: h, src: src)
             app.Op.Bitmap(
@@ -6913,6 +7330,7 @@ fn flat(s gfx.Scene) List[str]
         ms: {"fetch.sheets": 5, "html.parse": 2},
         counts: {"requests": 3},
         pending: false,
+        framed: false,
     )
     assert_eq(timing_lines(p, 9), [
         "timings: nav.total 9 ms",
@@ -7420,8 +7838,14 @@ fn fwd_slashes(p str) str
     assert(b.pg.text().contains("Waiting"))
     assert(not b.pg.text().contains("enable JavaScript"))
     assert(not b.has_js())
-    b.step()
+    ## Then the scripts' steps: fetched and started, run in slices, done.
+    mut steps := 0
+    while b.loading() and steps < 50
+        b.step()
+        steps += 1
     assert(not b.loading())
+    assert(steps >= 3)
+    assert((b.perf.counts.get("script.slices") else 0) >= 1)
     assert(b.pg.text().contains("Scripts ran"))
     assert_eq(b.pg.text(), whole.pg.text())
 
@@ -7528,8 +7952,135 @@ fn pic_box(op draw.Op) List[float]
     ## One at a time: no second token while the first is on its way.
     a.continue_load()
     assert_eq((a.kick.try_recv() else 0), 0)
-    a.update(app.external("load-step", ""))
+    ## A step per event, a slice of the scripts at most, each queuing the next.
+    mut events := 0
+    while a.g.b.loading() and events < 50
+        a.update(app.external("load-step", ""))
+        events += 1
+        if a.g.b.loading()
+            assert(a.step_posted)
+            assert_eq((a.kick.try_recv() else 0), 1)
     assert(not a.g.b.loading())
     assert(not a.step_posted)
     assert(a.g.b.pg.text().contains("Scripts ran"))
     assert_eq((a.kick.try_recv() else 0), 0)
+
+# ---- Scripts in slices, repaints while they run, lanes by host --------------
+
+@test fn sliced_and_whole_loads_run_scripts_and_timers_in_one_order()
+    src := [
+        "<p id=out>start</p>",
+        "<script>console.log('s1'); setTimeout(function () \{ console.log('t2') }, 20);",
+        "setTimeout(function () \{ console.log('t1') }, 10);",
+        "Promise.resolve().then(function () \{ console.log('m1') });</script>",
+        "<script defer src=d.js></script>",
+        "<script>console.log('s2');",
+        "document.addEventListener('DOMContentLoaded', function () \{ console.log('dcl') });",
+        "window.addEventListener('load', function () \{ console.log('load');",
+        "setTimeout(function () \{ console.log('t3'); document.getElementById('out').textContent = 'done' }, 0) });</script>",
+    ].join("\n")
+    scripts := {"https://t.test/d.js": "console.log('deferred')"}
+    mut whole_doc := html.parse_scripting(src)
+    whole := jsdom.start(
+        mut whole_doc,
+        "https://t.test/page",
+        scripts,
+        {},
+        0.0,
+        "UTC",
+        1000.0,
+        0,
+        jsdom.no_pool(),
+    )
+    mut sliced_doc := html.parse_scripting(src)
+    mut live := jsdom.begin(
+        sliced_doc,
+        "https://t.test/page",
+        scripts,
+        {},
+        0.0,
+        "UTC",
+        1000.0,
+        0,
+        jsdom.no_pool(),
+    )
+    ## One piece per call: each script, the end of parsing, the load
+    ## events and each timer apart.
+    mut lines := List[str]()
+    mut calls := 0
+    while live.loading() and calls < 100
+        part := live.load_some(mut sliced_doc, 0, 1)
+        lines.extend(part.console)
+        calls += 1
+    assert(calls >= 9)
+    assert(lines.len() >= 9)
+    assert_eq(lines, whole.1.console)
+    p := whole_doc.first("p") else return
+    assert(whole_doc.text(p).contains("done"))
+    assert_eq(sliced_doc.text(p), whole_doc.text(p))
+    assert_eq(sliced_doc.nodes.len(), whole_doc.nodes.len())
+
+@test fn repaints_during_a_sliced_load_wait_for_a_change_and_a_quarter_second()
+    assert(not repaint_due(false, 0, 100000))
+    assert(not repaint_due(true, 1000, 1000 + REPAINT_MS - 1))
+    assert(repaint_due(true, 1000, 1000 + REPAINT_MS))
+    mut b := Browser.empty("about:blank", 60, 12)
+    b.ld.paint = true
+    b.ld.d = html.parse("<p>new text</p>")
+    b.ld.changed = true
+    b.ld.last_paint = time.now_ms()
+    stamp := b.stamp
+    ## Too soon after the last layout: nothing is laid out.
+    b.paint_progress()
+    assert_eq(b.stamp, stamp)
+    b.ld.last_paint = 0
+    b.paint_progress()
+    assert_eq(b.stamp, stamp + 1)
+    assert(b.pg.text().contains("new text"))
+    assert(not b.ld.changed)
+    ## Nothing changed since: no layout, however long ago the last was.
+    b.ld.last_paint = 0
+    b.paint_progress()
+    assert_eq(b.stamp, stamp + 1)
+    ## A headless load (no first frame) never lays out between slices.
+    b.ld.paint = false
+    b.ld.changed = true
+    b.paint_progress()
+    assert_eq(b.stamp, stamp + 1)
+
+@test fn escape_stops_a_load_and_keeps_the_page_its_scripts_left()
+    url := "{testdata()}/noscript-text.html"
+    mut b := Browser.empty(url, 60, 12)
+    b.stepped = true
+    b.load(url, "GET", "")
+    assert(b.loading())
+    b.stop_load()
+    assert(not b.loading())
+    assert_eq(b.message, "stopped")
+    assert(b.pg.text().contains("Waiting"))
+
+@test fn a_batch_queues_requests_to_one_host_on_few_connections()
+    urls := [
+        "https://a.test/1.js",
+        "https://b.test/x.css",
+        "https://a.test/2.js",
+        "https://a.test/3.js",
+        "https://a.test/4.js",
+        "https://a.test/5.js",
+        "data:text/css,a",
+        "https://A.test:443/6.js",
+        "http://a.test/7.js",
+    ]
+    ## Six requests to https://a.test make two runs (`PER_CONN` 4) dealt in
+    ## turn; runs are listed by their first request.
+    assert_eq(images.host_runs(urls, 6), [[0, 3, 5], [1], [2, 4, 7], [6], [8]])
+    ## One lane: one run per origin.
+    assert_eq(images.host_runs(urls, 1), [[0, 2, 3, 4, 5, 7], [1], [6], [8]])
+    assert_eq(images.host_runs([], 6), List[List[int]]())
+
+@test fn pictures_before_a_scroll_are_those_within_two_screens()
+    assert(near_view(0.0, 100.0, 0.0, 600.0))
+    assert(near_view(1100.0, 50.0, 0.0, 600.0))
+    assert(not near_view(1300.0, 50.0, 0.0, 600.0))
+    assert(near_view(1300.0, 50.0, 800.0, 600.0))
+    assert(not near_view(0.0, 100.0, 800.0, 600.0))

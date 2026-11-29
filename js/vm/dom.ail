@@ -1070,8 +1070,12 @@ fn Vm.structured_clone(mut self, v Value, depth int) Value ! Thrown
     c.prim = o.prim
     if o.class == "Array"
         c.proto = proto_of("Array")
+        c.holey = o.holey
         for x in o.elems
-            c.elems.push(self.structured_clone(x, depth + 1)?)
+            if is_hole(x)
+                c.elems.push(x)
+            else
+                c.elems.push(self.structured_clone(x, depth + 1)?)
         return Value.Obj(c)
     if o.class == "Map" or o.class == "Set"
         for x in o.elems
@@ -1139,6 +1143,69 @@ fn Vm.event_iface_of(mut self, new_target Value) str
     "Event"
 
 ## The DOM's natives: `m` is the name after "dom.".
+## The group of a `dom.` native's name (`dom_route`), kept per name as
+## `Vm.native` keeps its groups, so a call tests no prefixes; `rest` is the
+## name after the group's prefix.
+pub struct DomRoute
+    pub group int
+    pub rest str
+
+## The group of `m`, by the prefixes `dom_native` tested in this order
+## before it kept them. 0 is a node's or the document's method.
+fn dom_route(m str) DomRoute
+    if p := m.strip_prefix("get.")
+        return DomRoute(group: 1, rest: p)
+    if is_browser_native(m)
+        return DomRoute(group: 2, rest: m)
+    if p := m.strip_prefix("set.")
+        return DomRoute(group: 3, rest: p)
+    if p := m.strip_prefix("window.")
+        return DomRoute(group: 4, rest: p)
+    if p := m.strip_prefix("event.")
+        return DomRoute(group: 5, rest: p)
+    if p := m.strip_prefix("style.")
+        return DomRoute(group: 6, rest: p)
+    if p := m.strip_prefix("classList.")
+        return DomRoute(group: 7, rest: p)
+    if p := m.strip_prefix("location.")
+        return DomRoute(group: 8, rest: p)
+    if p := m.strip_prefix("storage.")
+        return DomRoute(group: 9, rest: p)
+    if p := m.strip_prefix("history.")
+        return DomRoute(group: 10, rest: p)
+    if p := m.strip_prefix("performance.")
+        return DomRoute(group: 11, rest: p)
+    if p := m.strip_prefix("url.")
+        return DomRoute(group: 12, rest: p)
+    if p := m.strip_prefix("params.")
+        return DomRoute(group: 13, rest: p)
+    if p := m.strip_prefix("impl.")
+        return DomRoute(group: 14, rest: p)
+    if p := m.strip_prefix("coll.")
+        return DomRoute(group: 15, rest: p)
+    if p := m.strip_prefix("uad.")
+        return DomRoute(group: 16, rest: p)
+    if p := m.strip_prefix("plugins.")
+        return DomRoute(group: 17, rest: p)
+    if p := m.strip_prefix("abort.")
+        return DomRoute(group: 18, rest: p)
+    if p := m.strip_prefix("mo.")
+        return DomRoute(group: 19, rest: p)
+    if p := m.strip_prefix("tt.")
+        return DomRoute(group: 20, rest: p)
+    match m
+        "img.settle" => DomRoute(group: 21, rest: m)
+        "img.decode" => DomRoute(group: 22, rest: m)
+        "URL" => DomRoute(group: 23, rest: m)
+        "URLSearchParams" => DomRoute(group: 24, rest: m)
+        "MutationObserver" => DomRoute(group: 25, rest: m)
+        "Event" => DomRoute(group: 26, rest: m)
+        "illegal" => DomRoute(group: 27, rest: m)
+        "Image" => DomRoute(group: 28, rest: m)
+        "navigator.javaEnabled" => DomRoute(group: 29, rest: m)
+        "navigator.sendBeacon" => DomRoute(group: 30, rest: m)
+        _ => DomRoute(group: 0, rest: m)
+
 pub fn Vm.dom_native(
     mut self,
     m str,
@@ -1146,126 +1213,135 @@ pub fn Vm.dom_native(
     args List[Value],
     new_target Value,
 ) Value ! Thrown
-    if p := m.strip_prefix("get.")
-        return self.dom_get(p, this_val)
-    if r := browser_native(m, this_val, args)?
-        return r
-    if p := m.strip_prefix("set.")
-        self.dom_set(p, this_val, arg_at(args, 0))?
+    mut group := self.routes.dom_group.get(m) else -1
+    if group < 0
+        route := dom_route(m)
+        group = route.group
+        self.routes.dom_group[m] = route.group
+        self.routes.dom_rest[m] = route.rest
+    p := self.routes.dom_rest[m]
+    match group
+        0 => self.dom_node_native(m, this_val, args)
+        1 => self.dom_get(p, this_val)
+        2 =>
+            if r := browser_native(m, this_val, args)?
+                return r
+            self.dom_node_native(m, this_val, args)
+        3 =>
+            self.dom_set(p, this_val, arg_at(args, 0))?
+            Undef
+        4 => self.window_method(p, args)
+        5 => self.event_method(p, this_val, args)
+        6 => self.style_method(p, this_val, args)
+        7 => self.class_list_method(p, this_val, args)
+        8 => self.location_method(p, args)
+        9 => self.storage_method(p, this_val, args)
+        10 =>
+            if p == "pushState" or p == "replaceState"
+                if arg_at(args, 2) != Undef
+                    location_href = self.resolve_url(to_string(arg_at(args, 2))?)
+            Undef
+        11 =>
+            if p == "now"
+                return Value.Num(clock_ms - page_start_ms)
+            if p.starts_with("getEntries")
+                return array([])
+            Undef
+        12 => url_method(p, this_val)
+        13 => params_method(p, this_val, args)
+        14 => self.impl_method(p, args)
+        15 => self.collection_method(p, this_val, args)
+        16 => self.ua_data_method(p, this_val, args)
+        17 => self.plugins_method(p, this_val, args)
+        18 => abort_native(p, this_val, args)
+        19 => mo_method(p, this_val, args)
+        20 => self.trusted_types(p, this_val, args)
+        21 => self.img_settle(args)
+        22 => Value.Obj(promise_resolve(Undef))
+        23 => make_url(args, new_target)
+        24 => make_params(args)
+        25 => mo_new(args)
+        26 => self.event_constructor(args, new_target)
+        27 => self.illegal_constructor(args, new_target)
+        28 => self.image_constructor(args)
+        29 => Value.Bool(false)
+        30 => self.send_beacon(args)
+        _ => self.dom_node_native(m, this_val, args)
+
+## `navigator.plugins` and `mimeTypes`: `item`, `namedItem`, `refresh`.
+fn Vm.plugins_method(mut self, p str, this_val Value, args List[Value]) Value ! Thrown
+    o := obj_of(this_val) else return type_error("Illegal invocation")
+    if o.class != "PluginArray" and o.class != "MimeTypeArray"
+        return type_error("Illegal invocation")
+    if p == "refresh"
         return Undef
-    if p := m.strip_prefix("window.")
-        return self.window_method(p, args)
-    if p := m.strip_prefix("event.")
-        return self.event_method(p, this_val, args)
-    if p := m.strip_prefix("style.")
-        return self.style_method(p, this_val, args)
-    if p := m.strip_prefix("classList.")
-        return self.class_list_method(p, this_val, args)
-    if p := m.strip_prefix("location.")
-        return self.location_method(p, args)
-    if p := m.strip_prefix("storage.")
-        return self.storage_method(p, this_val, args)
-    if p := m.strip_prefix("history.")
-        if p == "pushState" or p == "replaceState"
-            if arg_at(args, 2) != Undef
-                location_href = self.resolve_url(to_string(arg_at(args, 2))?)
-        return Undef
-    if p := m.strip_prefix("performance.")
-        if p == "now"
-            return Value.Num(clock_ms - page_start_ms)
-        if p.starts_with("getEntries")
-            return array([])
-        return Undef
-    if p := m.strip_prefix("url.")
-        return url_method(p, this_val)
-    if p := m.strip_prefix("params.")
-        return params_method(p, this_val, args)
-    if p := m.strip_prefix("impl.")
-        return self.impl_method(p, args)
-    if p := m.strip_prefix("coll.")
-        return self.collection_method(p, this_val, args)
-    if p := m.strip_prefix("uad.")
-        return self.ua_data_method(p, this_val, args)
-    if m == "img.settle"
-        return self.img_settle(args)
-    if m == "img.decode"
-        return Value.Obj(promise_resolve(Undef))
-    if p := m.strip_prefix("plugins.")
-        o := obj_of(this_val) else return type_error("Illegal invocation")
-        if o.class != "PluginArray" and o.class != "MimeTypeArray"
-            return type_error("Illegal invocation")
-        if p == "refresh"
-            return Undef
-        key := if p == "item" then "{to_number(arg_at(args, 0))?.to_int()}" else to_string(
-            arg_at(args, 0),
-        )?
-        if found := o.props.get(key)
-            return found.value
-        return Null
-    if m == "URL"
-        return make_url(args, new_target)
-    if m == "URLSearchParams"
-        return make_params(args)
-    if m == "MutationObserver"
-        return mo_new(args)
-    if p := m.strip_prefix("abort.")
-        return abort_native(p, this_val, args)
-    if p := m.strip_prefix("mo.")
-        return mo_method(p, this_val, args)
-    if m == "Event"
-        # WebIDL checks `new` before the argument count (§3.7.1).
-        if new_target == Undef
-            return type_error("Failed to construct 'Event': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
-        iface := self.event_iface_of(new_target)
-        if args.len() == 0
-            return type_error("Failed to construct '{iface}': 1 argument required, but only 0 present.")
-        ev := make_event_as(iface, to_string(arg_at(args, 0))?, arg_at(args, 1))?
-        # A subclass (`class E extends Event`, `Reflect.construct`) gets
-        # `new_target.prototype`, as [[Construct]] gives it.
+    key := if p == "item" then "{to_number(arg_at(args, 0))?.to_int()}" else to_string(
+        arg_at(args, 0),
+    )?
+    if found := o.props.get(key)
+        return found.value
+    Null
+
+## `new Event(type, init)` and its subclasses.
+fn Vm.event_constructor(mut self, args List[Value], new_target Value) Value ! Thrown
+    # WebIDL checks `new` before the argument count (§3.7.1).
+    if new_target == Undef
+        return type_error("Failed to construct 'Event': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    iface := self.event_iface_of(new_target)
+    if args.len() == 0
+        return type_error("Failed to construct '{iface}': 1 argument required, but only 0 present.")
+    ev := make_event_as(iface, to_string(arg_at(args, 0))?, arg_at(args, 1))?
+    # A subclass (`class E extends Event`, `Reflect.construct`) gets
+    # `new_target.prototype`, as [[Construct]] gives it.
+    if po := obj_of(get(new_target, "prototype")?)
+        if eo := obj_of(ev)
+            eo.proto = Value.Obj(po)
+    ev
+
+## An interface object that scripts may not construct, apart from the few
+## that may be (`DOMException`, `DOMParser`, `EventTarget`).
+fn Vm.illegal_constructor(mut self, args List[Value], new_target Value) Value ! Thrown
+    name := to_string(get(new_target, "name") else Value.Str("")) else ""
+    if name == "DOMException"
+        # `new DOMException(message, name)` (WebIDL §2.8.1).
+        msg := if arg_at(args, 0) != Undef then to_string(arg_at(args, 0))? else ""
+        kind := if arg_at(args, 1) != Undef then to_string(arg_at(args, 1))? else "Error"
+        return self.dom_exception(kind, msg).value
+    if name == "DOMParser"
+        return Value.Obj(object("DOMParser", proto_of("DOMParser")))
+    if name == "EventTarget" or self.plain_target_class(new_target)
+        ## `new EventTarget()` (DOM §2.7) and subclasses of it, which
+        ## GitHub and others use as a plain event emitter.
+        mut et := object("Object", proto_of("EventTarget"))
         if po := obj_of(get(new_target, "prototype")?)
-            if eo := obj_of(ev)
-                eo.proto = Value.Obj(po)
-        return ev
-    if m == "illegal"
-        name := to_string(get(new_target, "name") else Value.Str("")) else ""
-        if name == "DOMException"
-            # `new DOMException(message, name)` (WebIDL §2.8.1).
-            msg := if arg_at(args, 0) != Undef then to_string(arg_at(args, 0))? else ""
-            kind := if arg_at(args, 1) != Undef then to_string(arg_at(args, 1))? else "Error"
-            return self.dom_exception(kind, msg).value
-        if name == "DOMParser"
-            return Value.Obj(object("DOMParser", proto_of("DOMParser")))
-        if name == "EventTarget" or self.plain_target_class(new_target)
-            ## `new EventTarget()` (DOM §2.7) and subclasses of it, which
-            ## GitHub and others use as a plain event emitter.
-            mut et := object("Object", proto_of("EventTarget"))
-            if po := obj_of(get(new_target, "prototype")?)
-                et.proto = Value.Obj(po)
-            return Value.Obj(et)
-        return type_error(if name == "" then "Illegal constructor" else "Failed to construct '{name}': Illegal constructor")
-    if m == "Image"
-        # `new Image(width, height)` (HTML §4.8.4.1).
-        img := self.document_method("createElement", [Value.Str("img")], 0)?
-        for i in 0..args.len().min(2)
-            if args[i] != Undef
-                id := node_id(img) else break
-                self.set_attr(id, if i == 0 then "width" else "height", to_string(args[i])?)
-        return img
-    if p := m.strip_prefix("tt.")
-        return self.trusted_types(p, this_val, args)
-    if m == "navigator.javaEnabled"
-        return Value.Bool(false)
-    if m == "navigator.sendBeacon"
-        # Sent as the page goes on; the browser decides whether to send it.
-        body := arg_at(args, 1)
-        host_requests.push(HostRequest(
-            kind: "beacon",
-            url: self.resolve_url(to_string(arg_at(args, 0))?),
-            method: "POST",
-            node: -1,
-            text: if is_nullish(body) then "" else to_string(body)?,
-        ))
-        return Value.Bool(true)
+            et.proto = Value.Obj(po)
+        return Value.Obj(et)
+    return type_error(if name == "" then "Illegal constructor" else "Failed to construct '{name}': Illegal constructor")
+
+## `new Image(width, height)` (HTML §4.8.4.1).
+fn Vm.image_constructor(mut self, args List[Value]) Value ! Thrown
+    img := self.document_method("createElement", [Value.Str("img")], 0)?
+    for i in 0..args.len().min(2)
+        if args[i] != Undef
+            id := node_id(img) else break
+            self.set_attr(id, if i == 0 then "width" else "height", to_string(args[i])?)
+    img
+
+## `navigator.sendBeacon(url, body)`: sent as the page goes on; the browser
+## decides whether to send it.
+fn Vm.send_beacon(mut self, args List[Value]) Value ! Thrown
+    body := arg_at(args, 1)
+    host_requests.push(HostRequest(
+        kind: "beacon",
+        url: self.resolve_url(to_string(arg_at(args, 0))?),
+        method: "POST",
+        node: -1,
+        text: if is_nullish(body) then "" else to_string(body)?,
+    ))
+    Value.Bool(true)
+
+## A listener method, or a method of a node or the document.
+fn Vm.dom_node_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     match m
         "addEventListener" | "removeEventListener" | "dispatchEvent" =>
             if this_val != Obj(global_obj) and node_id(this_val) == none
@@ -3029,6 +3105,19 @@ pub fn Vm.run_event_loop(mut self, until_ms float, max_tasks int)
         self.run_microtasks()
         ran += 1
 
+## Whether `run_event_loop(until_ms, 1)` would run a timer now: one is
+## waiting, due by `until_ms`, and the scripts are not stopped. The browser
+## runs the loop a task at a time while this holds.
+pub fn Vm.timer_due(self, until_ms float) bool
+    if self.stopped or self.timers.len() == 0
+        return false
+    mut first := self.timers[0].due
+    for i in 1..self.timers.len()
+        d := self.timers[i].due
+        if d < first
+            first = d
+    first <= until_ms
+
 pub fn Vm.run_microtasks(mut self)
     mut n := 0
     while micro_head < microtasks.len() and n < 100000
@@ -3203,42 +3292,71 @@ fn Vm.storage_method(mut self, m str, this_val Value, args List[Value]) Value ! 
 ## Load a page: run its scripts in document order, then DOMContentLoaded
 ## and load, then timers up to `budget_ms` of virtual time. From here on,
 ## every change to the tree is logged in `mutations`.
+##
+## The browser may run the same load a piece at a time, returning to its
+## window between pieces (garlic `jsdom.Session.load_some`): `load_begin`,
+## `load_script` for each script element in document order, `load_parsed`,
+## `load_deferred` for each script `load_script` held back, `load_done`, then
+## `run_event_loop` one task at a time while `timer_due`. In that order the
+## pieces do exactly what `load_page` does.
 pub fn Vm.load_page(mut self, url str, budget_ms float)
+    self.load_begin(url)
+    mut deferred := List[int]()
+    for s in self.descendants_by_tag(0, "script")
+        if stopped
+            return
+        if self.load_script(s)
+            deferred.push(s)
+    self.load_parsed()
+    for s in deferred
+        if stopped
+            return
+        self.load_deferred(s)
+    self.load_done()
+    self.run_event_loop(clock_ms + budget_ms, 10000)
+
+## The start of a page load: the address, and the tree goes on recording.
+pub fn Vm.load_begin(mut self, url str)
     location_href = url
     global_obj.props["isSecureContext"] = data(Bool(url.starts_with("https:") or url.starts_with("file:") or url.starts_with("http://localhost")))
     page_start_ms = clock_ms
     recording = true
     ready_state = "loading"
-    # Module scripts and external `defer` scripts wait until parsing ends and
-    # then run in document order (HTML §4.12.1.1, "the end" of §13.2.6).
-    mut deferred := List[int]()
-    for s in self.descendants_by_tag(0, "script")
-        if stopped
-            return
-        if started_scripts.contains(s)
-            continue
-        started_scripts.add(s)
-        mode := self.script_mode(s)
-        if mode == "skip"
-            continue
-        if mode == "module" or (self.attr_of(s, "src") != none and self.attr_of(s, "defer") != none)
-            deferred.push(s)
-            continue
-        self.run_script_node(s, mode)
+
+## Script element `s` as the parser meets it: run now, or, for a module
+## script or an external `defer` script, held back until parsing ends and
+## run in document order (HTML §4.12.1.1, "the end" of §13.2.6). True when
+## it was held back.
+pub fn Vm.load_script(mut self, s int) bool
+    if started_scripts.contains(s)
+        return false
+    started_scripts.add(s)
+    mode := self.script_mode(s)
+    if mode == "skip"
+        return false
+    if mode == "module" or (self.attr_of(s, "src") != none and self.attr_of(s, "defer") != none)
+        return true
+    self.run_script_node(s, mode)
+    false
+
+## Parsing has ended: microtasks run and the document is `interactive`.
+pub fn Vm.load_parsed(mut self)
     self.run_microtasks()
     ready_state = "interactive"
     self.fire(0, "readystatechange", false)
-    for s in deferred
-        if stopped
-            return
-        self.run_script_node(s, self.script_mode(s))
-        self.run_microtasks()
+
+## Runs held-back script `s` (see `load_script`) and its microtasks.
+pub fn Vm.load_deferred(mut self, s int)
+    self.run_script_node(s, self.script_mode(s))
+    self.run_microtasks()
+
+## `DOMContentLoaded`, the document `complete`, and `load`.
+pub fn Vm.load_done(mut self)
     self.fire(0, "DOMContentLoaded", true)
     self.run_microtasks()
     ready_state = "complete"
     self.fire(0, "readystatechange", false)
     self.fire(-1, "load", false)
-    self.run_event_loop(clock_ms + budget_ms, 10000)
 
 fn Vm.fire(mut self, target int, type_name str, bubbles bool)
     if stopped
