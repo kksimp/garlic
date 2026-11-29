@@ -11,6 +11,53 @@ fn Vm.collections_setup(mut self)
     methods(coll, "dom.coll", "item:1 namedItem:1")
     interface("HTMLCollection", coll)
     sub_interface("HTMLFormControlsCollection", "HTMLCollection")
+    # NodeList (DOM §4.2.10.1): childNodes, querySelectorAll and friends.
+    nodes := object("Object", proto_of("Array"))
+    protos["NodeList"] = Obj(nodes)
+    methods(nodes, "dom.coll", "item:1")
+    interface("NodeList", nodes)
+    # NamedNodeMap (DOM §4.9.1): `element.attributes`, whose `prim` is the
+    # element's id; its items are Attr objects (snapshots).
+    attrs := object("Object", proto_of("Array"))
+    protos["NamedNodeMap"] = Obj(attrs)
+    methods(
+        attrs,
+        "dom.coll",
+        "item:1 getNamedItem:1 getNamedItemNS:2 removeNamedItem:1 removeNamedItemNS:2 setNamedItem:1 setNamedItemNS:1",
+    )
+    interface("NamedNodeMap", attrs)
+    sub_interface("Attr", "Node")
+
+## The attributes of element `id` as a NamedNodeMap of Attr objects.
+fn Vm.attribute_map(mut self, id int) Value
+    mut items := List[Value]()
+    owner := self.node_value(id)
+    for a in dom[id].attrs
+        ao := object("Object", proto_of("Attr"))
+        for pair in [
+            ("name", a.name),
+            ("localName", a.name),
+            ("nodeName", a.name),
+            ("value", a.value),
+        ]
+            ao.props.set(pair.0, data(Str(pair.1)))
+        ao.props.set("nodeValue", data(Str(a.value)))
+        ao.props.set("textContent", data(Str(a.value)))
+        ao.props.set("nodeType", data(Num(2.0)))
+        ao.props.set("specified", data(Bool(true)))
+        ao.props.set("namespaceURI", data(Null))
+        ao.props.set("prefix", data(Null))
+        ao.props.set("ownerElement", data(owner))
+        items.push(Obj(ao))
+    v := array(items)
+    o := obj_of(v) else return v
+    o.proto = proto_of("NamedNodeMap")
+    o.prim = Num(id.to_float())
+    for i in 0..items.len()
+        name := dom[id].attrs[i].name
+        if index_of_key(name) == none and not o.props.contains(name)
+            o.props.set(name, hidden(items[i]))
+    v
 
 ## The nodes `ids` as a collection of interface `iface`.
 fn Vm.named_collection(mut self, ids List[int], iface str) Value
@@ -35,10 +82,39 @@ fn Vm.collection_method(mut self, m str, this_val Value, args List[Value]) Value
         if i < 0 or i >= o.elems.len()
             return Null
         return o.elems[i]
+    if m.ends_with("NamedItem") or m.ends_with("NamedItemNS")
+        return self.named_node_map_method(m, o, args)
     key := to_string(a0)?
     for which in ["id", "name"]
         for v in o.elems
             if id := node_id(v)
                 if self.attr_of(id, which) == key
                     return v
+    Null
+
+## NamedNodeMap's methods: by qualified name (or local name, for the NS
+## forms); removing and setting go through the owner element.
+fn Vm.named_node_map_method(mut self, m str, o ref JsObject, args List[Value]) Value ! Thrown
+    owner := int_of(num_of(o.prim) else -1.0)
+    if owner < 0 or owner >= dom.len()
+        return type_error("Illegal invocation")
+    el := self.node_value(owner)
+    if m.starts_with("set")
+        attr := arg_at(args, 0)
+        name := to_string(get(attr, "name")?)?
+        old := self.attr_of(owner, name)
+        self.dom_node_native("setAttribute", el, [Value.Str(name), get(attr, "value")?])?
+        return if old != none then attr else Null
+    name := to_string(arg_at(args, if m.ends_with("NS") then 1 else 0))?
+    key := if dom[owner].tag.contains(":") then name else name.to_lower()
+    for v in o.elems
+        if to_string(get(v, "name")?)? == key
+            if m.starts_with("remove")
+                self.dom_node_native("removeAttribute", el, [Value.Str(key)])?
+            return v
+    if m.starts_with("remove")
+        return self.dom_exception(
+            "NotFoundError",
+            "Failed to execute '{m}' on 'NamedNodeMap': No item with name '{name}' was found.",
+        )
     Null

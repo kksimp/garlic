@@ -94,8 +94,24 @@ const fs = require('fs');
       if (el.shadowRoot) bump('shadow-root');
       if (el.tagName.includes('-')) bump('custom-element');
     }
+    // Element boxes by tag path (`html[1]/body[1]/div[2]`, as garlic --boxes-dump names them):
+    // border boxes in page coordinates, with the display, for the `box` score.
+    const walkBoxes = (el, path) => {
+      const s = getComputedStyle(el);
+      if (s.display === 'none') return;
+      const r = el.getBoundingClientRect();
+      const y = r.top + scrollY;
+      if ((r.width > 0 || r.height > 0) && y <= maxY)
+        boxes.push({ p: path, t: el.localName, d: s.display, x: Math.round(r.left + scrollX), y: Math.round(y), w: Math.round(r.width), h: Math.round(r.height) });
+      const seen = {};
+      for (const c of el.children) {
+        seen[c.localName] = (seen[c.localName] || 0) + 1;
+        walkBoxes(c, `${path}/${c.localName}[${seen[c.localName]}]`);
+      }
+    };
+    walkBoxes(document.documentElement, `${document.documentElement.localName}[1]`);
     const fonts = [...document.fonts].filter(f => f.status === 'loaded').map(f => f.family);
-    return { words, imgs, use, elements: all.length, webfonts: [...new Set(fonts)], height: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), bg: getComputedStyle(document.documentElement).backgroundColor, title: document.title };
+    return { words, imgs, boxes, use, elements: all.length, webfonts: [...new Set(fonts)], height: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), bg: getComputedStyle(document.documentElement).backgroundColor, title: document.title };
   }, +(process.env.PARITY_MAX_Y || 6000));
   let data;
   try { data = await grab(); } catch (e) {   // a challenge page navigated under us: settle, then once more

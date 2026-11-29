@@ -115,6 +115,10 @@ pub fn Vm.viewport(
 fn Vm.rect_value(mut self, id int) Value
     b := self.rect_of(id)
     r := plain()
+    if c := obj_of((global_obj.props.get("DOMRect") else hidden(Undef)).value)
+        if pp := c.props.get("prototype")
+            if is_obj(pp.value)
+                r.proto = pp.value
     left := b[0]
     top := b[1] - scroll_y
     for pair in [
@@ -282,14 +286,13 @@ fn Vm.img_settle(mut self, args List[Value]) Value ! Thrown
     Undef
 
 ## The bytes of a base64 `data:` image URL, or none.
-fn data_image_bytes(src str) List[int]?
+fn data_image_bytes(src str) bytes?
     comma := src.find(",") else return none
     meta := src.slice(5, comma).to_lower()
     if not meta.ends_with(";base64")
         return none
     payload := src.slice(comma + 1, src.chars().len())
-    raw := bytes.from_base64(payload) else return none
-    [v.to_int() for v in raw.to_list()]
+    bytes.from_base64(payload)
 
 ## The attribute changed behind `el.style`: its declarations follow.
 fn Vm.refresh_style(mut self, id int, text str)
@@ -462,7 +465,7 @@ pub fn Vm.elements_under(self, id int) List[int]
 ## browser reports it, and doesn't stop the page.
 pub fn Vm.run_script_text(mut self, source str)
     prog := self.boot.cache.script(source, false) else err
-        self.report("Uncaught SyntaxError: {err.msg}")
+        self.report("Uncaught SyntaxError: {err.msg} (at {cur_url}:{err.line}:{err.col})")
         return
     self.run_parsed(prog)
 
@@ -470,7 +473,7 @@ pub fn Vm.run_script_text(mut self, source str)
 ## scripts), which never repeats: as `run_script_text`, but not cached.
 pub fn Vm.run_script_once(mut self, source str)
     prog := syntax.parse(source) else err
-        self.report("Uncaught SyntaxError: {err.msg}")
+        self.report("Uncaught SyntaxError: {err.msg} (at {cur_url}:{err.line}:{err.col})")
         return
     self.run_parsed(prog)
 
@@ -499,7 +502,7 @@ pub fn Vm.node_value(mut self, id int) Value
         return v
     n := dom[id]
     proto := match n.kind
-        1 => proto_of(element_interface(n.tag))
+        1 => proto_of(if n.tag == "svg" then "SVGSVGElement" elif n.tag == "#fragment" then "DocumentFragment" else (if n.parent >= 0 and self.namespace_of(n.parent) == SVG_NS then "SVGElement" else element_interface(n.tag)))
         3 => proto_of("Text")
         8 => proto_of("Comment")
         10 => proto_of("DocumentType")
@@ -523,7 +526,85 @@ fn Vm.need_node(mut self, v Value, what str) int ! Thrown
     id
 
 fn Vm.node_list(mut self, ids List[int]) Value
-    array([self.node_value(i) for i in ids])
+    v := array([self.node_value(i) for i in ids])
+    if o := obj_of(v)
+        o.proto = proto_of("NodeList")
+    v
+
+## The content attribute behind a plain string IDL attribute (HTML §2.6.1
+## "reflect"), for those with no behaviour of their own.
+fn reflected_attr(p str) str?
+    match p
+        "hreflang" | "dir" | "download" | "media" | "sizes" | "srcset" | "integrity" | "autocomplete" | "pattern" => p
+        "accessKey" | "referrerPolicy" | "inputMode" | "enterKeyHint" => p.to_lower()
+        _ => none
+
+HTML_NS := "http://www.w3.org/1999/xhtml"
+SVG_NS := "http://www.w3.org/2000/svg"
+MATHML_NS := "http://www.w3.org/1998/Math/MathML"
+
+## An element's namespace: SVG inside `<svg>` (up to a `foreignObject`),
+## MathML inside `<math>`, else HTML (HTML §13.2.6.5). Garlic keeps no
+## namespace per node, so it is worked out from the ancestors.
+fn Vm.namespace_of(self, id int) str
+    mut e := id
+    while e >= 0 and dom[e].kind == 1
+        # createElementNS's namespace, kept on the node's object.
+        if v := node_objs.get(e)
+            if o := obj_of(v)
+                if p := o.props.get("{PRIVATE}ns")
+                    if ns := str_of(p.value)
+                        return ns
+        match dom[e].tag
+            "svg" => return SVG_NS
+            "math" => return MATHML_NS
+            "foreignobject" => return if e == id then SVG_NS else HTML_NS
+            "annotation-xml" => return if e == id then MATHML_NS else HTML_NS
+            "html" | "body" | "head" => return HTML_NS
+            _ => e = dom[e].parent
+    HTML_NS
+
+## The document's base URL (HTML §2.4.1): its first `<base href>`,
+## resolved against the page's address, or the address itself.
+fn Vm.base_uri(self) str
+    for e in self.descendants_by_tag(0, "base")
+        if href := self.attr_of(e, "href")
+            return resolve_against(location_href, href)
+    location_href
+
+## The document's body element, or -1.
+fn Vm.body_id(self) int
+    for e in self.elements_under(0)
+        if dom[e].tag == "body"
+            return e
+    -1
+
+## Where `other` is relative to `id` (DOM §4.4 compareDocumentPosition).
+fn Vm.document_position(self, id int, other int) int
+    if id == other
+        return 0
+    mut up_a := [id]
+    while dom[up_a[up_a.len() - 1]].parent >= 0
+        up_a.push(dom[up_a[up_a.len() - 1]].parent)
+    mut up_b := [other]
+    while dom[up_b[up_b.len() - 1]].parent >= 0
+        up_b.push(dom[up_b[up_b.len() - 1]].parent)
+    if up_a[up_a.len() - 1] != up_b[up_b.len() - 1]
+        return 1 + 32 + (if other < id then 2 else 4)
+    if up_a.contains(other)
+        return 8 + 2
+    if up_b.contains(id)
+        return 16 + 4
+    # Walk down from the shared root to where the two paths part.
+    mut i := up_a.len() - 1
+    mut j := up_b.len() - 1
+    while up_a[i - 1] == up_b[j - 1]
+        i -= 1
+        j -= 1
+    siblings := dom[up_a[i]].children
+    a_at := siblings.index_of(up_a[i - 1]) else 0
+    b_at := siblings.index_of(up_b[j - 1]) else 0
+    if b_at < a_at then 2 else 4
 
 pub fn Vm.dom_setup(mut self)
     self.dom_reset()
@@ -545,6 +626,7 @@ pub fn Vm.dom_setup(mut self)
         "previousSibling",
         "ownerDocument",
         "isConnected",
+        "baseURI",
     ]
         getter(node_proto, name, "dom.get.{name}")
     self.accessor(node_proto, "textContent")
@@ -553,9 +635,25 @@ pub fn Vm.dom_setup(mut self)
     methods(
         node_proto,
         "dom",
-        "appendChild:1 insertBefore:2 removeChild:1 replaceChild:2 cloneNode:0 contains:1 isEqualNode:1 isSameNode:1 hasChildNodes:0 getRootNode:0",
+        "appendChild:1 insertBefore:2 removeChild:1 replaceChild:2 cloneNode:0 contains:1 isEqualNode:1 isSameNode:1 hasChildNodes:0 getRootNode:0 compareDocumentPosition:1",
     )
-    for item in ["ELEMENT_NODE=1", "TEXT_NODE=3", "COMMENT_NODE=8", "DOCUMENT_NODE=9"]
+    for item in [
+        "ELEMENT_NODE=1",
+        "ATTRIBUTE_NODE=2",
+        "TEXT_NODE=3",
+        "CDATA_SECTION_NODE=4",
+        "PROCESSING_INSTRUCTION_NODE=7",
+        "COMMENT_NODE=8",
+        "DOCUMENT_NODE=9",
+        "DOCUMENT_TYPE_NODE=10",
+        "DOCUMENT_FRAGMENT_NODE=11",
+        "DOCUMENT_POSITION_DISCONNECTED=1",
+        "DOCUMENT_POSITION_PRECEDING=2",
+        "DOCUMENT_POSITION_FOLLOWING=4",
+        "DOCUMENT_POSITION_CONTAINS=8",
+        "DOCUMENT_POSITION_CONTAINED_BY=16",
+        "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC=32",
+    ]
         kv := item.split("=")
         constant(node_proto, kv[0], Num(string_to_number(kv[1])))
     nf := object("Object", object_proto)
@@ -600,6 +698,13 @@ pub fn Vm.dom_setup(mut self)
         "offsetHeight",
         "clientWidth",
         "clientHeight",
+        "scrollWidth",
+        "scrollHeight",
+        "offsetTop",
+        "offsetLeft",
+        "offsetParent",
+        "namespaceURI",
+        "prefix",
     ]
         getter(element_proto, name, "dom.get.{name}")
     for name in [
@@ -630,6 +735,19 @@ pub fn Vm.dom_setup(mut self)
         "tabIndex",
         "content",
         "text",
+        "hreflang",
+        "dir",
+        "accessKey",
+        "download",
+        "media",
+        "sizes",
+        "srcset",
+        "integrity",
+        "referrerPolicy",
+        "autocomplete",
+        "pattern",
+        "inputMode",
+        "enterKeyHint",
     ]
         self.accessor(element_proto, name)
     methods(
@@ -684,6 +802,11 @@ pub fn Vm.dom_setup(mut self)
         "doctype",
     ]
         getter(document_proto, name, "dom.get.{name}")
+    # GlobalEventHandlers are on Document too (HTML §8.1.8.2); React tests
+    # `"oninput" in document`.
+    for t in EVENT_TYPES
+        if not t.starts_with("touch")
+            document_proto.props.set("on{t}", html_element.props.at("on{t}"))
     self.accessor(document_proto, "title")
     self.accessor(document_proto, "cookie")
     self.accessor(document_proto, "location")
@@ -704,8 +827,24 @@ pub fn Vm.dom_setup(mut self)
     ]
         p := obj_of(proto_of(name)) else continue
         interface(name, p)
+    # Node's constants are on the interface object too (WebIDL §3.7.3).
+    if c := obj_of((global_obj.props.get("Node") else hidden(Undef)).value)
+        for k in node_proto.props.keys()
+            if k.ends_with("_NODE") or k.starts_with("DOCUMENT_POSITION_")
+                c.props.set(k, node_proto.props.at(k))
     element_interfaces()
-    sub_interface("DocumentFragment", "Node")
+    # Fragments are kept as elements named "#fragment", so their prototype
+    # sits under HTMLElement's to keep querySelector, append and the rest.
+    sub_interface("DocumentFragment", "HTMLElement")
+    # SVG elements (SVG 2 §4.4): they have the event handlers too.
+    svg := sub_interface("SVGElement", "Element")
+    for t in EVENT_TYPES
+        if not t.starts_with("touch")
+            svg.props.set("on{t}", html_element.props.at("on{t}"))
+    # getBBox belongs to SVGGraphicsElement; here every SVG element has it.
+    methods(svg, "dom", "getBBox:0")
+    sub_interface("SVGGraphicsElement", "SVGElement")
+    sub_interface("SVGSVGElement", "SVGGraphicsElement")
     ## Interfaces of nodes an HTML document never holds, which polyfills
     ## patch by name (YouTube's ShadyDOM walks Text, Comment, CDATASection
     ## and ProcessingInstruction).
@@ -768,6 +907,7 @@ pub fn Vm.dom_setup(mut self)
     )
     getter(class_list_proto, "length", "dom.get.classList.length")
     getter(class_list_proto, "value", "dom.get.classList.value")
+    self.interface("DOMTokenList", class_list_proto)
 
     url_setup()
     abort_setup()
@@ -800,7 +940,7 @@ pub fn Vm.dom_setup(mut self)
     methods(
         global_obj,
         "dom.window",
-        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1",
+        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1",
     )
     global_obj.props.set("location", Prop(
         value: Undef,
@@ -968,6 +1108,7 @@ pub fn Vm.dom_setup(mut self)
     for name in ["localStorage", "sessionStorage"]
         storage := object("Storage", object_proto)
         methods(storage, "dom.storage", "getItem:1 setItem:2 removeItem:1 clear:0 key:1")
+        getter(storage, "length", "dom.storage.length")
         global_obj.props.set(name, hidden(Obj(storage)))
     history := plain()
     methods(history, "dom.history", "pushState:3 replaceState:3 back:0 forward:0 go:1")
@@ -1255,8 +1396,14 @@ pub fn Vm.dom_native(
         9 => self.storage_method(p, this_val, args)
         10 =>
             if p == "pushState" or p == "replaceState"
+                state := self.structured_clone(arg_at(args, 0), 0)?
                 if arg_at(args, 2) != Undef
                     location_href = self.resolve_url(to_string(arg_at(args, 2))?)
+                if h := obj_of(this_val)
+                    h.props.set("state", data(state))
+                    if p == "pushState"
+                        n := num_of((h.props.get("length") else data(Num(1.0))).value) else 1.0
+                        h.props.set("length", data(Num(n + 1.0)))
             Undef
         11 =>
             if p == "now"
@@ -1436,16 +1583,25 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
         return Value.Str("")
     if id == 0 and p == "hidden"
         return Value.Bool(false)
+    if attr := reflected_attr(p)
+        return Value.Str(self.attr_of(id, attr) else "")
     match p
-        "nodeType" => Value.Num(n.kind.to_float())
-        "nodeName" => Value.Str(if n.kind == 1 then n.tag.to_upper() else n.tag)
-        "tagName" => Value.Str(n.tag.to_upper())
+        # A fragment is kept as an element named "#fragment".
+        "nodeType" => Value.Num(if n.tag == "#fragment" then 11.0 else n.kind.to_float())
+        "nodeName" if n.tag == "#fragment" => Value.Str("#document-fragment")
+        "nodeName" | "tagName" if n.kind == 1 => Value.Str(if self.namespace_of(id) == HTML_NS then n.tag.to_upper() else n.tag)
+        "nodeName" => Value.Str(n.tag)
+        "namespaceURI" => Value.Str(self.namespace_of(id))
+        "prefix" => Null
         "localName" => Value.Str(n.tag)
         "parentNode" => self.node_value(n.parent)
         "parentElement" => if n.parent > 0
             and dom[n.parent].kind == 1 then self.node_value(n.parent) else Null
         "childNodes" => self.node_list(n.children)
-        "children" => self.node_list([c for c in n.children if dom[c].kind == 1])
+        "children" => self.named_collection(
+            [c for c in n.children if dom[c].kind == 1],
+            "HTMLCollection",
+        )
         "childElementCount" => Value.Num(
             [c for c in n.children if dom[c].kind == 1].len().to_float(),
         )
@@ -1541,14 +1697,7 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             for pair in style_pairs(self.attr_of(id, "style") else "")
                 o.props.set(style_key(pair.name), data(Str(pair.value)))
             Value.Obj(o)
-        "attributes" =>
-            mut items := List[Value]()
-            for a in n.attrs
-                ao := plain()
-                ao.props.set("name", data(Str(a.name)))
-                ao.props.set("value", data(Str(a.value)))
-                items.push(Obj(ao))
-            array(items)
+        "attributes" => self.attribute_map(id)
         "defaultValue" =>
             Value.Str(if n.tag == "textarea" then self.text_content(id) else (self.attr_of(id, "value") else ""))
         "dataset" =>
@@ -1580,8 +1729,20 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             Value.Num(if opts.len() > 0 then 0.0 else -1.0)
         "clientWidth" if n.tag == "html" => Value.Num(view_w.round())
         "clientHeight" if n.tag == "html" => Value.Num(view_h.round())
-        "offsetWidth" | "clientWidth" => Value.Num(self.rect_of(id)[2].round())
-        "offsetHeight" | "clientHeight" => Value.Num(self.rect_of(id)[3].round())
+        "scrollWidth" if n.tag == "html" => Value.Num(view_w.round())
+        "scrollHeight" if n.tag == "html" => Value.Num(view_h.max(page_h).round())
+        "offsetWidth" | "clientWidth" | "scrollWidth" => Value.Num(self.rect_of(id)[2].round())
+        "offsetHeight" | "clientHeight" | "scrollHeight" => Value.Num(self.rect_of(id)[3].round())
+        # Offsets are from the body: positioned ancestors are not tracked.
+        "offsetLeft" | "offsetTop" =>
+            at := if p == "offsetLeft" then 0 else 1
+            if n.tag == "body"
+                or n.tag == "html"
+                or n.parent < 0 then Value.Num(0.0) else Value.Num(self.rect_of(id)[at].round())
+        "offsetParent" => if n.tag == "body"
+            or n.tag == "html"
+            or not self.connected(id) then Null else self.node_value(self.body_id())
+        "baseURI" => Value.Str(self.base_uri())
         "documentElement" => self.node_value(self.first_element(n.children, false))
         "head" | "body" =>
             for e in self.elements_under(id)
@@ -1647,6 +1808,9 @@ fn Vm.dom_set(mut self, p str, this_val Value, v Value) ! Thrown
         self.style_write(so, "cssText", v)?
         return
     id := node_id(this_val) else return
+    if attr := reflected_attr(p)
+        self.set_attr(id, attr, to_string(v)?)
+        return
     match p
         "outerHTML" =>
             parent := dom[id].parent
@@ -1750,6 +1914,15 @@ fn Vm.document_method(mut self, m str, args List[Value], doc int) Value ! Thrown
             tag := to_string(if m == "createElementNS" then arg_at(args, 1) else a0)?.to_lower()
             fresh := self.dom_create(tag, 1, "")
             ce_upgrade(fresh)
+            if m == "createElementNS"
+                ns := if is_nullish(a0) then "" else to_string(a0)?
+                if ns != HTML_NS
+                    v := self.node_value(fresh)
+                    if o := obj_of(v)
+                        o.props.set("{PRIVATE}ns", hidden(Str(ns)))
+                        if ns == SVG_NS
+                            o.proto = proto_of(if tag == "svg" then "SVGSVGElement" else "SVGElement")
+                    return v
             self.node_value(fresh)
         "createTextNode" => self.node_value(self.dom_create("#text", 3, to_string(a0)?))
         "createComment" => self.node_value(self.dom_create("#comment", 8, to_string(a0)?))
@@ -1909,6 +2082,9 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
         "cloneNode" =>
             self.node_value(self.clone(id, truthy(a0)))
         "isSameNode" => Value.Bool(node_id(a0) == id)
+        "compareDocumentPosition" =>
+            other := self.need_node(a0, "compareDocumentPosition")?
+            Value.Num(self.document_position(id, other).to_float())
         "isEqualNode" =>
             other := node_id(a0) else return Value.Bool(false)
             Value.Bool(self.equal_nodes(id, other))
@@ -1943,7 +2119,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             Undef
         "select" | "scrollIntoView" | "reset" | "animate" | "attachShadow" => Undef
         "checkValidity" => Value.Bool(true)
-        "getBoundingClientRect" => self.rect_value(id)
+        "getBoundingClientRect" | "getBBox" => self.rect_value(id)
         "getClientRects" => if self.rect_of(id)[2]
             == 0.0 then array([]) else array([self.rect_value(id)])
         "insertAdjacentHTML" | "insertAdjacentText" | "insertAdjacentElement" =>
@@ -2028,8 +2204,22 @@ fn Vm.clone(mut self, id int, deep bool) int
 
 # --------------------------------------------------------------- classes
 
+## The class attribute's tokens as an ordered set (DOM §7.1): split at
+## ASCII whitespace, each token once.
 pub fn Vm.classes_of(self, id int) List[str]
-    [c for c in (self.attr_of(id, "class") else "").split(" ") if c != ""]
+    text := self.attr_of(id, "class") else ""
+    if not text.contains(" ") and not text.contains("\t") and not text.contains("\n")
+        return if text == "" then List[str]() else [text]
+    mut out := List[str]()
+    for c in text
+        .replace("\t", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\u{c}", " ")
+        .split(" ")
+        if c != "" and not out.contains(c)
+            out.push(c)
+    out
 
 fn Vm.class_list_owner(mut self, v Value) int ! Thrown
     if o := obj_of(v)
@@ -2945,6 +3135,10 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
         "queueMicrotask" =>
             microtasks.push(a0)
             Undef
+        # HTML §8.1.5.5: reported as an uncaught exception, without throwing.
+        "reportError" =>
+            self.report_error(Thrown(value: a0, text: "", limit: false))
+            Undef
         "structuredClone" => self.structured_clone(a0, 0)
         "addEventListener" | "removeEventListener" | "dispatchEvent" => self.listener_method(
             m,
@@ -3011,7 +3205,8 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
         "__imageDims" =>
             # `createImageBitmap(blob)` (webapi.ail): the picture's size from
             # its header, "0,0" for bytes no decoder knows.
-            size := image.dims(bytes_of(a0)?)
+            raw := bytes_of(a0)?
+            size := image.dims(bytes.from_list([v.to_u8() for v in raw]))
             Value.Str("{size[0]},{size[1]}")
         "__hostClipboard" =>
             # `navigator.clipboard.writeText` (platform.ail): the browser puts
@@ -3245,17 +3440,13 @@ pub fn Vm.resolve_url(self, url str) str
 ## Resolve `url` against `base` (URL §4.4, the common cases).
 pub fn resolve_against(base_href str, url str) str
     u := url.trim()
-    if u.contains("://")
-        or u.starts_with("data:")
-        or u.starts_with("javascript:")
-        or u.starts_with("mailto:")
-        or u.starts_with("about:")
-        return u
+    if has_scheme(u)
+        return if u.contains("://") then without_dots(u) else u
     origin := url_part(base_href, "origin")
     if u.starts_with("//")
-        return "{url_part(base_href, "protocol")}{u}"
+        return without_dots("{url_part(base_href, "protocol")}{u}")
     if u.starts_with("/")
-        return "{origin}{u}"
+        return without_dots("{origin}{u}")
     if u.starts_with("?")
         return "{origin}{url_part(base_href, "pathname")}{u}"
     if u.starts_with("#")
@@ -3306,6 +3497,14 @@ fn Vm.storage_method(mut self, m str, this_val Value, args List[Value]) Value ! 
                 if k.starts_with("{PRIVATE}store:")
                     o.props.remove(k)
             Undef
+        "length" | "key" =>
+            keys := [k for k in o.props.keys() if k.starts_with("{PRIVATE}store:")]
+            if m == "length"
+                return Value.Num(keys.len().to_float())
+            i := int_of(to_number(arg_at(args, 0))?)
+            if i < 0 or i >= keys.len()
+                return Null
+            Value.Str(keys[i].slice("{PRIVATE}store:".chars().len(), keys[i].chars().len()))
         _ => Null
 
 # ------------------------------------------------------------ page loads
