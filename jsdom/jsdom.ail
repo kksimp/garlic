@@ -143,7 +143,7 @@ pub fn begin(
     max_steps int,
     pool Pool,
 ) Session
-    mut machine := vm.new_vm()
+    mut machine := vm.new_vm_with(pool.preludes)
     machine.trace = true
     machine.step_limit = max_steps
     machine.clock_ms = now_ms
@@ -751,3 +751,90 @@ fn replay(mut d html.Doc, log List[vm.Mutation]) int
         ["https://p.test/dir/a.js", "https://x.test/m.js"],
     )
     assert_eq(import_specifiers("import \"unclosed"), List[str]())
+
+## The console of `script` in a page engine whose preludes come from
+## `cache`, with WebGL installed on first touch (`lazy`) or at once.
+fn probe(cache vm.Preludes, lazy bool, script str) List[str]
+    mut m := vm.new_vm_with(cache)
+    m.boot.lazy = lazy
+    m.dom_setup()
+    m.net_setup()
+    m.worker_setup()
+    m.parse_into(0, "<html><head></head><body><p>x</p></body></html>")
+    m.run_script_text(script)
+    m.console_out
+
+PROBE_PAGE := r"""
+<html><body><p id=p>a</p><script>
+var c = document.createElement('canvas');
+console.log(typeof fetch, typeof ReadableStream, typeof Worker, typeof AudioContext, typeof structuredClone);
+console.log(!!c.getContext('2d'), typeof WebGLRenderingContext);
+console.log([1, 2].findLast(function (x) { return x < 2; }), typeof Object.groupBy);
+document.getElementById('p').textContent = 'b';
+</script></body></html>"""
+
+@test fn two_sessions_from_one_parsed_set_behave_alike()
+    cache := vm.new_preludes()
+    cache.warm()
+    assert_eq(cache.parsed(), vm.PRELUDE_NAMES.len())
+    mut runs := List[List[str]]()
+    for k in 0..3
+        mut d := html.parse(PROBE_PAGE)
+        mut pool := no_pool()
+        if k < 2
+            pool.preludes = cache
+        s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+        mut out := s.1.console
+        out.push("{s.1.changes} changes")
+        runs.push(out)
+        assert_eq(s.0.steps() < 3000, true)
+    assert_eq(runs[0], [
+        "function function function function function",
+        "true function",
+        "1 function",
+        "4 changes",
+    ])
+    assert_eq(runs[1], runs[0])
+    assert_eq(runs[2], runs[0])
+    assert_eq(cache.parsed(), vm.PRELUDE_NAMES.len())
+
+## Scripts that look at WebGL's globals and the canvas's `getContext`
+## before and after WebGL is installed (one script per part between `//--` lines).
+WEBGL_PROBES := r"""
+console.log(Object.getOwnPropertyNames(window).join()); console.log(Object.keys(window).join());
+var ks = []; for (var k in window) ks.push(k); console.log(ks.join());
+console.log(typeof WebGLRenderingContext, 'WebGLBuffer' in window, window.hasOwnProperty('WebGL2RenderingContext'));
+var gl = document.createElement('canvas').getContext('webgl');
+console.log(gl instanceof WebGLRenderingContext, gl.getParameter(gl.VERSION), gl.getError());
+console.log(Object.getOwnPropertyNames(window).join()); console.log(Object.keys(window).join());
+//--
+delete window.WebGLBuffer; window.WebGLQuery = 5;
+console.log('WebGLBuffer' in window, WebGLQuery, typeof WebGLSync, typeof WebGLBuffer, Object.keys(window).join());
+//--
+var c = document.createElement('canvas');
+console.log(!!c.getContext('2d'), c.getContext('webgl'), c.getContext('2d') !== null);
+//--
+var P = HTMLCanvasElement.prototype, o = P.getContext;
+var mine = function (k) { console.log('wrap ' + k); return o.apply(this, arguments); };
+P.getContext = mine; var gl2 = document.createElement('canvas').getContext('webgl2');
+console.log(gl2 instanceof WebGL2RenderingContext, P.getContext === mine, typeof WebGLShader);
+//--
+WebGLContextEvent = 1; console.log(WebGLContextEvent, typeof WebGLRenderingContext, Object.keys(window).join());
+//--
+"use strict";
+console.log(typeof WebGLBuffer);
+try { undeclaredName = 1; console.log("assigned"); } catch (e) { console.log(e.name); }
+"""
+
+@test fn webgl_installed_on_first_touch_looks_the_same()
+    cache := vm.new_preludes()
+    for s in WEBGL_PROBES.split("//--")
+        lazy := probe(cache, true, s)
+        assert_eq(lazy, probe(cache, false, s))
+        assert_eq(lazy.len() > 0, true)
+        for line in lazy
+            assert_eq(line.contains("Uncaught"), false)
+    ## Only the descriptor tells them apart, until the install.
+    d := "console.log(typeof Object.getOwnPropertyDescriptor(window, 'WebGLBuffer').get)"
+    assert_eq(probe(cache, true, d), ["function"])
+    assert_eq(probe(cache, false, d), ["undefined"])

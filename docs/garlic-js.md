@@ -88,6 +88,7 @@ tools/garlic/js/
     docimpl.ail     document.implementation and DOMParser: detached documents
     collections.ail HTMLCollection and HTMLFormControlsCollection
     streams.ail     ReadableStream, WritableStream, TransformStream (a JavaScript prelude)
+    preludes.ail    the JavaScript preludes parsed once per process, and WebGL installed on first touch
     segmenter.ail   Intl.Segmenter, an approximation of UAX #29
   testdata/
     syntax/         NAME.js with NAME.ast (tree) or NAME.err (SyntaxError)
@@ -115,6 +116,20 @@ from `Set-Cookie` and `document.cookie` are sent back by domain, path and
 `Secure` (`SameSite` is in the jar; Garlic does not pass the initiating page
 yet). `--no-js` skips scripts, and then a
 refresh inside `<noscript>` is followed too.
+
+Starting an engine runs the web APIs written in JavaScript (the preludes of
+`netapi`, `webapi`, `streams`, `canvas2d`, `platform`, `mediaapi`, `workers`,
+`esnext`). Each is parsed once per process (`vm.Preludes`, shared through the
+worker `Pool` by pages, workers and tabs; pool thread 0 parses them at start,
+last-run first, while the first page loads) and every engine runs the shared
+tree. WebGL (a third of the start-up steps) is installed on first touch: its
+17 globals are enumerable accessors in its place in key order, and the
+canvas's `getContext` is a stand-in, until a script reads or writes one of
+them or calls `getContext` (any kind). `typeof`, `in`, `for-in` and key order
+match an eager install; only `Object.getOwnPropertyDescriptor` shows the
+accessor before then. The install's steps are not the page's. On example.com
+`script.run` went from about 110 ms to about 10-30 ms and `js.steps` from
+9,307 to 2,143.
 
 ```sh
 ./ail run tools/garlic/js --ast page.js          # ESTree JSON, one line
