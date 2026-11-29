@@ -1,10 +1,10 @@
-"""Writes the small image fixtures in this directory for the decoders in
-vendor/image (PNG, JPEG, GIF). Each NAME.png/.jpg/.gif has a NAME.rgba
+"""Writes the small image fixtures in this directory for the std.image
+decoders Garlic uses (PNG, JPEG, GIF). Each NAME.png/.jpg/.gif has a NAME.rgba
 beside it: the expected decode as R, G, B, A bytes row by row, from this
 script's own arithmetic for PNG (lossless, exact) and from Pillow's decoder for
-JPEG and GIF. Fixture generator only; the tests are in color.ail.
+JPEG and GIF. Fixture generator only; the tests are in images/images.ail.
 
-    python3 vendor/image/testdata/make_fixtures.py
+    python3 images/testdata/make_fixtures.py
 """
 import os
 import struct

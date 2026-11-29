@@ -55,6 +55,9 @@ pub struct Scene
     pub probes List[Probe]
     ## Pictures drawn by the layout itself (inline SVG), by the `src` of their `Pic`.
     pub bits Map[str, images.Bitmap]
+    ## Background pictures the layout would draw once their size is known
+    ## (not in `sizes` yet), by address: fetch them and lay out again.
+    pub wants List[str]
 
 ## A text run whose width the host can measure (docs/spec/std-app.md,
 ## std.app.13).
@@ -1207,7 +1210,8 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         if v.trim() == "none" or v.trim() == "transparent"
             b.bg = none
     ## An icon cut out by a mask picture (`mask-image: url(...)`) is not
-    ## drawn as the solid box under it (review W7) until masks are painted.
+    ## drawn as the solid box under it (review W7): `block` paints the mask
+    ## picture in the background colour instead (`mask_pics`).
     for name in ["mask-image", "-webkit-mask-image", "mask", "-webkit-mask"]
         if (cs.get(name) else "").contains("url(")
             b.bg = none
@@ -1405,6 +1409,8 @@ struct Float
 struct Ctx
     d html.Doc
     svgs Map[str, images.Bitmap]
+    ## Background pictures whose size is not known yet (`Scene.wants`).
+    wants List[str]
     sheet css.Sheet
     ## The document's selector-matching facts (`css.prepare`).
     prep css.Matcher
@@ -2411,7 +2417,266 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
                 k = fmin(k, 1.0)
             a.pw = nw * k
             a.ph = nh * k
+        ## An SVG file is drawn at the size it is shown, for a Retina
+        ## screen, not stretched from its own (`images.svg_key`).
+        if nat.len() > 2 and nat[2] == 1
+            a.src = images.svg_key(
+                at,
+                (a.pw * 2.0).round().to_int().max(1),
+                (a.ph * 2.0).round().to_int().max(1),
+            )
     a
+
+## The address in the first `url()` of `background-image`, else of the
+## `background` shorthand: the top layer (CSS Backgrounds 3 §2.2); "" when
+## neither names a picture.
+fn background_url(cs Map[str, str]) str
+    if v := cs.get("background-image")
+        return css_url(v)
+    css_url(cs.get("background") else "")
+
+## The address inside the first `url(...)` of `v`, unquoted; "" for none.
+pub fn css_url(v str) str
+    at := v.find("url(") else return ""
+    cs := v.chars()
+    mut i := at + 4
+    while i < cs.len() and cs[i].is_space()
+        i += 1
+    if i < cs.len() and (cs[i] == '"' or cs[i] == '\'')
+        q := cs[i]
+        mut j := i + 1
+        while j < cs.len() and cs[j] != q
+            j += 1
+        return cs[i + 1..j].join("")
+    mut j := i
+    while j < cs.len() and cs[j] != ')'
+        j += 1
+    cs[i..j].join("").trim()
+
+## The `Pic`s that paint background picture `raw` (as written) on the box
+## at (`x`, `y`), `w` by `h` (its border box), with `borders` top, right,
+## bottom, left: `background-size` (`cover`, `contain`, lengths,
+## percentages, `auto`) and `background-position` (keywords, lengths,
+## percentages) in the padding box (CSS Backgrounds 3 §3.6, §3.9).
+## `no-repeat` draws one picture, a repeat as many whole tiles as fit (the
+## partial tiles at the edges are left out). With no clip operation in
+## `draw.Op` a picture is only drawn where it stays inside the box, except
+## `cover`, which is stretched to the box. A picture whose size is not
+## known yet is put in `wants` and draws nothing this time. With `ink` 0
+## or more the picture is a mask (`mask_layer`): its `Pic` names the
+## picture painted in that colour (`images.mask_key`).
+fn Ctx.background_pics(
+    mut self,
+    raw str,
+    cs Map[str, str],
+    st St,
+    x float,
+    y float,
+    w float,
+    h float,
+    borders List[float],
+    ink int,
+) List[draw.Op]
+    at := if raw.starts_with("data:") then raw else page.resolve(self.url, raw)
+    src := if ink >= 0 then images.mask_key(at, ink) else at
+    nat := self.pics.get(at) else
+        if self.wants.len() < MAX_WANTS and not self.wants.contains(at)
+            self.wants.push(at)
+        return []
+    if nat[0] <= 0 or nat[1] <= 0 or w < 1.0 or h < 1.0
+        return []
+    nw := nat[0].to_float()
+    nh := nat[1].to_float()
+    px := x + borders[3]
+    py := y + borders[0]
+    pw := fmax(w - borders[1] - borders[3], 1.0)
+    ph := fmax(h - borders[0] - borders[2], 1.0)
+    size := background_size(cs)
+    if size == "cover"
+        return [draw.Op.Pic(x: px, y: py, w: pw, h: ph, src: src)]
+    mut dw := nw
+    mut dh := nh
+    if size == "contain"
+        k := fmin(pw / nw, ph / nh)
+        dw = nw * k
+        dh = nh * k
+    else
+        parts := tokens(size)
+        sw := if parts.len() > 0 then length(parts[0], st.size, pw) else none
+        sh := if parts.len() > 1 then length(parts[1], st.size, ph) else none
+        if bw := sw
+            dw = bw
+            dh = if bh := sh then bh else nh * bw / nw
+        elif bh := sh
+            dh = bh
+            dw = nw * bh / nh
+    if dw < 1.0 or dh < 1.0
+        return []
+    pos := background_position(cs, st.size, pw - dw, ph - dh)
+    rep := background_repeat(cs)
+    mut xs := [pos.0]
+    mut ys := [pos.1]
+    if rep.0 and dw < pw
+        xs = tiles(pos.0, dw, pw)
+    if rep.1 and dh < ph
+        ys = tiles(pos.1, dh, ph)
+    if xs.len() * ys.len() > MAX_TILES
+        return []
+    mut out := List[draw.Op]()
+    for ty in ys
+        for tx in xs
+            if tx >= -0.5 and ty >= -0.5 and tx + dw <= pw + 0.5 and ty + dh <= ph + 0.5
+                out.push(draw.Op.Pic(x: px + tx, y: py + ty, w: dw, h: dh, src: src))
+    out
+
+## The address in the first `url()` of `mask-image`, else of the `mask`
+## shorthand, with or without the `-webkit-` prefix; "" for none.
+fn mask_url(cs Map[str, str]) str
+    for name in ["mask-image", "-webkit-mask-image", "mask", "-webkit-mask"]
+        if v := cs.get(name)
+            return css_url(v)
+    ""
+
+## The mask properties of `cs` under the background names
+## `background_pics` reads (`mask-size` as `background-size`, and so on).
+fn mask_layer(cs Map[str, str]) Map[str, str]
+    mut out := Map[str, str]()
+    for part in ["size", "position", "repeat"]
+        for name in ["mask-{part}", "-webkit-mask-{part}"]
+            if v := cs.get(name)
+                out["background-{part}"] = v
+                break
+    for name in ["mask", "-webkit-mask"]
+        if v := cs.get(name)
+            out["background"] = v
+            break
+    out
+
+## The colour a mask paints in: the element's background colour (often
+## `currentColor`), else none.
+fn mask_color(cs Map[str, str], st St) int?
+    v := cs.get("background-color") else (cs.get("background") else "")
+    for t in tokens(with_current(v, st.color))
+        if k := color_over(t, st.under)
+            return k
+    none
+
+## `background-size`, else the size after the `/` in the `background`
+## shorthand, lowercase; `auto` when neither gives one.
+fn background_size(cs Map[str, str]) str
+    if v := cs.get("background-size")
+        return v.trim().to_lower()
+    mut out := List[str]()
+    mut after := false
+    for t in tokens((cs.get("background") else "").to_lower())
+        if after
+            if t == "cover" or t == "contain" or t == "auto" or t.ends_with("%") or length(
+                t,
+                16.0,
+                0.0,
+            ) != none
+                out.push(t)
+                if out.len() == 2 or t == "cover" or t == "contain"
+                    break
+                continue
+            break
+        if at := t.find("/")
+            after = true
+            rest := t.slice(at + 1, t.chars().len())
+            if rest != ""
+                out.push(rest)
+                if rest == "cover" or rest == "contain"
+                    break
+    if out.len() == 0 then "auto" else out.join(" ")
+
+## The most background pictures one layout asks for.
+MAX_WANTS := 32
+
+## The most tiles one repeated background is drawn with.
+MAX_TILES := 400
+
+## The offsets of the whole tiles `step` long that fit in `0..room` when one
+## tile starts at `start`.
+fn tiles(start float, step float, room float) List[float]
+    mut k := ((0.0 - start) / step).ceil()
+    mut out := List[float]()
+    while start + k * step + step <= room + 0.5 and out.len() <= MAX_TILES
+        out.push(start + k * step)
+        k += 1.0
+    out
+
+## `background-repeat` (or the shorthand's keyword) as whether the picture
+## repeats across and down; `repeat` when none is given.
+fn background_repeat(cs Map[str, str])(bool, bool)
+    v := cs.get("background-repeat") else (cs.get("background") else "")
+    ts := tokens(v.to_lower())
+    if ts.contains("no-repeat")
+        return (false, false)
+    if ts.contains("repeat-x")
+        return (true, false)
+    if ts.contains("repeat-y")
+        return (false, true)
+    (true, true)
+
+## `background-position` (or the shorthand's position) as the offset of the
+## picture in the padding box, given the room `fw` by `fh` left beside it:
+## keywords, percentages of that room, and lengths from the left and top
+## (CSS Backgrounds 3 §3.6; the four-value form's edge offsets are not
+## read yet).
+fn background_position(cs Map[str, str], size float, fw float, fh float)(float, float)
+    mut words := List[str]()
+    if v := cs.get("background-position")
+        words = tokens(v.to_lower())
+    else
+        ## The shorthand: the position is the keywords and lengths before
+        ## a `/` (which starts the size).
+        for t in tokens((cs.get("background") else "").to_lower())
+            if t.starts_with("/")
+                break
+            part := t.split("/")[0]
+            if part == "left" or part == "right" or part == "top" or part == "bottom"
+                words.push(part)
+            elif part == "center"
+                or (not part.starts_with("url(") and length(part, size, 0.0) != none)
+                words.push(part)
+            if t.contains("/")
+                break
+    if words.len() == 0
+        return (0.0, 0.0)
+    mut horiz := List[str]()
+    mut vert := List[str]()
+    mut free := List[str]()
+    for t in words
+        if t == "left" or t == "right"
+            horiz.push(t)
+        elif t == "top" or t == "bottom"
+            vert.push(t)
+        elif t != "/" and not t.contains("/")
+            free.push(t)
+    ## One value: the other is `center` (§3.6).
+    mut hx := if horiz.len() > 0 then horiz[0] else ""
+    mut vy := if vert.len() > 0 then vert[0] else ""
+    if hx == "" and free.len() > 0
+        hx = free[0]
+        free = free[1..free.len()]
+    if vy == "" and free.len() > 0
+        vy = free[0]
+    if hx == ""
+        hx = "center"
+    if vy == ""
+        vy = "center"
+    (position_part(hx, size, fw), position_part(vy, size, fh))
+
+## One side of a background position: a keyword, a percentage of the room
+## `free` beside the picture, or a length.
+fn position_part(t str, size float, free float) float
+    if t == "left" or t == "top"
+        return 0.0
+    if t == "right" or t == "bottom"
+        return free
+    if t == "center"
+        return free / 2.0
+    length(t, size, free) else free / 2.0
 
 fn Ctx.control_atom(mut self, id int, st St) Atom?
     tag := self.d.nodes[id].tag
@@ -3154,7 +3419,11 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
     mut slot := -1
     mut top := self.y + self.pend
     positioned := bx.pos == "relative" or bx.pos == "absolute" or bx.pos == "fixed"
+    backdrop := background_url(cs)
+    masked := mask_url(cs)
     boxed := bx.boxed()
+        or backdrop != ""
+        or masked != ""
         or bx.padded()
         or bx.height != none
         or bx.min_height != none
@@ -3244,6 +3513,37 @@ fn Ctx.block(mut self, id int, parent St, x float, w float)
                 cw,
                 fmax(bottom - top - bx.bt - bx.bb, 0.0),
             )
+        if backdrop != "" and paints
+            ## The background picture goes over the background colour and
+            ## under the content (CSS Backgrounds 3 §2.11.1).
+            pics := self.background_pics(
+                backdrop,
+                cs,
+                st,
+                left,
+                top,
+                border_w,
+                bottom - top,
+                [bx.bt, bx.br, bx.bb, bx.bl],
+                -1,
+            )
+            for k in 0..pics.len()
+                self.ops.insert(o_in + k, pics[k])
+        if masked != "" and paints
+            if ink := mask_color(cs, st)
+                pics := self.background_pics(
+                    masked,
+                    mask_layer(cs),
+                    st,
+                    left,
+                    top,
+                    border_w,
+                    bottom - top,
+                    [bx.bt, bx.br, bx.bb, bx.bl],
+                    ink,
+                )
+                for k in 0..pics.len()
+                    self.ops.insert(o_in + k, pics[k])
         radius := if bx.radius < 0.0 then fmin(
             border_w,
             bottom - top,
@@ -5082,6 +5382,7 @@ pub fn layout_kept(
     mut c := Ctx(
         d,
         svgs: {},
+        wants: [],
         sheet: all,
         prep: css.prepare(d),
         url: page.base_of(d, url),
@@ -5138,6 +5439,7 @@ pub fn layout_kept(
         bg: c.canvas,
         probes: c.probes,
         bits: c.svgs,
+        wants: c.wants,
     )
 
 ## Each node's number for `Cascades`, by node id: for an element reached
@@ -5811,3 +6113,42 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     d.append(div, d.create("b"))
     s2 := kept_scene(d, mut kept)
     assert_eq(rect_in(s2, 0x0000ff).len(), 0)
+
+@test fn background_pictures_take_their_size_position_and_repeat()
+    src := "<style>body \{ margin: 0 } div \{ width: 200px; height: 80px } .a \{ background: #eee url(p.png) no-repeat right top } .b \{ width: 100px; height: 40px; background-image: url('t.png') } .c \{ width: 100px; height: 50px; background: url(p.png) center / contain no-repeat } .d \{ background-image: url(new.png) }</style><div class=a></div><div class=b></div><div class=c></div><div class=d></div>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///p.png"] = [40, 20]
+    sizes["file:///t.png"] = [20, 20]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut pics := List[List[float]]()
+    for op in s.ops
+        match op
+            Pic(x, y, w, h, _) => pics.push([x, y, w, h])
+            _ => continue
+    assert_eq(pics[0], [160.0, 0.0, 40.0, 20.0])
+    assert_eq(pics.len(), 1 + 10 + 1)
+    assert_eq(pics[1], [0.0, 80.0, 20.0, 20.0])
+    assert_eq(pics[10], [80.0, 100.0, 20.0, 20.0])
+    assert_eq(pics[11], [0.0, 120.0, 100.0, 50.0])
+    assert_eq(s.wants, ["file:///new.png"])
+    assert_eq(css_url("url( \"a b.png\" ) no-repeat"), "a b.png")
+
+@test fn mask_icons_take_their_colour_and_svg_pictures_their_shown_size()
+    src := "<style>body \{ margin: 0; color: #ff0000 } i \{ display: block; width: 16px; height: 16px; background-color: currentColor; -webkit-mask: url(i.svg) no-repeat center / contain }</style><i></i><img src=a.svg width=40 height=20>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///i.svg"] = [8, 8, 1]
+    sizes["file:///a.svg"] = [8, 4, 1]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut pics := List[str]()
+    mut rects := List[List[float]]()
+    for op in s.ops
+        match op
+            Pic(x, y, w, h, at) =>
+                pics.push(at)
+                rects.push([x, y, w, h])
+            _ => continue
+    assert_eq(pics, [
+        images.mask_key("file:///i.svg", 0xff0000),
+        images.svg_key("file:///a.svg", 80, 40),
+    ])
+    assert_eq(rects[0], [0.0, 0.0, 16.0, 16.0])

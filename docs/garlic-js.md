@@ -292,8 +292,8 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   (base64 or percent-encoded, RFC 2397) with no host request.
   `createImageBitmap(blob)` asks `__imageDims` (`image.dims`, the header's
   size) and resolves an `ImageBitmap`; unknown bytes reject
-  `InvalidStateError`. It reads sizes only, not pixels, and WebP and AVIF
-  succeed once `vendor/image` `dims` knows them.
+  `InvalidStateError`. It reads sizes only, not pixels: PNG, JPEG, GIF and
+  WebP (std.image); AVIF rejects.
 - **WebSocket** is a JavaScript class over `__hostWs` (open, send, close).
   The browser (`ws/ws.ail`, RFC 6455 over `net.connect`/`net.connect_tls`)
   makes the connection with the page's origin and cookies, and delivers

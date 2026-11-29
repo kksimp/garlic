@@ -181,7 +181,7 @@ fn options() net.Options
 ## itself (an SVG often comes compressed; std.net.26).
 fn image_options() net.Options
     mut o := options()
-    o.headers["accept"] = "image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5"
+    o.headers["accept"] = "image/webp,image/apng,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5"
     o.headers.remove("accept-encoding")
     o
 
@@ -3883,6 +3883,7 @@ fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
             bg: 0xffffff,
             probes: [],
             bits: {},
+            wants: [],
         ),
         scene_stamp: -1,
         scene_w: 0.0,
@@ -4088,6 +4089,10 @@ fn Gui.pictures_near(self, limit int) Picked
             far = true
         elif out.len() < limit
             out.push(at)
+    ## Background pictures the layout asked for (`Scene.wants`).
+    for at in self.scene.wants
+        if out.len() < limit and not self.b.sizes.contains(at) and seen.add(at)
+            out.push(at)
     Picked(urls: out, far: far)
 
 ## Lays the page out in pixels again when the page or the window width has
@@ -4175,7 +4180,13 @@ fn Gui.mark_fresh(mut self)
         return
     for op in self.display()
         src := pic_src(op)
-        if src != "" and self.b.bits.contains(src) and not self.sent.contains(src)
+        ## A mask, or an SVG file at its shown size, is made from its decoded
+        ## picture (`images.derive`).
+        if src != "" and images.derive(
+            src,
+            mut self.b.sizes,
+            mut self.b.bits,
+        ) and not self.sent.contains(src)
             self.fresh.add(src)
 
 ## The address of picture `op`, "" for any other operation.
@@ -6021,8 +6032,24 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     )
     spent(b.perf, "fetch.images", t_images)
     t_pixels := time.now_ms()
-    s := b.lay_pixels(width)
+    mut s := b.lay_pixels(width)
     spent(b.perf, "layout.pixels", t_pixels)
+    if s.wants.len() > 0
+        ## Background pictures: their sizes place them, so fetch and lay out again.
+        t_bg := time.now_ms()
+        _ := images.prefetch_list(
+            s.wants,
+            b.url,
+            b.cj,
+            image_options(),
+            mut b.sizes,
+            mut b.bits,
+            images.new_tally(),
+        )
+        spent(b.perf, "fetch.images", t_bg)
+        t_again := time.now_ms()
+        s = gfx.layout_with(b.doc, b.url, width, b.sheet, b.sizes)
+        spent(b.perf, "layout.pixels", t_again)
     print("canvas #{s.bg.to_hex().pad_left(6, '0')} height {s.height.round()} ops {s.ops.len()} links {s.hits.len()}")
     if ops
         for op in s.ops
@@ -7535,7 +7562,7 @@ fn bench_kept(d html.Doc, pixels css.Sheet)
     assert(dot)
 
 @test fn pictures_without_sizes_take_their_own_from_the_fetched_header()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     d := html.parse("<img src=gray8.png><img src=jpeg420.jpg height=58><img src=missing.png>")
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, images.Bitmap]()
@@ -7606,7 +7633,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     assert_eq(b.message, "no page to go forward to")
 
 @test fn decoded_pictures_go_to_the_host_once()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 300.0, 8.0, 16.0)
     a.g.pixel = true
     a.g.b.doc = html.parse("<img src=gray8.png>")
@@ -7620,7 +7647,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     assert_eq(bitmap_data_lens(second)[0][2], 0)
 
 @test fn a_picture_scrolled_into_view_after_it_was_decoded_still_gets_its_data()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 100.0, 8.0, 16.0)
     a.g.pixel = true
     a.g.b.doc = html.parse("<div style='height: 600px'>top</div><img src=gray8.png>")
@@ -8722,7 +8749,7 @@ fn pic_box(op draw.Op) List[float]
         Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => []
 
 @test fn pictures_still_coming_keep_their_room_and_arrive_in_a_step()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 300.0, 8.0, 16.0)
     a.g.pixel = true
     a.g.b.lazy_pics = true
@@ -8749,7 +8776,7 @@ fn pic_box(op draw.Op) List[float]
     assert(not a.steps_left())
 
 @test fn pictures_in_the_room_they_reserved_need_no_new_layout()
-    dir := "{env.cwd()}/vendor/image/testdata"
+    dir := "{env.cwd()}/images/testdata"
     for case in [("width=37 height=29", 0), ("width=20 height=20", 1)]
         mut a := Garlic.new(
             Browser.new("file://{dir}/missing.html", 100, 32),
