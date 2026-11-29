@@ -1359,6 +1359,9 @@ struct Ctx
     view_h float
     ## Whether each element is drawn at all (`Ctx.shows`), by node.
     shown Map[int, bool]
+    ## Selector cascades worked out by this layout (`css.cascade_with`
+    ## calls), not taken from `Cascades`.
+    calls int
 
 CONTROLS := {"button", "input", "select", "textarea"}
 FLOW_FLEX := {"flex", "inline-flex"}
@@ -1529,6 +1532,7 @@ fn Ctx.cascaded(mut self, id int) Map[str, str]
     if cached := self.cascades.get(id)
         return cached
     r := css.cascade_with(self.d, id, self.sheet, self.prep)
+    self.calls += 1
     self.cascades[id] = r
     r
 
@@ -4245,6 +4249,63 @@ pub fn layout_env(
     meas Map[str, float],
     editing int,
 ) Scene
+    mut fresh := no_cascades()
+    layout_kept(d, url, width, height, all, "", sizes, meas, editing, mut fresh)
+
+# ---- Cascades kept across layouts --------------------------------------------
+#
+# A window lays one page out many times (script changes, pictures, measured
+# text, a caret). Selector matching is most of a layout's style work, and an
+# element's cascade (`css.cascade_with`) depends only on the sheet and on
+# what the matcher reads of the tree: the element's type and attributes, its
+# ancestors', its earlier siblings', its place among its siblings and their
+# types, and whether it is empty. `prints` folds exactly those into one
+# number per element, top down, so a change to a node changes the number of
+# the node, its descendants and its following siblings (and theirs), and
+# nothing else. A layout keeps every cascade whose element's number and
+# sheet are unchanged (plan-efficiency item 8; Blink's style invalidation
+# does the same with dirty bits). The resolved styles (variables, viewport
+# units) are kept by the same rule: the window size is part of `key`.
+
+## The cascades of the last layout, valid for the sheet named by `key`:
+## each element's `prints` number and its cascade, and how many cascades
+## the last layout worked out (the rest it took from here).
+pub struct Cascades
+    pub key str
+    fps List[int]
+    cascades Map[int, Map[str, str]]
+    styles Map[int, Map[str, str]]
+    pub calls int
+
+## No kept cascades.
+pub fn no_cascades() Cascades
+    Cascades(key: "", fps: [], cascades: {}, styles: {}, calls: 0)
+
+## `layout_env`, taking the cascades of `kept` that still hold for the
+## sheet named `key` and leaving this layout's in it ("" keeps none).
+pub fn layout_kept(
+    d html.Doc,
+    url str,
+    width float,
+    height float,
+    all css.Sheet,
+    key str,
+    sizes Map[str, List[int]],
+    meas Map[str, float],
+    editing int,
+    mut kept Cascades,
+) Scene
+    fps := prints(d)
+    mut start := Map[int, Map[str, str]]()
+    mut start_styles := Map[int, Map[str, str]]()
+    if key != "" and key == kept.key
+        for id in kept.cascades.keys()
+            if id < fps.len() and id < kept.fps.len() and fps[id] != 0 and fps[id] == kept.fps[id]
+                start[id] = kept.cascades[id]
+                ## An unchanged number means unchanged ancestors, so the
+                ## variables and inherited values the style read are too.
+                if st := kept.styles.get(id)
+                    start_styles[id] = st
     base := St(
         color: INK,
         size: 16.0,
@@ -4281,8 +4342,8 @@ pub fn layout_env(
         marker: "",
         marker_x: 0.0,
         canvas: 0xffffff,
-        styles: {},
-        cascades: {},
+        styles: start_styles,
+        cascades: start,
         var_owner: {},
         var_vals: {},
         force_h: -1.0,
@@ -4303,6 +4364,7 @@ pub fn layout_env(
         view_w: width,
         view_h: height,
         shown: {},
+        calls: 0,
     )
     ## `color-scheme: ... dark` on the root: the screen is dark, so the
     ## default text is light (CSS Color Adjust 1). The root's cascade is kept
@@ -4313,6 +4375,7 @@ pub fn layout_env(
             st.color = 0xe8e8e8
     c.block(0, st, 0.0, width)
     c.settle()
+    kept = Cascades(key: key, fps: fps, cascades: c.cascades, styles: c.styles, calls: c.calls)
     Scene(
         ops: c.ops,
         hits: c.hits,
@@ -4322,6 +4385,54 @@ pub fn layout_env(
         probes: c.probes,
         bits: c.svgs,
     )
+
+## Each node's number for `Cascades`, by node id: for an element reached
+## from the root, its type, attributes, place among its parent's elements,
+## the types of all of them, whether it has children or text, its parent's
+## number and its previous element sibling's; 0 for anything else.
+fn prints(d html.Doc) List[int]
+    n := d.nodes.len()
+    mut fp := [0 for _ in 0..n]
+    if n == 0
+        return fp
+    fp[0] = 1
+    mut seen := [false for _ in 0..n]
+    seen[0] = true
+    mut stack := [0]
+    while stack.len() > 0
+        p := stack.pop() else break
+        mut types := fp[p]
+        for c in d.nodes[p].children
+            if c >= 0 and c < n and d.nodes[c].kind == Element
+                types = fold(types, d.nodes[c].tag)
+        mut prev := 0
+        mut pos := 0
+        for c in d.nodes[p].children
+            if c < 0 or c >= n or seen[c] or d.nodes[c].kind != Element
+                continue
+            seen[c] = true
+            pos += 1
+            mut h := fold(types, d.nodes[c].tag).wrapping_mul(31) ^ prev
+            for a in d.nodes[c].attrs
+                h = fold(fold(h, a.name), a.value)
+            h = h.wrapping_mul(1099511628211) ^ pos
+            h = h.wrapping_mul(1099511628211) ^ fill_of(d, c)
+            fp[c] = if h == 0 then 1 else h
+            prev = fp[c]
+            stack.push(c)
+    fp
+
+## `h` with text `t` folded in, order mattering.
+fn fold(h int, t str) int
+    h.wrapping_mul(1099511628211) ^ hash.hash64(t)
+
+## What `:empty` reads of element `id`: 0 when it has no element and no
+## non-empty text, else its number of children.
+fn fill_of(d html.Doc, id int) int
+    for k in d.nodes[id].children
+        if d.nodes[k].kind == Element or (d.nodes[k].kind == Text and d.nodes[k].text != "")
+            return d.nodes[id].children.len()
+    0
 
 ## The link or control under point (`x`, `y`) of the page, if any.
 pub fn Scene.hit_at(self, x float, y float) Hit?
@@ -4769,3 +4880,41 @@ fn pics_in(s Scene) List[List[float]]
     assert_near(rect_in(s, 0x00ff00)[2], 300.0, 0.5)
     assert_near(rect_in(s, 0x0000ff)[3], 30.0, 0.5)
     assert_eq(text_at(s, "l3").len(), 0)
+
+## `layout_kept` of `d` 800 by 600 with its own `<style>` sheet, keeping `kept`.
+fn kept_scene(d html.Doc, mut kept Cascades) Scene
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+
+@test fn a_second_layout_keeps_the_cascades_a_change_leaves_alone()
+    mut src := "<style>p \{ color: #000000 } .hot \{ background: #ff0000 }</style>"
+    for k in 0..200
+        src = "{src}<div><p id=p{k}>para {k}</p></div>"
+    mut d := html.parse(src)
+    mut kept := no_cascades()
+    _ := kept_scene(d, mut kept)
+    first := kept.calls
+    assert(first > 400)
+    leaf := d.all("p")[150]
+    d.set_attr(leaf, "class", "hot")
+    s := kept_scene(d, mut kept)
+    assert(kept.calls * 20 < first)
+    assert_eq(rect_in(s, 0xff0000).len(), 4)
+
+@test fn kept_cascades_follow_sibling_and_place_changes()
+    src := "<style>.a ~ p \{ background: #00ff00 } p:last-child \{ background: #0000ff }</style><div><i id=i>x</i><p>one</p><p id=q>two</p></div>"
+    mut d := html.parse(src)
+    mut kept := no_cascades()
+    s0 := kept_scene(d, mut kept)
+    assert_eq(rect_in(s0, 0x00ff00).len(), 0)
+    i := d.first("i") else
+        assert(false)
+        return
+    d.set_attr(i, "class", "a")
+    s1 := kept_scene(d, mut kept)
+    assert_eq(rect_in(s1, 0x00ff00).len(), 4)
+    ## A new last child: the old one is no longer `:last-child`.
+    div := d.nodes[i].parent
+    d.append(div, d.create("b"))
+    s2 := kept_scene(d, mut kept)
+    assert_eq(rect_in(s2, 0x0000ff).len(), 0)
