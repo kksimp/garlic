@@ -110,23 +110,34 @@ way the editor's screen does (ADR 0181).
   `repaints.during.load`, `relayouts`, `relayouts.skipped`, `sheet.builds`
   (page sheets built: one per style version, `css.style_version`, not one
   per layout),
-  `layouts.pixels`, `images` (pictures taken by the window's steps). Image
+  `layouts.pixels`, `cascade.calls` (element cascades the pixel layouts
+  worked out, not kept from an earlier layout), `images` (pictures taken
+  by the window's steps), `first.picture.ms` (from the start of the load
+  to the first picture the window took), `pictures.relayouts` (picture
+  batches whose sizes moved the layout), `fetched.ahead` (scripts taken
+  from the background fetch). Image
   and favicon requests are timed but not counted as `requests` (they go
   through `images` and `favicon`). Clocks are `time.now_ms`, so phases
   under a millisecond show as 0.
 - **Loading in steps** (the window): a load is a few steps, and the window
   sends a frame after each, handling the clicks, scrolls and keys that came
   meanwhile before the next: (1) the document is fetched and parsed, its
-  style sheets fetched, and it is laid out with `<noscript>` hidden: this
-  frame is the first paint; (2) its scripts and modules are fetched and its
-  engine started; (3) its load runs in slices of about 40 ms
+  style sheets fetched, its scripts sent to the background fetch, and it is
+  laid out with `<noscript>` hidden: this frame is the first paint (the
+  first page of a window waits for the host's page size, not laid out
+  first at a guessed one; the pixel window lays the text cells out only in
+  (5)); (2) its scripts come from the background (the step waits for the
+  `fetched` event, not blocking the window), its modules are fetched and
+  its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
   XMLHttpRequest replies, inserted scripts, modules, sockets, workers) is
   answered, in slices too; a refresh or a script navigation is another (1)
   to (4); (5) the page as the scripts left it is laid out with its sheets
-  (the ones (1) fetched are not fetched again); then the favicon, and the
-  pictures near the window, six per step, each step laying the page out
-  again. Until a picture arrives its `<img>` keeps the room its `width` and
+  (the ones (1) fetched are not fetched again); then the favicon. From the
+  first frame on, the pictures near the window go to the background a
+  batch of sixteen at a time and are taken between script slices; a batch
+  lays the page out again only when a picture's shape differs from the room
+  it was drawn in (during the load, with the next repaint). Until a picture arrives its `<img>` keeps the room its `width` and
   `height` (or CSS) give, drawn as a light placeholder, and one with neither
   has no room. `Browser.step` runs a step; `Garlic.continue_load` asks a
   small task (`step_poster`) to post the next `load-step` event, because
@@ -147,8 +158,10 @@ way the editor's screen does (ADR 0181).
   frame, and runs the next slice. Escape stops the load and keeps the page
   as its scripts left it, with its engine; a link or a typed address leaves
   it. Between slices the page is laid out again only when the scripts
-  changed it and at most every 250 ms (`REPAINT_MS`), with the first
-  frame's sheets. Not cut: one script or one timer callback that runs for
+  changed it and at most every 250 ms (`REPAINT_MS`), or every four
+  layouts' time when a layout takes longer (`repaint_gap`), with the first
+  frame's sheets. Text widths the host measures during a load are laid out
+  with the next repaint, or at the load's end, not in a layout of their own. Not cut: one script or one timer callback that runs for
   seconds, since the engine walks the syntax tree recursively and keeps no
   state a slice could resume from; a step budget inside a script needs a
   resumable interpreter (a bytecode loop or explicit frames). A canvas a
@@ -186,15 +199,39 @@ way the editor's screen does (ADR 0181).
   TLS handshake: MDN `fetch.sheets` 2.5-3.1 s, now about 50 ms; BBC lost
   6-11 of 52 requests per load, now none. Rejected: keeping the HTTP/1.1
   lanes (no HTTP/2, a handshake per origin per lane and batch).
+- **Background fetches** (the window): two tasks (`fetcher`) take jobs from
+  two queues, the page's scripts (with its module preloads) once its
+  render-blocking sheets are in, and the pictures near the window once its first frame
+  is laid out, and post a `fetched` event when one is done
+  (`Garlic.take_fetched`). A job carries plain values (a copy of the jar);
+  the window applies cookies and cache entries in document order, as a
+  side-by-side batch does (`fetch_gots_with`). Results carry their load's
+  serial; those of a load that was left are dropped. A load waits at most
+  30 s for its scripts before fetching them itself. Headless loads fetch
+  inline, as before. Wikipedia Web_browser: pictures used to wait for the
+  load's end (about 5 s); the first is now taken while the scripts run.
 - **Priorities**: render-blocking sheets are fetched first (with the first
-  frame), then the scripts in document order, then, after the load, the
-  pictures. Before a scroll the window fetches only the pictures near what
+  frame), the scripts beside them, then the pictures, during the load. Before a scroll the window fetches only the pictures near what
   it shows (from half a screen above the window to a screen below it, so
   the first two screens of a page not yet scrolled, `near_view`); a
   picture not laid out yet (no size known) takes the box of its element or
   nearest drawn ancestor. The rest keep their placeholders until a scroll
   of a quarter window or more brings them near (`Gui.picture_step`).
   Headless, every picture is fetched as before.
+- **Cascades kept across layouts** (`gfx.layout_kept`, `Gui.casc`): each
+  element's selector cascade and resolved style are kept for the next layout
+  with the same sheet and window size. A number per element (`gfx.prints`)
+  folds in everything matching reads: its type and attributes, its place
+  among its siblings and their types, whether it is empty, its parent's
+  number and its previous element sibling's; a cascade is reused when the
+  number is unchanged, so a change invalidates the node, its descendants
+  and its following siblings. `garlic --bench FILE` prints the second
+  layout after one attribute change (`gfx kept`): Wikipedia's Web_browser
+  page works out 23 of 3,760 cascades again. A class change on the root
+  (Wikipedia's `client-js`) still recomputes everything. Rejected: the
+  document's `changed` list (a node is listed once per load, and the window
+  lays out fresh copies of the load's tree), and Blink-style invalidation
+  sets per attribute (more code than the gain at this size).
 - **Style sharing across layouts**: the page's sheet (linked sheets plus
   `<style>` rules, all indexed) is built once per style version: the linked
   sheets' generation and a hash of every `<style>` element's `media`, text
