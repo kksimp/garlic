@@ -76,6 +76,11 @@ pub struct Lexer
     line int
     ## Offset of the first character of `line`.
     line_start int
+    ## The token `scan` read, written in place so that reading one
+    ## allocates no token.
+    pub t Token
+    ## The last name `name` read used `\u` escapes.
+    name_escaped bool
 
 pub fn new_lexer(source str) Lexer
     src := source.chars()
@@ -112,6 +117,23 @@ pub fn new_lexer(source str) Lexer
         pos: 0,
         line: 1,
         line_start: 0,
+        t: Token(
+            kind: Eof,
+            text: "",
+            raw: "",
+            num: 0,
+            escaped: false,
+            tail: false,
+            bad_escape: false,
+            octal: false,
+            big: false,
+            start: 0,
+            end: 0,
+            line: 1,
+            col: 1,
+            nl_before: false,
+        ),
+        name_escaped: false,
     )
 
 ## Line terminators (§12.3): LF, CR, LS, PS.
@@ -182,23 +204,39 @@ pub fn Lexer.reset(mut self, t Token)
     self.line = t.line
     self.line_start = t.start - t.col + 1
 
-fn Lexer.token(self, kind Kind, txt str, start int, line_no int, col int, nl bool) Token
-    Token(
-        kind: kind,
-        text: txt,
-        raw: "",
-        num: 0,
-        escaped: false,
-        tail: false,
-        bad_escape: false,
-        octal: false,
-        big: false,
-        start: start,
-        end: self.pos,
-        line: line_no,
-        col: col,
-        nl_before: nl,
-    )
+## Make `t` the token `src[start..pos]`, with no flags set.
+fn Lexer.emit(mut self, kind Kind, txt str, start int, line_no int, col int, nl bool)
+    self.t.kind = kind
+    self.t.text = txt
+    self.t.raw = ""
+    self.t.num = 0
+    self.t.escaped = false
+    self.t.tail = false
+    self.t.bad_escape = false
+    self.t.octal = false
+    self.t.big = false
+    self.t.start = start
+    self.t.end = self.pos
+    self.t.line = line_no
+    self.t.col = col
+    self.t.nl_before = nl
+
+## Copy token `from` into `to` field by field, in place.
+pub fn set_token(mut to Token, from Token)
+    to.kind = from.kind
+    to.text = from.text
+    to.raw = from.raw
+    to.num = from.num
+    to.escaped = from.escaped
+    to.tail = from.tail
+    to.bad_escape = from.bad_escape
+    to.octal = from.octal
+    to.big = from.big
+    to.start = from.start
+    to.end = from.end
+    to.line = from.line
+    to.col = from.col
+    to.nl_before = from.nl_before
 
 ## Skip white space and comments (§12.2-12.4); whether a line terminator
 ## was crossed. A `/* */` comment holding one counts as one (§12.4).
@@ -252,27 +290,34 @@ fn Lexer.html_comment(self, line_start_seen bool) bool
             and self.at(self.pos + 3) == '-'
     c == '-' and self.at(self.pos + 1) == '-' and self.at(self.pos + 2) == '>' and line_start_seen
 
-## The next token. `regex` is the goal: a `/` starts a regular expression
-## (InputElementRegExp) instead of being a division.
+## The next token, as a value (`scan` reads it into `t`).
 pub fn Lexer.next(mut self, regex bool) Token ! JsError
+    self.scan(regex)?
+    self.t
+
+## Read the next token into `t`. `regex` is the goal: a `/` starts a
+## regular expression (InputElementRegExp) instead of being a division.
+pub fn Lexer.scan(mut self, regex bool) ! JsError
     nl := self.skip_space()?
     start := self.pos
     line_no := self.line
     col := self.pos - self.line_start + 1
     if self.done()
-        return self.token(Eof, "", start, line_no, col, nl)
+        self.emit(Eof, "", start, line_no, col, nl)
+        return
     c := self.cur()
     if id_start(c) or c == '\\'
         word := self.name()?
-        mut t := self.token(Name, word.text, start, line_no, col, nl)
-        t.escaped = word.escaped
-        return t
+        self.emit(Name, word, start, line_no, col, nl)
+        self.t.escaped = self.name_escaped
+        return
     if c == '#'
         self.pos += 1
         if not id_start(self.cur()) and self.cur() != '\\'
             return self.fail("Invalid or unexpected token", start)
         word := self.name()?
-        return self.token(Priv, word.text, start, line_no, col, nl)
+        self.emit(Priv, word, start, line_no, col, nl)
+        return
     if c.is_digit() or c == '.' and self.at(self.pos + 1).is_digit()
         return self.number(start, line_no, col, nl)
     if c == '"' or c == '\''
@@ -285,14 +330,16 @@ pub fn Lexer.next(mut self, regex bool) Token ! JsError
             return self.regexp(start, line_no, col, nl)
         if self.at(self.pos + 1) == '='
             self.pos += 2
-            return self.token(Punct, "/=", start, line_no, col, nl)
+            self.emit(Punct, "/=", start, line_no, col, nl)
+            return
         self.pos += 1
-        return self.token(Punct, "/", start, line_no, col, nl)
+        self.emit(Punct, "/", start, line_no, col, nl)
+        return
     p := self.punctuator(c)
     if p == ""
         return self.fail("Invalid or unexpected token", start)
     self.pos += p.byte_len()
-    self.token(Punct, p, start, line_no, col, nl)
+    self.emit(Punct, p, start, line_no, col, nl)
 
 ## The punctuator at `pos` (§12.8), longest match, dispatched on its first
 ## character `c`; "" for none. The texts are constants, shared by every
@@ -396,19 +443,15 @@ fn Lexer.byte_offset(self, i int) int
             hi = mid
     if lo == 0 then i else i + self.wide_extra[lo - 1]
 
-## A scanned name and whether it used escapes.
-struct Word
-    text str
-    escaped bool
-
 ## IdentifierName (§12.7), with `\uXXXX` and `\u{X}` escapes.
-fn Lexer.name(mut self) Word ! JsError
+fn Lexer.name(mut self) str ! JsError
     # Most names have no escapes: scan them and slice the source.
     begin := self.pos
     while not self.done() and self.cur() != '\\' and id_part(self.cur())
         self.pos += 1
     if self.cur() != '\\'
-        return Word(text: self.text_of(begin, self.pos), escaped: false)
+        self.name_escaped = false
+        return self.text_of(begin, self.pos)
     self.pos = begin
     mut out := List[char]()
     mut escaped := false
@@ -434,7 +477,8 @@ fn Lexer.name(mut self) Word ! JsError
             self.pos += 1
         else
             break
-    Word(text: out.join(""), escaped: escaped)
+    self.name_escaped = escaped
+    out.join("")
 
 ## After `\u`: `XXXX` or `{X...}` (§12.9.4), as a code point.
 fn Lexer.unicode_escape(mut self, at_escape int) int ! JsError
@@ -470,7 +514,7 @@ fn Lexer.hex(mut self, n int, at_escape int, msg str) int ! JsError
 
 ## NumericLiteral (§12.9.3): decimal, `0x`, `0o`, `0b`, `_` separators,
 ## and Annex B's legacy octal `017`. BigInt (`10n`) is not supported yet.
-fn Lexer.number(mut self, start int, line_no int, col int, nl bool) Token ! JsError
+fn Lexer.number(mut self, start int, line_no int, col int, nl bool) ! JsError
     mut value := 0.0
     mut octal := false
     mut radix_lit := 10
@@ -524,13 +568,12 @@ fn Lexer.number(mut self, start int, line_no int, col int, nl bool) Token ! JsEr
                 frac = "0"
             value = "{int_part}.{frac}{exp}".to_float() else 0.0
     if self.cur() == 'n'
-        return self.bigint_literal(start, line_no, col, nl, radix_lit, real or octal)?
+        return self.bigint_literal(start, line_no, col, nl, radix_lit, real or octal)
     if id_start(self.cur()) or self.cur().is_digit() or self.cur() == '\\'
         return self.fail("Invalid or unexpected token", self.pos)
-    mut t := self.token(Num, self.text_of(start, self.pos), start, line_no, col, nl)
-    t.num = value
-    t.octal = octal
-    t
+    self.emit(Num, self.text_of(start, self.pos), start, line_no, col, nl)
+    self.t.num = value
+    self.t.octal = octal
 
 ## `123n`, `0xFFn` (§12.9.3 BigInt literals) as a number token with `big` set
 ## and the value in decimal digits as its text.
@@ -542,7 +585,7 @@ fn Lexer.bigint_literal(
     nl bool,
     radix int,
     bad bool,
-) Token ! JsError
+) ! JsError
     if bad
         return self.fail("Invalid or unexpected token", start)
     mut body := self.text_of(start, self.pos).replace("_", "")
@@ -555,9 +598,8 @@ fn Lexer.bigint_literal(
     self.pos += 1
     if id_start(self.cur()) or self.cur().is_digit() or self.cur() == '\\'
         return self.fail("Invalid or unexpected token", self.pos)
-    mut t := self.token(Num, v.to_text(), start, line_no, col, nl)
-    t.big = true
-    t
+    self.emit(Num, v.to_text(), start, line_no, col, nl)
+    self.t.big = true
 
 ## A `0` and digits that include an 8 or a 9 (Annex B NonOctalDecimalIntegerLiteral).
 fn Lexer.legacy_decimal(self) bool
@@ -603,7 +645,7 @@ fn Lexer.radix_digits(mut self, radix int, start int) float ! JsError
     value
 
 ## StringLiteral (§12.9.4), opened by `quote`.
-fn Lexer.string(mut self, close char, start int, line_no int, col int, nl bool) Token ! JsError
+fn Lexer.string(mut self, close char, start int, line_no int, col int, nl bool) ! JsError
     self.pos += 1
     # No escape before the closing quote: the value is a slice of the source.
     begin := self.pos
@@ -611,7 +653,8 @@ fn Lexer.string(mut self, close char, start int, line_no int, col int, nl bool) 
         c := self.cur()
         if c == close
             self.pos += 1
-            return self.token(Str, self.text_of(begin, self.pos - 1), start, line_no, col, nl)
+            self.emit(Str, self.text_of(begin, self.pos - 1), start, line_no, col, nl)
+            return
         if c == '\\' or c == '\n' or c == '\r'
             break
         self.pos += 1
@@ -636,9 +679,8 @@ fn Lexer.string(mut self, close char, start int, line_no int, col int, nl bool) 
         else
             out.push(c)
             self.pos += 1
-    mut t := self.token(Str, out.join(""), start, line_no, col, nl)
-    t.octal = octal
-    t
+    self.emit(Str, out.join(""), start, line_no, col, nl)
+    self.t.octal = octal
 
 ## A decoded escape: its code point (none for a line continuation), and
 ## whether it was a legacy octal escape.
@@ -738,7 +780,7 @@ fn push_code(mut out List[char], code int)
 
 ## A template chunk (§12.9.6), from after its opening backquote or `}` to
 ## its closing backquote (`tail`) or `${`.
-fn Lexer.template(mut self, start int, line_no int, col int, nl bool) Token ! JsError
+fn Lexer.template(mut self, start int, line_no int, col int, nl bool) ! JsError
     # No escape and no CR: the cooked and raw values are one slice of the source.
     begin := self.pos
     begin_line := self.line
@@ -749,10 +791,10 @@ fn Lexer.template(mut self, start int, line_no int, col int, nl bool) Token ! Js
             body := self.text_of(begin, self.pos)
             tail := c == '`'
             self.pos += if tail then 1 else 2
-            mut t := self.token(Template, body, start, line_no, col, nl)
-            t.raw = body
-            t.tail = tail
-            return t
+            self.emit(Template, body, start, line_no, col, nl)
+            self.t.raw = body
+            self.t.tail = tail
+            return
         if c == '\\' or c == '\r'
             break
         if is_line_term(c)
@@ -798,11 +840,10 @@ fn Lexer.template(mut self, start int, line_no int, col int, nl bool) Token ! Js
             cooked.push(c)
             raw.push(c)
             self.pos += 1
-    mut t := self.token(Template, cooked.join(""), start, line_no, col, nl)
-    t.raw = raw.join("")
-    t.tail = tail
-    t.bad_escape = bad
-    t
+    self.emit(Template, cooked.join(""), start, line_no, col, nl)
+    self.t.raw = raw.join("")
+    self.t.tail = tail
+    self.t.bad_escape = bad
 
 ## The raw text of `src[from..to]` with CR LF and CR as LF.
 fn Lexer.raw_text(self, mut out List[char], from int, to int)
@@ -821,16 +862,18 @@ fn Lexer.raw_text(self, mut out List[char], from int, to int)
 pub fn Lexer.template_continue(mut self, close Token) Token ! JsError
     self.reset(close)
     self.pos += 1
-    self.template(close.start, close.line, close.col, close.nl_before)
+    self.template(close.start, close.line, close.col, close.nl_before)?
+    self.t
 
 ## Scan again from a `/` or `/=` as a regular expression literal.
 pub fn Lexer.regex_at(mut self, slash Token) Token ! JsError
     self.reset(slash)
-    self.regexp(slash.start, slash.line, slash.col, slash.nl_before)
+    self.regexp(slash.start, slash.line, slash.col, slash.nl_before)?
+    self.t
 
 ## RegularExpressionLiteral (§12.9.5): `/body/flags`. The body's pattern
 ## syntax (§22.2) is checked when the expression is compiled, not here.
-fn Lexer.regexp(mut self, start int, line_no int, col int, nl bool) Token ! JsError
+fn Lexer.regexp(mut self, start int, line_no int, col int, nl bool) ! JsError
     self.pos += 1
     mut in_class := false
     body_start := self.pos
@@ -861,9 +904,8 @@ fn Lexer.regexp(mut self, start int, line_no int, col int, nl bool) Token ! JsEr
             return self.fail("Invalid regular expression flags", start)
     if seen.contains('u') and seen.contains('v')
         return self.fail("Invalid regular expression flags", start)
-    mut t := self.token(Regex, body, start, line_no, col, nl)
-    t.raw = flags
-    t
+    self.emit(Regex, body, start, line_no, col, nl)
+    self.t.raw = flags
 
 ## Every token of `source`, with a `/` read as division after a value and
 ## as a regular expression elsewhere (the usual approximation of §12: a `/`
