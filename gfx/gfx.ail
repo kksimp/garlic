@@ -1637,6 +1637,9 @@ struct Ctx
     ## A height the next `block` call must take (a grown column flex item),
     ## or -1.
     force_h float
+    ## The definite content height of the block whose children are being
+    ## laid out, for their percentage heights, or -1 (CSS 2.1 §10.5).
+    cb_h float
     ## The outer width the next `block` call must take (a flex item's), or -1.
     force_w float
     ## Whether the items `row_aligned` lays out are flex items, whose
@@ -1721,6 +1724,11 @@ struct Ctx
     befores css.Sheet
     afters css.Sheet
     gens Map[int, Map[str, str]]
+    ## While `extent` measures (`measuring` > 0), the operation ranges, as
+    ## start and end pairs, of the absolutely positioned boxes laid out: out
+    ## of flow, they widen no ancestor (CSS Sizing 3 §5.2).
+    measuring int
+    outs List[int]
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -1872,7 +1880,13 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
         if v.contains("light-dark(")
             v = scheme_pick(v, self.used_dark(id))
         t := v.trim()
-        if k == "display"
+        if k == "display" and t == "inherit"
+            ## `display: inherit` takes the parent's display (CSS Cascade 4
+            ## §7.3.3), `contents` included (apple's nav: the flyout and its
+            ## list inherit `contents`, so the items are the flex row's own).
+            ## A parent with no declared display leaves the tag's default.
+            out[k] = self.parent_display(id) else v
+        elif k == "display"
             out[k] = v
         elif t == "inherit"
             or t == "initial"
@@ -1887,6 +1901,17 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
         css.compose_borders(mut out)
     self.styles[id] = out
     out
+
+## The declared display of element `id`'s parent element, none when it
+## declares none.
+fn Ctx.parent_display(mut self, id int) str?
+    p := self.d.nodes[id].parent
+    if p <= 0 or self.d.nodes[p].kind != Element
+        return none
+    if pd := self.element_style(p).get("display")
+        if pd.trim() != "inherit"
+            return pd
+    none
 
 ## The value CSS-wide keyword `t` gives longhand `k` on element `id` (CSS
 ## Cascade 4 §7.3), or none to leave the tag's default (as `revert` does,
@@ -4173,7 +4198,16 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             o0 := self.ops.len()
             h0 := self.hits.len()
             self.pend = 0.0
+            reach0 := self.reach
             self.block(c, st, at, wide)
+            if self.measuring > 0
+                self.reach = reach0
+                ## The boxes inside this one are in its range.
+                while self.outs.len() >= 2 and self.outs[self.outs.len() - 2] >= o0
+                    self.outs.pop()
+                    self.outs.pop()
+                self.outs.push(o0)
+                self.outs.push(self.ops.len())
             if late and not top_pc
                 bb := bx.bottom else 0.0
                 delta := oy + boxh - bb - (self.y + self.pend - start) - start
@@ -4234,7 +4268,10 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     first := self.first_y
     self.floats = []
     self.deferred = []
+    a0 := self.outs.len()
+    self.measuring += 1
     self.block(id, st, 0.0, col)
+    self.measuring -= 1
     self.first_base = fb0
     self.last_base = lb0
     self.clamp = c0
@@ -4248,7 +4285,12 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     ## lies past `SHRINK_W` was put against the far edge of the measuring
     ## column (an absolute box's `right`), so it widens nothing.
     mut edges := List[float]()
+    mut oi := a0
     for k in o0..self.ops.len()
+        while oi + 1 < self.outs.len() and self.outs[oi + 1] <= k
+            oi += 2
+        if oi + 1 < self.outs.len() and self.outs[oi] <= k
+            continue
         cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
         match self.ops[k]
             Rect(x, _, w, _, _) => extent = if x + w < SHRINK_W then fmax(
@@ -4274,6 +4316,8 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
+    while self.outs.len() > a0
+        self.outs.pop()
     while self.hits.len() > h0
         self.hits.pop()
     self.y = y0
@@ -4384,6 +4428,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     mut bx := box_of(tag, cs, st, w)
     if forced >= 0.0
         bx.height = forced
+    else
+        ## A percentage `height` is of the containing block's height when
+        ## that is definite (CSS 2.1 §10.5), else it is `auto`.
+        hv := (cs.get("height") else "").trim()
+        if hv.ends_with("%") and self.cb_h >= 0.0 and bx.pos != "absolute"
+            if pc := length(hv, st.size, if bx.pos == "fixed" then self.view_h else self.cb_h)
+                bx.height = pc + (if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb)
     if forced_w >= 0.0
         ## A flex item's used width is the one its line gave it.
         bx.width = fmax(forced_w - bx.ml - bx.mr, 0.0)
@@ -4569,6 +4620,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     clamps := display.trim().ends_with("-webkit-box") and line_clamp(cs) > 0
     if clamps
         self.clamp = line_clamp(cs)
+    ## The height this box's children resolve percentages against.
+    cb_h0 := self.cb_h
+    ## The document's is the viewport's (the initial containing block).
+    self.cb_h = if tag == "#document" then cb_h0 else -1.0
+    if hh := bx.height
+        if forced >= 0.0 or not (cs.get("height") else "").contains("%") or cb_h0 >= 0.0
+            self.cb_h = fmax(hh - bx.pt - bx.pb - bx.bt - bx.bb, 0.0)
     if tag == "img" or tag == "canvas" or tag == "video"
         ## A picture made a block (`display: block`, a flex or grid item).
         if a := self.image_atom(id, cs, st, content_w, false)
@@ -4582,7 +4640,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     elif FLOW_FLEX.contains(display)
         inner_h := (bx.height else 0.0) - bx.pt - bx.pb - bx.bt - bx.bb
         if flex_dir(cs).starts_with("row")
-            self.flex(id, st, cs, content_x, content_w, inner_h)
+            ## A single-line container's line is as tall as the container,
+            ## whose `min-height` counts (CSS Flexbox 1 §9.4 step 8, 15).
+            mut line_h := inner_h
+            if bx.height == none and not flex_wraps(cs)
+                if mh := bx.min_height
+                    line_h = fmax(line_h, mh - bx.pt - bx.pb - bx.bt - bx.bb)
+            self.flex(id, st, cs, content_x, content_w, line_h)
         else
             self.flex_column(id, st, cs, content_x, content_w, inner_h)
     elif display == "grid" or display == "inline-grid"
@@ -4593,6 +4657,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.children(id, st, content_x, content_w)
     if clamps
         self.clamp = clamp0
+    self.cb_h = cb_h0
     self.marker = ""
     self.ax = saved_ax
     self.ay = saved_ay
@@ -5010,23 +5075,67 @@ fn Ctx.row_aligned(
     y0 := self.y
     mut heights := List[float]()
     mut spans := List[(int, int, int, int)]()
+    mut bstarts := List[int]()
     for k in 0..items.len()
-        self.y = y0
-        self.pend = 0.0
-        o0 := self.ops.len()
-        h0 := self.hits.len()
-        if self.d.nodes[items[k]].kind == Text
-            self.add_text(self.d.nodes[items[k]].text, parent)
-            self.flush(x + offsets[k], widths[k], parent.align)
-        else
-            self.force_w = if flexed then widths[k] else -1.0
-            self.block(items[k], parent, x + offsets[k], widths[k])
-            self.force_w = -1.0
-        heights.push(self.y + self.pend - y0)
-        spans.push((o0, self.ops.len(), h0, self.hits.len()))
+        self.row_item(
+            items[k],
+            parent,
+            x,
+            widths[k],
+            offsets[k],
+            flexed,
+            -1.0,
+            mut heights,
+            mut spans,
+            mut bstarts,
+            y0,
+        )
     mut tall := min_h
     for h in heights
         tall = fmax(tall, h)
+    ## `align-items: stretch` (the default): an item with no set height and
+    ## no `auto` cross margin is as tall as its line (CSS Flexbox 1 §9.4
+    ## step 11): laid out again at that height, so what it holds can sit at
+    ## its bottom or share it. Not while measuring, where heights mean
+    ## nothing.
+    mut wants := List[float]()
+    mut first := -1
+    for k in 0..items.len()
+        mut want := -1.0
+        if aligns[k] == ALIGN_STRETCH and flexed and self.measuring == 0 and heights[k] < tall - 0.5
+            want = self.stretch_to(items[k], parent, widths[k], tall)
+        wants.push(want)
+        if want >= 0.0 and first < 0
+            first = k
+    if first >= 0
+        self.drop_boxes(spans[first].0, bstarts[first])
+        while self.ops.len() > spans[first].0
+            self.ops.pop()
+        while self.hits.len() > spans[first].2
+            self.hits.pop()
+        mut hs := List[float]()
+        mut sp := List[(int, int, int, int)]()
+        mut bs := List[int]()
+        for k in 0..first
+            hs.push(heights[k])
+            sp.push(spans[k])
+            bs.push(bstarts[k])
+        for k in first..items.len()
+            self.row_item(
+                items[k],
+                parent,
+                x,
+                widths[k],
+                offsets[k],
+                flexed,
+                wants[k],
+                mut hs,
+                mut sp,
+                mut bs,
+                y0,
+            )
+        heights = hs
+        spans = sp
     for k in 0..items.len()
         mut dy := 0.0
         if aligns[k] == ALIGN_CENTER
@@ -5049,6 +5158,63 @@ fn Ctx.row_aligned(
                 )
     self.y = y0 + tall
     self.pend = 0.0
+
+## Lays out one item of `row_aligned` from `y0` at `x + at`, `w` wide (its
+## used width when `flexed`), `h` tall when `h` >= 0, and records its
+## height and where its operations, links and boxes start and end.
+fn Ctx.row_item(
+    mut self,
+    item int,
+    parent St,
+    x float,
+    w float,
+    at float,
+    flexed bool,
+    h float,
+    mut heights List[float],
+    mut spans List[(int, int, int, int)],
+    mut bstarts List[int],
+    y0 float,
+)
+    self.y = y0
+    self.pend = 0.0
+    o0 := self.ops.len()
+    h0 := self.hits.len()
+    bstarts.push(self.boxes.len())
+    if self.d.nodes[item].kind == Text
+        self.add_text(self.d.nodes[item].text, parent)
+        self.flush(x + at, w, parent.align)
+    else
+        self.force_w = if flexed then w else -1.0
+        self.force_h = h
+        self.block(item, parent, x + at, w)
+        self.force_w = -1.0
+        self.force_h = -1.0
+    heights.push(self.y + self.pend - y0)
+    spans.push((o0, self.ops.len(), h0, self.hits.len()))
+
+## The border-box height a stretched item takes in a line `tall` high, or
+## -1 when it doesn't stretch: text, a set `height`, or an `auto` margin
+## on the cross axis (CSS Flexbox 1 §9.4 step 11, §8.1).
+fn Ctx.stretch_to(mut self, item int, parent St, w float, tall float) float
+    if self.d.nodes[item].kind != Element
+        return -1.0
+    cs := self.element_style(item)
+    hv := (cs.get("height") else "auto").trim()
+    if hv != "auto" and hv != ""
+        return -1.0
+    mt := (cs.get("margin-top") else "").trim()
+    mb := (cs.get("margin-bottom") else "").trim()
+    if mt == "auto" or mb == "auto"
+        return -1.0
+    tag := self.d.nodes[item].tag
+    if CONTROLS.contains(tag) or tag == "img" or tag == "svg" or tag == "video" or tag == "canvas"
+        return -1.0
+    bx := box_of(tag, cs, text_style(tag, cs, parent), w)
+    mut want := tall - bx.mt - bx.mb
+    if m := bx.max_height
+        want = fmin(want, m)
+    want
 
 ## `column-count` (or the count in `columns`): 1 when absent or not a number.
 fn column_count(cs Map[str, str]) int
@@ -5374,7 +5540,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         mut row_aligns := List[int]()
         for j in k..end
             row_items.push(items[j])
-            row_aligns.push(if aligns[j] == ALIGN_STRETCH then ALIGN_START else aligns[j])
+            row_aligns.push(aligns[j])
         widths := flex_line(
             sizes[k..end],
             hyps[k..end],
@@ -6787,13 +6953,16 @@ pub fn layout_env(
 pub struct Cascades
     pub key str
     fps List[int]
+    ## Each node's `prints` number folded with its subtree's, when the
+    ## sheet uses `:has()` (else empty).
+    subs List[int]
     cascades Map[int, Map[str, str]]
     styles Map[int, Map[str, str]]
     pub calls int
 
 ## No kept cascades.
 pub fn no_cascades() Cascades
-    Cascades(key: "", fps: [], cascades: {}, styles: {}, calls: 0)
+    Cascades(key: "", fps: [], subs: [], cascades: {}, styles: {}, calls: 0)
 
 ## `layout_env`, taking the cascades of `kept` that still hold for the
 ## sheet named `key` and leaving this layout's in it ("" keeps none).
@@ -6810,11 +6979,25 @@ pub fn layout_kept(
     mut kept Cascades,
 ) Scene
     fps := prints(d)
+    ## With `:has()` a style also depends on the element's subtree and later
+    ## siblings: a cascade is kept only when its parent's whole subtree is
+    ## unchanged too.
+    mut uses_has := false
+    for r in all.rules
+        if r.selector.has
+            uses_has = true
+            break
+    subs := if uses_has then subtree_prints(d, fps) else List[int]()
     mut start := Map[int, Map[str, str]]()
     mut start_styles := Map[int, Map[str, str]]()
     if key != "" and key == kept.key
         for id in kept.cascades.keys()
             if id < fps.len() and id < kept.fps.len() and fps[id] != 0 and fps[id] == kept.fps[id]
+                if uses_has
+                    up := d.nodes[id].parent
+                    at := if up >= 0 then up else id
+                    if at >= subs.len() or at >= kept.subs.len() or subs[at] != kept.subs[at]
+                        continue
                 start[id] = kept.cascades[id]
                 ## An unchanged number means unchanged ancestors, so the
                 ## variables and inherited values the style read are too.
@@ -6870,6 +7053,7 @@ pub fn layout_kept(
         var_owner: {},
         var_vals: {},
         force_h: -1.0,
+        cb_h: height,
         force_w: -1.0,
         flex_row: false,
         contents: {},
@@ -6908,6 +7092,8 @@ pub fn layout_kept(
         befores: css.pseudo_sheet(all, "::before"),
         afters: css.pseudo_sheet(all, "::after"),
         gens: {},
+        measuring: 0,
+        outs: [],
     )
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
@@ -6921,7 +7107,14 @@ pub fn layout_kept(
             c.canvas = DARK_CANVAS
     c.block(0, st, 0.0, width)
     c.settle()
-    kept = Cascades(key: key, fps: fps, cascades: c.cascades, styles: c.styles, calls: c.calls)
+    kept = Cascades(
+        key: key,
+        fps: fps,
+        subs,
+        cascades: c.cascades,
+        styles: c.styles,
+        calls: c.calls,
+    )
     Scene(
         ops: stacked(c.ops, c.layers),
         hits: c.hits,
@@ -7096,6 +7289,35 @@ fn prints(d html.Doc) List[int]
             prev = fp[c]
             stack.push(c)
     fp
+
+## Each node's `prints` number `fps` folded with those of its subtree, in
+## order: equal numbers mean an unchanged subtree.
+fn subtree_prints(d html.Doc, fps List[int]) List[int]
+    n := d.nodes.len()
+    mut sub := [0 for _ in 0..n]
+    if n == 0
+        return sub
+    mut order := List[int]()
+    mut seen := [false for _ in 0..n]
+    mut stack := [0]
+    seen[0] = true
+    while stack.len() > 0
+        p := stack.pop() else break
+        order.push(p)
+        for c in d.nodes[p].children
+            if c >= 0 and c < n and not seen[c]
+                seen[c] = true
+                stack.push(c)
+    mut k := order.len() - 1
+    while k >= 0
+        p := order[k]
+        mut h := if p < fps.len() then fps[p] else 0
+        for c in d.nodes[p].children
+            if c >= 0 and c < n
+                h = h.wrapping_mul(1099511628211) ^ sub[c]
+        sub[p] = if h == 0 then 1 else h
+        k -= 1
+    sub
 
 ## `h` with text `t` folded in, order mattering.
 fn fold(h int, t str) int
@@ -8114,3 +8336,21 @@ fn box_with_id(src str, width float, want str) List[float]
         if b.node == first
             found = true
     assert(found)
+
+@test fn flex_items_stretch_to_the_line_and_resolve_percent_heights()
+    src := "<body style='margin:0'><div style='display:flex;min-height:300px;padding:10px 0 20px'><div id=c style='display:flex;flex-direction:column;justify-content:flex-end;width:200px'><div id=k style='height:50px'>x</div></div></div><div style='display:flex;height:300px'><div id=s style='width:200px'><div id=h style='height:50%'>x</div></div><div id=a style='align-self:center'>y</div></div></body>"
+    c := box_with_id(src, 1000.0, "c")
+    assert_near(c[3], 300.0, 0.5)
+    k := box_with_id(src, 1000.0, "k")
+    assert_near(k[1], 260.0, 0.5)
+    assert_near(box_with_id(src, 1000.0, "s")[3], 300.0, 0.5)
+    assert_near(box_with_id(src, 1000.0, "h")[3], 150.0, 0.5)
+    assert(box_with_id(src, 1000.0, "a")[3] < 30.0)
+
+@test fn display_inherit_takes_the_parents_contents_and_absolutes_widen_nothing()
+    src := "<body style='margin:0'><ul style='display:flex;margin:0;padding:0;list-style:none'><li style='display:contents'><div style='display:inherit'><div id=i style='position:relative'>Store<div style='position:absolute;left:0;width:900px;height:4px'></div></div><div id=j>Mac</div></div></li></ul></body>"
+    i := box_with_id(src, 1000.0, "i")
+    j := box_with_id(src, 1000.0, "j")
+    assert(i[2] < 100.0)
+    assert_near(j[1], i[1], 0.5)
+    assert(j[0] >= i[0] + i[2] - 0.5)

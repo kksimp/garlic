@@ -38,11 +38,14 @@ pub struct Neg
 ## `:is()`/`:where()` (`negate` false: one of `sels` must match the
 ## element) or `:not()` with a list or complex selectors (`negate` true:
 ## none may). `weight` is the specificity it adds: the largest of `sels`,
-## 0 for `:where()` (Selectors 4, 17).
+## 0 for `:where()` (Selectors 4, 17). `:has()` (`leads` not empty): one
+## of `sels` must match an element that stands in relation `leads[k]`
+## (" ", ">", "+" or "~") to this one (Selectors 4, 4.5).
 pub struct Alts
     pub negate bool
     pub sels List[Selector]
     pub weight int
+    pub leads List[str] = []
 
 ## A compound selector: a `Neg`'s tests plus the simple `:not(...)` ones,
 ## none of which may hold, and the `:is()`/`:where()`/`:not(list)` ones.
@@ -69,6 +72,9 @@ pub struct Selector
     pub parts List[Compound]
     pub comb List[str]
     pub specificity int
+    ## Whether a compound uses `:has()`: the element's style then depends
+    ## on its descendants and later siblings.
+    pub has bool = false
 
 ## A style rule; `order` is its position, for the cascade. `media` holds
 ## the media queries it sits in, one per line, all of which must match;
@@ -1203,11 +1209,11 @@ pub fn declarations(body str) List[Decl]
     out
 
 ## Parses one complex selector, or none when Garlic doesn't support it
-## (pseudo-elements such as `::before`, `:has()`) or when it can never
+## (pseudo-elements such as `::before`) or when it can never
 ## match (it needs `:hover`, `:focus` and kin), so the rule is dropped;
 ## the other selectors of its list keep it. Selectors Level 4: type, `*`,
 ## `#id`, `.class` (with `\` escapes), `[attr]` and its operators,
-## `:not()`, `:is()`, `:where()`, `:first-child`, `:nth-child()` and kin,
+## `:not()`, `:is()`, `:where()`, `:has()`, `:first-child`, `:nth-child()` and kin,
 ## `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, and the ` `,
 ## `>`, `+`, `~` combinators.
 pub fn selector(text str) Selector?
@@ -1272,13 +1278,19 @@ fn parse_selector(text str) Selector?
     if parts.len() == 0 or pending != ""
         return none
     mut spec := 0
+    mut has := false
     for p in parts
         spec += simple_weight(p.tag, p.ids, p.classes, p.attrs, p.pseudos)
         for ng in p.nots
             spec += simple_weight(ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
         for alt in p.alts
             spec += alt.weight
-    Selector(parts, comb, specificity: spec)
+            if alt.leads.len() > 0
+                has = true
+            for a in alt.sels
+                if a.has
+                    has = true
+    Selector(parts, comb, specificity: spec, has)
 
 ## The specificity a compound's simple selectors add (Selectors 4, 17).
 fn simple_weight(
@@ -1402,6 +1414,8 @@ fn add_pseudo(mut c Compound, name str, arg str) bool
         return true
     if IS_PSEUDOS.contains(name)
         return add_alts(mut c, name == "where", false, arg)
+    if name == "has"
+        return add_has(mut c, arg)
     if name == "not"
         inner := arg.trim()
         if inner == ""
@@ -1446,6 +1460,78 @@ fn add_alts(mut c Compound, zero bool, negate bool, arg str) bool
         return true
     c.alts.push(Alts(negate, sels, weight))
     true
+
+## Adds `:has(arg)`, a list of relative selectors: each may start with a
+## combinator (` ` when none). Like `:not()` it does not forgive: a
+## selector Garlic can't parse drops the rule. `:has()` inside `:has()`
+## is invalid (Selectors 4, 4.5).
+fn add_has(mut c Compound, arg str) bool
+    mut sels := List[Selector]()
+    mut leads := List[str]()
+    mut weight := 0
+    for text in split_top(arg)
+        mut t := text.trim()
+        mut lead := " "
+        if t.starts_with(">") or t.starts_with("+") or t.starts_with("~")
+            lead = t.slice(0, 1)
+            t = t.slice(1, t.len()).trim()
+        s := parse_selector(t) else return false
+        if s.has
+            return false
+        weight = weight.max(s.specificity)
+        if can_match(s)
+            sels.push(s)
+            leads.push(lead)
+    if sels.len() == 0
+        c.pseudos.push("never")
+        return true
+    c.alts.push(Alts(negate: false, sels, weight, leads))
+    true
+
+## Whether an element in relation `rel` (" ", ">", "+", "~") to `from`
+## matches `s` from its compound `k` rightwards: `:has()`, read left to
+## right from the anchor.
+fn rel_match(d html.Doc, m Matcher, from int, rel str, s Selector, k int) bool
+    if rel == "+" or rel == "~"
+        p := d.nodes[from].parent
+        if p < 0
+            return false
+        mut seen := false
+        for sb in d.nodes[p].children
+            if sb == from
+                seen = true
+            elif seen and d.nodes[sb].kind == html.Kind.Element
+                if rel_step(d, m, sb, s, k)
+                    return true
+                if rel == "+"
+                    return false
+        return false
+    mut stack := List[int]()
+    kids := d.nodes[from].children
+    mut j := kids.len() - 1
+    while j >= 0
+        stack.push(kids[j])
+        j -= 1
+    while stack.len() > 0
+        n := stack.pop() else break
+        if d.nodes[n].kind != html.Kind.Element
+            continue
+        if rel_step(d, m, n, s, k)
+            return true
+        if rel == " "
+            ch := d.nodes[n].children
+            mut i := ch.len() - 1
+            while i >= 0
+                stack.push(ch[i])
+                i -= 1
+    false
+
+## Whether element `n` matches compound `k` of `s` and, past it, the rest
+## of `s` holds to the right.
+fn rel_step(d html.Doc, m Matcher, n int, s Selector, k int) bool
+    if not matches_compound(d, m, n, s.parts[k])
+        return false
+    k == s.parts.len() - 1 or rel_match(d, m, n, s.comb[k], s, k + 1)
 
 ## `an+b` as [a, b] (`odd`, `even`, `n`, `2n`, `-n+3`, `4`), or [] when
 ## it isn't one.
@@ -1824,8 +1910,13 @@ fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
             return false
     for alt in c.alts
         mut hit := false
-        for s in alt.sels
-            if matches_from(d, m, id, s, s.parts.len() - 1)
+        for k in 0..alt.sels.len()
+            s := alt.sels[k]
+            if alt.leads.len() > 0
+                if rel_match(d, m, id, alt.leads[k], s, 0)
+                    hit = true
+                    break
+            elif matches_from(d, m, id, s, s.parts.len() - 1)
                 hit = true
                 break
         if hit == alt.negate
@@ -2334,8 +2425,26 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     )
     assert_eq(
         [sheet.rules[k].selector.parts[0].tag for k in 0..sheet.rules.len()],
-        ["p", "b", "u", "q", "em"],
+        ["p", "b", "u", "s", "q", "em"],
     )
+
+@test fn css_has_matches_relative_selectors()
+    d := html.parse("<div class=c><a>1</a><b>2</b></div><div class=c><a>1</a></div><p><i><u>x</u></i></p><h1></h1><h2></h2>")
+    two := selector(".c:has(:nth-child(2))")?
+    child := selector("p:has(> u)")?
+    deep := selector("p:has(u)")?
+    next := selector("h1:has(+ h2)")?
+    later := selector("p:has(~ h2, + q)")?
+    divs := d.all("div")
+    assert(matches(d, divs[0], two))
+    assert(not matches(d, divs[1], two))
+    p := d.first("p")?
+    assert(not matches(d, p, child))
+    assert(matches(d, p, deep))
+    assert(matches(d, d.first("h1")?, next))
+    assert(matches(d, p, later))
+    assert(two.has and not selector(".c a")?.has)
+    assert(selector(":has(:has(a))") == none)
 
 @test fn css_cascade_reads_rules_through_the_index()
     sheet := parse(
