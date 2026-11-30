@@ -78,7 +78,7 @@ pub fn prefetch_some(
             if sizes.contains(src) or queued.contains(src)
                 continue
             queued.add(src)
-            jobs.push(Job(at: src, o: o))
+            jobs.push(Job(at: src, o: o, cross: false))
             continue
         at := page.resolve(url, src)
         if sizes.contains(at) or queued.contains(at)
@@ -109,7 +109,7 @@ pub fn prefetch_list(
     mut jobs := List[Job]()
     for at in urls
         if at.starts_with("data:")
-            jobs.push(Job(at: at, o: o))
+            jobs.push(Job(at: at, o: o, cross: false))
         else
             jobs.push(job(at, o, from, cj))
     for p in fetch_all_counted(jobs, nt)
@@ -323,6 +323,8 @@ pub fn load(at str, base net.Options, from str, cj jar.Jar) bytes?
         r := request("GET", at, o, new_tally()) else return none
         if r.status >= 400 or r.data.len() > MAX_BYTES
             return none
+        if cross_origin(from, at) and orb_blocks(r.headers)
+            return none
         return r.data
     raw := fs.read_bytes(page.file_path(at)) else return none
     if raw.len() > MAX_BYTES
@@ -346,6 +348,8 @@ pub LANES := 16
 pub struct Job
     pub at str
     pub o net.Options
+    ## Asked for by a page of another origin: its response passes `orb_blocks`.
+    pub cross bool
 
 ## What a lane brought back for a `Job`: the picture's size (`[0, 0]` when
 ## it could not be had or read) and its pixels when they were decoded.
@@ -366,7 +370,7 @@ pub fn job(at str, base net.Options, from str, cj jar.Jar) Job
         sent := page.referrer(from, at)
         if sent != ""
             o.headers["referer"] = sent
-    Job(at: at, o: o)
+    Job(at: at, o: o, cross: cross_origin(from, at))
 
 ## Records what `self` brought: its size, and its pixels when decoded.
 pub fn Pic.keep(self, mut sizes Map[str, List[int]], mut got Map[str, Bitmap])
@@ -396,11 +400,46 @@ fn job_bytes(j Job, nt NetTally) bytes?
         r := request("GET", j.at, j.o, nt) else return none
         if r.status >= 400 or r.data.len() > MAX_BYTES
             return none
+        if j.cross and orb_blocks(r.headers)
+            return none
         return r.data
     raw := fs.read_bytes(page.file_path(j.at)) else return none
     if raw.len() > MAX_BYTES
         return none
     raw
+
+## Whether page `from` and the address `at` have different origins
+## (`scheme://host:port`); a page that is a file has none of its own.
+fn cross_origin(from str, at str) bool
+    fo := origin_part(from)
+    fo.starts_with("http") and fo != origin_part(at)
+
+fn origin_part(u str) str
+    parts := u.split("/")
+    if parts.len() < 3
+        return ""
+    parts[0..3].join("/").to_lower()
+
+## Opaque response blocking (Fetch, "ORB"): a picture asked for from
+## another origin whose response says it is HTML, JSON or XML and forbids
+## sniffing (`X-Content-Type-Options: nosniff`) is never handed to the page,
+## whatever its bytes are.
+pub fn orb_blocks(headers Map[str, str]) bool
+    if (headers.get("x-content-type-options") else "").trim().to_lower() != "nosniff"
+        return false
+    essence := (headers.get("content-type") else "").split(";")[0].trim().to_lower()
+    match essence
+        "text/html" | "application/json" | "text/json" | "text/xml" | "application/xml" => true
+        _ => essence.ends_with("+json") or (essence.ends_with("+xml") and essence != "image/svg+xml")
+
+@test fn orb_blocks_nosniff_html_from_another_origin()
+    assert(orb_blocks({"content-type": "text/html; charset=UTF-8", "x-content-type-options": "nosniff"}))
+    assert(not orb_blocks({"content-type": "text/html; charset=UTF-8"}))
+    assert(not orb_blocks({"content-type": "image/webp", "x-content-type-options": "nosniff"}))
+    assert(not orb_blocks({"content-type": "image/svg+xml", "x-content-type-options": "nosniff"}))
+    assert(cross_origin("http://127.0.0.1:8000/a.html", "https://duckduckgo.com/x.webp"))
+    assert(not cross_origin("https://duckduckgo.com/", "https://duckduckgo.com/x.webp"))
+    assert(not cross_origin("file:///tmp/a.html", "https://duckduckgo.com/x.webp"))
 
 ## What every job brought, in the jobs' order whatever order they finish
 ## in, fetched and decoded `LANES` at a time on the task pool.
@@ -449,7 +488,7 @@ pub fn fetch_bytes(urls List[str], from str, cj jar.Jar, o net.Options) List[Fet
     if n == 0
         return []
     jobs := [
-        if at.starts_with("data:") then Job(at: at, o: o) else job(at, o, from, cj)
+        if at.starts_with("data:") then Job(at: at, o: o, cross: false) else job(at, o, from, cj)
         for at in urls
     ]
     nt := new_tally()
@@ -852,12 +891,12 @@ fn sized_svg(w int, h int) str
 
 @test fn lanes_give_back_pictures_in_the_jobs_order()
     o := net.options()
-    jobs := [Job(at: sized_svg(k + 1, 2 * k + 1), o: o) for k in 0..9]
+    jobs := [Job(at: sized_svg(k + 1, 2 * k + 1), o: o, cross: false) for k in 0..9]
     got := fetch_all(jobs)
     assert_eq([p.at for p in got], [j.at for j in jobs])
     assert_eq([p.size for p in got], [[k + 1, 2 * k + 1, 1] for k in 0..9])
     assert_eq(fetch_all([]).len(), 0)
-    bad := fetch_all([Job(at: "data:image/png;base64,!!", o: o), Job(at: sized_svg(4, 4), o: o)])
+    bad := fetch_all([Job(at: "data:image/png;base64,!!", o: o, cross: false), Job(at: sized_svg(4, 4), o: o, cross: false)])
     assert_eq([p.size for p in bad], [[0, 0], [4, 4, 1]])
 
 @test fn prefetch_some_takes_the_next_batch_in_document_order()
