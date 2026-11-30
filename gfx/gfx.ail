@@ -6289,6 +6289,19 @@ fn Ctx.item_width(mut self, it int, st St, w float) float
             return a.w + ib.ml + ib.mr
     self.max_content(it, st) + ib.pr + ib.br + ib.mr
 
+## `item_width` at the item's min-content width: its set width, else its
+## content laid out as narrow as it goes (a `min-content` grid track; apple's
+## two-line "Learn more" buttons).
+fn Ctx.item_min_width(mut self, it int, st St, w float) float
+    if self.d.nodes[it].kind == Text
+        return self.min_content(it, st)
+    tag := self.d.nodes[it].tag
+    ics := self.element_style(it)
+    ib := box_of(tag, ics, text_style(tag, ics, st), w)
+    if ib.width != none or tag == "svg" or tag == "img"
+        return self.item_width(it, st, w)
+    self.min_content(it, st) + ib.pr + ib.br + ib.mr
+
 ## A flex item's max-content width with its right padding, border and
 ## margin, plus 0.5 px of slack against a text measure that rounds short; an
 ## item with no content in flow (empty, or only out-of-flow boxes) is none
@@ -6696,6 +6709,8 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
 TRACK_FIXED := 0
 TRACK_FR := 1
 TRACK_AUTO := 2
+## The `hi` of a `min-content` track (a content track that never stretches).
+MIN_TRACK := 2.0e9
 ## The most tracks a `repeat()` makes, and the most rows an item spans.
 MAX_TRACKS := 1000
 
@@ -6796,8 +6811,9 @@ fn one_track(t str, size float, w float) Track
     if v := length(t, size, w)
         return Track(kind: TRACK_FIXED, size: fmax(v, 0.0), lo: 0.0, hi: -1.0, give: false)
     if t == "min-content" or t == "max-content"
-        ## Sized by its content and never stretched (CSS Grid 1 §11.8).
-        return Track(kind: TRACK_AUTO, size: 0.0, lo: 0.0, hi: 1.0e9, give: false)
+        ## Sized by its content and never stretched (CSS Grid 1 §11.8); a
+        ## `min-content` one by its items' narrowest layout (`MIN_TRACK`).
+        return Track(kind: TRACK_AUTO, size: 0.0, lo: 0.0, hi: if t == "min-content" then MIN_TRACK else 1.0e9, give: false)
     content_track()
 
 ## The least width a track can take: its size if fixed, else its `lo`.
@@ -6859,7 +6875,7 @@ fn by_content(t Track, measuring bool) bool
 ## each at least its own `lo` (§11.7). With no `fr` track the
 ## content-sized ones stretch to fill the grid (`justify-content: normal`);
 ## when they do not fit they shrink in proportion.
-fn track_sizes(tracks List[Track], content List[float], w float, gap float) List[float]
+fn track_sizes(tracks List[Track], content List[float], w float, gap float, stretches bool) List[float]
     measuring := w >= SHRINK_W
     n := tracks.len()
     mut out := List[float]()
@@ -6914,7 +6930,7 @@ fn track_sizes(tracks List[Track], content List[float], w float, gap float) List
     mut stretch := 0.0
     if room < autos and autos > 0.0
         squeeze = fmax(room, 0.0) / autos
-    elif frs == 0.0 and stretchy > 0
+    elif frs == 0.0 and stretchy > 0 and stretches
         stretch = (room - autos) / stretchy.to_float()
     ## What the `fr` tracks share: a track whose `lo` is more than its
     ## share keeps `lo`, and the others share the rest (§12.7.1). Factors
@@ -6962,7 +6978,8 @@ fn Ctx.track_content(
     for k in 0..items.len()
         c0 := cells[k][2]
         if c0 == cells[k][3] and by_content(tracks[c0], measuring)
-            content[c0] = fmax(content[c0], self.item_width(items[k], st, w))
+            want := if tracks[c0].hi == MIN_TRACK then self.item_min_width(items[k], st, w) else self.item_width(items[k], st, w)
+            content[c0] = fmax(content[c0], want)
     for k in 0..items.len()
         c0 := cells[k][2]
         c1 := cells[k][3]
@@ -7212,7 +7229,7 @@ fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
             cols.push([-1, 1])
             rows.push([-1, 1])
     cells := grid_place(cols, rows, ncols)
-    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs), n_rows)
+    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs), n_rows, (cs.get("justify-content") else "").trim())
 
 ## Lays out placed grid items a row at a time: column widths from
 ## `track_sizes`, each item as wide as the tracks and gaps it spans. An item
@@ -7231,12 +7248,27 @@ fn Ctx.grid_rows(
     gaps List[float],
     center bool,
     explicit int,
+    justify str,
 )
     gap := gaps[1]
     content := self.track_content(items, cells, tracks, st, w)
-    widths := track_sizes(tracks, content, w, gap)
-    mut offsets := List[float]()
+    ## `justify-content` other than `normal` or `stretch` keeps auto tracks
+    ## at their content and places them (CSS Grid 1 §11.8, Box Alignment 3
+    ## §5.1): apple's centred pair of `min-content` buttons.
+    stretches := justify == "" or justify == "normal" or justify == "stretch"
+    widths := track_sizes(tracks, content, w, gap, stretches)
     mut at := 0.0
+    if not stretches and w < SHRINK_W
+        mut used := 0.0
+        for cw in widths
+            used += cw
+        used += gap * (widths.len() - 1).max(0).to_float()
+        free := fmax(w - used, 0.0)
+        if justify == "center"
+            at = free / 2.0
+        elif justify == "end" or justify == "flex-end" or justify == "right"
+            at = free
+    mut offsets := List[float]()
     for cw in widths
         offsets.push(at)
         at += cw + gap
@@ -7343,7 +7375,7 @@ fn Ctx.grid_areas(
             cols.push([-1, 1])
             rows.push([-1, 1])
     cells := grid_place(cols, rows, ncols)
-    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs), areas.len())
+    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs), areas.len(), (cs.get("justify-content") else "").trim())
 
 ## One cell of a table's grid: its node, first row and column, and how
 ## many rows and columns it spans.
@@ -9164,6 +9196,14 @@ fn box_with_id(src str, width float, want str) List[float]
 @test fn min_width_counts_once_in_a_shrink_to_fit_width()
     src := "<body style='margin:0;font:14px sans-serif'><a id=a style='display:inline-block;min-width:28px;padding:0 15px;border:1px solid'>Buy</a></body>"
     assert_eq(box_with_id(src, 400.0, "a")[2], 60.0)
+
+@test fn min_content_grid_tracks_wrap_and_justify_content_centres_them()
+    src := "<body style='margin:0;font:16px sans-serif'><div style='display:grid;grid-template-columns:min-content min-content;justify-content:center'><div id=a>Learn more</div><div id=b>Buy</div></div></body>"
+    a := box_with_id(src, 800.0, "a")
+    b := box_with_id(src, 800.0, "b")
+    assert(a[2] < 60.0)
+    assert(a[0] > 300.0)
+    assert_eq(b[0], a[0] + a[2])
 
 @test fn a_css_table_is_as_wide_as_its_content_beside_its_caption()
     src := "<body style='margin:0'><div id=fig style='float:right;display:table'><div style='width:200px;height:10px'></div><div style='display:table-caption'>a long caption that would make the figure much wider than its picture</div></div></body>"
