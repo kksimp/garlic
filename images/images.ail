@@ -17,6 +17,7 @@ use std.fs
 use std.app
 use std.compress
 use std.hash
+use css
 use html
 use page
 use image
@@ -70,17 +71,63 @@ pub fn prefetch_some(
     mut bits Map[str, Bitmap],
     limit int,
 ) int
+    some_pictures(d, url, from, cj, o, mut sizes, mut bits, limit, true)
+
+## `prefetch_some` for the pictures' sizes alone: nothing is decoded
+## (`--pixels-dump`, which places pictures and never draws them), and lazy
+## pictures (`lazy_img`) are left for their caller.
+pub fn size_some(
+    d html.Doc,
+    url str,
+    from str,
+    cj jar.Jar,
+    o net.Options,
+    mut sizes Map[str, List[int]],
+    limit int,
+) int
+    mut none_drawn := Map[str, Bitmap]()
+    some_pictures(d, url, from, cj, o, mut sizes, mut none_drawn, limit, false)
+
+## Whether `<img>` `id` waits until it is near the viewport before it is
+## fetched: `loading="lazy"` (HTML 2.5.7, "will lazy load element steps";
+## scripting is on). Its caller fetches it once layout puts it near
+## (`near_lazy`).
+pub fn lazy_img(d html.Doc, id int) bool
+    (d.attr(id, "loading") else "").trim().to_lower() == "lazy"
+
+## How far outside the viewport a lazy picture is still fetched, in CSS
+## pixels: Chromium's margin on a fast (4G) connection.
+pub LAZY_MARGIN := 1250.0
+
+## Whether a lazy picture whose box is `x`, `y`, `w` by `h` is near a `vw`
+## by `vh` viewport at the top of the page, within `LAZY_MARGIN`.
+pub fn near_lazy(x float, y float, w float, h float, vw float, vh float) bool
+    y < vh + LAZY_MARGIN and y + h > -LAZY_MARGIN and x < vw + LAZY_MARGIN and x + w > -LAZY_MARGIN
+
+fn some_pictures(
+    d html.Doc,
+    url str,
+    from str,
+    cj jar.Jar,
+    o net.Options,
+    mut sizes Map[str, List[int]],
+    mut bits Map[str, Bitmap],
+    limit int,
+    decode bool,
+) int
     mut jobs := List[Job]()
     mut queued := Set[str]()
     mut n := 0
     for id in d.all("img")
-        src := source_of(d, id) else continue
+        if not decode and lazy_img(d, id)
+            continue
+        src := fitted_source(d, id, url, sizes) else continue
         if src.starts_with("data:")
             # A `data:` picture is its own bytes; the URL is its key.
             if sizes.contains(src) or queued.contains(src)
                 continue
             queued.add(src)
-            jobs.push(Job(at: src, o: o, cross: false))
+            jobs.push(Job(at: src, o: o, cross: false, decode: decode))
             continue
         at := page.resolve(url, src)
         if sizes.contains(at) or queued.contains(at)
@@ -89,7 +136,9 @@ pub fn prefetch_some(
             break
         n += 1
         queued.add(at)
-        jobs.push(job(at, o, from, cj))
+        mut jb := job(at, o, from, cj)
+        jb.decode = decode
+        jobs.push(jb)
     for p in fetch_all(jobs)
         p.keep(mut sizes, mut bits)
     jobs.len()
@@ -108,20 +157,47 @@ pub fn prefetch_list(
     mut bits Map[str, Bitmap],
     nt NetTally,
 ) int
+    list_pictures(urls, from, cj, o, mut sizes, mut bits, nt, true)
+
+## `prefetch_list` for the pictures' sizes alone: nothing is decoded.
+pub fn size_list(
+    urls List[str],
+    from str,
+    cj jar.Jar,
+    o net.Options,
+    mut sizes Map[str, List[int]],
+    nt NetTally,
+) int
+    mut none_drawn := Map[str, Bitmap]()
+    list_pictures(urls, from, cj, o, mut sizes, mut none_drawn, nt, false)
+
+fn list_pictures(
+    urls List[str],
+    from str,
+    cj jar.Jar,
+    o net.Options,
+    mut sizes Map[str, List[int]],
+    mut bits Map[str, Bitmap],
+    nt NetTally,
+    decode bool,
+) int
     mut jobs := List[Job]()
     for at in urls
-        if at.starts_with("data:")
-            jobs.push(Job(at: at, o: o, cross: false))
-        else
-            jobs.push(job(at, o, from, cj))
+        mut jb := if at.starts_with("data:") then Job(
+            at: at,
+            o: o,
+            cross: false,
+        ) else job(at, o, from, cj)
+        jb.decode = decode
+        jobs.push(jb)
     for p in fetch_all_counted(jobs, nt)
         p.keep(mut sizes, mut bits)
     jobs.len()
 
 ## The address `prefetch` keys the picture of `<img>` `id` by: its source
 ## resolved against `url` (a `data:` source is its own key), or none.
-pub fn picture_key(d html.Doc, id int, url str) str?
-    src := source_of(d, id) else return none
+pub fn picture_key(d html.Doc, id int, url str, sizes Map[str, List[int]]) str?
+    src := fitted_source(d, id, url, sizes) else return none
     if src.starts_with("data:")
         return src
     page.resolve(url, src)
@@ -160,6 +236,16 @@ fn add_data_picture(src str, mut sizes Map[str, List[int]], mut bits Map[str, Bi
 ## the size it is shown), and is drawn at twice its size (for a Retina
 ## screen) within the rasteriser's limit.
 fn keep_picture(raw bytes, key str, mut sizes Map[str, List[int]], mut bits Map[str, Bitmap])
+    keep_sized(raw, key, true, mut sizes, mut bits)
+
+## `keep_picture`, its pixels decoded (or rendered) only when `decode`.
+fn keep_sized(
+    raw bytes,
+    key str,
+    decode bool,
+    mut sizes Map[str, List[int]],
+    mut bits Map[str, Bitmap],
+)
     if is_svg(raw)
         mut d := html.parse(svg_text(raw))
         root := d.first("svg") else
@@ -167,6 +253,8 @@ fn keep_picture(raw bytes, key str, mut sizes Map[str, List[int]], mut bits Map[
             return
         size := file_view(mut d, root)
         sizes[key] = [size[0], size[1], 1]
+        if not decode
+            return
         area := (size[0] * size[1]).to_float()
         f := (SVG_PIXELS.to_float() / area).sqrt().min(2.0)
         bw := (size[0].to_float() * f).floor().to_int().max(1)
@@ -176,7 +264,7 @@ fn keep_picture(raw bytes, key str, mut sizes Map[str, List[int]], mut bits Map[
         return
     size := image.dims(raw)
     sizes[key] = size
-    if size[0] * size[1] <= MAX_PIXELS
+    if decode and size[0] * size[1] <= MAX_PIXELS
         img := image.decode(raw) else image.decode(repaired_png(raw) else b"") else return
         bits[key] = Bitmap(w: img.width, h: img.height, data: img.pixels.base64(), svg: "")
 
@@ -426,6 +514,10 @@ pub struct Job
     pub o net.Options
     ## Asked for by a page of another origin: its response passes `orb_blocks`.
     pub cross bool
+    ## Whether the lane decodes the picture's pixels; when not, only its size
+    ## is read, from the header (`image.dims`): a picture is decoded when
+    ## something will draw it, never only to place it.
+    pub decode bool = true
 
 ## What a lane brought back for a `Job`: the picture's size (`[0, 0]` when
 ## it could not be had or read) and its pixels when they were decoded.
@@ -464,7 +556,7 @@ fn fetch_job_counted(j Job, nt NetTally) Pic
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, Bitmap]()
     raw := job_bytes(j, nt) else return Pic(at: j.at, size: [0, 0], bits: none)
-    keep_picture(raw, j.at, mut sizes, mut bits)
+    keep_sized(raw, j.at, j.decode, mut sizes, mut bits)
     Pic(at: j.at, size: sizes.get(j.at) else [0, 0], bits: bits.get(j.at))
 
 ## The bytes job `j` names: a `data:` address's own, a file's, or a
@@ -629,10 +721,10 @@ fn hex_value(c int) int
 
 # ---- Picture sources (HTML 4.8.4.3) -------------------------------------------
 
-## The viewport width and device pixel ratio `source_of` assumes: the
-## window the render review measured, on a Retina screen.
-VIEW_WIDTH := 1000.0
-VIEW_SCALE := 2.0
+## The viewport width `source_of` assumes: the headless window scripts and
+## style sheets see (1280 by 800); the density is the document's
+## (`html.Doc.density`).
+VIEW_WIDTH := 1280.0
 
 ## One `srcset` candidate: its address and pixel density (`2x`, or a
 ## `480w` width over the slot width).
@@ -643,7 +735,22 @@ struct Candidate
 ## The address the `<img>` `id` shows (unresolved), as `pick_source` at
 ## the default viewport; none when it names none.
 pub fn source_of(d html.Doc, id int) str?
-    pick_source(d, id, VIEW_WIDTH, VIEW_SCALE)
+    pick_source(d, id, VIEW_WIDTH, d.density)
+
+## The address `<img>` `id` shows (`source_of`), or its 1x `srcset`
+## candidate once the one picked is known (`sizes`, by address resolved
+## against `url`) to be larger than the host decodes (MAX_PIXELS): apple's
+## 6016 by 1384 hero at 2x gives way to its 3008 by 692 cut, as a 1x
+## screen shows. A `data:` source is its own.
+pub fn fitted_source(d html.Doc, id int, url str, sizes Map[str, List[int]]) str?
+    src := source_of(d, id) else return none
+    if src.starts_with("data:")
+        return src
+    got := sizes.get(page.resolve(url, src)) else return src
+    if got.len() == 2 and got[0] * got[1] > MAX_PIXELS
+        if low := pick_source(d, id, VIEW_WIDTH, 1.0)
+            return low
+    src
 
 ## The address the `<img>` `id` shows in a viewport `viewport` CSS pixels
 ## wide at `scale` device pixels per CSS pixel: the first `<source>` of an
@@ -838,48 +945,11 @@ fn css_px(v str, viewport float) float
     t.to_float() else viewport
 
 ## Whether the media query list `q` matches a screen `viewport` CSS pixels
-## wide: `min-width`, `max-width`, `orientation: landscape` and
-## `prefers-color-scheme: light` are understood; any other feature, `not`
-## or `print` fails. A comma means "or".
+## wide, as the style sheets' queries do (`css.media_matches`: the window
+## is 5/8 as high as it is wide, light). Apple's hero `<picture>` picks its
+## source by `min-height`, which a width-only test never matched.
 pub fn media_matches(q str, viewport float) bool
-    for part in split_top(q.to_lower())
-        if query_matches(part.replace(" ", "").replace("\t", ""), viewport)
-            return true
-    false
-
-fn query_matches(q str, viewport float) bool
-    if q == "" or q == "all" or q == "screen"
-        return true
-    mut rest := q
-    while rest != ""
-        left := rest.find("(") else
-            return words_ok(rest)
-        if not words_ok(rest.slice(0, left))
-            return false
-        right := rest.find(")") else return false
-        if right < left
-            return false
-        if not feature_matches(rest.slice(left + 1, right), viewport)
-            return false
-        rest = rest.slice(right + 1, rest.chars().len())
-    true
-
-## Whether the words between features allow a match: `only`, `screen`,
-## `all` and `and` do.
-fn words_ok(s str) bool
-    t := s.replace("only", "").replace("screen", "").replace("all", "").replace("and", "")
-    t == ""
-
-fn feature_matches(f str, viewport float) bool
-    colon := f.find(":") else return false
-    name := f.slice(0, colon)
-    v := f.slice(colon + 1, f.chars().len())
-    match name
-        "min-width" => viewport >= css_px(v, viewport)
-        "max-width" => viewport <= css_px(v, viewport)
-        "orientation" => v == "landscape"
-        "prefers-color-scheme" => v == "light"
-        _ => false
+    css.media_matches(q, viewport.to_int().max(1))
 
 # ---- Tests -----------------------------------------------------------------
 
@@ -1187,3 +1257,38 @@ fn fixture(name str, ext str) bytes ! fs.IoError
     # the drawn half green and opaque, the empty half clear
     assert_eq([px[0].to_int(), px[1].to_int(), px[2].to_int(), px[3].to_int()], [0, 255, 0, 255])
     assert_eq(px[px.len() - 1].to_int(), 0)
+
+@test fn a_picture_over_the_budget_gives_way_to_its_1x_cut()
+    d := html.parse("<img src=a.jpg srcset=\"a.jpg 1x, a2.jpg 2x\">")
+    img := d.first("img") else
+        assert(false)
+        return
+    mut sizes := Map[str, List[int]]()
+    assert_eq((fitted_source(d, img, "https://t.test/", sizes) else ""), "a2.jpg")
+    sizes["https://t.test/a2.jpg"] = [2000, 1500]
+    assert_eq((fitted_source(d, img, "https://t.test/", sizes) else ""), "a2.jpg")
+    sizes["https://t.test/a2.jpg"] = [6016, 1384]
+    assert_eq((fitted_source(d, img, "https://t.test/", sizes) else ""), "a.jpg")
+
+@test fn a_dump_picks_the_1x_cut_and_reads_sizes_without_decoding()
+    mut d := html.parse("<img src=a.jpg srcset=\"a.jpg 1x, a2.jpg 2x\"><img loading=LAZY src=b.png>")
+    img := d.first("img") else
+        assert(false)
+        return
+    d.density = 1.0
+    assert_eq((source_of(d, img) else ""), "a.jpg")
+    assert(not lazy_img(d, img))
+    assert(lazy_img(d, d.all("img")[1]))
+    mut sizes := Map[str, List[int]]()
+    mut bits := Map[str, Bitmap]()
+    raw := "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"3\" height=\"2\"><rect width=\"3\" height=\"2\" fill=\"#f00\"/></svg>".to_bytes()
+    keep_sized(raw, "p", false, mut sizes, mut bits)
+    assert_eq(sizes["p"], [3, 2, 1])
+    assert(not bits.contains("p"))
+    keep_sized(raw, "p", true, mut sizes, mut bits)
+    assert(bits.contains("p"))
+
+@test fn lazy_pictures_are_near_within_the_margin()
+    assert(near_lazy(0.0, 2000.0, 10.0, 10.0, 1280.0, 800.0))
+    assert(not near_lazy(0.0, 2100.0, 10.0, 10.0, 1280.0, 800.0))
+    assert(not near_lazy(2600.0, 0.0, 10.0, 10.0, 1280.0, 800.0))

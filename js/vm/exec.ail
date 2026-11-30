@@ -203,18 +203,11 @@ fn Vm.bc_env(
 ## The bindings of a scope made by compiled code: its layout's names, all
 ## undefined, with their initial flags.
 fn layout_vars(code ref BCode, l int) Vars
-    n := code.layouts[l].names.xs.len()
-    if n == 0
+    if code.layouts[l].names.xs.len() == 0
         return no_vars()
-    mut vals := List[Value]()
-    for _ in 0..n
-        vals.push(Undef)
-    Vars(t: ref VarTable(
-        names: code.layouts[l].names,
-        own: false,
-        vals: vals,
-        flags: code.layouts[l].flags,
-    ))
+    # One copy of the template; a table built here would be copied again
+    # into its cell.
+    Vars(t: ref code.layouts[l].tmpl)
 
 ## `this` as a function of `code` sees it (§10.2.1.2 OrdinaryCallBindThis).
 fn Vm.bc_this(self, code ref BCode, this_val Value) Value
@@ -257,11 +250,7 @@ pub fn Vm.bc_call(
         return r
     outer_url := self.cur_url
     outer_stmt := self.cur_stmt
-    self.calls.push(CallSite(
-        name: if code.name == "" then "<anonymous>" else code.name,
-        url: outer_url,
-        stmt: outer_stmt,
-    ))
+    self.call_push(code.name, fobj, outer_url, outer_stmt)
     if u := str_of(fobj.prim)
         self.cur_url = u
     r := self.bc_run(code, env, this_v, fobj, args) else err
@@ -351,16 +340,30 @@ fn Vm.global_fill(mut self, ic int, name str)
 
 ## A property read through cache `ic`: an own data property of a shared
 ## shape (kind 1), or one on the prototype (kind 2; kind 3 when the object
-## has no properties of its own).
+## has no properties of its own), or an own data property of a shape of
+## the object's own (kind 6: JSON.parse's objects, prototypes, objects
+## past `MAX_SHARED_KEYS`), whose key is checked, since such a shape
+## changes in place. Kinds 1 and 6 also take an object of another shape
+## whose own data property `key` is at the same place. Kind 7 is a
+## primitive's (`ic_prim`); kind 4 is NEWOBJS's.
 fn Vm.ic_get(self, ic int, o ref JsObject, key str) Value?
     kind := self.bc_ic_kind[ic]
     if kind == 0
         return none
-    if kind == 1
+    if kind == 1 or kind == 6
         t := o.props.t else return none
-        if t.shape != self.bc_ic_shape[ic]
+        if kind == 1 and t.shape == self.bc_ic_shape[ic]
+            return t.vals[self.bc_ic_index[ic]]
+        # Another shape (or one that changes in place): the key may still be
+        # at the same place, as in objects built alike.
+        i := self.bc_ic_index[ic]
+        if i >= t.vals.len() or t.shape.keys[i] != key or t.shape.flags[i].bit_and(ACCESSOR) != 0
             return none
-        return t.vals[self.bc_ic_index[ic]]
+        if t.shape != self.bc_ic_shape[ic] and (o.class == "Proxy" or o.class == "Module")
+            return none
+        return t.vals[i]
+    if kind == 7
+        return none
     if kind == 2
         t := o.props.t else return none
         if t.shape != self.bc_ic_shape[ic]
@@ -388,8 +391,8 @@ fn Vm.ic_fill(mut self, ic int, o ref JsObject, key str)
     if t := o.props.t
         i := shape_find(t.shape, key)
         if i >= 0
-            if t.shape.shared and t.shape.flags[i].bit_and(ACCESSOR) == 0
-                self.bc_ic_kind[ic] = 1
+            if t.shape.flags[i].bit_and(ACCESSOR) == 0
+                self.bc_ic_kind[ic] = if t.shape.shared then 1 else 6
                 self.bc_ic_shape[ic] = t.shape
                 self.bc_ic_index[ic] = i
             return
@@ -439,6 +442,42 @@ fn Vm.ic_set(self, ic int, o ref JsObject, key str, v Value) bool
     t.shape = self.bc_ic_shape2[ic]
     t.vals.push(v)
     true
+
+## A primitive's property read through cache `ic` (kind 7): a data
+## property of its prototype (`String.prototype` for a string, ...), the
+## holder and position kept, its key checked. `aux` is the value's kind.
+fn Vm.ic_prim(self, ic int, bv Value, key str) Value?
+    if self.bc_ic_kind[ic] != 7 or self.bc_ic_aux[ic] != prim_kind(bv)
+        return none
+    ht := self.bc_ic_holder[ic].props.t else return none
+    i := self.bc_ic_index[ic]
+    if i >= ht.vals.len() or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
+        return none
+    ht.vals[i]
+
+fn prim_kind(v Value) int
+    match v
+        Str => 1
+        Num => 2
+        Bool => 3
+        Undef | Null | Big | Sym | Obj => 0
+
+## Fill cache `ic` after a primitive's `key` was read the slow way: when
+## its prototype holds it as a data property.
+fn Vm.ic_fill_prim(mut self, ic int, bv Value, key str)
+    k := prim_kind(bv)
+    if k == 0 or key == "length" or starts_with_digit(key)
+        return
+    name := if k == 1 then "String" elif k == 2 then "Number" else "Boolean"
+    p := obj_of(self.proto_of(name)) else return
+    pt := p.props.t else return
+    j := shape_find(pt.shape, key)
+    if j < 0 or pt.shape.flags[j].bit_and(ACCESSOR) != 0
+        return
+    self.bc_ic_kind[ic] = 7
+    self.bc_ic_aux[ic] = k
+    self.bc_ic_holder[ic] = p
+    self.bc_ic_index[ic] = j
 
 ## No object on `o`'s prototype chain has `key` or is exotic: a new own
 ## data property can be added without a setter or read-only check.
@@ -513,11 +552,9 @@ fn Vm.bc_assign_name(mut self, name str, v Value, env ref Env, strict bool) ! Th
 ## Registers `at` to `at + n`, a call's arguments, read without copying
 ## the registers.
 fn Vm.reg_args(mut self, at int, n int) List[Value]
-    # Element by element: a slice of the field copies the whole list first.
-    mut out := List[Value]()
-    for i in 0..n
-        out.push(self.lv_regs[at + i])
-    out
+    # Element by element: a slice of the field copies the whole list first,
+    # and a list pushed to is copied again when returned.
+    [self.lv_regs[at + i] for i in 0..n]
 
 ## `a + b` past the number fast path.
 fn Vm.bc_add(mut self, a Value, b Value) Value ! Thrown
@@ -705,8 +742,6 @@ fn Vm.bc_enter(
     self.lv_nf = n + 1
     self.call_depth += 1
     if self.trace
-        self.lv_furl.push(self.cur_url)
-        self.lv_fst.push(self.cur_stmt)
         self.bc_trace_enter(nc, cobj)
     self.lv_this = new_this
     self.lv_fobj = cobj
@@ -745,9 +780,12 @@ fn Vm.bc_pop_frame(mut self)
     fi := n * FI
     self.lv_nf = n
     if self.trace
-        self.calls.pop()
-        self.cur_url = self.lv_furl.pop() else self.cur_url
-        self.cur_stmt = self.lv_fst.pop() else self.cur_stmt
+        # The caller's place, which `bc_trace_enter` kept.
+        k := self.call_urls.len() - 1
+        if k >= 0
+            self.cur_url = self.call_urls[k]
+            self.cur_stmt = self.call_stmts[k]
+            self.call_pop()
     self.call_depth = self.lv_fi[fi + FI_DEPTH]
     m := self.lv_fi[fi + FI_META]
     self.lv_code = self.lv_fc[n]
@@ -896,6 +934,10 @@ fn Vm.bc_gen_run(mut self, g ref BcGen, mode str, value Value) Value ! Thrown
     g.hs = []
     self.lv_gen = g
     self.lv_susp = 0
+    outer_url := self.cur_url
+    outer_stmt := self.cur_stmt
+    if self.trace
+        self.bc_trace_enter(code, g.fobj)
     mut pc := g.pc
     if mode == "throw"
         self.lv_pending = self.thrown(value)
@@ -911,10 +953,14 @@ fn Vm.bc_gen_run(mut self, g ref BcGen, mode str, value Value) Value ! Thrown
     r := self.bc_loop(base, ffloor, hfloor, pc) else err
         self.bc_leave(base, s_code, s_env, s_this, s_fobj)
         self.lv_gen = s_gen
+        if self.trace
+            self.end_traced(outer_url, outer_stmt, saved)
         self.call_depth = saved
         return err
     self.bc_leave(base, s_code, s_env, s_this, s_fobj)
     self.lv_gen = s_gen
+    if self.trace
+        self.end_traced(outer_url, outer_stmt, saved)
     self.call_depth = saved
     r
 
@@ -1188,12 +1234,17 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                                 self.lv_pending = err
                                 throwing = true
                     Undef | Null | Bool | Num | Str | Big | Sym =>
-                        if v := self.get(bv, key)
+                        if v := self.ic_prim(ic, bv, key)
                             self.lv_regs[base + self.bc_ops[pc + 1]] = v
                             hit = true
-                        else err
-                            self.lv_pending = err
-                            throwing = true
+                        else
+                            if v := self.get(bv, key)
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                                self.ic_fill_prim(ic, bv, key)
+                                hit = true
+                            else err
+                                self.lv_pending = err
+                                throwing = true
                 if hit
                     pc += 5
             # SETPROP o n s ic
@@ -1497,6 +1548,9 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 elif not is_callable(fv)
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a function")
                     throwing = true
+                elif v := self.fast_cca(fv, f, argc)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 5
                 else
                     if v := self.call(fv, self.lv_regs[f + 1], self.reg_args(f + 2, argc))
                         self.lv_regs[base + self.bc_ops[pc + 1]] = v
@@ -2135,11 +2189,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
 
 ## Trace a compiled call that the loop makes itself (as `run_traced`).
 fn Vm.bc_trace_enter(mut self, code ref BCode, fobj ref JsObject?)
-    self.calls.push(CallSite(
-        name: if code.name == "" then "<anonymous>" else code.name,
-        url: self.cur_url,
-        stmt: self.cur_stmt,
-    ))
+    self.call_push(code.name, fobj, self.cur_url, self.cur_stmt)
     if fo := fobj
         if u := str_of(fo.prim)
             self.cur_url = u
@@ -2190,6 +2240,28 @@ fn Vm.num(self, x float) Value
     Value.Num(x)
 
 ## `Num(n)` for a count, shared when small.
+## `s.charCodeAt(i)` for the built-in on ASCII text and an index inside
+## it, without an argument list or the native dispatch; none for any other
+## call, and when the step it counts would reach a check (`tick`).
+fn Vm.fast_cca(mut self, fv Value, f int, argc int) Value?
+    if argc != 1
+        return none
+    fo := obj_of(fv) else return none
+    if fo.id != self.cca_id
+        return none
+    s := str_of(self.lv_regs[f + 1]) else return none
+    x := num_of(self.lv_regs[f + 2]) else return none
+    nx := self.step_count + 1
+    if nx % DEADLINE_STEPS == 0 or (self.step_limit > 0 and nx > self.step_limit)
+        return none
+    if not (x >= 0.0 and x < s.len().to_float()) or not is_ascii_text(s)
+        return none
+    i := x.to_int()
+    if i.to_float() != x
+        return none
+    self.step_count = nx
+    self.int_num((s.char_at(i) else ' ').code())
+
 fn Vm.int_num(self, n int) Value
     if n >= 0 and n < NUM_CACHE
         return self.bc_nums[n]

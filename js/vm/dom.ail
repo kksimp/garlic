@@ -65,6 +65,9 @@ pub struct Timer
     ## How deeply timers started by timers nest (HTML §8.6 step 12).
     pub level int
 
+## Elements that are never drawn, which no point is over (`__hitsUnder`).
+UNDRAWN_TAGS := ["script", "style", "template", "noscript", "head", "meta", "link", "title"]
+
 ## The browser's layout boxes (node, x, y, w, h) and scroll position, for
 ## `getBoundingClientRect` and friends.
 pub fn Vm.measure(mut self, boxes List[List[float]], scroll float)
@@ -1095,7 +1098,7 @@ pub fn Vm.dom_setup(mut self)
     methods(
         global_obj,
         "dom.window",
-        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1 __adoptSheets:3 __binBytes:1 __partsBytes:1",
+        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1 __adoptSheets:3 __hitsUnder:3 __partsBytes:1",
     )
     global_obj.props.set("location", Prop(
         value: Undef,
@@ -2497,6 +2500,53 @@ fn style_pairs(text str) List[DomAttr]
 
 ## The property key a CSS name gets on a style object: camelCase, except
 ## custom properties (`--x`), which keep their name.
+## Initial values `getComputedStyle` reports for properties no sheet sets.
+COMPUTED_INITIAL := [
+    ["opacity", "1"],
+    ["z-index", "auto"],
+    ["position", "static"],
+    ["float", "none"],
+    ["transform", "none"],
+    ["top", "auto"],
+    ["right", "auto"],
+    ["bottom", "auto"],
+    ["left", "auto"],
+    ["overflow", "visible"],
+    ["overflow-x", "visible"],
+    ["overflow-y", "visible"],
+    ["box-sizing", "content-box"],
+    ["flex-direction", "row"],
+    ["flex-wrap", "nowrap"],
+    ["flex-grow", "0"],
+    ["flex-shrink", "1"],
+    ["order", "0"],
+    ["pointer-events", "auto"],
+    ["background-color", "rgba(0, 0, 0, 0)"],
+    ["background-image", "none"],
+    ["margin-top", "0px"],
+    ["margin-right", "0px"],
+    ["margin-bottom", "0px"],
+    ["margin-left", "0px"],
+    ["padding-top", "0px"],
+    ["padding-right", "0px"],
+    ["padding-bottom", "0px"],
+    ["padding-left", "0px"],
+    ["border-top-width", "0px"],
+    ["border-right-width", "0px"],
+    ["border-bottom-width", "0px"],
+    ["border-left-width", "0px"],
+    ["font-style", "normal"],
+    ["font-weight", "400"],
+    ["text-transform", "none"],
+    ["white-space", "normal"],
+    ["direction", "ltr"],
+    ["letter-spacing", "normal"],
+    ["line-height", "normal"],
+    ["transition-duration", "0s"],
+    ["animation-name", "none"],
+    ["animation-duration", "0s"],
+]
+
 fn style_key(name str) str
     if name.starts_with("--") then name else css_to_camel(name)
 
@@ -2538,11 +2588,57 @@ pub fn Vm.style_write(mut self, o ref JsObject, key str, v Value) ! Thrown
         for pair in style_pairs(if is_nullish(v) then "" else to_string(v)?)
             o.props.set(style_key(pair.name), data(Str(pair.value)))
     else
-        o.props.set(key, data(Str(if is_nullish(v) then "" else to_string(v)?)))
+        text := if is_nullish(v) then "" else to_string(v)?
+        ## A value that does not parse leaves the declaration as it was
+        ## (CSSOM §6.7.1, `setProperty` step 5): apple's gallery sets
+        ## `zIndex` to the NaN of `parseInt("auto")`.
+        if not_a_number(key, text)
+            return
+        o.props.set(key, data(Str(text)))
     id := int_of(num_of(o.prim) else -1.0)
     if id < 0
         return
     self.sync_style(o, id)
+
+## Whether style value `v` of property `key` (camel case) holds a number
+## JavaScript failed to make (`NaN`, `Infinity`, `undefined`, alone or with
+## a unit): no CSS value has one where a number goes. Properties that take
+## names (fonts, animations, grid lines, custom properties) are not checked.
+fn not_a_number(key str, v str) bool
+    if key.starts_with("--")
+        or key.contains("font")
+        or key.contains("animation")
+        or key.contains("grid")
+        or key.contains("ransition")
+        or key.contains("ounter")
+        or key.contains("Name")
+        or key == "content"
+        or key == "quotes"
+        or key == "willChange"
+        or key.starts_with("listStyle")
+        or v.contains("url(")
+        return false
+    mut word := ""
+    for c in "{v} ".chars()
+        if c.is_alnum() or c == '.' or c == '_' or (c == '-' and word != "")
+            word = "{word}{c}"
+        elif c != '-' or word != ""
+            if word != "" and bad_number(word)
+                return true
+            word = ""
+    false
+
+## Whether `w` is `NaN`, `Infinity` or `undefined`, alone or with a unit.
+fn bad_number(w str) bool
+    for bad in ["NaN", "Infinity", "undefined"]
+        if w.starts_with(bad)
+            mut letters := true
+            for ch in w.slice(bad.chars().len(), w.chars().len()).chars()
+                if not ch.is_alpha() and ch != '%'
+                    letters = false
+            if letters
+                return true
+    false
 
 fn Vm.sync_style(mut self, o ref JsObject, id int)
     text := self.style_text(o)
@@ -3481,6 +3577,13 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 )
             if o.props.get("visibility") == none
                 o.props.set("visibility", data(Str("visible")))
+            ## The initial values of what the sheets leave unset (CSS
+            ## Cascade 4 §7.1), which a script parses: apple's gallery reads
+            ## `parseFloat(opacity)`.
+            for pair in COMPUTED_INITIAL
+                key := style_key(pair[0])
+                if o.props.get(key) == none
+                    o.props.set(key, data(Str(pair[1])))
             Value.Obj(o)
         "matchMedia" =>
             o := plain()
@@ -3529,6 +3632,28 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 text: to_string(arg_at(args, 2))?,
             ))
             Num(id.to_float())
+        "__hitsUnder" =>
+            # The elements under a0, in tree order, whose border box holds
+            # the point (a1, a2): platform.ail's elementFromPoint, which a
+            # script loop would run as a step and a DOMRect per element.
+            id := self.need_node(a0, "__hitsUnder")?
+            x := to_number(arg_at(args, 1))?
+            y := to_number(arg_at(args, 2))?
+            mut out := List[Value]()
+            for e in self.elements_under(id)
+                if UNDRAWN_TAGS.contains(dom[e].tag)
+                    continue
+                b := self.rect_of(e)
+                left := b[0]
+                top := b[1] - scroll_y
+                if b[2] > 0.0
+                    and b[3] > 0.0
+                    and x >= left
+                    and x < left + b[2]
+                    and y >= top
+                    and y < top + b[3]
+                    out.push(self.node_value(e))
+            array(out)
         "__adoptSheets" =>
             # The sheets a document or shadow root adopted (platform.ail):
             # a key naming them and their versions, and their text, for
@@ -3589,11 +3714,6 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 text: to_string(arg_at(args, 2))?,
             ))
             Undef
-        "__binBytes" =>
-            # A binary string (one character per byte, as `atob` gives) as
-            # a Uint8Array, for the fetch prelude's data: URLs and base64
-            # bodies, which looped over the characters in script.
-            return self.new_bytes_array([u.bit_and(255) for u in units(to_string(a0)?)])
         "__partsBytes" =>
             # A Blob's parts (File API §3.1, "process blob parts") as one
             # Uint8Array when each is a string, an ArrayBuffer or a view;

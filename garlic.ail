@@ -4968,7 +4968,7 @@ fn Gui.pictures_near(self, limit int) Picked
     mut far := false
     mut seen := Set[str]()
     for id in self.b.doc.all("img")
-        at := images.picture_key(self.b.doc, id, base) else continue
+        at := images.picture_key(self.b.doc, id, base, self.b.sizes) else continue
         if self.b.sizes.contains(at) or not seen.add(at)
             continue
         mut near := false
@@ -7097,32 +7097,32 @@ fn op_line(op draw.Op) str
 ## The most pictures `--pixels-dump` fetches for a page.
 DUMP_PICTURES := 240
 
+## The height of the viewport `--pixels-dump` stands for (its scripts see
+## 1280 by 800).
+DUMP_VIEW_H := 800.0
+
 ## `--pixels-dump`: the pixel layout of the page, one operation per line,
 ## after the canvas colour and height. `--boxes-dump` prints the element boxes
 ## (`box_line`) instead, and both flags print both, ops first.
 fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     t_images := time.now_ms()
-    images.prefetch(
-        b.doc,
-        page.base_of(b.doc, b.url),
-        b.url,
-        b.cj,
-        image_options(),
-        mut b.sizes,
-        mut b.bits,
-    )
-    ## The rest, as the window fetches them a batch per step after its
-    ## first frame (`Browser.picture_step`), up to `DUMP_PICTURES` in all.
-    mut taken := images.MAX_IMAGES
+    ## No window: one device pixel per CSS pixel, as its scripts were told
+    ## (`devicePixelRatio`), so `srcset` gives its 1x cuts.
+    b.doc.density = 1.0
+    ## The dump places pictures and never draws them: their sizes come from
+    ## their headers, and nothing is decoded (`images.size_some`).
+    images.canvases(b.doc, mut b.sizes, mut b.bits)
+    ## Up to `DUMP_PICTURES` in all, a batch at a time as the window fetches
+    ## them after its first frame (`Browser.picture_step`).
+    mut taken := 0
     while taken < DUMP_PICTURES
-        n := images.prefetch_some(
+        n := images.size_some(
             b.doc,
             page.base_of(b.doc, b.url),
             b.url,
             b.cj,
             image_options(),
             mut b.sizes,
-            mut b.bits,
             images.MAX_IMAGES,
         )
         if n == 0
@@ -7132,18 +7132,37 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     t_pixels := time.now_ms()
     mut s := b.lay_pixels(width)
     spent(b.perf, "layout.pixels", t_pixels)
-    if s.wants.len() > 0
-        ## Background pictures: their sizes place them, so fetch and lay out again.
+    ## Lazy pictures the layout put near the viewport (`images.near_lazy`)
+    ## are fetched now; the others wait for a scroll that never comes.
+    mut later := s.wants
+    base := page.base_of(b.doc, b.url)
+    mut placed := Map[int, gfx.Box]()
+    for bx in s.boxes
+        if not placed.contains(bx.node)
+            placed[bx.node] = bx
+    mut tops := Map[int, float]()
+    for id in b.doc.all("img")
+        if not images.lazy_img(b.doc, id)
+            continue
+        ## A picture of unknown size has no box yet: it is where the flow
+        ## is, after the boxes before it in tree order (`flow_tops`).
+        if not placed.contains(id) and tops.len() == 0
+            tops = flow_tops(b.doc, placed)
+        mut near := false
+        if bx := placed.get(id)
+            near = images.near_lazy(bx.x, bx.y, bx.w, bx.h, width, DUMP_VIEW_H)
+        else
+            near = images.near_lazy(0.0, tops.get(id) else continue, 0.0, 0.0, width, DUMP_VIEW_H)
+        if not near
+            continue
+        at := images.picture_key(b.doc, id, base, b.sizes) else continue
+        if not b.sizes.contains(at) and not later.contains(at)
+            later.push(at)
+    if later.len() > 0
+        ## Background and lazy pictures: their sizes place them, so fetch
+        ## and lay out again.
         t_bg := time.now_ms()
-        _ := images.prefetch_list(
-            s.wants,
-            b.url,
-            b.cj,
-            image_options(),
-            mut b.sizes,
-            mut b.bits,
-            images.new_tally(),
-        )
+        _ := images.size_list(later, b.url, b.cj, image_options(), mut b.sizes, images.new_tally())
         spent(b.perf, "fetch.images", t_bg)
         t_again := time.now_ms()
         s = gfx.layout_with(b.doc, b.url, width, b.sheet, b.sizes)
@@ -7164,7 +7183,7 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     for at in b.sizes.keys()
         dims := b.sizes[at]
         state := if dims[0] * dims[1]
-            == 0 then "failed" else (if b.bits.contains(at) then "decoded" else "too big to decode")
+            == 0 then "failed" else (if b.bits.contains(at) then "decoded" else "sized")
         print("image {at} {dims[0]}x{dims[1]} {state}")
 
 ## One element box of `--boxes-dump`: "box N TAG X,Y WxH PATH [#ID] [.CLASS]",
@@ -7259,6 +7278,33 @@ fn tenth(v float) str
 ## Each node's place in document order (tree order, DOM §1.1): the
 ## preorder of the tree from the document, a host's shadow tree before its
 ## own children, as tools/parity/chromium.js numbers its boxes (`k`).
+## Where each element without a box in `placed` would start, in page
+## pixels: the end of the last box before it in tree order, or the top of
+## its nearest placed ancestor. Lazy pictures of unknown size have no box,
+## and are near the viewport or not by this place.
+fn flow_tops(d html.Doc, placed Map[int, gfx.Box]) Map[int, float]
+    mut out := Map[int, float]()
+    mut y := 0.0
+    ## `-1 - n` marks leaving node `n`.
+    mut stack := [0]
+    while stack.len() > 0
+        k := stack.pop() else break
+        if k < 0
+            if bx := placed.get(-1 - k)
+                y = bx.y + bx.h
+            continue
+        if bx := placed.get(k)
+            y = bx.y
+        elif d.nodes[k].kind == html.Kind.Element
+            out[k] = y
+        stack.push(-1 - k)
+        kids := d.nodes[k].children
+        mut i := kids.len()
+        while i > 0
+            i -= 1
+            stack.push(kids[i])
+    out
+
 fn doc_order(d html.Doc) Map[int, int]
     mut out := Map[int, int]()
     mut stack := [0]
