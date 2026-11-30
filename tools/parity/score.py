@@ -90,6 +90,8 @@ def read_garlic(path):
                 if m.group(3) is None:
                     boxes[p] = {"n": int(m.group(1)), "t": m.group(2), "bad": 1, "id": m.group(8) or "", "c": m.group(9) or ""}
                     continue
+                if round(float(m.group(5))) == 0 and round(float(m.group(6))) == 0:
+                    continue  # as chromium.js, which keeps only boxes with an area side
                 boxes[p] = {"n": int(m.group(1)), "t": m.group(2), "x": float(m.group(3)), "y": float(m.group(4)),
                             "w": float(m.group(5)), "h": float(m.group(6)), "id": m.group(8) or "", "c": m.group(9) or ""}
         elif m := CANVAS.match(line):

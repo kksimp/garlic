@@ -574,12 +574,13 @@ module lays the document out in CSS pixels, with no cells:
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
   stretch to the line, `min-height` sets a line's least height, a row's
-  `::before` and `::after` are items too, and a column's centred or
+  `::before` and `::after` are items too, `auto` margins share no space
+  while a row is measured, and a column's centred or
   end-aligned item is as wide as its width or content within its
   `max-width` and `min-width`), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
-  `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it), a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
+  `min-content`/`max-content` tracks do not stretch (a `min-content` track takes its items' narrowest layout), nor do auto tracks under a `justify-content` other than `normal`/`stretch`, which places them; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it) except on a table cell, where it is a least height, a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
   (floats, inline-blocks, cells) that take `min-width` as a floor and stop
   at `max-width`, a `display: table` element with a `table-caption` child
   as wide as its other children, floats per block formatting context
@@ -594,7 +595,8 @@ module lays the document out in CSS pixels, with no cells:
   "Side-by-side fetches"). Pictures stay `bytes` from the response to the host: `image.dims` reads the
   size from a PNG, JPEG, GIF or WebP header and `image.decode` (std.image, chosen by the first bytes, never
   the address; a JPEG turned upright by its EXIF orientation) gives the RGBA pixels, sent as
-  `img.pixels.base64()`. AVIF and JPEG XL candidates are skipped while another remains. An SVG file is drawn
+  `img.pixels.base64()`. A picture from another origin whose response is HTML, JSON or XML with
+  `X-Content-Type-Options: nosniff` is blocked, as Fetch's ORB does (`images.orb_blocks`). AVIF and JPEG XL candidates are skipped while another remains. An SVG file is drawn
   again at the size it is shown (`images.svg_key`). `background-image: url()` is drawn with
   `background-size`, `background-position` and `background-repeat` (whole tiles only; `cover` is stretched,
   since `draw.Op` has no clip); its picture is fetched after the first layout (`Scene.wants`) and the page is
@@ -624,7 +626,9 @@ module lays the document out in CSS pixels, with no cells:
   also `translateX/Y`, `translate3d`, `matrix`) move a laid-out box; one moved
   wholly off the page's side is not drawn (parked menus). Absolutes without
   `width` shrink to fit; a percentage `top` is of the containing block's
-  height. Paint order: positioned and transformed boxes are layers, sorted
+  height, also for a box inside static blocks (the late pass looks through them); `top` and `bottom`
+  with no `height` stretch the box between them, and a percentage `height` or `min-height` is of the
+  positioned ancestor's height (laid in the late pass when only that knows it). Paint order: positioned and transformed boxes are layers, sorted
   stably by `z-index` within stacking contexts after the display list is
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
   `auto` margins on flex items take the free space. A fixed box anchored
