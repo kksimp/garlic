@@ -79,7 +79,10 @@ word x and width come from its `word` dump lines (the layout's own measure), not
 Boxes are matched element to element: the children of two matched elements are aligned by `tag#id.class`,
 what is left by `tag[n]`, then by tag; then unmatched elements with the same unique id. One script-inserted
 element shifts nothing when its siblings carry an id or class (bbc: 95% of Chromium's blocks found, 0.3%
-by tag path). `--first-diff` walks Chromium's in-flow boxes in document order and prints those whose gap to
+by tag path). Siblings are taken in document order on both sides: Chromium's `k` and the number on
+Garlic's `box` line, which is the element's place in tree order, not its node id (a script that builds a
+menu's content before its heading gives the content the lower id; matched by id, wiki-browser's live
+Appearance menu lost 11 points of blocks). `--first-diff` walks Chromium's in-flow boxes in document order and prints those whose gap to
 the previous sibling, height (unexplained by the children), x in the parent or width differs by over 3 px.
 
 `parity` is the official metric for the 95-97% target (the designer's decision, 2026-11-30). A site

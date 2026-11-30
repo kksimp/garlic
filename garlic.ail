@@ -6736,9 +6736,10 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
             for w in op_words(b.sheet.book, op)
                 print(w)
     if boxes
+        ranks := doc_order(b.doc)
         for bx in s.boxes
             if bx.node > 0
-                print(box_line(b.doc, bx))
+                print(box_line(b.doc, bx, ranks))
     if not ops
         return
     for at in b.sizes.keys()
@@ -6747,12 +6748,16 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
             == 0 then "failed" else (if b.bits.contains(at) then "decoded" else "too big to decode")
         print("image {at} {dims[0]}x{dims[1]} {state}")
 
-## One element box of `--boxes-dump`: "box ID TAG X,Y WxH PATH [#ID] [.CLASS]",
-## the border box in page pixels, the element's `tag_path`, and its `id` and
-## first class when it has them, which the parity harness matches with Chromium's
-## `getBoundingClientRect` (tools/parity/score.py). A box whose layout gave a
-## value that is not a number prints `invalid` for its place and size.
-fn box_line(d html.Doc, bx gfx.Box) str
+## One element box of `--boxes-dump`: "box N TAG X,Y WxH PATH [#ID] [.CLASS]",
+## the element's place `N` in document order (`doc_order`), the border box in
+## page pixels, the element's `tag_path`, and its `id` and first class when it
+## has them, which the parity harness matches with Chromium's
+## `getBoundingClientRect` (tools/parity/score.py), ordering siblings by `N`.
+## A node id is no order: a script builds a menu's content before its
+## heading. A box whose layout gave a value that is not a number prints
+## `invalid` for its place and size.
+fn box_line(d html.Doc, bx gfx.Box, ranks Map[int, int]) str
+    n := ranks.get(bx.node) else bx.node
     tag := if bx.node >= 0 and bx.node < d.nodes.len() then d.nodes[bx.node].tag else "?"
     id := if bx.node >= 0
         and bx.node < d.nodes.len() then (d.attr(bx.node, "id") else "").trim() else ""
@@ -6762,8 +6767,8 @@ fn box_line(d html.Doc, bx gfx.Box) str
         if cls != ""
             anchor = "{anchor} .{cls.split(" ")[0]}"
     if not (bx.x.is_finite() and bx.y.is_finite() and bx.w.is_finite() and bx.h.is_finite())
-        return "box {bx.node} {tag} invalid {tag_path(d, bx.node)}{anchor}"
-    "box {bx.node} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}{anchor}"
+        return "box {n} {tag} invalid {tag_path(d, bx.node)}{anchor}"
+    "box {n} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}{anchor}"
 
 ## The `word` lines of operation `op`: none unless it is a `str`.
 fn op_words(book ref fonts.Book, op draw.Op) List[str]
@@ -6832,6 +6837,24 @@ fn tenth(v float) str
 
 ## Where element `id` sits in the tree as tags from the root element down,
 ## each with its place among the siblings of that tag: `html[1]/body[1]/div[2]`.
+## Each node's place in document order (tree order, DOM §1.1): the
+## preorder of the tree from the document, a host's shadow tree before its
+## own children, as tools/parity/chromium.js numbers its boxes (`k`).
+fn doc_order(d html.Doc) Map[int, int]
+    mut out := Map[int, int]()
+    mut stack := [0]
+    while stack.len() > 0
+        n := stack.pop() else break
+        out[n] = out.len()
+        kids := d.nodes[n].children
+        mut k := kids.len()
+        while k > 0
+            k -= 1
+            stack.push(kids[k])
+        if d.nodes[n].shadow >= 0
+            stack.push(d.nodes[n].shadow)
+    out
+
 fn tag_path(d html.Doc, id int) str
     mut parts := List[str]()
     mut n := id
@@ -8934,12 +8957,26 @@ fn flat(s gfx.Scene) List[str]
     src := "<div style='width:300px;height:40px;padding:10px'></div><p>x</p>"
     page_doc := html.parse(src)
     divs := [
-        box_line(page_doc, bx)
+        box_line(page_doc, bx, doc_order(page_doc))
         for bx in pixels(src, 800.0).boxes if bx.node == page_doc.all("div")[0]
     ]
     assert(divs.len() > 0)
-    assert(divs[0].starts_with("box {page_doc.all("div")[0]} div "))
+    assert(divs[0].starts_with("box {doc_order(page_doc)[page_doc.all("div")[0]]} div "))
     assert(divs[0].ends_with(" html[1]/body[1]/div[1]"))
+
+@test fn boxes_dump_numbers_elements_in_document_order()
+    ## A script that builds a menu's content before its heading gives the
+    ## content the lower node id; the dump numbers by place in the tree.
+    mut d := html.parse("<nav></nav>")
+    nav := d.all("nav")[0]
+    content := d.create("ul")
+    d.append(nav, content)
+    heading := d.create("h3")
+    d.insert_before(nav, heading, content)
+    order := doc_order(d)
+    assert(content < heading)
+    assert(order[heading] < order[content])
+    assert(order[nav] < order[heading])
 
 @test fn boxes_dump_keeps_inline_block_and_float_boxes_and_names_ids()
     ## A block that ends just before a float or an inline block was measured
@@ -8947,7 +8984,7 @@ fn flat(s gfx.Scene) List[str]
     ## boxes were never kept.
     src := "<p id=a class='x y'>x</p><div style='float:left'>f</div><p>t <span style='display:inline-block'><i style='display:block'>q</i></span></p>"
     d := html.parse(src)
-    lines := [box_line(d, bx) for bx in pixels(src, 800.0).boxes if bx.node > 0]
+    lines := [box_line(d, bx, doc_order(d)) for bx in pixels(src, 800.0).boxes if bx.node > 0]
     paths := [l.split(" ")[5] for l in lines]
     assert(paths.contains("html[1]/body[1]/p[1]"))
     assert(paths.contains("html[1]/body[1]/div[1]"))
