@@ -905,6 +905,20 @@ a byte-sized element is stored and read through the number cache, and a new
 buffer's bytes share one cached zero. Array `slice` and `indexOf` read an
 array's list in place.
 
+Fewer copies and allocations (round 3, Reddit): the RegExp, promise,
+reaction and job objects the engine makes take their properties on shared
+shapes (`Props.put` with `Vm.root_shape`), not a shape of their own copied
+at each key; a typed array's other element kinds are written by number
+(`Vm.view_store`), a byte one from the number cache and with no `Elem`
+made; `view_values` hands a Uint8Array's stored bytes over as they are;
+selector matching reads a node's fields in place (`match_compound`); URL
+normalising takes lengths without listing characters. Measured with
+`AIL_THREADS=1` (one collector thread, so Callgrind counts repeat; with
+helpers they vary by about 5%). Rejected: growing a property table's values
+by `push` (its spare capacity made the heap larger and the collections
+dearer: +1.6%); treating a bundle's numbered module factories as called at
+once (+2% on ddg and +6% on YouTube: most factories are never run).
+
 `js/testdata/bench/run.sh` times six pure-JS scripts (properties, calls,
 strings, arrays, Map and Set, loops) against Node's output.
 

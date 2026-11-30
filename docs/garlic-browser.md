@@ -480,7 +480,14 @@ module lays the document out in CSS pixels, with no cells:
   shrink-to-fit widths, negative spacing too); the words of two text nodes
   with nothing between are two strings; a line takes words up to its width
   with only float noise over (`FIT_SLACK`, as Chromium's 1/64 px units); a
-  list in a list has no block margins;
+  list in a list has no block margins; a line breaks after a hyphen between
+  digits (`2299-` `0984`, as ICU) and before a `nowrap` box when what
+  precedes it wraps (a citation after `.`); `line-height: 0` is no line
+  height (`St.lh_zero`), not `normal`; an inline box's edges sit on the
+  line as its text does; an empty floated `::before` or `::after` of a set
+  size is a float the lines go around (Wikipedia's caption corner); a
+  `counter()` takes its list style (`lower-alpha`, `roman`); a picture's
+  percentage width is of its containing block;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
   than its line between characters, `word-break: break-all` cuts any word
   that overflows, `anywhere` and `break-all` also in min-content; a soft
