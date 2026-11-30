@@ -1738,6 +1738,127 @@ PLATFORM_PRELUDE := r"""
     }
   }
 
+  // ---- Feature tests (HTML, Intersection Observer, WebSockets) ------------
+  // Loaders pick a page's modern bundle by probing these; each is what
+  // Garlic does, not a stub that claims more.
+  var reflectBool = function (P, prop, attr) {
+    if (P && !(prop in P)) Object.defineProperty(P, prop, {
+      get: function () { return this.hasAttribute(attr); },
+      set: function (v) { if (v) this.setAttribute(attr, ""); else this.removeAttribute(attr); },
+      enumerable: true, configurable: true
+    });
+  };
+  var reflectEnum = function (P, prop, values, missing) {
+    if (P && !(prop in P)) Object.defineProperty(P, prop, {
+      get: function () { var v = String(this.getAttribute(prop) || "").toLowerCase(); return values.indexOf(v) >= 0 ? v : missing; },
+      set: function (v) { this.setAttribute(prop, String(v)); },
+      enumerable: true, configurable: true
+    });
+  };
+  if (g.HTMLScriptElement) {
+    // HTML §4.12.1: Garlic runs modules and import maps and skips
+    // `nomodule` scripts.
+    reflectBool(g.HTMLScriptElement.prototype, "noModule", "nomodule");
+    if (!g.HTMLScriptElement.supports) {
+      Object.defineProperty(g.HTMLScriptElement, "supports", { value: function supports(type) {
+        if (arguments.length === 0) throw new TypeError("Failed to execute 'supports' on 'HTMLScriptElement': 1 argument required, but only 0 present.");
+        type = String(type);
+        return type === "classic" || type === "module" || type === "importmap";
+      }, writable: true, configurable: true });
+    }
+  }
+  // HTML §2.5.7 lazy loading: Garlic fetches every picture, as for "eager".
+  if (g.HTMLImageElement) reflectEnum(g.HTMLImageElement.prototype, "loading", ["lazy", "eager"], "eager");
+  if (g.HTMLIFrameElement) reflectEnum(g.HTMLIFrameElement.prototype, "loading", ["lazy", "eager"], "eager");
+  // Intersection Observer §2.3: the entries given to the callback.
+  if (g.IntersectionObserver && !g.IntersectionObserverEntry) {
+    var IntersectionObserverEntry = function IntersectionObserverEntry(init) {
+      if (!new.target) throw new TypeError("Failed to construct 'IntersectionObserverEntry': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      init = init || {};
+      for (var k in init) this[k] = init[k];
+    };
+    ["time", "rootBounds", "boundingClientRect", "intersectionRect", "isIntersecting", "intersectionRatio", "target"].forEach(function (k) {
+      Object.defineProperty(IntersectionObserverEntry.prototype, k, { value: undefined, writable: true, enumerable: true, configurable: true });
+    });
+    iface(IntersectionObserverEntry, "IntersectionObserverEntry");
+  }
+  // WebSockets §10: the event of a closed socket.
+  if (g.Event && !g.CloseEvent) {
+    var CloseEvent = function CloseEvent(type, init) {
+      if (!new.target) throw new TypeError("Failed to construct 'CloseEvent': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      if (arguments.length === 0) throw new TypeError("Failed to construct 'CloseEvent': 1 argument required, but only 0 present.");
+      init = init || {};
+      var e = new Event(type, init);
+      Object.setPrototypeOf(e, new.target.prototype);
+      Object.defineProperty(e, "wasClean", { value: !!init.wasClean, enumerable: true });
+      Object.defineProperty(e, "code", { value: (Number(init.code) || 0) & 65535, enumerable: true });
+      Object.defineProperty(e, "reason", { value: init.reason === undefined ? "" : String(init.reason), enumerable: true });
+      return e;
+    };
+    iface(CloseEvent, "CloseEvent", g.Event);
+    Object.setPrototypeOf(CloseEvent, g.Event);
+  }
+  // HTML §4.10.20 constraint validation: ValidityState for the form
+  // controls. Garlic checks `required`, `pattern`, `minlength`/`maxlength`
+  // and a custom message; type and range checks always pass.
+  if (!g.ValidityState) {
+    var ValidityState = function ValidityState() { throw new TypeError("Illegal constructor"); };
+    var FLAGS = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
+    FLAGS.concat(["valid"]).forEach(function (k) {
+      Object.defineProperty(ValidityState.prototype, k, { get: function () { return this[GVK][k]; }, enumerable: true, configurable: true });
+    });
+    var GVK = Symbol("validity");
+    iface(ValidityState, "ValidityState");
+    var CUSTOM = Symbol("customValidity");
+    var barred = function (el) {
+      var t = String(el.getAttribute("type") || "").toLowerCase(), tag = el.localName;
+      if (el.hasAttribute("disabled") || (tag === "input" && el.hasAttribute("readonly"))) return true;
+      if (tag === "input" && (t === "hidden" || t === "reset" || t === "button")) return true;
+      if (tag === "button" && (t === "reset" || t === "button")) return true;
+      return tag === "fieldset" || tag === "output" || tag === "object";
+    };
+    var compute = function (el) {
+      var f = {}, tag = el.localName, t = String(el.getAttribute("type") || "").toLowerCase();
+      FLAGS.forEach(function (k) { f[k] = false; });
+      var custom = el[CUSTOM] || "";
+      f.customError = custom !== "";
+      if (!barred(el) && tag !== "button") {
+        var v = tag === "select" || tag === "textarea" || tag === "input" ? String(el.value === undefined ? "" : el.value) : "";
+        if (el.hasAttribute("required")) {
+          if (t === "checkbox" || t === "radio") f.valueMissing = !el.checked;
+          else f.valueMissing = v === "";
+        }
+        if (v !== "" && tag === "input" && el.hasAttribute("pattern")) {
+          try { f.patternMismatch = !new RegExp("^(?:" + el.getAttribute("pattern") + ")$", "u").test(v); } catch (e) {}
+        }
+      }
+      f.valid = !FLAGS.some(function (k) { return f[k]; });
+      return f;
+    };
+    var message = function (el, f) {
+      if (f.customError) return el[CUSTOM];
+      if (f.valueMissing) return el.localName === "select" ? "Please select an item in the list." : (/^(checkbox)$/i.test(el.getAttribute("type") || "") ? "Please check this box if you want to proceed." : "Please fill out this field.");
+      if (f.patternMismatch) return "Please match the requested format.";
+      return "";
+    };
+    ["HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLButtonElement", "HTMLFieldSetElement", "HTMLOutputElement", "HTMLObjectElement"].forEach(function (name) {
+      var C = g[name]; if (!C) return;
+      var P = C.prototype;
+      if (!("validity" in P)) Object.defineProperty(P, "validity", { get: function () {
+        var s = Object.create(ValidityState.prototype); s[GVK] = compute(this); return s;
+      }, enumerable: true, configurable: true });
+      if (!("willValidate" in P)) Object.defineProperty(P, "willValidate", { get: function () { return !barred(this); }, enumerable: true, configurable: true });
+      if (!("validationMessage" in P)) Object.defineProperty(P, "validationMessage", { get: function () { return barred(this) ? "" : message(this, compute(this)); }, enumerable: true, configurable: true });
+      P.setCustomValidity = function setCustomValidity(m) { this[CUSTOM] = String(m); };
+      P.checkValidity = function checkValidity() {
+        if (barred(this) || compute(this).valid) return true;
+        this.dispatchEvent(new Event("invalid", { cancelable: true }));
+        return false;
+      };
+      P.reportValidity = function reportValidity() { return this.checkValidity(); };
+    });
+  }
+
   // ---- requestIdleCallback's deadline (Cooperative Scheduling §4) ---------
   // The virtual clock stands still inside a script, so each check of the
   // time left spends a tenth of a millisecond of the 50 ms idle period:

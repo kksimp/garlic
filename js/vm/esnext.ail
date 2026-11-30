@@ -18,6 +18,114 @@ ESNEXT_PRELUDE := r"""
   function iterable(items) {
     if (items === null || items === undefined) throw new TypeError(String(items) + " is not iterable (cannot read property Symbol(Symbol.iterator))");
   }
+  // Set methods (ES2025, §24.2.4): union, intersection, difference,
+  // symmetricDifference, isSubsetOf, isSupersetOf, isDisjointFrom. The
+  // argument is set-like: size, has and keys (§24.2.1.2 GetSetRecord).
+  function setRecord(o) {
+    if (o === null || typeof o !== "object" && typeof o !== "function") throw new TypeError("The 'other' argument must be an object");
+    var size = Number(o.size);
+    if (size !== size) throw new TypeError("The 'size' property must be a number");
+    callable(o.has); callable(o.keys);
+    return { size: size, has: function (v) { return !!o.has(v); }, keys: function () { return o.keys(); } };
+  }
+  function thisSet(s, name) {
+    if (!(s instanceof Set)) throw new TypeError("Method Set.prototype." + name + " called on incompatible receiver " + String(s));
+  }
+  function eachKey(r, f) {
+    var it = r.keys();
+    for (;;) { var n = it.next(); if (n.done) return; if (f(n.value) === false) { if (typeof it["return"] === "function") it["return"](); return; } }
+  }
+  var setMethods = {
+    union: function union(other) { thisSet(this, "union"); var r = setRecord(other), out = new Set(this); eachKey(r, function (v) { out.add(v); }); return out; },
+    intersection: function intersection(other) { thisSet(this, "intersection"); var r = setRecord(other), out = new Set(); this.forEach(function (v) { if (r.has(v)) out.add(v); }); return out; },
+    difference: function difference(other) { thisSet(this, "difference"); var r = setRecord(other), out = new Set(); this.forEach(function (v) { if (!r.has(v)) out.add(v); }); return out; },
+    symmetricDifference: function symmetricDifference(other) { thisSet(this, "symmetricDifference"); var r = setRecord(other), self = this, out = new Set(this); eachKey(r, function (v) { if (self.has(v)) out["delete"](v); else out.add(v); }); return out; },
+    isSubsetOf: function isSubsetOf(other) { thisSet(this, "isSubsetOf"); var r = setRecord(other), ok = true; this.forEach(function (v) { if (!r.has(v)) ok = false; }); return ok; },
+    isSupersetOf: function isSupersetOf(other) { thisSet(this, "isSupersetOf"); var r = setRecord(other), self = this, ok = true; eachKey(r, function (v) { if (!self.has(v)) { ok = false; return false; } }); return ok; },
+    isDisjointFrom: function isDisjointFrom(other) { thisSet(this, "isDisjointFrom"); var r = setRecord(other), self = this, ok = true; eachKey(r, function (v) { if (self.has(v)) { ok = false; return false; } }); return ok; }
+  };
+  Object.keys(setMethods).forEach(function (k) { if (!Set.prototype[k]) def(Set.prototype, k, setMethods[k], 1); });
+  // Promise.try (ES2025, §27.2.4.8).
+  if (!Promise["try"]) def(Promise, "try", function (fn) {
+    var args = Array.prototype.slice.call(arguments, 1), C = this;
+    return new C(function (res) { res(fn.apply(undefined, args)); });
+  }, 1);
+  // Iterator helpers (ES2025, §27.1.3.2, §27.1.4): Iterator.from and the
+  // lazy map, filter, take, drop, flatMap and the eager reduce, toArray,
+  // forEach, some, every, find.
+  if (typeof Iterator === "function" && !Iterator.prototype.map) {
+    var IP = Iterator.prototype;
+    var helperProto = Object.create(IP);
+    var direct = function (o) {
+      if (o === null || typeof o !== "object" && typeof o !== "function") throw new TypeError(String(o) + " is not an object");
+      var next = o.next;
+      return { it: o, next: function () { var r = next.call(o); if (r === null || typeof r !== "object") throw new TypeError("Iterator result " + String(r) + " is not an object"); return r; } };
+    };
+    var close = function (rec) { var f = rec.it["return"]; if (typeof f === "function") f.call(rec.it); };
+    var helper = function (rec, step) {
+      var h = Object.create(helperProto), done = false;
+      h.next = function next() {
+        if (done) return { value: undefined, done: true };
+        var r = step();
+        if (r.done) done = true;
+        return r;
+      };
+      h["return"] = function () { if (!done) { done = true; close(rec); } return { value: undefined, done: true }; };
+      return h;
+    };
+    Object.defineProperty(helperProto, Symbol.toStringTag, { value: "Iterator Helper", configurable: true });
+    var guard = function (rec, f) { try { return f(); } catch (e) { close(rec); throw e; } };
+    def(IP, "map", function map(fn) {
+      var rec = direct(this); callable(fn); var i = 0;
+      return helper(rec, function () { var r = rec.next(); if (r.done) return r; var v = r.value; return { value: guard(rec, function () { return fn(v, i++); }), done: false }; });
+    }, 1);
+    def(IP, "filter", function filter(fn) {
+      var rec = direct(this); callable(fn); var i = 0;
+      return helper(rec, function () { for (;;) { var r = rec.next(); if (r.done) return r; var v = r.value; if (guard(rec, function () { return fn(v, i++); })) return { value: v, done: false }; } });
+    }, 1);
+    var count = function (n, name) { n = Number(n); if (n !== n) throw new RangeError(String(n) + " must be positive"); n = Math.trunc(n); if (n < 0) throw new RangeError(String(n) + " must be positive"); return n; };
+    def(IP, "take", function take(limit) {
+      var rec = direct(this), left = count(limit);
+      return helper(rec, function () { if (left <= 0) { close(rec); return { value: undefined, done: true }; } left--; return rec.next(); });
+    }, 1);
+    def(IP, "drop", function drop(limit) {
+      var rec = direct(this), skip = count(limit);
+      return helper(rec, function () { while (skip > 0) { skip--; var r = rec.next(); if (r.done) return r; } return rec.next(); });
+    }, 1);
+    def(IP, "flatMap", function flatMap(fn) {
+      var rec = direct(this); callable(fn); var i = 0, inner = null;
+      return helper(rec, function () {
+        for (;;) {
+          if (inner) { var x = inner.next(); if (!x.done) return { value: x.value, done: false }; inner = null; }
+          var r = rec.next(); if (r.done) return r; var v = r.value;
+          var m = guard(rec, function () { return fn(v, i++); });
+          var g = m[Symbol.iterator]; inner = direct(typeof g === "function" ? g.call(m) : m);
+        }
+      });
+    }, 1);
+    var each = function (it, f) { var rec = direct(it), i = 0; for (;;) { var r = rec.next(); if (r.done) return; var v = r.value; if (guard(rec, function () { return f(v, i++); }) === false) { close(rec); return; } } };
+    def(IP, "reduce", function reduce(fn) {
+      callable(fn); var acc, has = arguments.length > 1; if (has) acc = arguments[1];
+      each(this, function (v, i) { if (!has) { acc = v; has = true; } else acc = fn(acc, v, i); });
+      if (!has) throw new TypeError("Reduce of empty iterator with no initial value");
+      return acc;
+    }, 1);
+    def(IP, "toArray", function toArray() { var out = []; each(this, function (v) { out.push(v); }); return out; }, 0);
+    def(IP, "forEach", function forEach(fn) { callable(fn); each(this, function (v, i) { fn(v, i); }); }, 1);
+    def(IP, "some", function some(fn) { callable(fn); var ok = false; each(this, function (v, i) { if (fn(v, i)) { ok = true; return false; } }); return ok; }, 1);
+    def(IP, "every", function every(fn) { callable(fn); var ok = true; each(this, function (v, i) { if (!fn(v, i)) { ok = false; return false; } }); return ok; }, 1);
+    def(IP, "find", function find(fn) { callable(fn); var out; each(this, function (v, i) { if (fn(v, i)) { out = v; return false; } }); return out; }, 1);
+    var wrapProto = Object.create(IP);
+    def(Iterator, "from", function from(o) {
+      var g = o !== null && o !== undefined ? o[Symbol.iterator] : undefined;
+      var it = typeof o === "string" || typeof g === "function" ? g.call(o) : o;
+      if (it instanceof Iterator) return it;
+      var rec = direct(it), w = Object.create(wrapProto);
+      w.next = function next() { return rec.next(); };
+      w["return"] = function () { close(rec); return { value: undefined, done: true }; };
+      return w;
+    }, 1);
+  }
   // Object.groupBy and Map.groupBy (ES2024, §20.1.2.12, §24.1.2.1).
   def(Object, "groupBy", function groupBy(items, callbackfn) {
     iterable(items);
