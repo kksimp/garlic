@@ -1020,6 +1020,9 @@ struct Bx
     height float?
     ## `border-radius` in pixels (negative: a percentage of the smaller side).
     radius float
+    ## Each corner's radius when they differ (top left, top right, bottom
+    ## right, bottom left, as `radius`); empty when all are `radius`.
+    radii List[float]
     ## `position` ("" for static), its offsets, and `float`.
     pos str
     top float?
@@ -1176,6 +1179,9 @@ fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt 
         "th" =>
             st.bold = true
             st.weight = 700
+        ## A button centres what it holds (HTML §15.5.4, the rendering's
+        ## `text-align: center`).
+        "button" => st.align = "center"
         "i" | "em" | "cite" | "var" | "dfn" => st.italic = true
         "code" | "kbd" | "samp" | "tt" =>
             st.mono = true
@@ -1504,6 +1510,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         max_width: none,
         height: none,
         radius: 0.0,
+        radii: [],
         pos: "",
         top: none,
         right: none,
@@ -1711,12 +1718,19 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         if not (avail >= SHRINK_W and v.trim().ends_with("%"))
             b.max_width = length(v, size, avail)
     if v := cs.get("border-radius")
-        ts := tokens(v)
-        if ts.len() > 0
-            if p := ts[0].strip_suffix("%")
-                b.radius = 0.0 - (p.to_float() else 0.0)
-            else
-                b.radius = length(ts[0], size, avail) else 0.0
+        ## The horizontal radii, before any `/` (CSS Backgrounds 3 §5.1):
+        ## one to four, top left first, clockwise.
+        ts := tokens((v.split("/")[0]))
+        rs := [corner_radius(t, size, avail) for t in ts]
+        if rs.len() > 0
+            b.radius = rs[0]
+            four := match rs.len()
+                1 => [rs[0], rs[0], rs[0], rs[0]]
+                2 => [rs[0], rs[1], rs[0], rs[1]]
+                3 => [rs[0], rs[1], rs[2], rs[1]]
+                _ => [rs[0], rs[1], rs[2], rs[3]]
+            if four[1] != four[0] or four[2] != four[0] or four[3] != four[0]
+                b.radii = four
     if v := cs.get("position")
         b.pos = v.trim()
     if v := cs.get("top")
@@ -1826,6 +1840,11 @@ fn rgba_of(c str) List[float]
         (on_black % 256).to_float() / a,
         a,
     ]
+
+## Whether a `box-shadow` other than `none` is set.
+fn shadowed(cs Map[str, str]) bool
+    v := (cs.get("box-shadow") else "none").trim()
+    v != "none" and v != ""
 
 ## The most rectangles one blurred shadow is drawn in.
 SHADOW_STEPS := 4
@@ -2113,6 +2132,71 @@ fn corner_inset(r float, h float, yc float) float
     if d <= 0.0 or r <= 0.0
         return 0.0
     r - (r * r - fmin(d, r) * fmin(d, r)).pow(0.5)
+
+## One `border-radius` value in pixels, or a negative percentage.
+fn corner_radius(t str, size float, avail float) float
+    if p := t.strip_suffix("%")
+        return 0.0 - (p.to_float() else 0.0)
+    length(t, size, avail) else 0.0
+
+## Radius `r` (negative: a percentage) of a box `w` by `h`.
+fn radius_px(r float, w float, h float) float
+    if r < 0.0 then fmin(w, h) * (0.0 - r) / 100.0 else r
+
+## The rectangle (`x`, `y`, `w`, `h`) with its own radius at each corner
+## (`rs`: top left, top right, bottom right, bottom left) in `fill`, in
+## strips as `rounded` draws it. A YouTube search field is round on the left
+## and its button on the right.
+fn rounded_corners(x float, y float, w float, h float, rs List[float], fill int) List[draw.Op]
+    half := fmin(w, h) / 2.0
+    tl := fmin(fmax(rs[0], 0.0), half)
+    tr := fmin(fmax(rs[1], 0.0), half)
+    br := fmin(fmax(rs[2], 0.0), half)
+    bl := fmin(fmax(rs[3], 0.0), half)
+    top_band := fmax(tl, tr).ceil()
+    bottom_band := fmax(bl, br).ceil()
+    if w <= 0.0 or h <= 0.0
+        return []
+    mut out := List[draw.Op]()
+    if h - top_band - bottom_band > 0.0
+        out.push(draw.Op.Rect(
+            x: x,
+            y: y + top_band,
+            w: w,
+            h: h - top_band - bottom_band,
+            color: fill,
+        ))
+    mut i := 0.0
+    while i < top_band
+        rh := fmin(1.0, top_band - i)
+        yc := i + rh / 2.0
+        li := corner_inset(tl, h, yc)
+        ri := corner_inset(tr, h, yc)
+        out.push(draw.Op.Rect(x: x + li, y: y + i, w: w - li - ri, h: rh, color: fill))
+        i += rh
+    i = 0.0
+    while i < bottom_band
+        rh := fmin(1.0, bottom_band - i)
+        yc := h - i - rh / 2.0
+        li := corner_inset(bl, h, yc)
+        ri := corner_inset(br, h, yc)
+        out.push(draw.Op.Rect(x: x + li, y: y + h - i - rh, w: w - li - ri, h: rh, color: fill))
+        i += rh
+    out
+
+@test fn each_corner_keeps_its_own_radius()
+    ops := rounded_corners(0.0, 0.0, 100.0, 40.0, [20.0, 0.0, 0.0, 20.0], 0x00ff00)
+    mut left_top := 100.0
+    mut right_top := 0.0
+    for op in ops
+        match op
+            Rect(x, y, w, _, _) =>
+                if y == 0.0
+                    left_top = x
+                    right_top = x + w
+            Text | Str | Pic | Clip | Unclip => continue
+    assert(left_top > 10.0)
+    assert_eq(right_top, 100.0)
 
 @test fn a_rounded_border_with_no_background_leaves_its_inside_clear()
     ops := rounded_ring(0.0, 0.0, 100.0, 60.0, 8.0, 1.0, 0xe6e6e6)
@@ -5715,6 +5799,86 @@ fn scaled(op draw.Op, ox float, oy float, sx float, sy float) draw.Op
 fn no_op() draw.Op
     draw.Op.Rect(x: 0.0, y: 0.0, w: 0.0, h: 0.0, color: 0)
 
+## The clip of a box with rounded corners follows the corner curves (CSS
+## Backgrounds 3 §5.3), which the host's rectangular `Clip` cannot: when what
+## was drawn from operation `o0` on reaches into a corner of the rectangle
+## (`cx`, `cy`, `cw`, `ch`), the part of the corner outside the curve of
+## radius `r` is painted over in the colour under the box (`MASK_UNDER`
+## until `resolve_masks`). A YouTube card's white inside then shows its
+## card's round corners over its shadow.
+fn Ctx.round_corners(mut self, o0 int, cx float, cy float, cw float, ch float, r0 float)
+    r := fmin(r0, fmin(cw, ch) / 2.0)
+    if r < 1.0
+        return
+    x1 := cx + cw
+    y1 := cy + ch
+    mut reaches := false
+    for k in o0..self.ops.len()
+        match self.ops[k]
+            Rect(x, y, w, h, _) =>
+                if w > 0.0
+                    and h > 0.0
+                    and (x < cx + r or x + w > x1 - r)
+                    and (y < cy + r or y + h > y1 - r)
+                    reaches = true
+            Pic(x, y, w, h, _) =>
+                if (x < cx + r or x + w > x1 - r) and (y < cy + r or y + h > y1 - r)
+                    reaches = true
+            Text | Str | Clip | Unclip => continue
+        if reaches
+            break
+    if not reaches
+        return
+    mut i := 0.0
+    while i < r
+        rh := fmin(1.0, r - i)
+        inset := corner_inset(r, ch, i + rh / 2.0)
+        if inset > 0.0
+            for y in [cy + i, y1 - i - rh]
+                self.ops.push(draw.Op.Rect(x: cx, y: y, w: inset, h: rh, color: MASK_UNDER))
+                self.ops.push(draw.Op.Rect(x: x1 - inset, y: y, w: inset, h: rh, color: MASK_UNDER))
+        i += rh
+
+## The colour `round_corners` paints a corner with until the box's own
+## background and shadow are in (`resolve_masks`): what lies under it.
+MASK_UNDER := -2
+
+## Gives each corner piece `round_corners` left from operation `o0` on the
+## colour drawn under it before its box's `Clip` (the box's shadow, its
+## parent's background), else `under`.
+fn Ctx.resolve_masks(mut self, o0 int, under int)
+    for k in o0..self.ops.len()
+        match self.ops[k]
+            Rect(x, y, w, h, c) =>
+                if c == MASK_UNDER
+                    self.ops[k] = draw.Op.Rect(
+                        x,
+                        y,
+                        w,
+                        h,
+                        color: self.under_clip(k, x + w / 2.0, y + h / 2.0, under),
+                    )
+            Text | Str | Pic | Clip | Unclip => continue
+
+## The colour of the last rectangle over (`px`, `py`) drawn before the
+## `Clip` that operation `k` lies in, else `under`.
+fn Ctx.under_clip(self, k int, px float, py float, under int) int
+    mut depth := 0
+    mut j := k - 1
+    while j >= 0
+        match self.ops[j]
+            Unclip => depth += 1
+            Clip => depth -= 1
+            Rect(x, y, w, h, c) =>
+                if depth < 0 and c >= 0 and px >= x and px < x + w and py >= y and py < y + h
+                    return c
+            Text | Str | Pic => continue
+        ## Past the box's own `Clip`, everything drawn counts.
+        if depth < 0
+            depth = -1000000
+        j -= 1
+    under
+
 ## Cuts the operations from `o0` and the hit boxes from `h0` on to the
 ## rectangle (`cx`, `cy`, `cw`, `ch`), the padding box of an element whose
 ## `overflow` hides what sticks out (CSS Overflow 3 §3): operation `o0` (a
@@ -5725,7 +5889,7 @@ fn no_op() draw.Op
 ## (find, the page model, `--pixels-dump`) never meet them; rectangles are
 ## cut to it. A hit box outside goes, one across the edge is
 ## cut, so nothing hidden can be clicked.
-fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch float)
+fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch float, r float)
     x1 := cx + cw
     y1 := cy + ch
     self.ops[o0] = draw.Op.Clip(x: cx, y: cy, w: cw, h: ch)
@@ -5773,6 +5937,7 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                 if x >= x1 or x + w <= cx or oy >= y1 or oy + h <= cy
                     self.ops[k] = no_op()
             Text | Clip | Unclip => continue
+    self.round_corners(o0 + 1, cx, cy, cw, ch, r)
     self.ops.push(draw.Op.Unclip)
     mut kept := List[Hit]()
     for k in h0..self.hits.len()
@@ -6560,7 +6725,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         o_box = self.ops.len()
         h_box = self.hits.len()
         b_box = self.boxes.len()
-        if paints and not bare and (bx.bg != none or (bx.radius != 0.0 and bx.bt > 0.0))
+        if paints
+            and not bare
+            and (bx.bg != none or (bx.radius != 0.0 and bx.bt > 0.0) or shadowed(cs))
             slot = self.ops.len()
             self.ops.push(draw.Op.Rect(x: left, y: top, w: border_w, h: 0.0, color: 0))
         self.y += bx.bt + bx.pt
@@ -6736,6 +6903,11 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 or tag == "th"
                 self.y = fmax(self.y, top + hh)
             else
+                ## A button's content sits in the middle of a taller button
+                ## (HTML §15.5.4: its anonymous content box is centred in
+                ## the block direction).
+                if tag == "button" and top + hh > self.y + 0.5
+                    self.lower(clip_at, h_in, (top + hh - self.y) / 2.0)
                 self.y = top + hh
         if mh := bx.min_height
             self.y = fmax(self.y, top + mh)
@@ -6775,6 +6947,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 top + bx.bt,
                 cw,
                 fmax(bottom - top - bx.bt - bx.bb, 0.0),
+                fmax(radius_px(bx.radius, border_w, bottom - top) - fmax(bx.bt, bx.bl), 0.0),
             )
         if backdrop != "" and paints
             ## The background picture goes over the background colour and
@@ -6815,7 +6988,49 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ) * (0.0 - bx.radius) / 100.0 else bx.radius
         uniform := bx.bt == bx.br and bx.br == bx.bb and bx.bb == bx.bl
         clear_ring := bx.bg == none and (bx.bt <= 0.0 or bx.bclear != 0)
-        if radius >= 1.0 and uniform and slot >= 0 and clear_ring
+        corners := if bx.radii.len() == 4 then [
+            radius_px(r, border_w, bottom - top)
+            for r in bx.radii
+        ] else [radius, radius, radius, radius]
+        rounds := corners[0] >= 1.0 or corners[1] >= 1.0 or corners[2] >= 1.0 or corners[3] >= 1.0
+        if slot >= 0 and rounds and bx.bg != none and (bx.radii.len() == 4 or not uniform)
+            ## Corners of their own radii, or sides of their own widths:
+            ## the outer shape in the border colour, the padding box inside
+            ## it in the fill, its radii less the borders (CSS Backgrounds 3
+            ## §5.2).
+            mut shape := List[draw.Op]()
+            bordered := (bx.bt > 0.0 or bx.br > 0.0 or bx.bb > 0.0 or bx.bl > 0.0)
+                and bx.bclear == 0
+            if bordered
+                shape.extend(rounded_corners(
+                    left,
+                    top,
+                    border_w,
+                    bottom - top,
+                    corners,
+                    tint(bx.bcolor, st),
+                ))
+                shape.extend(rounded_corners(
+                    left + bx.bl,
+                    top + bx.bt,
+                    border_w - bx.bl - bx.br,
+                    bottom - top - bx.bt - bx.bb,
+                    [
+                        fmax(corners[0] - fmax(bx.bt, bx.bl), 0.0),
+                        fmax(corners[1] - fmax(bx.bt, bx.br), 0.0),
+                        fmax(corners[2] - fmax(bx.bb, bx.br), 0.0),
+                        fmax(corners[3] - fmax(bx.bb, bx.bl), 0.0),
+                    ],
+                    st.under,
+                ))
+            else
+                shape.extend(rounded_corners(left, top, border_w, bottom - top, corners, st.under))
+            if shape.len() > 0
+                self.ops[slot] = shape[0]
+                for k in 1..shape.len()
+                    self.ops.insert(slot + k, shape[k])
+                self.layers_moved(slot, shape.len() - 1)
+        elif radius >= 1.0 and uniform and slot >= 0 and clear_ring
             ## A clear rounded border on no background: nothing to draw
             ## (the slot stays an empty rectangle).
             slot = slot
@@ -6915,9 +7130,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                         h: bottom - top - bx.bt - bx.bb,
                         color: tint(bx.bcolors[1], st),
                     ))
-        if slot >= 0 and paints and not bare and bx.bg != none
+        if slot >= 0 and paints and not bare
             if v := cs.get("box-shadow")
-                shadow := shadow_ops(
+                mut shadow := shadow_ops(
                     v,
                     left,
                     top,
@@ -6927,9 +7142,18 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                     bx.grad_under,
                     st,
                 )
+                ## An outer shadow shows outside the border box only (CSS
+                ## Backgrounds 3 §7.1): over a box with no background, the
+                ## colour under it covers the shadow's middle again
+                ## (YouTube's feed card: a transparent rounded box whose
+                ## child is white).
+                if bx.bg == none and shadow.len() > 0
+                    shadow.extend(rounded(left, top, border_w, bottom - top, radius, bx.grad_under))
                 for k in 0..shadow.len()
                     self.ops.insert(slot + k, shadow[k])
                 self.layers_moved(slot, shadow.len())
+        if cuts
+            self.resolve_masks(o_box, bx.grad_under)
         self.pend = bx.mb
     else
         self.pend = collapse(self.pend, bx.mb)
@@ -7520,7 +7744,14 @@ fn Ctx.stretch_to(mut self, item int, parent St, w float, tall float) float
     if mt == "auto" or mb == "auto"
         return -1.0
     tag := self.d.nodes[item].tag
-    if CONTROLS.contains(tag) or tag == "img" or tag == "svg" or tag == "video" or tag == "canvas"
+    ## A styled button is laid out as a box, so it stretches as one (YouTube's
+    ## search button is as tall as its field).
+    framed := tag == "button" and styled_control(cs)
+    if (CONTROLS.contains(tag) and not framed)
+        or tag == "img"
+        or tag == "svg"
+        or tag == "video"
+        or tag == "canvas"
         return -1.0
     bx := box_of(tag, cs, text_style(tag, cs, parent), w)
     mut want := tall - bx.mt - bx.mb
@@ -8024,7 +8255,10 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         if auto_n > 0
             start = 0.0
         elif justify == "center"
-            start = slack / 2.0
+            ## Unlike `safe center`, `center` overflows both sides alike when
+            ## the items are wider than the line (CSS Box Alignment 3 §4.4):
+            ## YouTube's icon buttons centre a 24px icon in 8px.
+            start = (if measuring then slack else w - taken - gaps_w) / 2.0
         elif justify == "flex-end" or justify == "end" or justify == "right"
             start = slack
         elif justify == "space-between" and end - k > 1
@@ -10714,6 +10948,50 @@ fn rect_colors(s Scene) List[int]
     assert(greys[greys.len() - 1] < greys[0])
     inset := "<style>body \{ margin: 0 } div \{ height: 40px; background: #ffffff; box-shadow: inset 0 0 4px #000 }</style><div></div>"
     assert([c for c in rect_colors(test_scene(inset, 200.0)) if c != 0xffffff].len() == 0)
+
+@test fn a_box_shadow_is_drawn_round_a_box_with_no_background()
+    ## YouTube's feed card: the shadow is on a transparent box whose child
+    ## is white; inside the box the page's colour covers the shadow again.
+    src := "<style>body \{ margin: 0; background: #ffffff } #c \{ margin: 20px; height: 40px; border-radius: 12px; overflow: hidden; box-shadow: 0 8px 23px rgba(0, 0, 0, .2) } #i \{ height: 40px; background: #ffffff }</style><div id=c><div id=i></div></div>"
+    cs := rect_colors(test_scene(src, 200.0))
+    assert([c for c in cs if c != 0xffffff and c / 65536 == c % 256].len() >= 3)
+
+## The colour the last rectangle over point (`x`, `y`) paints, or -1.
+fn color_at(s Scene, x float, y float) int
+    mut c := -1
+    for op in s.ops
+        match op
+            Rect(rx, ry, w, h, col) =>
+                if x >= rx and x < rx + w and y >= ry and y < ry + h
+                    c = col
+            Text | Str | Pic | Clip | Unclip => continue
+    c
+
+@test fn a_rounded_box_that_cuts_its_overflow_cuts_its_childs_corners()
+    src := "<style>body \{ margin: 0; background: #ffffff } #c \{ margin: 20px; width: 100px; border-radius: 12px; overflow: hidden } #i \{ height: 40px; background: #00ff00 }</style><div id=c><div id=i></div></div>"
+    s := test_scene(src, 200.0)
+    assert_eq(color_at(s, 20.5, 20.5), 0xffffff)
+    assert_eq(color_at(s, 119.5, 59.5), 0xffffff)
+    assert_eq(color_at(s, 26.0, 26.0), 0x00ff00)
+    assert_eq(color_at(s, 70.0, 20.5), 0x00ff00)
+    assert_eq(color_at(s, 20.5, 40.0), 0x00ff00)
+
+@test fn a_styled_button_in_a_flex_row_stretches_and_centres_its_content()
+    ## YouTube's search button: as tall as the field beside it, its icon in
+    ## the middle, round on the right only.
+    src := "<style>body \{ margin: 0 } .c \{ display: flex; width: 300px; height: 40px } .f \{ flex: 1; background: #ffffff; border: 1px solid #c6c6c6; border-right: 0; border-radius: 40px 0 0 40px } .s \{ width: 64px; padding: 0; border: 1px solid #d3d3d3; background-color: #f8f8f8; border-radius: 0 40px 40px 0 } .i \{ display: inline-flex; width: 24px; height: 24px; background: #ff0000 }</style><div class=c><div class=f></div><button class=s><span class=i></span></button></div>"
+    s := test_scene(src, 400.0)
+    icon := rect_in(s, 0xff0000)
+    assert_eq(icon, [256.0, 8.0, 24.0, 24.0])
+    ## The field's left corners are round, its right ones square.
+    assert_eq(color_at(s, 0.5, 0.5), -1)
+    assert_eq(color_at(s, 235.5, 0.5), 0xc6c6c6)
+    assert_eq(color_at(s, 299.5, 0.5), -1)
+    assert_eq(color_at(s, 237.5, 0.5), 0xd3d3d3)
+
+@test fn justify_content_center_overflows_both_sides_of_a_narrow_row()
+    src := "<body style='margin: 0'><div style='display: flex; justify-content: center; width: 40px; height: 40px; padding: 0 16px; box-sizing: border-box'><div style='flex: none; width: 24px; height: 24px; background: #ff0000'></div></div></body>"
+    assert_eq(rect_in(test_scene(src, 200.0), 0xff0000)[0], 8.0)
 
 @test fn an_inline_svgs_text_is_drawn_at_its_baseline_through_the_viewbox()
     src := "<body style='margin: 0'><svg width=240 height=80 viewBox='0 0 120 40'><circle cx=20 cy=20 r=18 fill='blue'/><text x=45 y=25>svg text</text><text x=60 y=10 text-anchor=end fill=none>gone</text></svg></body>"
