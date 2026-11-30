@@ -174,6 +174,8 @@ pub struct Vm
     pub bc_ic_shape2 List[ref Shape]
     ## `true` and `false`, made once.
     pub v_true Value
+    ## Small whole numbers, boxed once (exec.ail `Vm.num`).
+    pub bc_nums List[Value]
     pub v_false Value
     ## The bytecode loop's state (exec.ail `bc_run`): the register stack,
     ## the frames and handlers, and the running frame.
@@ -192,6 +194,11 @@ pub struct Vm
     pub lv_args List[Value]
     pub lv_pending Thrown
     pub lv_ret Value
+    ## The generator or async frame the loop runs at its floor (exec.ail
+    ## `bc_resume`), and why the loop stopped: 0 a return, 1 a `yield`,
+    ## 2 an `await`, 3 a generator's parameters bound.
+    pub lv_gen ref BcGen?
+    pub lv_susp int
 
 ## How a statement ended (§6.2.4 Completion Records); a throw is the `Thrown` error.
 pub enum Flow
@@ -2128,6 +2135,8 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
                 name := fun.name else "anonymous"
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
             if code := self.bc_code(o)
+                if code.resumable
+                    return self.bc_start_resumable(o, fun, code, scope, home, this_val, args)
                 return self.bc_call(o, code, scope, home, this_val, args, Undef)
             env := self.function_env(o, fun, scope, home, this_val, Undef)
             if fun.is_gen or fun.is_async
@@ -2251,16 +2260,19 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
         Closure(fun, scope, home, is_ctor, info, _) =>
             if not is_ctor
                 return self.type_error("{fun.name else "anonymous"} is not a constructor")
-            if info == none
-                if code := self.bc_code(o)
-                    proto := get(new_target, "prototype")?
-                    obj := Value.Obj(object(
-                        "Object",
-                        if is_obj(proto) then proto else proto_of("Object"),
-                    ))
-                    result := self.bc_call(o, code, scope, home, obj, args, new_target)?
-                    return if is_obj(result) then result else obj
             derived := if i := info then i.derived else false
+            if code := self.bc_code(o)
+                if derived
+                    return self.bc_construct_derived(o, code, scope, home, args, new_target)
+                proto := get(new_target, "prototype")?
+                obj := Value.Obj(object(
+                    "Object",
+                    if is_obj(proto) then proto else proto_of("Object"),
+                ))
+                if i := info
+                    self.init_fields(obj, i)?
+                result := self.bc_call(o, code, scope, home, obj, args, new_target)?
+                return if is_obj(result) then result else obj
             mut this_obj := Value.Undef
             if not derived
                 proto := get(new_target, "prototype")?
@@ -2386,7 +2398,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         env: class_env,
         home: Obj(proto),
         is_ctor: true,
-        slot: ref FnSlot(state: SLOT_REFUSED, code: none, chain: none, why: "class"),
+        slot: self.bc_slot_of(ctor_fn),
         class_info: ClassInfo(
             fields: fields,
             field_keys: field_keys,

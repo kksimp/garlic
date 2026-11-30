@@ -178,6 +178,26 @@ BC_BITXOR := 95
 BC_SHL := 96
 BC_SHR := 97
 BC_USHR := 98
+## YIELD d s cont: suspend with s (docs/garlic-js.md, "Generators"). Resumed
+## by `next(v)`: d = v, go on at cont; by `return(v)`: d = v, go on after the
+## operands (the return path); by `throw(v)`: throw v here.
+BC_YIELD := 99
+## AWAIT d s: suspend until s settles; d = its value, or throw its reason.
+BC_AWAIT := 100
+## A generator's parameters are bound: the call ends here; `next` goes on.
+BC_GENSTART := 101
+## GETITER d s: s's iterator (`yield*`).
+BC_GETITER := 102
+## DELEGATE d it sent yv to: r = it.next(sent); when done, d = r.value and
+## jump to `to`, else yv = r.value.
+BC_DELEGATE := 103
+## Throw `lv_pending`: where a generator resumed by `throw(v)` starts.
+BC_RETHROW := 104
+## APPEND r s: `r += s` on a register binding. A long string grows as a
+## rope of pieces (exec.ail `bc_append`) instead of being copied each time.
+BC_APPEND := 105
+## FLATTEN r: before a read of a binding that `APPEND`s: a rope becomes its string.
+BC_FLATTEN := 106
 
 ## Binding kinds.
 K_VAR := 0
@@ -225,6 +245,14 @@ pub struct BCode
     pub env_layout int
     pub strict bool
     pub is_arrow bool
+    ## A generator or async function: a call makes a frame that suspends
+    ## (`bc_start_resumable`) instead of running in the caller's loop.
+    pub resumable bool
+    ## A call from the loop goes through `Vm.call` (a resumable code, a
+    ## class constructor) instead of pushing a frame.
+    pub slow_call bool
+    ## A resumable code's BC_RETHROW, relative to its start.
+    pub rethrow int
     pub name str
     ## How many inline caches it uses.
     pub ics int
@@ -300,9 +328,20 @@ struct Scan
     fallback bool
     uses_args bool
     why str
+    ## The names this function's own code `+=` to (`Gen.ropes`).
+    appends List[str]
 
 fn new_scan() Scan
-    Scan(refs: [], depth: 0, fn_depth: 0, nested: false, fallback: false, uses_args: false, why: "")
+    Scan(
+        refs: [],
+        depth: 0,
+        fn_depth: 0,
+        nested: false,
+        fallback: false,
+        uses_args: false,
+        why: "",
+        appends: [],
+    )
 
 fn Scan.no(mut self, why str)
     if self.why == ""
@@ -326,6 +365,12 @@ fn Scan.enter_fallback(mut self)
 
 fn Scan.leave_fallback(mut self)
     self.depth -= 1
+
+## A `yield` or `await` of this function: compiled, unless it is inside a
+## fallback node (the tree walker can't suspend).
+fn Scan.suspends(mut self)
+    if self.fn_depth == 0 and self.depth > 0
+        self.no("yield or await in a fallback")
 
 fn Scan.stmt(mut self, s syntax.Stmt)
     native := self.depth > 0 or stmt_native(s)
@@ -367,7 +412,11 @@ fn Scan.stmt_parts(mut self, s syntax.Stmt)
             if u := update
                 self.expr(u)
             self.stmt(body)
-        ForIn(left, right, body, _, _, _) =>
+        ForIn(left, right, body, _, is_await, _) =>
+            if is_await
+                self.suspends()
+                if self.fn_depth == 0
+                    self.no("for await")
             match left
                 LeftDecl(d) => self.decl(d)
                 LeftPat(p) => self.pat(p)
@@ -497,7 +546,11 @@ fn Scan.expr_parts(mut self, e syntax.Expr)
         Logical(_, l, r, _) =>
             self.expr(l)
             self.expr(r)
-        Assign(_, target, value, _) =>
+        Assign(op, target, value, _) =>
+            if op == "+=" and self.depth == 0
+                match target
+                    PatId(n, _) => self.appends.push(n)
+                    PatTarget | PatObj | PatArr | PatDefault => _ := 0
             self.pat(target)
             self.expr(value)
         Cond(t, y, n, _) =>
@@ -521,9 +574,12 @@ fn Scan.expr_parts(mut self, e syntax.Expr)
         Chain(inner, _) => self.expr(inner)
         Paren(inner, _) => self.expr(inner)
         Yield(arg, _, _) =>
+            self.suspends()
             if a := arg
                 self.expr(a)
-        Await(arg, _) => self.expr(arg)
+        Await(arg, _) =>
+            self.suspends()
+            self.expr(arg)
         Import(arg, opts, _) =>
             if a := arg
                 self.expr(a)
@@ -788,7 +844,8 @@ fn expr_native(e syntax.Expr) bool
         Num | Str | Big | Bool | Null | Ident | This | Template | Regex | Array | Function | Arrow | Logical | Cond | Seq | Paren | New =>
             true
         Chain(inner, _) => chain_ok(inner)
-        ClassExpr | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => false
+        Yield | Await => true
+        ClassExpr | Spread | Super | NewTarget | PrivName | Import | Tagged => false
         Object(props, _) =>
             for p in props
                 match p
@@ -1051,6 +1108,16 @@ struct Gen
     ## The `Env`s compiled code has made and not left, at this point.
     menv int
     ics int
+    ## Compiling a generator or async function; in an async generator
+    ## `yield` awaits its value first (§27.6.3.8).
+    resumable bool
+    async_gen bool
+    rethrow int
+    ## A derived class's constructor: `this` is its scope's, bound by `super()`.
+    derived bool
+    ## Names whose register bindings may hold a rope (`BC_APPEND`): read
+    ## through `BC_FLATTEN`, never in place.
+    ropes Set[str]
 
 fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured Set[str]) Gen
     Gen(
@@ -1079,6 +1146,11 @@ fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured
         handlers: 0,
         menv: 0,
         ics: 0,
+        resumable: false,
+        async_gen: false,
+        rethrow: 0,
+        derived: false,
+        ropes: Set[str](),
     )
 
 fn Gen.emit1(mut self, op int, a int)
@@ -1309,6 +1381,8 @@ fn Gen.load_name(mut self, name str, d int)
     r := self.resolve(name)
     match r.kind
         0 =>
+            if self.ropes.contains(name)
+                self.emit1(BC_FLATTEN, r.reg)
             if r.checked
                 self.emit3(BC_GETREGC, d, r.reg, self.name(name))
             elif r.reg != d
@@ -1354,7 +1428,7 @@ fn Gen.reg_of(self, name str) int
     if name == "undefined"
         return -1
     r := self.resolve(name)
-    if r.kind == 0 and not r.checked
+    if r.kind == 0 and not r.checked and not self.ropes.contains(name)
         return r.reg
     -1
 
@@ -1452,7 +1526,10 @@ fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
                 self.emit1(BC_LOADUNDEF, d)
             else
                 self.load_name(name, d)
-        This => self.emit1(if self.is_arrow or self.program then BC_THISARROW else BC_THIS, d)
+        This => self.emit1(
+            if self.is_arrow or self.program or self.derived then BC_THISARROW else BC_THIS,
+            d,
+        )
         Template(quasis, exprs, _) =>
             mark := self.top
             self.emit2(BC_LOADK, d, self.konst(Value.Str(quasis[0].cooked else "")))
@@ -1554,10 +1631,60 @@ fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
                 self.emit1(BC_LOADUNDEF, d)
                 self.land(out)
             self.top = mark
-        ClassExpr | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => self.fallback(
-            e,
-            d,
-        )
+        Await(arg, _) =>
+            if not self.resumable
+                return refuse("await outside an async function")
+            mark := self.top
+            t := self.operand(arg)?
+            self.emit2(BC_AWAIT, d, t)
+            self.top = mark
+        Yield(arg, delegate, _) => self.yield_expr(arg, delegate, d)?
+        ClassExpr | Spread | Super | NewTarget | PrivName | Import | Tagged => self.fallback(e, d)
+
+## `yield` (§15.5.5) into `d`; `yield*` steps the inner iterator, each of
+## its values a `yield` of this generator.
+fn Gen.yield_expr(mut self, arg syntax.Expr?, delegate bool, d int) ! Refused
+    if not self.resumable
+        return refuse("yield outside a generator")
+    mark := self.top
+    if delegate
+        if self.async_gen
+            return refuse("yield* in an async generator")
+        a := arg else return refuse("yield* without an operand")
+        it := self.temp()
+        sent := self.temp()
+        yv := self.temp()
+        self.emit2(BC_GETITER, it, self.operand(a)?)
+        self.emit1(BC_LOADUNDEF, sent)
+        top := self.here()
+        self.ops.push(BC_DELEGATE)
+        self.ops.push(d)
+        self.ops.push(it)
+        self.ops.push(sent)
+        self.ops.push(yv)
+        self.ops.push(-1)
+        done := self.here() - 1
+        self.yield_op(sent, yv)
+        self.emit1(BC_JMP, top)
+        self.land(done)
+    else
+        t := self.temp()
+        if a := arg
+            self.expr(a, t)?
+        else
+            self.emit1(BC_LOADUNDEF, t)
+        if self.async_gen
+            self.emit2(BC_AWAIT, t, t)
+        self.yield_op(d, t)
+    self.top = mark
+
+## Suspend with register `s`; the value sent back goes to `d`. A `return(v)`
+## resumes on the return path after the instruction.
+fn Gen.yield_op(mut self, d int, s int)
+    self.emit3(BC_YIELD, d, s, -1)
+    at := self.here() - 1
+    self.return_reg(d)
+    self.land(at)
 
 ## Whether register `r` belongs to a variable (not a temporary).
 fn Gen.is_binding_reg(self, r int) bool
@@ -1787,6 +1914,16 @@ fn Gen.assign(mut self, op str, target syntax.Pat, value syntax.Expr, d int, dis
             self.store_name(name, t)
             self.top = mark
             return
+        # A string built piece by piece in a register.
+        if op == "+=" and self.ropes.contains(name) and not may_write(value)
+            res := self.resolve(name)
+            if res.kind == 0 and not res.checked and (res.bkind == K_VAR or res.bkind == K_LET)
+                v := self.operand(value)?
+                self.emit2(BC_APPEND, res.reg, v)
+                if not discard
+                    self.load_name(name, d)
+                self.top = mark
+                return
         # Compound: read, combine, write.
         r := self.reg_of(name)
         if r >= 0 and op != "&&=" and op != "||=" and op != "??=" and not may_write(value)
@@ -2692,6 +2829,9 @@ fn Gen.finish(
         env_layout: env_layout,
         strict: self.strict,
         is_arrow: self.is_arrow,
+        resumable: self.resumable,
+        slow_call: self.resumable,
+        rethrow: self.rethrow,
         name: name,
         ics: self.ics,
         start: 0,
@@ -2701,10 +2841,9 @@ fn Gen.finish(
         sstart: 0,
     )
 
-## Compile a function's body; `chain` is the compiled scopes around it.
-pub fn compile_function(f syntax.Func, chain ref SChain?) ref BCode ! Refused
-    if f.is_gen or f.is_async
-        return refuse("generator or async")
+## Compile a function's body; `chain` is the compiled scopes around it,
+## `derived` says it is a derived class's constructor.
+pub fn compile_function(f syntax.Func, chain ref SChain?, derived bool) ref BCode ! Refused
     mut sc := new_scan()
     mut seen := Set[str]()
     for p in f.params
@@ -2737,6 +2876,12 @@ pub fn compile_function(f syntax.Func, chain ref SChain?) ref BCode ! Refused
     for n in sc.refs
         captured.add(n)
     mut g := new_gen(chain, f.strict, f.is_arrow, false, captured)
+    for n in sc.appends
+        if not captured.contains(n)
+            g.ropes.add(n)
+    g.resumable = f.is_gen or f.is_async
+    g.async_gen = f.is_gen and f.is_async
+    g.derived = derived
     g.scopes.push(new_cscope(0))
     nparams := f.params.len()
     g.top = nparams
@@ -2762,7 +2907,7 @@ pub fn compile_function(f syntax.Func, chain ref SChain?) ref BCode ! Refused
     for n in vars
         g.declare(n, K_VAR, -1)
     g.declare_lexicals(f.body)
-    needs_env := sc.nested or sc.fallback
+    needs_env := sc.nested or sc.fallback or derived
     g.seal(needs_env)
     env_layout := g.scopes[0].layout
     # The argument list is read here, before any default value runs a
@@ -2800,6 +2945,9 @@ pub fn compile_function(f syntax.Func, chain ref SChain?) ref BCode ! Refused
             g.emit3(BC_BINDPAT, rest_t, g.pats.len() - 1, 3)
         g.top = rest_t
     g.lexical_entry(f.body, false)?
+    if f.is_gen
+        # §27.5.3.1: the parameters are bound by the call, the body runs on `next`.
+        g.ops.push(BC_GENSTART)
     if e := f.expr
         t := g.temp()
         g.expr(e, t)?
@@ -2810,6 +2958,9 @@ pub fn compile_function(f syntax.Func, chain ref SChain?) ref BCode ! Refused
         t := g.temp()
         g.emit1(BC_LOADUNDEF, t)
         g.emit1(BC_RET, t)
+    if g.resumable
+        g.rethrow = g.here()
+        g.ops.push(BC_RETHROW)
     g.finish(nparams, has_args or f.rest != none, needs_env, env_layout, f.name else "")
 
 ## Compile a script's statements; its own declarations are made by the
@@ -2848,6 +2999,9 @@ pub fn empty_bcode() ref BCode
         env_layout: 0,
         strict: false,
         is_arrow: false,
+        resumable: false,
+        slow_call: false,
+        rethrow: 0,
         name: "",
         ics: 0,
         start: 0,
