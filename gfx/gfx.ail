@@ -4984,6 +4984,8 @@ fn Ctx.generated(mut self, id int, which int, st St)
             self.flush(self.col_x, self.col_w, st.align)
             self.add_text(text, pst)
             self.flush(self.col_x, self.col_w, st.align)
+        elif hh := bx.height
+            self.generated_box(bx, pst, pcs, st, hh)
         return
     lead := sane(bx.ml + bx.bl + bx.pl)
     trail := sane(bx.mr + bx.br + bx.pr)
@@ -4995,6 +4997,36 @@ fn Ctx.generated(mut self, id int, which int, st St)
         mut end := atom_of(PAD, "", trail, line_px(pst), pst)
         end.glue = text != ""
         self.atoms.push(end)
+
+## An empty block `::before` or `::after` with a set height (`hh`): a box
+## of its own in the column, as tall as that and as wide as its `width`
+## (else the column), its background drawn unless it is a masked icon,
+## which the paint pass draws (mdn's footer social icons: 24 by 24).
+fn Ctx.generated_box(mut self, bx Bx, pst St, pcs Map[str, str], st St, hh float)
+    frame_h := if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb
+    frame_w := if bx.border_box then 0.0 else bx.pl + bx.pr + bx.bl + bx.br
+    tall := hh + frame_h
+    if tall <= 0.0 or tall > 1.0e6
+        return
+    self.flush(self.col_x, self.col_w, st.align)
+    self.pend = collapse(self.pend, bx.mt)
+    self.settle()
+    mut wide := fmax(self.col_w - bx.ml - bx.mr, 0.0)
+    if bw := bx.width
+        wide = bw + frame_w
+        self.reach = fmax(self.reach, self.col_x + bx.ml + wide + bx.mr)
+    masked := pcs.contains("mask-image") or pcs.contains("-webkit-mask-image")
+    if bg := bx.bg
+        if inked(pst) and not masked and wide < SHRINK_W
+            self.ops.push(draw.Op.Rect(
+                x: self.col_x + bx.ml,
+                y: self.y,
+                w: wide,
+                h: tall,
+                color: tint(bg, pst),
+            ))
+    self.y += tall
+    self.pend = bx.mb
 
 ## An empty floated `::before` or `::after` of a set size (an icon's room,
 ## as Wikipedia's caption corner): a float the lines go around (CSS 2.1
@@ -7778,6 +7810,16 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut hyps := List[float]()
     for j in 0..sizes.len()
         hyps.push(fmin(fmax(sizes[j], los[j]), his[j]))
+    ## A multi-line container's lines are as tall as their items; only
+    ## `align-content: normal` (stretch) on a lone line gives it the
+    ## container's height (CSS Flexbox 1 §9.4 step 15, §8.4; the share of
+    ## free space among several lines is not done). Mdn's table of contents
+    ## and its ad wrap in a `align-content: start` box 702 px high.
+    mut line_min := min_h
+    if wrap
+        ac := (cs.get("align-content") else "").trim()
+        if flex_lines(hyps, gap, w) > 1 or not (ac == "" or ac == "normal" or ac == "stretch")
+            line_min = 0.0
     mut k := 0
     while k < items.len()
         mut end := k
@@ -7844,10 +7886,28 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             offsets.push(at)
             at += widths[j] + between + share * autos[k + j].1.to_float()
         self.flex_row = true
-        self.row_aligned(row_items, st, x, widths, offsets, row_aligns, min_h)
+        self.row_aligned(row_items, st, x, widths, offsets, row_aligns, line_min)
         if end < items.len()
             self.y += line_gap
         k = end
+
+## How many lines items of hypothetical outer widths `hyps`, `gap` apart,
+## take in a wrapping row `w` wide (the breaks `Ctx.flex` makes).
+fn flex_lines(hyps List[float], gap float, w float) int
+    mut lines := 0
+    mut k := 0
+    while k < hyps.len()
+        mut end := k
+        mut used := 0.0
+        while end < hyps.len()
+            need := hyps[end] + (if end > k then gap else 0.0)
+            if end > k and used + need > w + 0.01
+                break
+            used += need
+            end += 1
+        lines += 1
+        k = end
+    lines
 
 ## The outer widths of one flex line's items in `room` (CSS Flexbox 1
 ## §9.7): from their base sizes, free space goes by `flex-grow`, overflow
@@ -8562,6 +8622,24 @@ fn grid_align_items(cs Map[str, str]) str
     ts := tokens(cs.get("place-items") else "")
     if ts.len() > 0 then ts[0] else ""
 
+## A grid container's `justify-items`, or the second value of
+## `place-items` (the first when it has one).
+fn grid_justify_items(cs Map[str, str]) str
+    if v := cs.get("justify-items")
+        return v.trim()
+    ts := tokens(cs.get("place-items") else "")
+    if ts.len() > 1 then ts[1] else (if ts.len() > 0 then ts[0] else "")
+
+## Where an item `fit` wide goes in an area `span` wide, by its
+## `justify-self` value `v` (or the container's `justify-items`): -1 to
+## stretch over the area (`normal`, `stretch`), else its offset in it.
+fn justify_shift(v str, span float, fit float) float
+    match v
+        "start" | "self-start" | "flex-start" | "left" | "safe start" | "baseline" | "first baseline" => 0.0
+        "center" | "safe center" | "unsafe center" => (span - fit) / 2.0
+        "end" | "self-end" | "flex-end" | "right" | "safe end" | "last baseline" => span - fit
+        _ => -1.0
+
 fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
     items := self.items(id)
     gaps := box_gaps(cs, st.size, w)
@@ -8603,6 +8681,7 @@ fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
         n_rows,
         (cs.get("justify-content") else "").trim(),
         cs.get("align-content") else "",
+        grid_justify_items(cs),
     )
 
 ## Lays out placed grid items a row at a time: column widths from
@@ -8624,6 +8703,7 @@ fn Ctx.grid_rows(
     explicit int,
     justify str,
     align_content str,
+    justify_items str,
 )
     gap := gaps[1]
     content := self.track_content(items, cells, tracks, st, w)
@@ -8666,7 +8746,11 @@ fn Ctx.grid_rows(
     o0 := self.ops.len()
     h0 := self.hits.len()
     b0 := self.boxes.len()
+    ## An item spanning rows stretches over them once they are sized.
     mut pct := false
+    for b in cells
+        if b[1] > b[0]
+            pct = true
     for it in items
         if it >= 0 and self.d.nodes[it].kind == Element
             ics := self.element_style(it)
@@ -8686,6 +8770,7 @@ fn Ctx.grid_rows(
             x,
             gaps,
             align_items,
+            justify_items,
             explicit,
             last,
             fixed,
@@ -8718,6 +8803,21 @@ fn Ctx.grid_rows(
         pass += 1
     self.cb_h = cb0
 
+## Where grid item `it` goes in its area `span` wide, and how wide it is:
+## [offset, width]. `justify-self` (or the container's `justify-items`)
+## `start`, `center` or `end` makes it fit its content, at most the area,
+## and places it there (CSS Box Alignment 3 §6.1, CSS Grid 1 §11.3):
+## mdn's footer logo is 83 px, not the 474 px column.
+fn Ctx.justified(mut self, it int, st St, span float, justify_items str) List[float]
+    if it < 0 or self.d.nodes[it].kind != Element
+        return [0.0, span]
+    v0 := (self.element_style(it).get("justify-self") else "").trim()
+    v := if v0 == "" or v0 == "auto" then justify_items.trim() else v0
+    if justify_shift(v, span, span) < 0.0
+        return [0.0, span]
+    fit := fmin(self.item_width(it, st, span), span)
+    [fmax(justify_shift(v, span, fit), 0.0), fit]
+
 ## One layout of the grid's rows from `self.y`; returns each row's height,
 ## -1 for a row that takes no room. With `fixed` row heights (a second
 ## pass), each row is that tall and its items' percentages are of its
@@ -8732,6 +8832,7 @@ fn Ctx.grid_pass(
     x float,
     gaps List[float],
     align_items str,
+    justify_items str,
     explicit int,
     last int,
     fixed List[float],
@@ -8756,12 +8857,13 @@ fn Ctx.grid_pass(
                 mut span := gap * (b[3] - b[2]).to_float()
                 for c in b[2]..b[3] + 1
                     span += widths[c]
+                fit := self.justified(items[k], st, span, justify_items)
                 if b[1] > b[0]
                     tall.push(k)
                 else
                     row.push(items[k])
-                    ws.push(span)
-                    os.push(offsets[b[2]])
+                    ws.push(fit[1])
+                    os.push(offsets[b[2]] + fit[0])
                     ## Each item's `align-self`; `normal` stretches it to
                     ## the row's height (CSS Grid 1 §10.3).
                     mut self_v := ""
@@ -8776,6 +8878,10 @@ fn Ctx.grid_pass(
                     self.y += gaps[0]
                 first = false
                 row_h = 0.0
+                ## Sized by the first pass (an item spanning into it).
+                if r < fixed.len() and fixed[r] > 0.0
+                    self.y += fixed[r]
+                    row_h = fixed[r]
         else
             if not first
                 self.y += gaps[0]
@@ -8792,15 +8898,23 @@ fn Ctx.grid_pass(
                 mut tspan := gap * (tb[3] - tb[2]).to_float()
                 for c in tb[2]..tb[3] + 1
                     tspan += widths[c]
+                tfit := self.justified(items[k], st, tspan, justify_items)
+                mut want := -1.0
                 if has
                     mut area := gaps[0] * (tb[1] - tb[0]).to_float()
                     for rr in tb[0]..tb[1] + 1
                         if rr < fixed.len()
                             area += fmax(fixed[rr], 0.0)
                     self.cb_h = area
+                    if self.d.nodes[items[k]].kind == Element and self.measuring == 0
+                        sv := (self.element_style(items[k]).get("align-self") else "").trim()
+                        if align_of(sv, align_items) == ALIGN_STRETCH
+                            want = self.stretch_to(items[k], st, tfit[1], area)
                 self.y = y_row
                 self.pend = 0.0
-                self.lay_item(items[k], st, x + offsets[tb[2]], tspan)
+                self.force_h = want
+                self.lay_item(items[k], st, x + offsets[tb[2]] + tfit[0], tfit[1])
+                self.force_h = -1.0
                 self.settle()
                 tall_end.push(self.y)
                 tall_row.push(tb[1])
@@ -8871,6 +8985,7 @@ fn Ctx.grid_areas(
         areas.len(),
         (cs.get("justify-content") else "").trim(),
         cs.get("align-content") else "",
+        grid_justify_items(cs),
     )
 
 ## One cell of a table's grid: its node, first row and column, and how
