@@ -2177,6 +2177,8 @@ struct Ctx
     ## values by `var_key`. No node keeps a copy of all the names in scope.
     var_owner Map[int, int]
     var_vals Map[str, str]
+    ## `var_key`s whose name no element from that owner up declares.
+    var_none Set[str]
     ## A height the next `block` call must take (a grown column flex item),
     ## or -1.
     force_h float
@@ -2653,10 +2655,11 @@ fn Ctx.var_owner_of(mut self, id int) int
         ## Each value sees all of the element's own declarations, whatever
         ## their order: substitution is at computed-value time, and a
         ## property in a reference cycle is invalid (CSS Variables 1 §2.3,
-        ## §3), so a `var()` naming it takes its fallback.
+        ## §3), so a `var()` naming it takes its fallback. `inherit`,
+        ## `unset` and `revert` keep the inherited value.
         mut raw := Map[str, str]()
         for k in r.keys()
-            if k.starts_with("--")
+            if k.starts_with("--") and not INHERITING.contains(r[k].trim())
                 raw[k] = r[k]
         mut own := Map[str, str]()
         mut busy := Set[str]()
@@ -2669,16 +2672,31 @@ fn Ctx.var_owner_of(mut self, id int) int
     self.var_owner[id] = owner
     owner
 
+## The CSS-wide keywords that make a custom property its parent's.
+INHERITING := {"inherit", "unset", "revert", "revert-layer"}
+
 ## Custom property `name` in the scope whose nearest declaring element is
-## `owner`: that element's value, else its ancestors'.
+## `owner`: that element's value (maybe `INVALID_VAR`), else its
+## ancestors'. A value found is kept at `owner` too, and a miss noted, so
+## the next lookup from there is one step (Stack Overflow's hundreds of
+## root variables, read through dozens of declaring ancestors).
 fn Ctx.var_value(mut self, owner int, name str) str?
-    mut o := owner
+    if owner < 0
+        return none
+    key := var_key(owner, name)
+    if v := self.var_vals.get(key)
+        return v
+    if self.var_none.contains(key)
+        return none
+    mut o := if owner == 0 then -1 else self.var_owner_of(self.d.nodes[owner].parent)
     mut guard := 0
     while o >= 0 and guard < 4096
         guard += 1
         if v := self.var_vals.get(var_key(o, name))
+            self.var_vals[key] = v
             return v
         o = if o == 0 then -1 else self.var_owner_of(self.d.nodes[o].parent)
+    self.var_none.add(key)
     none
 
 ## `v` with each `var(--x)` and `var(--x, fallback)` replaced: from `own`
@@ -4435,7 +4453,7 @@ SVG_PAINT := [
 ## An inline `<svg>` as a picture atom: its size from `width`/`height` (the
 ## attribute or the style), else its `viewBox`, else 24 points; none when
 ## it draws nothing.
-fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
+fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bool) Atom?
     mut w := (self.d.attr(id, "width") else "0").replace("px", "").to_float() else 0.0
     mut h := (self.d.attr(id, "height") else "0").replace("px", "").to_float() else 0.0
     if v := cs.get("width")
@@ -4485,6 +4503,16 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
         self.svgs[key] = bm
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
+    if not edges
+        return a
+    ## Inline, its `vertical-align`, margins, borders and padding, as an
+    ## `<img>`'s (CSS 2.1 §10.8.1, §8.1); a block one's are its box's.
+    bx := box_of("svg", cs, st, avail)
+    a.va = (cs.get("vertical-align") else "").trim()
+    a.ox = sane(bx.ml + bx.bl + bx.pl)
+    a.oy = sane(bx.mt + bx.bt + bx.pt)
+    a.w = w + sane(bx.ml + bx.bl + bx.pl + bx.mr + bx.br + bx.pr)
+    a.h = h + a.oy + sane(bx.mb + bx.bb + bx.pb)
     a
 
 ## Whether an element `tag` is below node `id`.
@@ -4509,7 +4537,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
     tag := self.d.nodes[id].tag
     st := self.styled(id, tag, cs, parent)
     if tag == "svg"
-        if a := self.svg_atom(id, cs, st, avail)
+        if a := self.svg_atom(id, cs, st, avail, true)
             self.atoms.push(a)
         elif parent.alt != ""
             self.add_text(parent.alt, parent)
@@ -4661,6 +4689,19 @@ fn Ctx.generated(mut self, id int, which int, st St)
                 self.atoms.push(a)
             return
     elif display != "inline" and display != "contents"
+        clr := (pcs.get("clear") else "").trim()
+        if clr == "left" or clr == "right" or clr == "both"
+            ## A block `::after { content: ""; clear: both }` (a clearfix)
+            ## goes below the floats, so the element's height takes them in
+            ## (CSS 2.1 §9.5.2).
+            self.flush(self.col_x, self.col_w, st.align)
+            mut clear_to := -1.0
+            for f in self.floats
+                if clr == "both" or (clr == "right") == f.right
+                    clear_to = fmax(clear_to, f.y + f.h)
+            if clear_to >= 0.0
+                self.settle()
+                self.y = fmax(self.y, clear_to)
         if text != ""
             self.flush(self.col_x, self.col_w, st.align)
             self.add_text(text, pst)
@@ -5002,6 +5043,11 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     self.y = 0.0
     self.pend = 0.0
     self.marker = ""
+    ## A percentage width is of the line's containing block, worked out
+    ## once here, not again of `wide` (CSS 2.1 §10.2).
+    if used := percent_width(cs, bx)
+        wide = fmin(used, avail)
+        self.force_w = wide
     ## Laid out apart: its line takes its width (`emit`), and its reach,
     ## measured from its own 0, is `emit`'s to count.
     reach0 := self.reach
@@ -5125,6 +5171,21 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
                 self.y = fmax(self.y, clear_to)
             self.inline(c, st, w)
 
+## The margin-box width of a float or an absolute box whose `width` is a
+## percentage, within its `min-width` and `max-width`: worked out once
+## against its containing block (`box_of`) and given to `Ctx.block` as
+## `force_w`, which would otherwise take the percentage of the room it is
+## laid out in (CSS 2.1 §10.2, §10.4). None for other widths.
+fn percent_width(cs Map[str, str], bx Bx) float?
+    bw := bx.width else return none
+    if not (cs.get("width") else "").contains("%")
+        return none
+    mut used := bw
+    if m := bx.max_width
+        used = fmin(used, m)
+    used = fmax(used, bx.min_width else 0.0)
+    used + bx.ml + bx.mr
+
 ## Lays out box `id` as a float against the left or right edge of the
 ## column from `x`, `w` wide, at the current line, below `clear_to` (-1 for
 ## none); text then wraps around it. It goes beside the floats already there
@@ -5136,7 +5197,7 @@ fn Ctx.place_float(mut self, id int, st St, x float, w float, right bool, clear_
     fst := self.styled(id, self.d.nodes[id].tag, cs, st)
     bx := box_of(self.d.nodes[id].tag, cs, fst, w)
     ## The measured extent already includes the left margin (the box is laid out from x = 0).
-    wide := fmin(
+    wide := if used := percent_width(cs, bx) then fmin(used, w) else fmin(
         (if bw := bx.width then fmax(bw, bx.min_width else 0.0) + bx.ml else self.max_content(id, st) + bx.pr + bx.br)
             + bx.mr,
         w,
@@ -5159,6 +5220,8 @@ fn Ctx.place_float(mut self, id int, st St, x float, w float, right bool, clear_
     o0 := self.ops.len()
     h0 := self.hits.len()
     b0 := self.boxes.len()
+    if used := percent_width(cs, bx)
+        self.force_w = used
     self.block(id, st, fx, wide)
     h := self.y + self.pend - spot.2
     self.y = y0
@@ -5431,6 +5494,8 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             bw + bx.ml + bx.mr,
             ow,
         ) else (if kw != "" then self.keyword_width(c, st, bx, kw, room) + bx.ml + bx.mr else fmax(fmin(self.item_content(c, st, bx), room), 0.0))
+        if pw := percent_width(cs, bx)
+            wide = fmin(pw, ow)
         ## Both `left` and `right` with no `width` stretch the box between
         ## them.
         if bx.width == none
@@ -5460,6 +5525,8 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             tall := if fixed then self.view_h else boxh
             self.force_h = fmax(oy + tall - (bx.bottom else 0.0) - bx.mb - (start + bx.mt), 0.0)
         self.abs_cb_h = if late then boxh else self.ah
+        if used := percent_width(cs, bx)
+            self.force_w = used
         self.block(c, st, at, wide)
         self.abs_cb_h = -1.0
         self.force_h = -1.0
@@ -5505,7 +5572,7 @@ fn Ctx.max_content(mut self, id int, st St) float
         return cached
     if self.d.nodes[id].kind == Text
         w := self.tw(
-            html.collapse(self.d.nodes[id].text).trim(),
+            trim_spaces(html.collapse(self.d.nodes[id].text)),
             st.size,
             st.bold,
             st.italic,
@@ -5516,6 +5583,18 @@ fn Ctx.max_content(mut self, id int, st St) float
     extent := self.extent(id, st, 2.0 * SHRINK_W)
     self.contents[id] = extent
     extent
+
+## Collapsed text `t` without the spaces at its ends; a no-break space
+## stays (CSS Text 3 §4.1.2 removes only collapsible spaces).
+fn trim_spaces(t str) str
+    cs := t.chars()
+    mut a := 0
+    mut b := cs.len()
+    while a < b and cs[a] == ' '
+        a += 1
+    while b > a and cs[b - 1] == ' '
+        b -= 1
+    t.slice(a, b)
 
 ## The width node `id` needs when it wraps wherever it can (its widest word,
 ## picture or fixed-width box): laid out in a one-pixel column and measured,
@@ -5537,6 +5616,9 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     y0 := self.y
     p0 := self.pend
     m0 := self.marker
+    ## A list marker waiting for the next line is drawn outside, where the
+    ## item is: it widens nothing measured here.
+    self.marker = ""
     saved := self.atoms
     self.atoms = []
     saved_reach := self.reach
@@ -5685,7 +5767,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if tag == "svg"
         ## An icon is drawn; one that draws nothing is stood for by its link's label.
         st0 := self.styled(id, tag, cs, parent)
-        if a := self.svg_atom(id, cs, st0, w)
+        if a := self.svg_atom(id, cs, st0, w, false)
             bx0 := box_of(tag, cs, st0, w)
             self.pend = collapse(self.pend, bx0.mt)
             self.atoms.push(a)
@@ -5761,17 +5843,28 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ## What text and boxes inside are drawn over; also this box's fill.
         st.under = tint(bg, st)
     if tag == "hr"
+        ## Its top margin collapses with the one above (CSS 2.1 §8.3.1); it
+        ## is its `height` tall, in its background colour when set.
+        self.pend = collapse(self.pend, bx.mt)
         self.settle()
-        self.y += bx.mt
-        if paints
+        rule_h := fmax(bx.height else 1.0, 0.0)
+        if paints and rule_h > 0.0
             self.ops.push(draw.Op.Rect(
                 x: x + bx.ml,
                 y: self.y,
                 w: w - bx.ml - bx.mr,
-                h: 1.0,
-                color: tint(RULE, st),
+                h: rule_h,
+                color: tint(bx.bg else RULE, st),
             ))
-        self.y += 1.0
+        self.boxes.push(Box(
+            node: id,
+            x: x + bx.ml,
+            y: self.y,
+            w: w - bx.ml - bx.mr,
+            h: rule_h,
+            at: self.ops.len(),
+        ))
+        self.y += rule_h
         self.pend = bx.mb
         return
     ## A box that starts a block formatting context keeps its floats to
@@ -5949,7 +6042,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if cuts
         self.ops.push(no_op())
     h_in := self.hits.len()
-    if tag == "li"
+    ## Only a `list-item` has a marker (CSS Lists 3 §2): an `li` made a
+    ## flex, block or inline box has none.
+    if tag == "li" and (display.trim() == "" or display.contains("list-item"))
         self.li_marker(id, st, content_x)
     saved_ax := self.ax
     saved_ay := self.ay
@@ -6548,6 +6643,9 @@ fn Ctx.row_aligned(
     self.flex_row = false
     self.settle()
     y0 := self.y
+    o_row := self.ops.len()
+    h_row := self.hits.len()
+    b_row := self.boxes.len()
     mut heights := List[float]()
     mut spans := List[(int, int, int, int)]()
     mut bstarts := List[int]()
@@ -6571,13 +6669,13 @@ fn Ctx.row_aligned(
     ## `align-items: stretch` (the default): an item with no set height and
     ## no `auto` cross margin is as tall as its line (CSS Flexbox 1 §9.4
     ## step 11): laid out again at that height, so what it holds can sit at
-    ## its bottom or share it. Not while measuring, where heights mean
-    ## nothing.
+    ## its bottom or share it; a grid item with `align-self: normal` too
+    ## (CSS Grid 1 §11.3). Not while measuring, where heights mean nothing.
     mut wants := List[float]()
     mut first := -1
     for k in 0..items.len()
         mut want := -1.0
-        if aligns[k] == ALIGN_STRETCH and flexed and self.measuring == 0 and heights[k] < tall - 0.5
+        if aligns[k] == ALIGN_STRETCH and self.measuring == 0 and heights[k] < tall - 0.5
             want = self.stretch_to(items[k], parent, widths[k], tall)
         wants.push(want)
         if want >= 0.0 and first < 0
@@ -6951,7 +7049,7 @@ fn Ctx.item_border_w(mut self, it int, st St, w float, tag str, ics Map[str, str
     if tag == "svg"
         ## Its `width` and `height` attributes (or viewBox) size it, as on a
         ## line (`svg_atom`).
-        if a := self.svg_atom(it, ics, text_style(tag, ics, st), w)
+        if a := self.svg_atom(it, ics, text_style(tag, ics, st), w, false)
             return a.w
     ## The measure is laid out from 0, so it holds the left margin.
     self.max_content(it, st) - ib.ml + ib.pr + ib.br
@@ -7003,6 +7101,8 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut aligns := List[int]()
     ## How many `auto` margins each item has before and after it.
     mut autos := List[(int, int)]()
+    ## The `width` that caps a deferred floor in `los`, by item.
+    mut caps := List[float]()
     for it in items
         if it < 0
             ## A generated item: its set width, else its text's.
@@ -7029,6 +7129,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         if self.d.nodes[it].kind == Text
             sizes.push(self.max_content(it, st))
             los.push(0.0)
+            caps.push(1.0e12)
             his.push(1.0e12)
             grows.push(0.0)
             shrinks.push(1.0)
@@ -7051,7 +7152,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         ## (CSS Sizing 4 §5.1): no slack for text measure.
         mut own_w := -1.0
         if tag == "svg"
-            if a := self.svg_atom(it, ics, ist, w)
+            if a := self.svg_atom(it, ics, ist, w, false)
                 own_w = a.w
         elif bh := ib.height
             if ib.aspect > 0.0 and ib.width == none
@@ -7061,6 +7162,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             and fx.basis != "content"
             and not (measuring and fx.basis.ends_with("%"))
             basis = length(fx.basis, ist.size, w)
+        mut content_sized := false
         if b0 := basis
             ## `flex-basis` sizes the box `box-sizing` names, as `width` does;
             ## a border box is never under its padding and border (`flex: 1`
@@ -7081,24 +7183,48 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             sizes.push(own_w + ib.ml + ib.mr)
         else
             sizes.push(self.item_content(it, st, ib))
+            content_sized = true
         mut lo := 0.0
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
         elif not measuring and not ib.clips and fx.shrink > 0.0
-            ## `min-width: auto`: no narrower than its content's narrowest
-            ## layout, nor than a set `width` when that is smaller (CSS
-            ## Flexbox 1 §4.5).
-            lo = self.min_content(it, st) + ib.pr + ib.br + ib.mr
-            if bw := ib.width
-                lo = fmin(lo, bw + ib.ml + ib.mr)
-            if own_w >= 0.0
-                lo = fmin(lo, own_w + ib.ml + ib.mr)
+            under_max := if m := ib.max_width then sizes[sizes.len() - 1]
+                <= m + ib.ml + ib.mr else true
+            if (content_sized or (basis == none and ib.width != none)) and under_max
+                ## Its base size is its max-content width or its `width`,
+                ## at least this floor: it binds only when the line
+                ## shrinks, so it is measured only then (below).
+                lo = -1.0 - ib.pr - ib.br - ib.mr
+                caps.push(if bw := ib.width then bw + ib.ml + ib.mr else 1.0e12)
+            else
+                ## `min-width: auto`: no narrower than its content's
+                ## narrowest layout, nor than a set `width` when that is
+                ## smaller (CSS Flexbox 1 §4.5).
+                lo = self.min_content(it, st) + ib.pr + ib.br + ib.mr
+                if bw := ib.width
+                    lo = fmin(lo, bw + ib.ml + ib.mr)
+                if own_w >= 0.0
+                    lo = fmin(lo, own_w + ib.ml + ib.mr)
+        if lo >= 0.0
+            caps.push(1.0e12)
         mut hi := 1.0e12
         if m := ib.max_width
             if not measuring or m < SHRINK_W
                 hi = fmax(m + ib.ml + ib.mr, lo)
         los.push(lo)
         his.push(hi)
+    ## The deferred `min-width: auto` floors (negative: -1 less the right
+    ## padding, border and margin), measured when the items overflow.
+    mut total := gap * (sizes.len() - 1).max(0).to_float()
+    for v in sizes
+        total += v
+    for j in 0..los.len()
+        if los[j] < 0.0
+            los[j] = if total > w + 0.01 then fmin(
+                self.min_content(items[j], st) - 1.0 - los[j],
+                caps[j],
+            ) else 0.0
+            his[j] = fmax(his[j], los[j])
     ## The hypothetical sizes: each base size within its least and most
     ## (CSS Flexbox 1 §9.2); lines break on them.
     mut hyps := List[float]()
@@ -7877,11 +8003,13 @@ fn area_box(rows List[List[str]], name str) List[int]
         return []
     [r0, r1, c0, c1]
 
-## Whether a grid centres its items in their rows (`align-items` or
-## `place-items`).
-fn grid_centred(cs Map[str, str]) bool
-    (cs.get("align-items") else "").trim() == "center"
-        or (cs.get("place-items") else "").trim().starts_with("center")
+## A grid container's `align-items`, or the first word of `place-items`
+## ("" for `normal`, which stretches; CSS Box Alignment 3 §6.3).
+fn grid_align_items(cs Map[str, str]) str
+    if v := cs.get("align-items")
+        return v.trim()
+    ts := tokens(cs.get("place-items") else "")
+    if ts.len() > 0 then ts[0] else ""
 
 fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
     items := self.items(id)
@@ -7920,7 +8048,7 @@ fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
         x,
         w,
         gaps,
-        grid_centred(cs),
+        grid_align_items(cs),
         n_rows,
         (cs.get("justify-content") else "").trim(),
     )
@@ -7940,7 +8068,7 @@ fn Ctx.grid_rows(
     x float,
     w float,
     gaps List[float],
-    center bool,
+    align_items str,
     explicit int,
     justify str,
 )
@@ -7982,6 +8110,7 @@ fn Ctx.grid_rows(
         mut ws := List[float]()
         mut os := List[float]()
         mut tall := List[int]()
+        mut aligns := List[int]()
         for k in 0..items.len()
             b := cells[k]
             if b[0] == r
@@ -7994,6 +8123,12 @@ fn Ctx.grid_rows(
                     row.push(items[k])
                     ws.push(span)
                     os.push(offsets[b[2]])
+                    ## Each item's `align-self`; `normal` stretches it to
+                    ## the row's height (CSS Grid 1 §10.3).
+                    mut self_v := ""
+                    if self.d.nodes[items[k]].kind == Element
+                        self_v = (self.element_style(items[k]).get("align-self") else "").trim()
+                    aligns.push(align_of(self_v, align_items))
         if row.len() == 0 and tall.len() == 0
             ## An empty template row: no height yet, but its gutter.
             if r < explicit
@@ -8006,7 +8141,7 @@ fn Ctx.grid_rows(
             first = false
             self.settle()
             y_row := self.y
-            self.row(row, st, x, ws, os, center, 0.0)
+            self.row_aligned(row, st, x, ws, os, aligns, 0.0)
             after := self.y
             for k in tall
                 tb := cells[k]
@@ -8077,7 +8212,7 @@ fn Ctx.grid_areas(
         x,
         w,
         gaps,
-        grid_centred(cs),
+        grid_align_items(cs),
         areas.len(),
         (cs.get("justify-content") else "").trim(),
     )
@@ -8735,6 +8870,7 @@ pub fn layout_cut(
         cascades: start,
         var_owner: {},
         var_vals: {},
+        var_none: {},
         force_h: -1.0,
         force_w: -1.0,
         cb_h: height,
@@ -9947,6 +10083,112 @@ fn box_with_id(src str, width float, want str) List[float]
     src := "<body style='margin:0'><div style='display:flex'><div id=e></div><div id=s>side</div></div></body>"
     assert_eq(box_with_id(src, 800.0, "e")[2], 0.0)
     assert_eq(box_with_id(src, 800.0, "s")[0], 0.0)
+
+@test fn a_percentage_width_of_a_float_or_absolute_box_is_of_its_containing_block()
+    ## Stack Overflow's `#mainbar { float: left; width: calc(100% - 324px) }`
+    ## was taken twice: 404 px in a 1052 px column instead of 728.
+    src := "<body style='margin:0'><div style='width:1000px;position:relative'><div id=f style='float:left;width:calc(100% - 300px)'>a</div><div id=r style='float:right;width:30%;max-width:200px'>b</div><div id=a style='position:absolute;top:0;left:0;width:50%'>c</div></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "f")[2], 700.0)
+    r := box_with_id(src, 1280.0, "r")
+    assert_eq(r[2], 200.0)
+    assert_eq(r[0], 800.0)
+    assert_eq(box_with_id(src, 1280.0, "a")[2], 500.0)
+
+@test fn rem_is_of_the_root_elements_font_size()
+    ## Stack Overflow sets `html { font-size: 13px }` (through a variable):
+    ## its `1.4615rem` vote counts are 19 px, not 23.
+    src := "<html style='--b:13px;font-size:var(--b)'><body style='margin:0'><div id=w style='width:10rem;font-size:2rem'>a</div><div id=e style='width:10em;font-size:10px'>b</div></body></html>"
+    assert_eq(box_with_id(src, 1000.0, "w")[2], 130.0)
+    assert_eq(box_with_id(src, 1000.0, "e")[2], 100.0)
+    assert_eq(rem_px("calc(1rem + 2px) 0.5rem", 10.0), "calc(10.0px + 2px) 5.0px")
+    assert_eq(rem_px("1rem", 16.0), "1rem")
+
+@test fn a_clearfix_after_takes_the_floats_into_the_height()
+    src := "<style>.c::after\{content:'';display:table;clear:both}</style><body style='margin:0'><div id=o class=c><div style='float:left;width:100px;height:300px'>f</div></div><div id=n>next</div></body>"
+    assert_eq(box_with_id(src, 1000.0, "o")[3], 300.0)
+    assert_eq(box_with_id(src, 1000.0, "n")[1], 300.0)
+
+@test fn flex_items_stretch_to_the_lines_height()
+    ## Stack Overflow's left sidebar is as tall as the question column.
+    src := "<body style='margin:0'><div style='display:flex'><div id=s style='width:100px'>nav</div><div id=t style='width:100px;align-self:flex-start'>t</div><div id=m style='width:100px;margin:auto 0'>m</div><div style='width:300px;height:500px'>c</div></div></body>"
+    assert_eq(box_with_id(src, 1000.0, "s")[3], 500.0)
+    assert(box_with_id(src, 1000.0, "t")[3] < 30.0)
+    assert(box_with_id(src, 1000.0, "m")[3] < 30.0)
+
+@test fn an_inline_svg_takes_vertical_align_and_margins()
+    ## Stack Overflow's timeline icon: `vertical-align: bottom` on a 17 px
+    ## line keeps its 6 px padded link 30 px tall, and `margin-left: -2px`
+    ## makes it 17 px wide.
+    src := "<!doctype html><body style='margin:0;font:13px Arial;line-height:17px'><a id=a style='float:left;padding:6px 0'><svg style='vertical-align:bottom;margin-left:-2px' width=19 height=18 viewBox='0 0 19 18'><path d='M0 0h19v18z'/></svg></a></body>"
+    a := box_with_id(src, 1000.0, "a")
+    assert_eq(a[3], 30.0)
+    assert_eq(a[2], 17.0)
+
+@test fn a_percentage_width_of_an_inline_block_is_of_its_line()
+    ## Stack Overflow's hot network questions: `width: 90%` of a 300 px
+    ## list item is 270 px, not 90% of that again.
+    src := "<body style='margin:0'><div style='width:300px'><span style='display:inline-block;width:16px'></span><a id=a style='display:inline-block;width:90%'>a question title</a></div></body>"
+    assert_eq(box_with_id(src, 1000.0, "a")[2], 270.0)
+
+@test fn an_hrs_margins_collapse_and_it_takes_its_height()
+    src := "<body style='margin:0'><p style='margin:0 0 15px'>a</p><hr id=h style='margin:7px 0 16px;height:3px;border:0'><p id=n style='margin:10px 0'>b</p></body>"
+    h := box_with_id(src, 1000.0, "h")
+    n := box_with_id(src, 1000.0, "n")
+    assert_eq(h[3], 3.0)
+    assert_eq(n[1] - h[1], 19.0)
+
+@test fn grid_items_stretch_to_their_rows_height()
+    ## Stack Overflow's vote cell is as tall as the post beside it.
+    src := "<body style='margin:0'><div style='display:grid;grid-template-columns:100px 1fr'><div id=v>v</div><div style='height:400px'>post</div></div><div style='display:grid;align-items:start;grid-template-columns:100px 1fr'><div id=s>v</div><div style='height:400px'>post</div></div></body>"
+    assert_eq(box_with_id(src, 1000.0, "v")[3], 400.0)
+    assert(box_with_id(src, 1000.0, "s")[3] < 30.0)
+
+@test fn a_no_break_space_at_the_end_of_a_flex_items_text_is_measured()
+    ## Stack Overflow's comment author: "–&nbsp;" then the name, on one line.
+    src := "<body style='margin:0'><div id=f style='display:inline-flex;align-items:center'>\n&ndash;&nbsp;\n<a>Simon H</a>\n</div></body>"
+    assert(box_with_id(src, 1000.0, "f")[3] < 25.0)
+    assert_eq(trim_spaces(" a\u{a0} "), "a\u{a0}")
+
+@test fn a_var_with_no_custom_property_declared_takes_its_fallback()
+    src := "<body style='margin:0'><div id=d style='width:var(--w, 50px)'>a</div></body>"
+    assert_eq(box_with_id(src, 1000.0, "d")[2], 50.0)
+
+@test fn a_custom_property_may_name_one_declared_after_it()
+    src := "<style>.t\{--pl:var(--px);--px:30px;padding-left:var(--pl)}</style><body style='margin:0'><div style='width:500px'><span id=t class=t style='display:inline-block'>a</span></div></body>"
+    assert(box_with_id(src, 1000.0, "t")[2] > 30.0)
+
+@test fn a_flex_li_has_no_marker_and_its_items_keep_their_width()
+    ## Stack Overflow's community activity rows: a bullet waiting to be
+    ## drawn left of the item widened the measured flex item to its x.
+    src := "<!doctype html><body style='margin:0'><div style='display:flex;width:1000px'><div style='width:700px;flex-shrink:0'>main</div><div style='width:300px'><ul style='padding:0;margin:0'><li style='display:flex'><div id=x>16 upvotes</div></li></ul></div></div></body>"
+    assert(box_with_id(src, 1280.0, "x")[2] < 100.0)
+    d := html.parse("<ul><li id=a style='display:flex'>a</li><li>b</li></ul>")
+    s := layout(d, "file:///t.html", 800.0, css.parse("", 0))
+    mut bullets := 0
+    for op in s.ops
+        match op
+            Str(_, _, t, _, _, _, _, _, _) =>
+                if t == "\u{2022}"
+                    bullets += 1
+            Rect | Text | Pic | Clip | Unclip => continue
+    assert_eq(bullets, 1)
+
+@test fn a_custom_property_set_to_initial_or_a_missing_var_takes_the_fallback()
+    ## Stack Overflow's filled buttons: `--theme-button-primary-background-color:
+    ## initial` and an `hsl()` of undefined parts both fall back to blue.
+    src := "<style>:root\{--c:initial;--d:hsl(var(--nope), 50%, 50%);--e:inherit}.t\{width:var(--c, 40px)}.u\{width:var(--d, 60px)}</style><body style='margin:0'><div id=t class=t>a</div><div id=u class=u>b</div></body>"
+    assert_eq(box_with_id(src, 1000.0, "t")[2], 40.0)
+    assert_eq(box_with_id(src, 1000.0, "u")[2], 60.0)
+
+@test fn a_nested_blocks_right_padding_counts_in_a_shrink_to_fit_width()
+    ## Stack Overflow's top links: `li > a { display: flex; padding: 6px 12px }`
+    ## in a flex row are their text and 12 px each side.
+    src := "<body style='margin:0'><div style='display:flex'><div id=li><a id=a style='display:flex;padding:0 12px 0 12px'>About</a></div></div><div id=f style='float:left'><div style='padding-right:30px;margin-right:5px'><div style='width:100px;height:5px'></div></div></div></body>"
+    li := box_with_id(src, 1000.0, "li")
+    a := box_with_id(src, 1000.0, "a")
+    assert_eq(li[2], a[2])
+    assert(a[2] > 24.0 + 20.0)
+    assert_eq(box_with_id(src, 1000.0, "f")[2], 135.0)
 
 @test fn max_width_caps_a_shrink_to_fit_width()
     src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
