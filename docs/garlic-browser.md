@@ -516,10 +516,16 @@ module lays the document out in CSS pixels, with no cells:
   `web:fN[@WEIGHT]`, so the window's host draws and measures the face
   that was measured; `--pixels-dump` writes it with `_` for spaces. Arabic
   runs are shaped for width (joining forms from GSUB, `rlig` ligatures,
-  GDEF marks take no room). Not yet: other scripts' shaping (Indic, Thai), `gvar`
-  advances of a variable font without `HVAR`, kerning variations,
-  `size-adjust`, and sending web font bytes to the window's host (it draws
-  `web:` text in `sans`).
+  GDEF marks take no room). The window gives the host each web face its
+  text is drawn in once (std.app `Font`), rebuilt as an sfnt file
+  (`fonts/sfnt.ail`: WOFF inflated, WOFF2's transformed `glyf`, `loca` and
+  `hmtx` rebuilt, a `name` table of its own, `Garlic web fN`). The Linux
+  GTK host keeps such fonts but its Pango does not see them yet (an ail
+  host fix: `pango_fc_font_map_config_changed`), so there `web:` text is
+  still drawn in `sans`. A letter-spaced run is one operation with its
+  `spacing`; the window draws it a character at a time. Not yet: other
+  scripts' shaping (Indic, Thai), `gvar` advances of a variable font without
+  `HVAR`, kerning variations, `size-adjust`.
 - **Inline formatting**: a line breaks only where the text allows it (UAX
   #14 across inline box edges: a link followed by "." stays on its line);
   an inline box's margin, border and padding take room at its start and
@@ -592,7 +598,11 @@ module lays the document out in CSS pixels, with no cells:
   draws nothing. An inline `<svg>` takes the page CSS of its shapes (`fill`, `stroke`, `fill-rule`,
   `display`; `images.svg_render_styled`), and `fill-rule: evenodd` is honoured. A custom property declared
   `initial`, or a missing one with no fallback, is invalid and drops the declaration; custom properties may
-  name each other in any order.
+  name each other in any order. Each border side has its own colour (`Bx.bcolors`; the sides between the top
+  and bottom borders). An inline `<svg>`'s `<text>` is drawn as text through its `viewBox`
+  (`Ctx.svg_texts`: `font-size`, `fill`, `font-weight`, `text-anchor`). An SVG file without a `viewBox`
+  scales to its shown size (`images.file_view`); a PNG whose CRC or Adler-32 is wrong is read as browsers
+  read it (`images.repaired_png`); an unquoted `url()` with a quote, `(` or inner space names nothing.
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Widths and lines**: `width: min-content | max-content | fit-content`
