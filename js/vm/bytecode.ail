@@ -1,0 +1,2434 @@
+## The bytecode compiler (docs/garlic-js.md, "The bytecode"): a function's
+## body, or a script, to a flat list of instructions over registers, with
+## its scopes resolved when compiling. `exec.ail` runs the result. What it
+## does not handle is either one fallback instruction that the tree walker
+## runs (an expression or statement), or the whole function is refused and
+## stays on the tree walker.
+use syntax
+
+# ------------------------------------------------------------ opcodes
+# Each opcode is followed by its operands; `d` is the register written,
+# `k` a constant index, `n` a name index, `ic` an inline-cache index.
+
+BC_NOP := 0
+## d s
+BC_MOVE := 1
+## d k
+BC_LOADK := 2
+## d
+BC_LOADUNDEF := 3
+## d r n: a register read in the temporal dead zone check.
+BC_GETREGC := 4
+## d depth idx
+BC_GETENV := 5
+## d depth idx n: checks that the binding is initialised.
+BC_GETENVC := 6
+## depth idx s
+BC_SETENV := 7
+## depth idx s n: checks initialised and mutable.
+BC_SETENVC := 8
+## depth idx s: initialise (value and ready).
+BC_INITENV := 9
+## d n skip ic: a name beyond the compiled scopes.
+BC_GETNAME := 10
+## n s skip
+BC_SETNAME := 11
+## d n skip
+BC_TYPEOFNAME := 12
+## n s skip: initialise a lexical binding of the dynamic scope (a script's `let`).
+BC_INITNAME := 13
+## d
+BC_THIS := 14
+## d: an arrow's `this`, from its scope.
+BC_THISARROW := 15
+## d o n ic
+BC_GETPROP := 16
+## o n s ic
+BC_SETPROP := 17
+## d o key
+BC_GETELEM := 18
+## o key s
+BC_SETELEM := 19
+## d a b, for 20-32
+BC_ADD := 20
+BC_SUB := 21
+BC_MUL := 22
+BC_DIV := 23
+BC_MOD := 24
+BC_LT := 25
+BC_GT := 26
+BC_LE := 27
+BC_GE := 28
+BC_SEQ := 29
+BC_SNE := 30
+BC_EQ := 31
+BC_NE := 32
+## d a b n: any other binary operator, by its text.
+BC_BINOP := 33
+## d s, for 34-37
+BC_NOT := 34
+BC_NEG := 35
+BC_TONUM := 36
+BC_TYPEOF := 37
+## d s n: `~`, `void`.
+BC_UNOP := 38
+## d s: s is numeric (`BC_TONUMERIC`).
+BC_INC := 39
+BC_DEC := 40
+## to
+BC_JMP := 41
+## s to
+BC_JT := 42
+BC_JF := 43
+## s to: jump when s is not null or undefined.
+BC_JNOTNULLISH := 44
+BC_JNOTUNDEF := 45
+## d f argc n: f holds the callee, f+1 `this`, then the arguments.
+BC_CALL := 46
+## d f n: the arguments are an array in f+2.
+BC_CALLSPREAD := 47
+## d f argc n: f the callee, the arguments from f+2 (f+1 unused).
+BC_NEW := 48
+BC_NEWSPREAD := 49
+## s
+BC_RET := 50
+## d site
+BC_CLOSURE := 51
+## d
+BC_NEWOBJ := 52
+## o n s
+BC_INITPROP := 53
+## o key s
+BC_INITPROPC := 54
+## o s
+BC_OBJSPREAD := 55
+## d
+BC_NEWARR := 56
+## a s
+BC_ARRPUSH := 57
+BC_ARRSPREAD := 58
+## a
+BC_ARRHOLE := 59
+## s n
+BC_SETFNNAME := 60
+## d x: an expression the tree walker evaluates in the current scope.
+BC_EVALEXPR := 61
+## x: a statement the tree walker runs; a `return` in it returns.
+BC_EXECSTMT := 62
+## x: a statement starts (a step).
+BC_TICK := 63
+## s
+BC_THROW := 64
+## catch_pc exc_reg
+BC_TRYPUSH := 65
+BC_TRYPOP := 66
+## layout
+BC_PUSHSCOPE := 67
+BC_POPSCOPE := 68
+BC_COPYSCOPE := 69
+## it s: for-in keys into it, it+1 the position.
+BC_FORIN := 70
+## it s: for-of items or an iterator into it, it+1 the position (-1: an iterator).
+BC_ITERINIT := 71
+## d it to
+BC_ITERNEXT := 72
+## it
+BC_ITERCLOSE := 73
+## it: as BC_ITERCLOSE, ignoring what it throws.
+BC_ITERCLOSEQ := 74
+## d a b: a (a string) followed by ToString(b).
+BC_STRCAT := 75
+## d o n
+BC_DELPROP := 76
+## d o key
+BC_DELELEM := 77
+## d
+BC_ARGUMENTS := 78
+## d n
+BC_REST := 79
+## s p mode(0 var, 1 let, 2 const, 3 param, 4 assign)
+BC_BINDPAT := 80
+## d
+BC_LOADTDZ := 81
+## n
+BC_THROWCONST := 82
+## d o: `o.length`
+BC_GETLEN := 83
+## d s
+BC_TONUMERIC := 84
+## v t to: jump when v === t.
+BC_CASEJ := 85
+## d s: ToPropertyKey, as a string value.
+BC_TOKEY := 86
+## d n_pattern n_flags
+BC_REGEXP := 88
+## d site home: as BC_CLOSURE, a method whose `super` starts at home.
+BC_METHOD := 89
+## s k: name an anonymous function after the key in register k.
+BC_SETFNNAME_R := 90
+
+## Binding kinds.
+K_VAR := 0
+K_LET := 1
+K_CONST := 2
+K_CLASS := 3
+K_FUNC := 4
+K_PARAM := 5
+K_CATCH := 6
+
+## Slot states.
+SLOT_NEW := 0
+SLOT_READY := 1
+SLOT_REFUSED := 2
+
+## The TDZ marker in a register: a symbol key no script can make.
+pub TDZ_KEY := "\u{0}@tdz"
+
+pub fn tdz() Value
+    Sym(TDZ_KEY)
+
+pub fn is_tdz(v Value) bool
+    match v
+        Sym(k) => k == TDZ_KEY
+        Undef | Null | Bool | Num | Str | Big | Obj => false
+
+# ------------------------------------------------------------ data
+
+## A function's compiled code.
+pub struct BCode
+    pub ops List[int]
+    pub consts List[Value]
+    pub names List[str]
+    pub sites List[ref FnSite]
+    pub stmts List[syntax.Stmt]
+    pub exprs List[syntax.Expr]
+    pub pats List[syntax.Pat]
+    pub layouts List[Layout]
+    pub nregs int
+    pub nparams int
+    ## Calls build an argument list (`arguments` or a rest parameter).
+    pub needs_args bool
+    ## A function scope `Env` is made per call, with `env_layout`.
+    pub needs_env bool
+    pub env_layout int
+    pub strict bool
+    pub is_arrow bool
+    pub name str
+    ## Inline caches, by index.
+    pub ic_kind List[int]
+    ## Unused entries hold a placeholder; `ic_kind` says which are set.
+    pub ic_shape List[ref Shape]
+    pub ic_index List[int]
+    pub ic_holder List[ref JsObject]
+    ## A global name's cache: `global_env`'s binding count when it was filled.
+    pub ic_aux List[int]
+
+## The names and initial flags of a scope `Env` made by compiled code.
+pub struct Layout
+    pub names List[str]
+    pub flags List[int]
+
+## A function expression or declaration in compiled code: every closure it
+## makes shares the slot, so it is compiled once.
+pub struct FnSite
+    pub func syntax.Func
+    pub kind str
+    pub slot ref FnSlot
+    ## A named function expression: its name has a scope of its own.
+    pub named bool
+
+## What is known of a function's compiled code.
+pub struct FnSlot
+    pub state int
+    pub code ref BCode?
+    ## The compiled scopes around the function, innermost first.
+    pub chain ref SChain?
+    pub why str
+
+## A scope the compiler saw around a function: its `Env` holds `names` in order.
+pub struct SChain
+    pub names List[str]
+    pub kinds List[int]
+    pub parent ref SChain?
+
+pub fn new_slot() ref FnSlot
+    ref FnSlot(state: SLOT_NEW, code: none, chain: none, why: "")
+
+## Why a function was refused.
+pub error struct Refused "{self.why}"
+    pub why str
+
+fn refuse(why str) Refused
+    Refused(why: why)
+
+# ------------------------------------------------------------ the scan
+# Before compiling, a function's body is scanned for the names its nested
+# functions and its fallback nodes use: those bindings must live in `Env`
+# slots, where the tree walker and closures can see them.
+
+struct Scan
+    ## Names used inside nested functions or fallback nodes, at the point
+    ## they reach this function's level.
+    refs List[str]
+    ## Above 0 inside a nested function or a fallback node.
+    depth int
+    ## Above 0 inside a nested function.
+    fn_depth int
+    nested bool
+    fallback bool
+    uses_args bool
+    why str
+
+fn new_scan() Scan
+    Scan(refs: [], depth: 0, fn_depth: 0, nested: false, fallback: false, uses_args: false, why: "")
+
+fn Scan.no(mut self, why str)
+    if self.why == ""
+        self.why = why
+
+fn Scan.name(mut self, n str)
+    if self.depth > 0
+        self.refs.push(n)
+    elif n == "arguments"
+        self.uses_args = true
+
+fn Scan.stmts(mut self, body List[syntax.Stmt])
+    for s in body
+        self.stmt(s)
+
+## A fallback node: everything in it is used by the tree walker.
+fn Scan.enter_fallback(mut self)
+    if self.depth == 0
+        self.fallback = true
+    self.depth += 1
+
+fn Scan.leave_fallback(mut self)
+    self.depth -= 1
+
+fn Scan.stmt(mut self, s syntax.Stmt)
+    native := self.depth > 0 or stmt_native(s)
+    if not native
+        if stmt_escapes(s, 0, 0, [])
+            self.no("break or continue out of a fallback statement")
+        self.enter_fallback()
+    self.stmt_parts(s)
+    if not native
+        self.leave_fallback()
+
+fn Scan.stmt_parts(mut self, s syntax.Stmt)
+    match s
+        Exp(e, _) => self.expr(e)
+        Var(d) => self.decl(d)
+        FuncDecl(f) =>
+            self.name(f.name else "")
+            self.func(f, false)
+        ClassDecl(c) =>
+            self.name(c.name else "")
+            self.class(c)
+        Return(value, _) =>
+            if v := value
+                self.expr(v)
+        If(test, yes, no, _) =>
+            self.expr(test)
+            self.stmt(yes)
+            if n := no
+                self.stmt(n)
+        Block(body, _) => self.stmts(body)
+        Empty | Debugger | Break | Continue => return
+        For(init, test, update, body, _) =>
+            if i := init
+                match i
+                    InitDecl(d) => self.decl(d)
+                    InitExpr(e) => self.expr(e)
+            if t := test
+                self.expr(t)
+            if u := update
+                self.expr(u)
+            self.stmt(body)
+        ForIn(left, right, body, _, _, _) =>
+            match left
+                LeftDecl(d) => self.decl(d)
+                LeftPat(p) => self.pat(p)
+            self.expr(right)
+            self.stmt(body)
+        While(test, body, _) =>
+            self.expr(test)
+            self.stmt(body)
+        DoWhile(body, test, _) =>
+            self.stmt(body)
+            self.expr(test)
+        Throw(value, _) => self.expr(value)
+        Try(block, param, handler, finalizer, _) =>
+            self.stmts(block)
+            if p := param
+                self.pat(p)
+            if h := handler
+                self.stmts(h)
+            if f := finalizer
+                self.stmts(f)
+        Switch(disc, cases, _) =>
+            self.expr(disc)
+            for c in cases
+                if t := c.test
+                    self.expr(t)
+                self.stmts(c.body)
+        Labeled(_, body, _) =>
+            if stmt_is_func(body)
+                self.no("a labelled function")
+            self.stmt(body)
+        With(object, body, _) =>
+            if self.fn_depth == 0
+                self.no("with")
+            self.expr(object)
+            self.stmt(body)
+        Module => self.no("a module item")
+
+fn stmt_is_func(s syntax.Stmt) bool
+    match s
+        FuncDecl => true
+        Exp | Var | ClassDecl | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+            false
+
+fn Scan.decl(mut self, d syntax.VarDecl)
+    for x in d.decls
+        self.pat(x.target)
+        if i := x.init
+            self.expr(i)
+
+fn Scan.pat(mut self, p syntax.Pat)
+    match p
+        PatId(name, _) => self.name(name)
+        PatTarget(e) => self.expr(e)
+        PatObj(props, rest, _) =>
+            for pp in props
+                self.key(pp.key)
+                self.pat(pp.value)
+            if r := rest
+                self.pat(r)
+        PatArr(items, rest, _) =>
+            for item in items
+                if it := item
+                    self.pat(it)
+            if r := rest
+                self.pat(r)
+        PatDefault(target, value, _) =>
+            self.pat(target)
+            self.expr(value)
+
+fn Scan.key(mut self, k syntax.Key)
+    match k
+        Computed(e, _) => self.expr(e)
+        KeyName | KeyStr | KeyNum | KeyPriv => return
+
+fn Scan.exprs(mut self, es List[syntax.Expr])
+    for e in es
+        self.expr(e)
+
+fn Scan.expr(mut self, e syntax.Expr)
+    native := self.depth > 0 or expr_native(e)
+    if not native
+        self.enter_fallback()
+    self.expr_parts(e)
+    if not native
+        self.leave_fallback()
+
+fn Scan.expr_parts(mut self, e syntax.Expr)
+    match e
+        Num | Str | Big | Regex | Bool | Null | This | NewTarget | PrivName => return
+        Super => return
+        Ident(name, _) => self.name(name)
+        Template(_, exprs, _) => self.exprs(exprs)
+        Tagged(tag, _, exprs, _) =>
+            self.expr(tag)
+            self.exprs(exprs)
+        Array(items, _, _) =>
+            for item in items
+                if x := item
+                    self.expr(x)
+        Object(props, _) =>
+            for p in props
+                match p
+                    Init(key, value, _, _) =>
+                        self.key(key)
+                        self.expr(value)
+                    Method(key, _, f, _) =>
+                        self.key(key)
+                        self.func(f, false)
+                    PropSpread(arg, _) => self.expr(arg)
+                    CoverInit(name, value, _) =>
+                        self.name(name)
+                        self.expr(value)
+        Function(f) => self.func(f, true)
+        Arrow(f) => self.func(f, false)
+        ClassExpr(c) => self.class(c)
+        Unary(_, arg, _) => self.expr(arg)
+        Update(_, _, arg, _) => self.expr(arg)
+        Binary(_, l, r, _) =>
+            self.expr(l)
+            self.expr(r)
+        Logical(_, l, r, _) =>
+            self.expr(l)
+            self.expr(r)
+        Assign(_, target, value, _) =>
+            self.pat(target)
+            self.expr(value)
+        Cond(t, y, n, _) =>
+            self.expr(t)
+            self.expr(y)
+            self.expr(n)
+        Call(callee, args, _, _) =>
+            if ident_is(callee, "eval")
+                self.no("direct eval")
+            self.expr(callee)
+            self.exprs(args)
+        New(callee, args, _) =>
+            self.expr(callee)
+            self.exprs(args)
+        Member(object, prop, computed, _, _) =>
+            self.expr(object)
+            if computed
+                self.expr(prop)
+        Seq(items, _) => self.exprs(items)
+        Spread(arg, _) => self.expr(arg)
+        Chain(inner, _) => self.expr(inner)
+        Paren(inner, _) => self.expr(inner)
+        Yield(arg, _, _) =>
+            if a := arg
+                self.expr(a)
+        Await(arg, _) => self.expr(arg)
+        Import(arg, opts, _) =>
+            if a := arg
+                self.expr(a)
+            if o := opts
+                self.expr(o)
+
+fn ident_is(e syntax.Expr, name str) bool
+    match e
+        Ident(n, _) => n == name
+        Paren(inner, _) => ident_is(inner, name)
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | PrivName | Yield | Await =>
+            false
+
+## A nested function: the names it uses that it does not declare at its
+## own top level reach this level.
+fn Scan.func(mut self, f syntax.Func, self_named bool)
+    if self.depth == 0
+        self.nested = true
+    mark := self.refs.len()
+    self.depth += 1
+    self.fn_depth += 1
+    for p in f.params
+        self.pat(p)
+    if r := f.rest
+        self.pat(r)
+    if e := f.expr
+        self.expr(e)
+    self.stmts(f.body)
+    self.fn_depth -= 1
+    self.depth -= 1
+    own := top_names(f, self_named)
+    mut kept := List[str]()
+    for i in mark..self.refs.len()
+        if not own.contains(self.refs[i])
+            kept.push(self.refs[i])
+    while self.refs.len() > mark
+        self.refs.pop()
+    self.refs.extend(kept)
+
+fn Scan.class(mut self, c syntax.Class)
+    if self.depth == 0
+        self.nested = true
+    if s := c.superclass
+        self.expr(s)
+    for m in c.members
+        if k := m.key
+            self.key(k)
+        if f := m.f
+            self.func(f, false)
+        if v := m.value
+            # A field initialiser runs as a method would.
+            self.depth += 1
+            self.expr(v)
+            self.depth -= 1
+
+## The names a function declares for all of its body: its parameters, its
+## `var`s and top-level declarations, `arguments`, and the name of a named
+## function expression (`self_named`: it refers to itself inside).
+fn top_names(f syntax.Func, self_named bool) Set[str]
+    mut out := Set[str]()
+    for p in f.params
+        for n in pattern_names(p)
+            out.add(n)
+    if r := f.rest
+        for n in pattern_names(r)
+            out.add(n)
+    if not f.is_arrow
+        out.add("arguments")
+    if self_named
+        if n := f.name
+            out.add(n)
+    mut vars := List[str]()
+    collect_vars(f.body, true, mut vars)
+    for n in vars
+        out.add(n)
+    for n in lexical_names(f.body)
+        out.add(n)
+    out
+
+## The `var` names of a body (§8.2.6 VarDeclaredNames, without nested
+## functions), with sloppy block functions (Annex B.3.2) when `annex`.
+fn collect_vars(body List[syntax.Stmt], annex bool, mut out List[str])
+    for s in body
+        collect_vars_stmt(s, true, annex, mut out)
+
+fn collect_vars_stmt(s syntax.Stmt, top bool, annex bool, mut out List[str])
+    match s
+        Var(d) =>
+            if d.kind == "var"
+                for x in d.decls
+                    for n in pattern_names(x.target)
+                        if not out.contains(n)
+                            out.push(n)
+        FuncDecl(f) =>
+            if not top and annex
+                if n := f.name
+                    if not out.contains(n)
+                        out.push(n)
+        If(_, yes, no, _) =>
+            collect_vars_stmt(yes, false, annex, mut out)
+            if n := no
+                collect_vars_stmt(n, false, annex, mut out)
+        Block(b, _) =>
+            for x in b
+                collect_vars_stmt(x, false, annex, mut out)
+        For(init, _, _, b, _) =>
+            if d := init_decl(init)
+                collect_vars_stmt(syntax.Stmt.Var(d), false, annex, mut out)
+            collect_vars_stmt(b, false, annex, mut out)
+        ForIn(left, _, b, _, _, _) =>
+            if d := left_decl(left)
+                collect_vars_stmt(syntax.Stmt.Var(d), false, annex, mut out)
+            collect_vars_stmt(b, false, annex, mut out)
+        While(_, b, _) => collect_vars_stmt(b, false, annex, mut out)
+        DoWhile(b, _, _) => collect_vars_stmt(b, false, annex, mut out)
+        Try(block, _, handler, finalizer, _) =>
+            for x in block
+                collect_vars_stmt(x, false, annex, mut out)
+            if h := handler
+                for x in h
+                    collect_vars_stmt(x, false, annex, mut out)
+            if f := finalizer
+                for x in f
+                    collect_vars_stmt(x, false, annex, mut out)
+        Switch(_, cases, _) =>
+            for c in cases
+                for x in c.body
+                    collect_vars_stmt(x, false, annex, mut out)
+        Labeled(_, b, _) => collect_vars_stmt(b, top, annex, mut out)
+        With(_, b, _) => collect_vars_stmt(b, false, annex, mut out)
+        Exp | ClassDecl | Return | Empty | Break | Continue | Throw | Debugger | Module => return
+
+fn init_decl(init syntax.ForInit?) syntax.VarDecl?
+    i := init else return none
+    match i
+        InitDecl(d) => d
+        InitExpr => none
+
+## The names a body declares lexically at its own level: `let`, `const`,
+## `class` and functions.
+fn lexical_names(body List[syntax.Stmt]) List[str]
+    mut out := List[str]()
+    for s in body
+        match s
+            Var(d) =>
+                if d.kind != "var"
+                    for x in d.decls
+                        out.extend(pattern_names(x.target))
+            ClassDecl(c) =>
+                if n := c.name
+                    out.push(n)
+            FuncDecl(f) =>
+                if n := f.name
+                    out.push(n)
+            Exp | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+                continue
+    out
+
+## Whether a statement has a `break` or `continue` that leaves it.
+fn stmt_escapes(s syntax.Stmt, loops int, switches int, labels List[str]) bool
+    match s
+        Break(label, _) =>
+            if l := label
+                return not labels.contains(l)
+            loops + switches == 0
+        Continue(label, _) =>
+            if l := label
+                return not labels.contains(l)
+            loops == 0
+        If(_, yes, no, _) =>
+            if stmt_escapes(yes, loops, switches, labels)
+                return true
+            if n := no
+                return stmt_escapes(n, loops, switches, labels)
+            false
+        Block(b, _) => body_escapes(b, loops, switches, labels)
+        For(_, _, _, b, _) => stmt_escapes(b, loops + 1, switches, labels)
+        ForIn(_, _, b, _, _, _) => stmt_escapes(b, loops + 1, switches, labels)
+        While(_, b, _) => stmt_escapes(b, loops + 1, switches, labels)
+        DoWhile(b, _, _) => stmt_escapes(b, loops + 1, switches, labels)
+        Try(block, _, handler, finalizer, _) =>
+            if body_escapes(block, loops, switches, labels)
+                return true
+            if h := handler
+                if body_escapes(h, loops, switches, labels)
+                    return true
+            if f := finalizer
+                return body_escapes(f, loops, switches, labels)
+            false
+        Switch(_, cases, _) =>
+            for c in cases
+                if body_escapes(c.body, loops, switches + 1, labels)
+                    return true
+            false
+        Labeled(l, b, _) =>
+            mut inner := labels
+            inner.push(l)
+            stmt_escapes(b, loops, switches, inner)
+        With(_, b, _) => stmt_escapes(b, loops, switches, labels)
+        Exp | Var | FuncDecl | ClassDecl | Return | Empty | Throw | Debugger | Module => false
+
+fn body_escapes(body List[syntax.Stmt], loops int, switches int, labels List[str]) bool
+    for s in body
+        if stmt_escapes(s, loops, switches, labels)
+            return true
+    false
+
+# ------------------------------------------------------------ what is native
+
+## Whether the compiler handles a statement itself (its parts may still be
+## fallbacks); else the tree walker runs it whole.
+fn stmt_native(s syntax.Stmt) bool
+    match s
+        Exp | FuncDecl | Return | If | Block | Empty | Debugger | Break | Continue | Throw | While | DoWhile | Switch | Labeled =>
+            true
+        Var(d) => decl_simple(d)
+        ClassDecl | With | Module => false
+        For(init, _, _, _, _) =>
+            if i := init
+                match i
+                    InitDecl(d) => return decl_simple(d)
+                    InitExpr => return true
+            true
+        ForIn(left, _, _, _, is_await, _) =>
+            if is_await
+                return false
+            match left
+                LeftDecl(d) => d.decls.len() == 1 and decl_simple(d) and d.decls[0].init == none
+                LeftPat(p) => pat_is_id(p)
+        Try(_, param, _, finalizer, _) =>
+            if finalizer != none
+                return false
+            if p := param
+                return pat_is_id(p)
+            true
+
+fn decl_simple(d syntax.VarDecl) bool
+    for x in d.decls
+        if not pat_is_id(x.target)
+            return false
+    true
+
+fn pat_is_id(p syntax.Pat) bool
+    match p
+        PatId => true
+        PatTarget | PatObj | PatArr | PatDefault => false
+
+## Whether the compiler handles an expression node itself.
+fn expr_native(e syntax.Expr) bool
+    match e
+        Num | Str | Big | Bool | Null | Ident | This | Template | Regex | Array | Function | Arrow | Logical | Cond | Seq | Paren | New =>
+            true
+        ClassExpr | Chain | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => false
+        Object(props, _) =>
+            for p in props
+                match p
+                    Init(key, _, _, _) =>
+                        if key_is_proto(key)
+                            return false
+                    Method(_, kind, _, _) =>
+                        if kind != "init"
+                            return false
+                    PropSpread => continue
+                    CoverInit => return false
+            true
+        Unary(op, arg, _) =>
+            if op == "delete"
+                return member_simple(arg) or ident_of(arg) != none
+            true
+        Update(_, _, arg, _) => member_simple(arg) or ident_of(arg) != none
+        Binary(_, l, _, _) =>
+            match l
+                PrivName => false
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | Yield | Await =>
+                    true
+        Assign(_, target, _, _) =>
+            match target
+                PatId => true
+                PatTarget(t) => member_simple(t) or ident_of(t) != none
+                PatObj | PatArr | PatDefault => false
+        Call(callee, args, optional, _) =>
+            if optional
+                return false
+            match callee
+                Super | Chain => false
+                Member => member_simple(callee)
+                Paren(inner, _) =>
+                    match inner
+                        Member => member_simple(inner)
+                        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                            true
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | PrivName | Yield | Await =>
+                    true
+        Member => member_simple(e)
+
+fn key_is_proto(k syntax.Key) bool
+    match k
+        KeyName(n, _) => n == "__proto__"
+        KeyStr(v, _) => v == "__proto__"
+        KeyNum | Computed | KeyPriv => false
+
+## `a.b` or `a[b]` with no `super` and no `?.`, possibly in parentheses.
+fn member_simple(e syntax.Expr) bool
+    match e
+        Member(object, _, _, optional, _) =>
+            if optional
+                return false
+            match object
+                Super => false
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                    true
+        Paren(inner, _) => member_simple(inner)
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
+            false
+
+fn ident_of(e syntax.Expr) str?
+    match e
+        Ident(n, _) => n
+        Paren(inner, _) => ident_of(inner)
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | PrivName | Yield | Await =>
+            none
+
+# ------------------------------------------------------------ the generator
+
+## A scope while compiling: its bindings and where each lives.
+struct CScope
+    names List[str]
+    kinds List[int]
+    ## The register of each binding, or -1 when it is in the scope's `Env`.
+    regs List[int]
+    ## The slot of each binding in the `Env`, or -1.
+    slots List[int]
+    ## Its initialisation was compiled already (no dead-zone check after).
+    inited List[bool]
+    ## The scope makes an `Env` at run time.
+    materialized bool
+    layout int
+    reg_mark int
+
+## Where a `break` or `continue` goes.
+struct Jumps
+    labels List[str]
+    ## 0 a loop, 1 a switch, 2 a labelled statement.
+    kind int
+    breaks List[int]
+    conts List[int]
+    ## The `Env`s and handlers in force where a `break` lands, and where a
+    ## `continue` lands (inside a turn's scope).
+    menv int
+    handlers int
+    cont_menv int
+    cont_handlers int
+    ## The for-of iterator register to close when leaving, or -1.
+    iter int
+
+## Where a name is: kind 0 a register, 1 an `Env` slot, 2 beyond (by name).
+struct Res
+    kind int
+    reg int
+    depth int
+    idx int
+    bkind int
+    checked bool
+
+struct Gen
+    ops List[int]
+    consts List[Value]
+    names List[str]
+    name_at Map[str, int]
+    sites List[ref FnSite]
+    stmts List[syntax.Stmt]
+    exprs List[syntax.Expr]
+    pats List[syntax.Pat]
+    layouts List[Layout]
+    scopes List[CScope]
+    top int
+    nregs int
+    captured Set[str]
+    chain ref SChain?
+    strict bool
+    is_arrow bool
+    program bool
+    jumps List[Jumps]
+    pending List[str]
+    handlers int
+    ## The `Env`s compiled code has made and not left, at this point.
+    menv int
+    ics int
+
+fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured Set[str]) Gen
+    Gen(
+        ops: [],
+        consts: [],
+        names: [],
+        name_at: Map[str, int](),
+        sites: [],
+        stmts: [],
+        exprs: [],
+        pats: [],
+        layouts: [],
+        scopes: [],
+        top: 0,
+        nregs: 0,
+        captured: captured,
+        chain: chain,
+        strict: strict,
+        is_arrow: is_arrow,
+        program: program,
+        jumps: [],
+        pending: [],
+        handlers: 0,
+        menv: 0,
+        ics: 0,
+    )
+
+fn Gen.emit1(mut self, op int, a int)
+    self.ops.push(op)
+    self.ops.push(a)
+
+fn Gen.emit2(mut self, op int, a int, b int)
+    self.ops.push(op)
+    self.ops.push(a)
+    self.ops.push(b)
+
+fn Gen.emit3(mut self, op int, a int, b int, c int)
+    self.ops.push(op)
+    self.ops.push(a)
+    self.ops.push(b)
+    self.ops.push(c)
+
+fn Gen.emit4(mut self, op int, a int, b int, c int, d int)
+    self.ops.push(op)
+    self.ops.push(a)
+    self.ops.push(b)
+    self.ops.push(c)
+    self.ops.push(d)
+
+fn Gen.here(self) int
+    self.ops.len()
+
+## Patch the jump operand at `at` to land here.
+fn Gen.land(mut self, at int)
+    self.ops[at] = self.ops.len()
+
+fn Gen.temp(mut self) int
+    r := self.top
+    self.top += 1
+    if self.top > self.nregs
+        self.nregs = self.top
+    r
+
+## `n` registers in a row.
+fn Gen.temps(mut self, n int) int
+    r := self.top
+    self.top += n
+    if self.top > self.nregs
+        self.nregs = self.top
+    r
+
+fn Gen.konst(mut self, v Value) int
+    self.consts.push(v)
+    self.consts.len() - 1
+
+fn Gen.name(mut self, n str) int
+    if i := self.name_at.get(n)
+        return i
+    self.names.push(n)
+    self.name_at[n] = self.names.len() - 1
+    self.names.len() - 1
+
+fn Gen.ic(mut self) int
+    self.ics += 1
+    self.ics - 1
+
+# ---------------------------------------------------------- scopes
+
+fn new_cscope(mark int) CScope
+    CScope(
+        names: [],
+        kinds: [],
+        regs: [],
+        slots: [],
+        inited: [],
+        materialized: false,
+        layout: -1,
+        reg_mark: mark,
+    )
+
+## Flags of a binding's `Env` slot when its scope is entered (props.ail READY, MUTABLE).
+fn entry_flags(kind int) int
+    if kind == K_LET or kind == K_CLASS
+        return 2
+    if kind == K_CONST
+        return 0
+    3
+
+## Declare `name` in the innermost scope: in a register, or in the scope's
+## `Env` when something the tree walker runs can see it. Returns its index.
+fn Gen.declare(mut self, name str, kind int, reg int) int
+    k := self.scopes.len() - 1
+    for i in 0..self.scopes[k].names.len()
+        if self.scopes[k].names[i] == name
+            return i
+    self.scopes[k].names.push(name)
+    self.scopes[k].kinds.push(kind)
+    if self.captured.contains(name)
+        self.scopes[k].regs.push(-1)
+        self.scopes[k].slots.push(self.scopes[k].slots.len())
+    else
+        self.scopes[k].regs.push(if reg >= 0 then reg else self.temp())
+        self.scopes[k].slots.push(-1)
+    self.scopes[k].inited.push(kind != K_LET and kind != K_CONST and kind != K_CLASS)
+    self.scopes[k].names.len() - 1
+
+## Give the innermost scope its `Env` layout: the bindings kept in slots.
+## Returns whether it makes an `Env`.
+fn Gen.seal(mut self, force bool) bool
+    k := self.scopes.len() - 1
+    mut names := List[str]()
+    mut flags := List[int]()
+    mut n := 0
+    for i in 0..self.scopes[k].names.len()
+        if self.scopes[k].regs[i] < 0
+            self.scopes[k].slots[i] = n
+            n += 1
+            names.push(self.scopes[k].names[i])
+            flags.push(entry_flags(self.scopes[k].kinds[i]))
+    if n == 0 and not force
+        return false
+    self.layouts.push(Layout(names: names, flags: flags))
+    self.scopes[k].layout = self.layouts.len() - 1
+    self.scopes[k].materialized = true
+    self.menv += 1
+    true
+
+fn Gen.pop_scope(mut self)
+    k := self.scopes.len() - 1
+    if self.scopes[k].materialized
+        self.menv -= 1
+    self.top = self.scopes[k].reg_mark
+    self.scopes.pop()
+
+fn Gen.resolve(self, name str) Res
+    self.resolve_from(name, self.scopes.len() - 1)
+
+## Find `name` from scope `start` outwards, then in the chain.
+fn Gen.resolve_from(self, name str, start int) Res
+    mut depth := 0
+    for k in start + 1..self.scopes.len()
+        if self.scopes[k].materialized
+            depth += 1
+    mut i := start
+    while i >= 0
+        n := self.scopes[i].names.len()
+        for j in 0..n
+            if self.scopes[i].names[j] == name
+                kind := self.scopes[i].kinds[j]
+                if self.scopes[i].regs[j] >= 0
+                    return Res(
+                        kind: 0,
+                        reg: self.scopes[i].regs[j],
+                        depth: 0,
+                        idx: 0,
+                        bkind: kind,
+                        checked: not self.scopes[i].inited[j],
+                    )
+                return Res(
+                    kind: 1,
+                    reg: -1,
+                    depth: depth,
+                    idx: self.scopes[i].slots[j],
+                    bkind: kind,
+                    checked: kind == K_LET or kind == K_CONST or kind == K_CLASS,
+                )
+        if self.scopes[i].materialized
+            depth += 1
+        i -= 1
+    mut c := self.chain
+    while true
+        node := c else break
+        for j in 0..node.names.len()
+            if node.names[j] == name
+                kind := node.kinds[j]
+                return Res(
+                    kind: 1,
+                    reg: -1,
+                    depth: depth,
+                    idx: j,
+                    bkind: kind,
+                    checked: kind == K_LET or kind == K_CONST or kind == K_CLASS,
+                )
+        depth += 1
+        c = node.parent
+    Res(kind: 2, reg: -1, depth: depth, idx: 0, bkind: K_VAR, checked: false)
+
+## Mark the binding `name` of the innermost scope that has it as initialised.
+fn Gen.mark_inited(mut self, name str)
+    mut i := self.scopes.len() - 1
+    while i >= 0
+        for j in 0..self.scopes[i].names.len()
+            if self.scopes[i].names[j] == name
+                self.scopes[i].inited[j] = true
+                return
+        i -= 1
+
+## The compiled scopes around a function made here, innermost first.
+fn Gen.chain_here(self) ref SChain?
+    mut out := self.chain
+    for k in 0..self.scopes.len()
+        if self.scopes[k].materialized
+            mut names := List[str]()
+            mut kinds := List[int]()
+            for j in 0..self.scopes[k].names.len()
+                if self.scopes[k].regs[j] < 0
+                    names.push(self.scopes[k].names[j])
+                    kinds.push(self.scopes[k].kinds[j])
+            out = ref SChain(names: names, kinds: kinds, parent: out)
+    out
+
+# ---------------------------------------------------------- names
+
+## Read a name into `d`.
+fn Gen.load_name(mut self, name str, d int)
+    r := self.resolve(name)
+    match r.kind
+        0 =>
+            if r.checked
+                self.emit3(BC_GETREGC, d, r.reg, self.name(name))
+            elif r.reg != d
+                self.emit2(BC_MOVE, d, r.reg)
+        1 =>
+            if r.checked
+                self.emit4(BC_GETENVC, d, r.depth, r.idx, self.name(name))
+            else
+                self.emit3(BC_GETENV, d, r.depth, r.idx)
+        _ => self.emit4(BC_GETNAME, d, self.name(name), r.depth, self.ic())
+
+## Write register `s` to a name (an assignment, not a declaration).
+fn Gen.store_name(mut self, name str, s int)
+    r := self.resolve(name)
+    match r.kind
+        0 =>
+            if r.checked
+                self.emit3(BC_GETREGC, self.temp(), r.reg, self.name(name))
+            if r.bkind == K_CONST
+                self.emit1(BC_THROWCONST, self.name(name))
+            elif r.reg != s
+                self.emit2(BC_MOVE, r.reg, s)
+        1 =>
+            if r.checked
+                self.emit4(BC_SETENVC, r.depth, r.idx, s, self.name(name))
+            else
+                self.emit3(BC_SETENV, r.depth, r.idx, s)
+        _ => self.emit3(BC_SETNAME, self.name(name), s, r.depth)
+
+## Initialise a declared name (`let`, `const`, a parameter) from `s`.
+fn Gen.init_name(mut self, name str, s int)
+    r := self.resolve(name)
+    match r.kind
+        0 =>
+            if r.reg != s
+                self.emit2(BC_MOVE, r.reg, s)
+        1 => self.emit3(BC_INITENV, r.depth, r.idx, s)
+        _ => self.emit3(BC_INITNAME, self.name(name), s, r.depth)
+    self.mark_inited(name)
+
+## The register a name lives in, when it is a register needing no check.
+fn Gen.reg_of(self, name str) int
+    if name == "undefined"
+        return -1
+    r := self.resolve(name)
+    if r.kind == 0 and not r.checked
+        return r.reg
+    -1
+
+# ---------------------------------------------------------- expressions
+
+## Whether an expression writes its register only with its last
+## instruction, so it may target a variable's own register.
+fn writes_last(e syntax.Expr) bool
+    match e
+        Num | Str | Big | Bool | Null | Ident | This | Binary | Call | New | Member | Function | Arrow | Regex | Unary =>
+            true
+        Paren(inner, _) => writes_last(inner)
+        Template | Tagged | Array | Object | ClassExpr | Update | Logical | Assign | Cond | Seq | Spread | Chain | Super | NewTarget | PrivName | Yield | Await | Import =>
+            false
+
+## Whether an expression may assign to a variable (so an operand read
+## before it must be copied first).
+fn may_write(e syntax.Expr) bool
+    match e
+        Assign | Update => true
+        Num | Str | Big | Bool | Null | Ident | This | Regex | Function | Arrow | Super | NewTarget | PrivName => false
+        Paren(inner, _) => may_write(inner)
+        Unary(_, a, _) => may_write(a)
+        Binary(_, l, r, _) => may_write(l) or may_write(r)
+        Logical(_, l, r, _) => may_write(l) or may_write(r)
+        Cond(t, y, n, _) => may_write(t) or may_write(y) or may_write(n)
+        Member(o, p, _, _, _) => may_write(o) or may_write(p)
+        Call(c, args, _, _) => may_write(c) or any_writes(args)
+        New(c, args, _) => may_write(c) or any_writes(args)
+        Seq(items, _) => any_writes(items)
+        Template(_, items, _) => any_writes(items)
+        Spread(a, _) => may_write(a)
+        Array(items, _, _) =>
+            for item in items
+                if x := item
+                    if may_write(x)
+                        return true
+            false
+        # Fallbacks and the rest: assume the worst.
+        Object | ClassExpr | Tagged | Chain | Yield | Await | Import => true
+
+fn any_writes(es List[syntax.Expr]) bool
+    for e in es
+        if may_write(e)
+            return true
+    false
+
+fn is_anon_fn(e syntax.Expr) bool
+    match e
+        Function(f) => f.name == none
+        Arrow => true
+        ClassExpr(c) => c.name == none
+        Paren | Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | PrivName | Yield | Await =>
+            false
+
+## A register holding the value of `e`: a variable's own register when it
+## can be read in place, else a new temporary.
+fn Gen.operand(mut self, e syntax.Expr) int ! Refused
+    if n := ident_of(e)
+        r := self.reg_of(n)
+        if r >= 0
+            return r
+    d := self.temp()
+    self.expr(e, d)?
+    d
+
+## `e` into register `d`, naming an anonymous function `name`.
+fn Gen.named(mut self, e syntax.Expr, name str, d int) ! Refused
+    self.expr(e, d)?
+    if name != "" and is_anon_fn(e)
+        self.emit2(BC_SETFNNAME, d, self.name(name))
+
+## A fallback: the tree walker evaluates `e` in the current scope.
+fn Gen.fallback(mut self, e syntax.Expr, d int)
+    self.exprs.push(e)
+    self.emit2(BC_EVALEXPR, d, self.exprs.len() - 1)
+
+## `e` into register `d`.
+fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
+    if not expr_native(e)
+        self.fallback(e, d)
+        return
+    match e
+        Num(v, _) => self.emit2(BC_LOADK, d, self.konst(Value.Num(v)))
+        Str(v, _) => self.emit2(BC_LOADK, d, self.konst(Value.Str(v)))
+        Bool(v, _) => self.emit2(BC_LOADK, d, self.konst(Value.Bool(v)))
+        Null => self.emit2(BC_LOADK, d, self.konst(Value.Null))
+        Big(digits, _) =>
+            b := bigint.parse(digits) else
+                self.fallback(e, d)
+                return
+            self.emit2(BC_LOADK, d, self.konst(Value.Big(b)))
+        Ident(name, _) =>
+            if name == "undefined"
+                self.emit1(BC_LOADUNDEF, d)
+            else
+                self.load_name(name, d)
+        This => self.emit1(if self.is_arrow or self.program then BC_THISARROW else BC_THIS, d)
+        Template(quasis, exprs, _) =>
+            mark := self.top
+            self.emit2(BC_LOADK, d, self.konst(Value.Str(quasis[0].cooked else "")))
+            for i in 0..exprs.len()
+                t := self.operand(exprs[i])?
+                self.emit3(BC_STRCAT, d, d, t)
+                rest := quasis[i + 1].cooked else ""
+                if rest != ""
+                    k := self.temp()
+                    self.emit2(BC_LOADK, k, self.konst(Value.Str(rest)))
+                    self.emit3(BC_STRCAT, d, d, k)
+                self.top = mark
+        Regex(pattern, flags, _) => self.emit3(BC_REGEXP, d, self.name(pattern), self.name(flags))
+        Array(items, _, _) =>
+            mark := self.top
+            self.emit1(BC_NEWARR, d)
+            for item in items
+                if x := item
+                    if sp := spread_arg(x)
+                        self.emit2(BC_ARRSPREAD, d, self.operand(sp)?)
+                    else
+                        self.emit2(BC_ARRPUSH, d, self.operand(x)?)
+                else
+                    self.emit1(BC_ARRHOLE, d)
+                self.top = mark
+        Object(props, _) => self.object(props, d)?
+        Function(f) => self.closure(f, "normal", d, -1)
+        Arrow(f) => self.closure(f, "arrow", d, -1)
+        Unary(op, arg, _) => self.unary(op, arg, d)?
+        Update(op, prefix, arg, _) => self.update(op, prefix, arg, d, false)?
+        Binary(op, l, r, _) => self.binary(op, l, r, d)?
+        Logical(op, l, r, _) =>
+            self.expr(l, d)?
+            at := self.here() + 2
+            match op
+                "&&" => self.emit2(BC_JF, d, -1)
+                "||" => self.emit2(BC_JT, d, -1)
+                _ => self.emit2(BC_JNOTNULLISH, d, -1)
+            self.expr(r, d)?
+            self.land(at)
+        Assign(op, target, value, _) => self.assign(op, target, value, d, false)?
+        Cond(test, yes, no, _) =>
+            mark := self.top
+            t := self.operand(test)?
+            self.top = mark
+            at := self.here() + 2
+            self.emit2(BC_JF, t, -1)
+            self.expr(yes, d)?
+            out := self.here() + 1
+            self.emit1(BC_JMP, -1)
+            self.land(at)
+            self.expr(no, d)?
+            self.land(out)
+        Call(callee, args, _, _) => self.call(callee, args, d)?
+        New(callee, args, _) =>
+            mark := self.top
+            f := self.temps(2)
+            self.expr(callee, f)?
+            self.top = f + 2
+            self.call_args(BC_NEW, BC_NEWSPREAD, args, f, d, expr_text_of(callee))?
+            self.top = mark
+        Member(object, prop, computed, _, _) =>
+            mark := self.top
+            if c := member_parts(e)
+                b := self.operand(c.object)?
+                if c.computed
+                    if may_write(c.prop) and b != d and self.is_binding_reg(b)
+                        t := self.temp()
+                        self.emit2(BC_MOVE, t, b)
+                        k := self.operand(c.prop)?
+                        self.emit3(BC_GETELEM, d, t, k)
+                    else
+                        k := self.operand(c.prop)?
+                        self.emit3(BC_GETELEM, d, b, k)
+                elif c.key == "length"
+                    self.emit2(BC_GETLEN, d, b)
+                else
+                    self.emit4(BC_GETPROP, d, b, self.name(c.key), self.ic())
+            else
+                self.fallback(e, d)
+            self.top = mark
+        Seq(items, _) =>
+            for i in 0..items.len()
+                if i + 1 < items.len()
+                    mark := self.top
+                    self.effect(items[i])?
+                    self.top = mark
+                else
+                    self.expr(items[i], d)?
+        Paren(inner, _) => self.expr(inner, d)?
+        ClassExpr | Chain | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => self.fallback(
+            e,
+            d,
+        )
+
+## Whether register `r` belongs to a variable (not a temporary).
+fn Gen.is_binding_reg(self, r int) bool
+    for k in 0..self.scopes.len()
+        for j in 0..self.scopes[k].regs.len()
+            if self.scopes[k].regs[j] == r
+                return true
+    false
+
+## An expression whose value is not used.
+fn Gen.effect(mut self, e syntax.Expr) ! Refused
+    if not expr_native(e)
+        self.fallback(e, self.temp())
+        return
+    match e
+        Update(op, prefix, arg, _) => self.update(op, prefix, arg, -1, true)?
+        Assign(op, target, value, _) => self.assign(op, target, value, -1, true)?
+        Paren(inner, _) => self.effect(inner)?
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Binary | Logical | Cond | Call | New | Member | Seq | Spread | Chain | PrivName | Yield | Await =>
+            self.expr(e, self.temp())?
+
+## The parts of a simple member expression.
+struct MemberParts
+    object syntax.Expr
+    prop syntax.Expr
+    computed bool
+    key str
+
+fn member_parts(e syntax.Expr) MemberParts?
+    match e
+        Member(object, prop, computed, _, _) =>
+            mut key := ""
+            if not computed
+                key = match prop
+                    Ident(n, _) => n
+                    PrivName(n, _) => "{PRIVATE}{n}"
+                    Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | Yield | Await =>
+                        return none
+            MemberParts(object: object, prop: prop, computed: computed, key: key)
+        Paren(inner, _) => member_parts(inner)
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
+            none
+
+fn expr_text_of(e syntax.Expr) str
+    expr_text(e)
+
+fn binary_op(op str) int
+    match op
+        "+" => BC_ADD
+        "-" => BC_SUB
+        "*" => BC_MUL
+        "/" => BC_DIV
+        "%" => BC_MOD
+        "<" => BC_LT
+        ">" => BC_GT
+        "<=" => BC_LE
+        ">=" => BC_GE
+        "===" => BC_SEQ
+        "!==" => BC_SNE
+        "==" => BC_EQ
+        "!=" => BC_NE
+        _ => BC_BINOP
+
+fn Gen.binary(mut self, op str, l syntax.Expr, r syntax.Expr, d int) ! Refused
+    mark := self.top
+    mut a := self.operand(l)?
+    if may_write(r) and self.is_binding_reg(a)
+        t := self.temp()
+        self.emit2(BC_MOVE, t, a)
+        a = t
+    b := self.operand(r)?
+    code := binary_op(op)
+    if code == BC_BINOP
+        self.emit4(BC_BINOP, d, a, b, self.name(op))
+    else
+        self.emit3(code, d, a, b)
+    self.top = mark
+
+fn Gen.unary(mut self, op str, arg syntax.Expr, d int) ! Refused
+    mark := self.top
+    if op == "typeof"
+        if n := ident_of(arg)
+            if n != "undefined"
+                r := self.resolve(n)
+                if r.kind == 2
+                    self.emit3(BC_TYPEOFNAME, d, self.name(n), r.depth)
+                    self.top = mark
+                    return
+        self.emit2(BC_TYPEOF, d, self.operand(arg)?)
+    elif op == "delete"
+        if c := member_parts(arg)
+            b := self.operand(c.object)?
+            if c.computed
+                self.emit3(BC_DELELEM, d, b, self.operand(c.prop)?)
+            else
+                self.emit3(BC_DELPROP, d, b, self.name(c.key))
+        else
+            self.emit2(BC_LOADK, d, self.konst(Value.Bool(false)))
+    else
+        s := self.operand(arg)?
+        match op
+            "!" => self.emit2(BC_NOT, d, s)
+            "-" => self.emit2(BC_NEG, d, s)
+            "+" => self.emit2(BC_TONUM, d, s)
+            _ => self.emit3(BC_UNOP, d, s, self.name(op))
+    self.top = mark
+
+## `++` and `--`; `d` is -1 when the value is not used.
+fn Gen.update(mut self, op str, prefix bool, arg syntax.Expr, d int, discard bool) ! Refused
+    mark := self.top
+    step := if op == "++" then BC_INC else BC_DEC
+    if n := ident_of(arg)
+        r := self.reg_of(n)
+        if r >= 0 and self.resolve(n).bkind != K_CONST
+            if discard
+                self.emit2(step, r, r)
+            elif prefix
+                self.emit2(step, r, r)
+                if d != r
+                    self.emit2(BC_MOVE, d, r)
+            else
+                self.emit2(BC_TONUMERIC, d, r)
+                self.emit2(step, r, d)
+            self.top = mark
+            return
+        t := self.temp()
+        self.load_name(n, t)
+        if not discard and not prefix
+            self.emit2(BC_TONUMERIC, d, t)
+        self.emit2(step, t, t)
+        self.store_name(n, t)
+        if not discard and prefix
+            self.emit2(BC_MOVE, d, t)
+        self.top = mark
+        return
+    c := member_parts(arg) else return refuse("update target")
+    b := self.operand(c.object)?
+    t := self.temp()
+    mut k := -1
+    if c.computed
+        k = self.temp()
+        self.expr(c.prop, k)?
+        self.emit2(BC_TOKEY, k, k)
+        self.emit3(BC_GETELEM, t, b, k)
+    else
+        self.emit4(BC_GETPROP, t, b, self.name(c.key), self.ic())
+    if not discard and not prefix
+        self.emit2(BC_TONUMERIC, d, t)
+    self.emit2(step, t, t)
+    if c.computed
+        self.emit3(BC_SETELEM, b, k, t)
+    else
+        self.emit4(BC_SETPROP, b, self.name(c.key), t, self.ic())
+    if not discard and prefix
+        self.emit2(BC_MOVE, d, t)
+    self.top = mark
+
+## Assignment; `d` is -1 when the value is not used.
+fn Gen.assign(mut self, op str, target syntax.Pat, value syntax.Expr, d int, discard bool) ! Refused
+    mark := self.top
+    mut name := ""
+    mut member := none
+    match target
+        PatId(n, _) => name = n
+        PatTarget(t) =>
+            if n := ident_of(t)
+                name = n
+            else
+                member = member_parts(t)
+        PatObj | PatArr | PatDefault => return refuse("pattern assignment")
+    if name != ""
+        if op == "="
+            r := self.reg_of(name)
+            if r >= 0 and self.resolve(name).bkind != K_CONST
+                if writes_last(value)
+                    self.named(value, name, r)?
+                else
+                    t := self.temp()
+                    self.named(value, name, t)?
+                    self.emit2(BC_MOVE, r, t)
+                if not discard and d != r
+                    self.emit2(BC_MOVE, d, r)
+                self.top = mark
+                return
+            t := if discard then self.temp() else d
+            self.named(value, name, t)?
+            self.store_name(name, t)
+            self.top = mark
+            return
+        # Compound: read, combine, write.
+        r := self.reg_of(name)
+        if r >= 0 and op != "&&=" and op != "||=" and op != "??=" and not may_write(value)
+            if self.resolve(name).bkind != K_CONST
+                v := self.operand(value)?
+                self.combine(op, r, r, v)
+                if not discard and d != r
+                    self.emit2(BC_MOVE, d, r)
+                self.top = mark
+                return
+        t := if discard then self.temp() else d
+        self.load_name(name, t)
+        if op == "&&=" or op == "||=" or op == "??="
+            at := self.here() + 2
+            self.logical_jump(op, t)
+            self.named(value, name, t)?
+            self.store_name(name, t)
+            self.land(at)
+        else
+            v := self.operand(value)?
+            self.combine(op, t, t, v)
+            self.store_name(name, t)
+        self.top = mark
+        return
+    c := member else return refuse("assignment target")
+    mut b := self.operand(c.object)?
+    mut k := -1
+    if c.computed
+        if self.is_binding_reg(b) and (may_write(c.prop) or may_write(value))
+            t := self.temp()
+            self.emit2(BC_MOVE, t, b)
+            b = t
+        k = self.operand(c.prop)?
+        if op != "=" or self.is_binding_reg(k) and may_write(value)
+            t := self.temp()
+            self.emit2(BC_TOKEY, t, k)
+            k = t
+    elif self.is_binding_reg(b) and may_write(value)
+        t := self.temp()
+        self.emit2(BC_MOVE, t, b)
+        b = t
+    if op == "="
+        v := self.operand(value)?
+        if c.computed
+            self.emit3(BC_SETELEM, b, k, v)
+        else
+            self.emit4(BC_SETPROP, b, self.name(c.key), v, self.ic())
+        if not discard and d != v
+            self.emit2(BC_MOVE, d, v)
+        self.top = mark
+        return
+    t := if discard then self.temp() else d
+    if c.computed
+        self.emit3(BC_GETELEM, t, b, k)
+    else
+        self.emit4(BC_GETPROP, t, b, self.name(c.key), self.ic())
+    mut at := -1
+    if op == "&&=" or op == "||=" or op == "??="
+        at = self.here() + 2
+        self.logical_jump(op, t)
+        self.expr(value, t)?
+    else
+        v := self.operand(value)?
+        self.combine(op, t, t, v)
+    if c.computed
+        self.emit3(BC_SETELEM, b, k, t)
+    else
+        self.emit4(BC_SETPROP, b, self.name(c.key), t, self.ic())
+    if at >= 0
+        self.land(at)
+    self.top = mark
+
+## The jump a logical assignment takes when it keeps the old value.
+fn Gen.logical_jump(mut self, op str, t int)
+    match op
+        "&&=" => self.emit2(BC_JF, t, -1)
+        "||=" => self.emit2(BC_JT, t, -1)
+        _ => self.emit2(BC_JNOTNULLISH, t, -1)
+
+## `d = a OP b` for a compound assignment operator ("+=" is "+").
+fn Gen.combine(mut self, op str, d int, a int, b int)
+    bop := op.slice(0, op.len() - 1)
+    code := binary_op(bop)
+    if code == BC_BINOP
+        self.emit4(BC_BINOP, d, a, b, self.name(bop))
+    else
+        self.emit3(code, d, a, b)
+
+fn Gen.object(mut self, props List[syntax.Prop], d int) ! Refused
+    mark := self.top
+    self.emit1(BC_NEWOBJ, d)
+    for p in props
+        match p
+            Init(key, value, _, _) =>
+                if k := static_key(key)
+                    v := self.temp()
+                    self.named(value, k, v)?
+                    self.emit3(BC_INITPROP, d, self.name(k), v)
+                else
+                    kr := self.temp()
+                    self.expr(key_expr(key) else syntax.Expr.Null(pos: key_pos(key)), kr)?
+                    self.emit2(BC_TOKEY, kr, kr)
+                    v := self.temp()
+                    self.expr(value, v)?
+                    if is_anon_fn(value)
+                        self.emit2(BC_SETFNNAME_R, v, kr)
+                    self.emit3(BC_INITPROPC, d, kr, v)
+            Method(key, _, f, _) =>
+                v := self.temp()
+                if k := static_key(key)
+                    self.closure(f, "method", v, d)
+                    self.emit2(BC_SETFNNAME, v, self.name(k))
+                    self.emit3(BC_INITPROP, d, self.name(k), v)
+                else
+                    kr := self.temp()
+                    self.expr(key_expr(key) else syntax.Expr.Null(pos: key_pos(key)), kr)?
+                    self.emit2(BC_TOKEY, kr, kr)
+                    self.closure(f, "method", v, d)
+                    self.emit2(BC_SETFNNAME_R, v, kr)
+                    self.emit3(BC_INITPROPC, d, kr, v)
+            PropSpread(arg, _) => self.emit2(BC_OBJSPREAD, d, self.operand(arg)?)
+            CoverInit => return refuse("cover initializer")
+        self.top = mark
+
+fn static_key(k syntax.Key) str?
+    match k
+        KeyName(n, _) => n
+        KeyStr(v, _) => v
+        KeyNum(v, _) => syntax.number_to_string(v)
+        KeyPriv(n, _) => "{PRIVATE}{n}"
+        Computed => none
+
+fn key_pos(k syntax.Key) syntax.Pos
+    match k
+        KeyName(_, p) => p
+        KeyStr(_, p) => p
+        KeyNum(_, p) => p
+        Computed(_, p) => p
+        KeyPriv(_, p) => p
+
+fn key_expr(k syntax.Key) syntax.Expr?
+    match k
+        Computed(e, _) => e
+        KeyName | KeyStr | KeyNum | KeyPriv => none
+
+## A function value into `d`; `home` is the register of a method's object, or -1.
+fn Gen.closure(mut self, f syntax.Func, kind str, d int, home int)
+    self.make_closure(f, kind, d, home, kind == "normal" and f.name != none)
+
+## As `closure`; `named` for a named function expression.
+fn Gen.make_closure(mut self, f syntax.Func, kind str, d int, home int, named bool)
+    mut chain := self.chain_here()
+    if named
+        chain = ref SChain(names: [f.name else ""], kinds: [K_CONST], parent: chain)
+    slot := ref FnSlot(state: SLOT_NEW, code: none, chain: chain, why: "")
+    self.sites.push(ref FnSite(func: f, kind: kind, slot: slot, named: named))
+    if home >= 0
+        self.emit3(BC_METHOD, d, self.sites.len() - 1, home)
+    else
+        self.emit2(BC_CLOSURE, d, self.sites.len() - 1)
+
+## A call: the callee in f, `this` in f+1, the arguments after.
+fn Gen.call(mut self, callee syntax.Expr, args List[syntax.Expr], d int) ! Refused
+    mark := self.top
+    f := self.temps(2)
+    if c := member_parts(callee)
+        self.expr(c.object, f + 1)?
+        self.top = f + 2
+        if c.computed
+            k := self.operand(c.prop)?
+            self.emit3(BC_GETELEM, f, f + 1, k)
+        elif c.key == "length"
+            self.emit2(BC_GETLEN, f, f + 1)
+        else
+            self.emit4(BC_GETPROP, f, f + 1, self.name(c.key), self.ic())
+    else
+        self.expr(callee, f)?
+        self.emit1(BC_LOADUNDEF, f + 1)
+    self.top = f + 2
+    self.call_args(BC_CALL, BC_CALLSPREAD, args, f, d, expr_text_of(callee))?
+    self.top = mark
+
+## The arguments from f+2 on, then the call instruction.
+fn Gen.call_args(
+    mut self,
+    op int,
+    spread_op int,
+    args List[syntax.Expr],
+    f int,
+    d int,
+    text str,
+) ! Refused
+    mut spread := false
+    for a in args
+        if spread_arg(a) != none
+            spread = true
+    if spread
+        arr := self.temp()
+        self.emit1(BC_NEWARR, arr)
+        for a in args
+            m := self.top
+            if sp := spread_arg(a)
+                self.emit2(BC_ARRSPREAD, arr, self.operand(sp)?)
+            else
+                self.emit2(BC_ARRPUSH, arr, self.operand(a)?)
+            self.top = m
+        self.emit3(spread_op, d, f, self.name(text))
+        return
+    base := self.temps(args.len())
+    for i in 0..args.len()
+        m := self.top
+        self.expr(args[i], base + i)?
+        self.top = m
+    self.emit4(op, d, f, args.len(), self.name(text))
+
+# ---------------------------------------------------------- statements
+
+fn Gen.tick(mut self, s syntax.Stmt)
+    self.stmts.push(s)
+    self.emit1(BC_TICK, self.stmts.len() - 1)
+
+fn Gen.stmt(mut self, s syntax.Stmt) ! Refused
+    mark := self.top
+    if not stmt_native(s)
+        self.pending = []
+        self.stmts.push(s)
+        self.emit1(BC_EXECSTMT, self.stmts.len() - 1)
+        return
+    self.tick(s)
+    match s
+        Exp(e, _) => self.effect(e)?
+        Var(d) => self.var_decl(d)?
+        FuncDecl(f) =>
+            # Annex B.3.2.1: a sloppy block function is copied to its `var`.
+            top := if self.program then self.scopes.len() == 0 else self.scopes.len() == 1
+            if not top and not self.strict
+                name := f.name else ""
+                t := self.temp()
+                self.load_name(name, t)
+                outer := if self.program then -1 else 0
+                self.store_res(self.resolve_from(name, outer), t, name)
+        ClassDecl | With | Module => return refuse("statement")
+        Return(value, _) =>
+            t := self.temp()
+            if v := value
+                self.expr(v, t)?
+            else
+                self.emit1(BC_LOADUNDEF, t)
+            mut iters := false
+            for j in self.jumps
+                if j.iter >= 0
+                    iters = true
+            if iters
+                for _ in 0..self.handlers
+                    self.ops.push(BC_TRYPOP)
+                mut i := self.jumps.len() - 1
+                while i >= 0
+                    if self.jumps[i].iter >= 0
+                        self.emit1(BC_ITERCLOSE, self.jumps[i].iter)
+                    i -= 1
+            self.emit1(BC_RET, t)
+        If(test, yes, no, _) =>
+            t := self.operand(test)?
+            self.top = mark
+            at := self.here() + 2
+            self.emit2(BC_JF, t, -1)
+            self.stmt(yes)?
+            if n := no
+                out := self.here() + 1
+                self.emit1(BC_JMP, -1)
+                self.land(at)
+                self.stmt(n)?
+                self.land(out)
+            else
+                self.land(at)
+        Block(body, _) => self.body(body)?
+        Empty | Debugger => return
+        For(init, test, update, body, _) => self.for_loop(init, test, update, body)?
+        ForIn(left, right, body, of, _, _) => self.for_in(left, right, body, of)?
+        While(test, body, _) =>
+            k := self.open_jumps(0)
+            top := self.here()
+            t := self.operand(test)?
+            self.top = mark
+            at := self.here() + 2
+            self.emit2(BC_JF, t, -1)
+            self.stmt(body)?
+            self.emit1(BC_JMP, top)
+            self.land(at)
+            self.close_jumps(k, top, self.here())
+        DoWhile(body, test, _) =>
+            k := self.open_jumps(0)
+            top := self.here()
+            self.stmt(body)?
+            cont := self.here()
+            t := self.operand(test)?
+            self.emit2(BC_JT, t, top)
+            self.close_jumps(k, cont, self.here())
+        Break(label, _) => self.jump_out(label, true)?
+        Continue(label, _) => self.jump_out(label, false)?
+        Throw(value, _) => self.emit1(BC_THROW, self.operand(value)?)
+        Try(block, param, handler, _, _) => self.try_stmt(block, param, handler)?
+        Switch(disc, cases, _) => self.switch_stmt(disc, cases)?
+        Labeled(label, body, _) =>
+            if labeled_loop(body)
+                self.pending.push(label)
+                self.stmt(body)?
+            else
+                self.pending = []
+                k := self.open_jumps(2)
+                self.jumps[k].labels = [label]
+                self.stmt(body)?
+                self.close_jumps(k, -1, self.here())
+    self.top = mark
+
+fn labeled_loop(s syntax.Stmt) bool
+    match s
+        For | ForIn | While | DoWhile => true
+        Labeled(_, b, _) => labeled_loop(b)
+        Exp | Var | FuncDecl | ClassDecl | Return | If | Block | Empty | Break | Continue | Throw | Try | Switch | With | Debugger | Module =>
+            false
+
+## Write `s` to where `r` says a name is (a declaration's binding).
+fn Gen.store_res(mut self, r Res, s int, name str)
+    match r.kind
+        0 =>
+            if r.reg != s
+                self.emit2(BC_MOVE, r.reg, s)
+        1 => self.emit3(BC_INITENV, r.depth, r.idx, s)
+        _ => self.emit3(BC_SETNAME, self.name(name), s, r.depth)
+
+fn Gen.open_jumps(mut self, kind int) int
+    labels := if kind == 0 then self.pending else List[str]()
+    self.pending = []
+    self.jumps.push(Jumps(
+        labels: labels,
+        kind: kind,
+        breaks: [],
+        conts: [],
+        menv: self.menv,
+        handlers: self.handlers,
+        cont_menv: self.menv,
+        cont_handlers: self.handlers,
+        iter: -1,
+    ))
+    self.jumps.len() - 1
+
+fn Gen.close_jumps(mut self, k int, cont int, end int)
+    for at in self.jumps[k].breaks
+        self.ops[at] = end
+    for at in self.jumps[k].conts
+        self.ops[at] = cont
+    self.jumps.pop()
+
+fn Gen.jump_out(mut self, label str?, is_break bool) ! Refused
+    mut t := -1
+    mut i := self.jumps.len() - 1
+    while i >= 0
+        kind := self.jumps[i].kind
+        if l := label
+            if self.jumps[i].labels.contains(l) and (is_break or kind == 0)
+                t = i
+                break
+        elif kind == 0 or is_break and kind == 1
+            t = i
+            break
+        i -= 1
+    if t < 0
+        return refuse("jump target")
+    target_handlers := if is_break then self.jumps[t].handlers else self.jumps[t].cont_handlers
+    target_menv := if is_break then self.jumps[t].menv else self.jumps[t].cont_menv
+    for _ in target_handlers..self.handlers
+        self.ops.push(BC_TRYPOP)
+    for _ in target_menv..self.menv
+        self.ops.push(BC_POPSCOPE)
+    mut j := self.jumps.len() - 1
+    while j >= t
+        if self.jumps[j].iter >= 0 and (j > t or is_break)
+            self.emit1(BC_ITERCLOSE, self.jumps[j].iter)
+        j -= 1
+    self.emit1(BC_JMP, -1)
+    if is_break
+        self.jumps[t].breaks.push(self.here() - 1)
+    else
+        self.jumps[t].conts.push(self.here() - 1)
+
+## A block's statements, in a scope of its own when it declares any.
+fn Gen.body(mut self, body List[syntax.Stmt]) ! Refused
+    pushed := self.enter_block(body, false)?
+    for s in body
+        self.stmt(s)?
+    self.leave_block(pushed)
+
+fn Gen.leave_block(mut self, pushed bool)
+    if not pushed
+        return
+    if self.scopes[self.scopes.len() - 1].materialized
+        self.ops.push(BC_POPSCOPE)
+    self.pop_scope()
+
+## Enter the scope of a block that declares names (§14.2.3): returns
+## whether one was made. In a `switch`, every lexical binding is checked.
+fn Gen.enter_block(mut self, body List[syntax.Stmt], in_switch bool) bool ! Refused
+    names := lexical_names(body)
+    if names.len() == 0
+        return false
+    self.scopes.push(new_cscope(self.top))
+    self.declare_lexicals(body)
+    if self.seal(false)
+        self.emit1(BC_PUSHSCOPE, self.scopes[self.scopes.len() - 1].layout)
+    self.lexical_entry(body, in_switch)?
+    true
+
+## Declare a body's own `let`, `const`, `class` and functions in the innermost scope.
+fn Gen.declare_lexicals(mut self, body List[syntax.Stmt])
+    for s in body
+        match s
+            Var(d) =>
+                if d.kind != "var"
+                    kind := if d.kind == "const" then K_CONST else K_LET
+                    for x in d.decls
+                        for n in pattern_names(x.target)
+                            self.declare(n, kind, -1)
+            ClassDecl(c) =>
+                if n := c.name
+                    self.declare(n, K_CLASS, -1)
+            FuncDecl(f) =>
+                if n := f.name
+                    self.declare(n, K_FUNC, -1)
+            Exp | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+                continue
+
+## On entering a scope: dead-zone markers for the registers a read may
+## reach early, then the body's functions (hoisted, §10.2.11 step 36).
+fn Gen.lexical_entry(mut self, body List[syntax.Stmt], in_switch bool) ! Refused
+    k := self.scopes.len() - 1
+    mut some := false
+    for i in 0..self.scopes[k].names.len()
+        kind := self.scopes[k].kinds[i]
+        if self.scopes[k].regs[i] >= 0 and (kind == K_LET or kind == K_CONST or kind == K_CLASS)
+            some = true
+    if some
+        early := if in_switch then Set[str]() else early_reads(body)
+        for i in 0..self.scopes[k].names.len()
+            kind := self.scopes[k].kinds[i]
+            if self.scopes[k].regs[i] >= 0 and (kind == K_LET or kind == K_CONST or kind == K_CLASS)
+                if in_switch or early.contains(self.scopes[k].names[i])
+                    self.emit1(BC_LOADTDZ, self.scopes[k].regs[i])
+                    if in_switch
+                        # Reads stay checked: a case may skip the declaration.
+                        self.scopes[k].kinds[i] = kind
+                else
+                    # Never read early: no check needed, and none is made.
+                    self.scopes[k].inited[i] = true
+    for s in body
+        match s
+            FuncDecl(f) =>
+                t := self.temp()
+                self.make_closure(f, "normal", t, -1, false)
+                self.init_name(f.name else "", t)
+                self.top = t
+            Exp | Var | ClassDecl | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+                continue
+
+## The lexical names of a body that some statement up to their declaration
+## mentions: a read there may come before the binding is made.
+fn early_reads(body List[syntax.Stmt]) Set[str]
+    mut out := Set[str]()
+    mut seen := Set[str]()
+    for s in body
+        mut sc := new_scan()
+        sc.depth = 1
+        sc.stmt(s)
+        for n in sc.refs
+            seen.add(n)
+        for n in lexical_names([s])
+            if seen.contains(n)
+                out.add(n)
+    out
+
+fn Gen.var_decl(mut self, d syntax.VarDecl) ! Refused
+    for x in d.decls
+        name := match x.target
+            PatId(n, _) => n
+            PatTarget | PatObj | PatArr | PatDefault => return refuse("declaration pattern")
+        mark := self.top
+        if init := x.init
+            r := self.resolve(name)
+            if r.kind == 0 and writes_last(init) and not r.checked
+                self.named(init, name, r.reg)?
+            else
+                t := self.temp()
+                self.named(init, name, t)?
+                if d.kind == "var"
+                    self.store_name(name, t)
+                else
+                    self.init_name(name, t)
+            if d.kind != "var"
+                self.mark_inited(name)
+        elif d.kind != "var"
+            t := self.temp()
+            self.emit1(BC_LOADUNDEF, t)
+            self.init_name(name, t)
+        self.top = mark
+
+fn Gen.for_loop(
+    mut self,
+    init syntax.ForInit?,
+    test syntax.Expr?,
+    update syntax.Expr?,
+    body syntax.Stmt,
+) ! Refused
+    labels := self.pending
+    self.pending = []
+    mut head := false
+    mut per_turn := false
+    if d := init_decl(init)
+        if d.kind != "var"
+            head = true
+            self.scopes.push(new_cscope(self.top))
+            kind := if d.kind == "const" then K_CONST else K_LET
+            for x in d.decls
+                for n in pattern_names(x.target)
+                    self.declare(n, kind, -1)
+            if self.seal(false)
+                self.emit1(BC_PUSHSCOPE, self.scopes[self.scopes.len() - 1].layout)
+                per_turn = d.kind == "let"
+            # The head is run before any read of its names.
+            k := self.scopes.len() - 1
+            for i in 0..self.scopes[k].inited.len()
+                self.scopes[k].inited[i] = true
+        self.var_decl(d)?
+    elif i := init
+        match i
+            InitExpr(e) =>
+                mark := self.top
+                self.effect(e)?
+                self.top = mark
+            InitDecl => return refuse("for head")
+    self.pending = labels
+    k := self.open_jumps(0)
+    top := self.here()
+    mut at := -1
+    if t := test
+        mark := self.top
+        r := self.operand(t)?
+        self.top = mark
+        at = self.here() + 2
+        self.emit2(BC_JF, r, -1)
+    self.stmt(body)?
+    cont := self.here()
+    if per_turn
+        self.ops.push(BC_COPYSCOPE)
+    if u := update
+        mark := self.top
+        self.effect(u)?
+        self.top = mark
+    self.emit1(BC_JMP, top)
+    if at >= 0
+        self.land(at)
+    self.close_jumps(k, cont, self.here())
+    if head
+        self.leave_block(true)
+
+fn Gen.for_in(mut self, left syntax.ForLeft, right syntax.Expr, body syntax.Stmt, of bool) ! Refused
+    labels := self.pending
+    self.pending = []
+    mark := self.top
+    it := self.temps(2)
+    s := self.operand(right)?
+    self.emit2(if of then BC_ITERINIT else BC_FORIN, it, s)
+    self.top = it + 2
+    self.pending = labels
+    k := self.open_jumps(0)
+    if of
+        self.jumps[k].iter = it
+    top := self.here()
+    x := self.temp()
+    self.emit3(BC_ITERNEXT, x, it, -1)
+    next_at := self.here() - 1
+    mut try_at := -1
+    mut exc := -1
+    if of
+        exc = self.temp()
+        self.emit2(BC_TRYPUSH, -1, exc)
+        try_at = self.here() - 2
+        self.handlers += 1
+    mut pushed := false
+    match left
+        LeftDecl(d) =>
+            name := match d.decls[0].target
+                PatId(n, _) => n
+                PatTarget | PatObj | PatArr | PatDefault => return refuse("for-in head")
+            if d.kind == "var"
+                self.store_name(name, x)
+            else
+                pushed = true
+                self.scopes.push(new_cscope(self.top))
+                self.declare(name, if d.kind == "const" then K_CONST else K_LET, -1)
+                if self.seal(false)
+                    self.emit1(BC_PUSHSCOPE, self.scopes[self.scopes.len() - 1].layout)
+                self.init_name(name, x)
+        LeftPat(p) =>
+            name := match p
+                PatId(n, _) => n
+                PatTarget | PatObj | PatArr | PatDefault => return refuse("for-in target")
+            self.store_name(name, x)
+    self.jumps[k].cont_menv = self.menv
+    self.jumps[k].cont_handlers = self.handlers
+    self.stmt(body)?
+    cont := self.here()
+    self.leave_block(pushed)
+    if of
+        self.ops.push(BC_TRYPOP)
+        self.handlers -= 1
+    self.emit1(BC_JMP, top)
+    if of
+        self.ops[try_at] = self.here()
+        self.emit1(BC_ITERCLOSEQ, it)
+        self.emit1(BC_THROW, exc)
+    self.ops[next_at] = self.here()
+    self.close_jumps(k, cont, self.here())
+    self.top = mark
+
+fn Gen.try_stmt(
+    mut self,
+    block List[syntax.Stmt],
+    param syntax.Pat?,
+    handler List[syntax.Stmt]?,
+) ! Refused
+    h := handler else return refuse("try without catch")
+    exc := self.temp()
+    self.emit2(BC_TRYPUSH, -1, exc)
+    at := self.here() - 2
+    self.handlers += 1
+    self.pending = []
+    self.body(block)?
+    self.handlers -= 1
+    self.ops.push(BC_TRYPOP)
+    out := self.here() + 1
+    self.emit1(BC_JMP, -1)
+    self.ops[at] = self.here()
+    mut pushed := false
+    if p := param
+        name := match p
+            PatId(n, _) => n
+            PatTarget | PatObj | PatArr | PatDefault => return refuse("catch pattern")
+        pushed = true
+        self.scopes.push(new_cscope(self.top))
+        self.declare(name, K_CATCH, -1)
+        if self.seal(false)
+            self.emit1(BC_PUSHSCOPE, self.scopes[self.scopes.len() - 1].layout)
+        self.init_name(name, exc)
+    self.body(h)?
+    self.leave_block(pushed)
+    self.land(out)
+
+fn Gen.switch_stmt(mut self, disc syntax.Expr, cases List[syntax.Case]) ! Refused
+    mark := self.top
+    v := self.temp()
+    self.expr(disc, v)?
+    mut all := List[syntax.Stmt]()
+    for c in cases
+        all.extend(c.body)
+    pushed := self.enter_block(all, true)?
+    k := self.open_jumps(1)
+    mut tests := List[int]()
+    for c in cases
+        if t := c.test
+            m := self.top
+            r := self.operand(t)?
+            self.top = m
+            self.emit3(BC_CASEJ, v, r, -1)
+            tests.push(self.here() - 1)
+        else
+            tests.push(-1)
+    self.emit1(BC_JMP, -1)
+    default_at := self.here() - 1
+    mut default_pc := -1
+    for i in 0..cases.len()
+        pc := self.here()
+        if tests[i] >= 0
+            self.ops[tests[i]] = pc
+        else
+            default_pc = pc
+        for s in cases[i].body
+            self.stmt(s)?
+    end := self.here()
+    self.ops[default_at] = if default_pc >= 0 then default_pc else end
+    self.close_jumps(k, -1, end)
+    self.leave_block(pushed)
+    self.top = mark
+
+# ---------------------------------------------------------- entry points
+
+fn simple_param(p syntax.Pat) bool
+    match p
+        PatId => true
+        PatDefault(target, _, _) => pat_is_id(target)
+        PatTarget | PatObj | PatArr => false
+
+fn param_name(p syntax.Pat) str?
+    match p
+        PatId(n, _) => n
+        PatDefault(target, _, _) => param_name(target)
+        PatTarget | PatObj | PatArr => none
+
+fn Gen.finish(
+    self,
+    nparams int,
+    needs_args bool,
+    needs_env bool,
+    env_layout int,
+    name str,
+) ref BCode
+    mut kinds := List[int]()
+    mut shapes := List[ref Shape]()
+    mut idx := List[int]()
+    mut holders := List[ref JsObject]()
+    no_shape := root_shape()
+    no_obj := ref JsObject(
+        class: "Object",
+        proto: Null,
+        props: no_props(),
+        elems: [],
+        call: none,
+        prim: Undef,
+        id: 0,
+        extra: none,
+    )
+    for _ in 0..self.ics
+        kinds.push(0)
+        shapes.push(no_shape)
+        idx.push(0)
+        holders.push(no_obj)
+    ref BCode(
+        ops: self.ops,
+        consts: self.consts,
+        names: self.names,
+        sites: self.sites,
+        stmts: self.stmts,
+        exprs: self.exprs,
+        pats: self.pats,
+        layouts: self.layouts,
+        nregs: self.nregs,
+        nparams: nparams,
+        needs_args: needs_args,
+        needs_env: needs_env,
+        env_layout: env_layout,
+        strict: self.strict,
+        is_arrow: self.is_arrow,
+        name: name,
+        ic_kind: kinds,
+        ic_shape: shapes,
+        ic_index: idx,
+        ic_holder: holders,
+        ic_aux: idx,
+    )
+
+## Compile a function's body; `chain` is the compiled scopes around it.
+pub fn compile_function(f syntax.Func, chain ref SChain?) ref BCode ! Refused
+    if f.is_gen or f.is_async
+        return refuse("generator or async")
+    mut sc := new_scan()
+    mut seen := Set[str]()
+    for p in f.params
+        if simple_param(p)
+            n := param_name(p) else ""
+            if seen.contains(n)
+                return refuse("duplicate parameter")
+            seen.add(n)
+            sc.pat(p)
+        else
+            sc.enter_fallback()
+            sc.pat(p)
+            sc.leave_fallback()
+    mut rest_name := ""
+    if r := f.rest
+        if n := param_name(r)
+            if pat_is_id(r)
+                rest_name = n
+        if rest_name == ""
+            sc.enter_fallback()
+            sc.pat(r)
+            sc.leave_fallback()
+    if e := f.expr
+        sc.expr(e)
+    else
+        sc.stmts(f.body)
+    if sc.why != ""
+        return refuse(sc.why)
+    mut captured := Set[str]()
+    for n in sc.refs
+        captured.add(n)
+    mut g := new_gen(chain, f.strict, f.is_arrow, false, captured)
+    g.scopes.push(new_cscope(0))
+    nparams := f.params.len()
+    g.top = nparams
+    g.nregs = nparams
+    for i in 0..nparams
+        if n := param_name(f.params[i])
+            if simple_param(f.params[i])
+                g.declare(n, K_PARAM, i)
+                continue
+        for n in pattern_names(f.params[i])
+            g.declare(n, K_PARAM, -1)
+    if r := f.rest
+        for n in pattern_names(r)
+            g.declare(n, K_PARAM, -1)
+    mut has_args := false
+    if not f.is_arrow and (sc.uses_args or captured.contains("arguments"))
+        if g.resolve("arguments").kind == 2 or g.scopes[0].names.contains("arguments") == false
+            if not g.scopes[0].names.contains("arguments")
+                g.declare("arguments", K_VAR, -1)
+                has_args = true
+    mut vars := List[str]()
+    collect_vars(f.body, not f.strict, mut vars)
+    for n in vars
+        g.declare(n, K_VAR, -1)
+    g.declare_lexicals(f.body)
+    needs_env := sc.nested or sc.fallback
+    g.seal(needs_env)
+    env_layout := g.scopes[0].layout
+    # Parameters, in order (§10.2.11).
+    for i in 0..nparams
+        p := f.params[i]
+        if simple_param(p)
+            n := param_name(p) else ""
+            match p
+                PatDefault(_, value, _) =>
+                    g.emit2(BC_JNOTUNDEF, i, -1)
+                    at := g.here() - 1
+                    g.named(value, n, i)?
+                    g.land(at)
+                PatId | PatTarget | PatObj | PatArr => _ := 0
+            g.init_name(n, i)
+        else
+            g.pats.push(p)
+            g.emit3(BC_BINDPAT, i, g.pats.len() - 1, 3)
+    if r := f.rest
+        t := g.temp()
+        g.emit2(BC_REST, t, nparams)
+        if rest_name != ""
+            g.init_name(rest_name, t)
+        else
+            g.pats.push(r)
+            g.emit3(BC_BINDPAT, t, g.pats.len() - 1, 3)
+        g.top = t
+    if has_args
+        t := g.temp()
+        g.emit1(BC_ARGUMENTS, t)
+        g.init_name("arguments", t)
+        g.top = t
+    g.lexical_entry(f.body, false)?
+    if e := f.expr
+        t := g.temp()
+        g.expr(e, t)?
+        g.emit1(BC_RET, t)
+    else
+        for s in f.body
+            g.stmt(s)?
+        t := g.temp()
+        g.emit1(BC_LOADUNDEF, t)
+        g.emit1(BC_RET, t)
+    g.finish(nparams, has_args or f.rest != none, needs_env, env_layout, f.name else "")
+
+## Compile a script's statements; its own declarations are made by the
+## caller (`hoist_vars`, `declare_block`) and found by name.
+pub fn compile_program(prog syntax.Program) ref BCode ! Refused
+    mut sc := new_scan()
+    sc.stmts(prog.body)
+    if sc.why != ""
+        return refuse(sc.why)
+    mut captured := Set[str]()
+    for n in sc.refs
+        captured.add(n)
+    mut g := new_gen(none, prog.strict, false, true, captured)
+    for s in prog.body
+        g.stmt(s)?
+    t := g.temp()
+    g.emit1(BC_LOADUNDEF, t)
+    g.emit1(BC_RET, t)
+    g.finish(0, false, false, -1, "")
