@@ -788,7 +788,8 @@ fn expr_native(e syntax.Expr) bool
     match e
         Num | Str | Big | Bool | Null | Ident | This | Template | Regex | Array | Function | Arrow | Logical | Cond | Seq | Paren | New =>
             true
-        ClassExpr | Chain | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => false
+        Chain(inner, _) => chain_ok(inner)
+        ClassExpr | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => false
         Object(props, _) =>
             for p in props
                 match p
@@ -830,6 +831,105 @@ fn expr_native(e syntax.Expr) bool
                 Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | PrivName | Yield | Await =>
                     true
         Member => member_simple(e)
+
+## An optional chain the compiler handles: member and call links with no
+## `super` and no private name, over any object.
+fn chain_ok(e syntax.Expr) bool
+    match e
+        Member(object, prop, _, _, _) =>
+            match prop
+                PrivName => return false
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | Yield | Await =>
+                    _ := 0
+            chain_ok_object(object)
+        Call(callee, _, _, _) =>
+            match callee
+                Member(object, prop, _, _, _) =>
+                    match prop
+                        PrivName => return false
+                        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | Yield | Await =>
+                            _ := 0
+                    chain_ok_object(object)
+                Super => false
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                    chain_ok_object(callee)
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+            false
+
+fn chain_ok_object(e syntax.Expr) bool
+    match e
+        Member | Call => chain_ok(e)
+        Super => false
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+            true
+
+## In an optional chain: jump out (to `undefined`) when register `r` is
+## null or undefined.
+fn Gen.chain_check(mut self, r int)
+    self.emit2(BC_JNOTNULLISH, r, -1)
+    ok := self.here() - 1
+    self.emit1(BC_JMP, -1)
+    self.chain_exits.push(self.here() - 1)
+    self.land(ok)
+
+## A link of an optional chain into `d`.
+fn Gen.chain_link(mut self, e syntax.Expr, d int) ! Refused
+    match e
+        Member(object, prop, computed, optional, _) =>
+            mark := self.top
+            b := self.temp()
+            self.chain_object(object, b)?
+            if optional
+                self.chain_check(b)
+            if computed
+                k := self.operand(prop)?
+                self.emit3(BC_GETELEM, d, b, k)
+            else
+                key := match prop
+                    Ident(n, _) => n
+                    Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                        return refuse("chain key")
+                if key == "length"
+                    self.emit2(BC_GETLEN, d, b)
+                else
+                    self.emit4(BC_GETPROP, d, b, self.name(key), self.ic())
+            self.top = mark
+        Call(callee, args, optional, _) =>
+            mark := self.top
+            f := self.temps(2)
+            match callee
+                Member(object, prop, computed, mopt, _) =>
+                    self.chain_object(object, f + 1)?
+                    if mopt
+                        self.chain_check(f + 1)
+                    self.top = f + 2
+                    if computed
+                        k := self.operand(prop)?
+                        self.emit3(BC_GETELEM, f, f + 1, k)
+                    else
+                        key := match prop
+                            Ident(n, _) => n
+                            Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                                return refuse("chain key")
+                        self.emit4(BC_GETPROP, f, f + 1, self.name(key), self.ic())
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                    self.chain_object(callee, f)?
+                    self.emit1(BC_LOADUNDEF, f + 1)
+            if optional
+                self.chain_check(f)
+            self.top = f + 2
+            self.call_args(BC_CALL, BC_CALLSPREAD, args, f, d, expr_text_of(callee))?
+            self.top = mark
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+            self.expr(e, d)?
+
+## The object of a chain link: an inner link of the same chain, or any
+## expression.
+fn Gen.chain_object(mut self, e syntax.Expr, d int) ! Refused
+    match e
+        Member | Call => self.chain_link(e, d)?
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+            self.expr(e, d)?
 
 fn key_is_proto(k syntax.Key) bool
     match k
@@ -922,6 +1022,8 @@ struct Gen
     captured Set[str]
     ## How many bindings of the open scopes live in each register.
     bound List[int]
+    ## The jumps out of the optional chain being compiled (to `undefined`).
+    chain_exits List[int]
     chain ref SChain?
     strict bool
     is_arrow bool
@@ -949,6 +1051,7 @@ fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured
         nregs: 0,
         captured: captured,
         bound: [],
+        chain_exits: [],
         chain: chain,
         strict: strict,
         is_arrow: is_arrow,
@@ -1418,7 +1521,22 @@ fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
                 else
                     self.expr(items[i], d)?
         Paren(inner, _) => self.expr(inner, d)?
-        ClassExpr | Chain | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => self.fallback(
+        Chain(inner, _) =>
+            mark := self.top
+            saved := self.chain_exits
+            self.chain_exits = []
+            self.chain_link(inner, d)?
+            exits := self.chain_exits
+            self.chain_exits = saved
+            if exits.len() > 0
+                self.emit1(BC_JMP, -1)
+                out := self.here() - 1
+                for x in exits
+                    self.land(x)
+                self.emit1(BC_LOADUNDEF, d)
+                self.land(out)
+            self.top = mark
+        ClassExpr | Spread | Super | NewTarget | PrivName | Yield | Await | Import | Tagged => self.fallback(
             e,
             d,
         )
