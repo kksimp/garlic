@@ -361,6 +361,55 @@ pub fn viewport_px(v str, vw float, vh float) str
         i = k
     out.join("")
 
+## `v` with each `rem` length written in pixels of root font size `root`
+## (CSS Values 4 §6.1.1); `length` takes a bare `rem` as 16 pixels, the
+## root's size when nothing sets it.
+pub fn rem_px(v str, root float) str
+    if root == 16.0 or not v.contains("rem")
+        return v
+    cs := v.chars()
+    n := cs.len()
+    mut out := List[str]()
+    mut i := 0
+    while i < n
+        c := cs[i]
+        lead := c.is_digit() or (c == '.' and i + 1 < n and cs[i + 1].is_digit())
+        glued := i > 0 and (cs[i - 1].is_alnum() or cs[i - 1] == '#' or cs[i - 1] == '_')
+        if not lead or glued
+            out.push([c].join(""))
+            i += 1
+            continue
+        mut j := i
+        while j < n and (cs[j].is_digit() or cs[j] == '.')
+            j += 1
+        mut k := j
+        while k < n and cs[k].is_alpha()
+            k += 1
+        unit := cs[j..k].join("").to_lower()
+        if unit == "rem"
+            if num := css_float(cs[i..j].join(""))
+                out.push("{num * root}px")
+            else
+                out.push(cs[i..k].join(""))
+        else
+            out.push(cs[i..k].join(""))
+        i = k
+    out.join("")
+
+## The root element `root`'s font size in pixels: its `font-size` over the
+## initial 16 (a `rem` on the root is the initial size too).
+fn Ctx.root_font(mut self, root int) float
+    v0 := self.cascaded(root).get("font-size") else return 16.0
+    t := viewport_px(
+        self.subst_at(v0, Map[str, str](), self.var_owner_of(root)),
+        self.view_w,
+        self.view_h,
+    ).trim()
+    if k := size_keyword(t)
+        return k
+    x := length(t, 16.0, 16.0) else return 16.0
+    if x > 0.0 then x else 16.0
+
 ## A unitless number, plain or as a `calc()` of numbers only (CSS Values 4
 ## §10.9): `calc(1.5 / 1)`, a Tailwind line height, is the number 1.5 and not
 ## a length. `none` once a unit or `%` appears.
@@ -1721,6 +1770,9 @@ struct Ctx
     befores css.Sheet
     afters css.Sheet
     gens Map[int, Map[str, str]]
+    ## The root element's font size in pixels, what `rem` is (CSS Values 4
+    ## §6.1.1).
+    root_px float
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -1866,7 +1918,10 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
             continue
         if k.starts_with("border-")
             bordered = true
-        mut v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+        mut v := rem_px(
+            viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+            self.root_px,
+        )
         if css.is_pending(v)
             v = css.resolve_pending(k, v) else continue
         if v.contains("light-dark(")
@@ -2739,14 +2794,15 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             mut j := k + 1
             ## With letter or word spacing the host's spacing would be wrong:
             ## each word is drawn at its own place.
+            ## Pieces of one word (`pop-` `ups`, split where it may break) stay
+            ## one string, so the word is one word in the dump too.
             spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
-            while not spaced
-                and j < line.len()
-                and (line[j].kind == WORD or line[j].kind == SPACE)
+            while j < line.len()
+                and joins_run(line[j - 1], line[j], spaced)
                 and same_look(line[j].st, a.st)
                 and line[j].size == a.size
-                and line[j].st.ls == 0.0
-                and line[j].st.wsp == 0.0
+                and line[j].st.ls == a.st.ls
+                and line[j].st.wsp == a.st.wsp
                 text = "{text}{line[j].text}"
                 run_w += line[j].w
                 j += 1
@@ -2773,6 +2829,9 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                         node: -1,
                         anchor: a.st.node,
                     ))
+            ## A measure sees the spacing, which the string's own width lacks.
+            if spaced and a.kind == WORD
+                self.reach = fmax(self.reach, cx + run_w)
             cx += run_w
             k = j
             continue
@@ -2861,6 +2920,13 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         self.reach = fmax(self.reach, cx)
     self.y += asc + desc
     self.pend = 0.0
+
+## Whether atom `b` after `a` joins `a`'s string: any text does, but with
+## letter or word spacing only the next piece of the same word.
+fn joins_run(a Atom, b Atom, spaced bool) bool
+    if spaced
+        return a.kind == WORD and b.kind == WORD
+    b.kind == WORD or b.kind == SPACE
 
 ## The `alt` text of picture atom `a` that could not be drawn, inside its
 ## box at (`x`, `y`): wrapped to the box's width, and only the lines that
@@ -3569,7 +3635,10 @@ fn Ctx.generated(mut self, id int, which int, st St)
         r := css.cascade_rules(self.d, id, sheet, self.prep)
         for k in r.keys()
             if not k.starts_with("--")
-                pcs[k] = viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+                pcs[k] = rem_px(
+                    viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+                    self.root_px,
+                )
         self.gens[key] = pcs
     content := pcs.get("content") else return
     text := content_text(content, self.d, id) else return
@@ -5303,7 +5372,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut autos := List[(int, int)]()
     for it in items
         if self.d.nodes[it].kind == Text
-            sizes.push(self.max_content(it, st) + 2.0)
+            sizes.push(self.max_content(it, st))
             los.push(0.0)
             his.push(1.0e12)
             grows.push(0.0)
@@ -5332,13 +5401,13 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
             b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
             if measuring
-                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0))
+                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr))
             else
                 sizes.push(b + extra)
         elif bw := ib.width
             sizes.push(bw + ib.ml + ib.mr)
         else
-            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0)
+            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr)
         mut lo := 0.0
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
@@ -6908,6 +6977,7 @@ pub fn layout_kept(
         befores: css.pseudo_sheet(all, "::before"),
         afters: css.pseudo_sheet(all, "::after"),
         gens: {},
+        root_px: 16.0,
     )
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
@@ -6915,6 +6985,7 @@ pub fn layout_kept(
     ## is kept for the layout that follows.
     mut st := base
     if root := d.first("html")
+        c.root_px = c.root_font(root)
         if c.used_dark(root)
             st.color = DARK_INK
             st.under = DARK_CANVAS

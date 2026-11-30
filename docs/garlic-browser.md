@@ -464,8 +464,10 @@ module lays the document out in CSS pixels, with no cells:
   inherited as pixels; text sits half its leading below the line top.
   `sup`, `sub` and `vertical-align: super | sub | <length>` shift the
   baseline. An `a` without `href` is plain text. The `font` shorthand sets
-  size, weight, line height and family. `letter-spacing` and `word-spacing`
-  widen words and spaces (a spaced word is drawn at its own x);
+  size, weight, line height and family; `rem` is the root element's font
+  size. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
+  word is drawn at its own x, as one string, and its spacing counts in
+  shrink-to-fit widths); a flex item is as wide as its content, no slack;
   `text-indent` moves the first line of a block (lengths and percentages).
 - **Fonts** (`fonts/`, a metrics-only OpenType reader): the command-line
   browser builds a `fonts.Book` of the system's font directories
