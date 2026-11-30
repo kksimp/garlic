@@ -1293,12 +1293,14 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.ml_auto = true
+                b.ml = 0.0
             else
                 b.ml = length(v, size, avail) else b.ml
     for name in ["margin-right", "margin-inline-end", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.mr_auto = true
+                b.mr = 0.0
             else
                 b.mr = length(v, size, avail) else b.mr
     if v := cs.get("padding")
@@ -1639,6 +1641,10 @@ struct Ctx
     force_h float
     ## The outer width the next `block` call must take (a flex item's), or -1.
     force_w float
+    ## The height a percentage `height` of the box laid out next is of: its
+    ## containing block's content height when definite, else -1 (CSS 2.1
+    ## §10.5); the viewport's for the root.
+    cb_h float
     ## Whether the items `row_aligned` lays out are flex items, whose
     ## widths it was given are their used widths (their `width` and
     ## `min-width` are already in them).
@@ -2738,15 +2744,16 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             mut run_w := a.w
             mut j := k + 1
             ## With letter or word spacing the host's spacing would be wrong:
-            ## each word is drawn at its own place.
+            ## each word is drawn at its own place, in one piece (`u/` and
+            ## `name`, broken after the slash, are one word).
             spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
-            while not spaced
-                and j < line.len()
+            while j < line.len()
                 and (line[j].kind == WORD or line[j].kind == SPACE)
+                and (not spaced or (line[j].kind == WORD and line[j - 1].kind == WORD))
                 and same_look(line[j].st, a.st)
                 and line[j].size == a.size
-                and line[j].st.ls == 0.0
-                and line[j].st.wsp == 0.0
+                and line[j].st.ls == a.st.ls
+                and line[j].st.wsp == a.st.wsp
                 text = "{text}{line[j].text}"
                 run_w += line[j].w
                 j += 1
@@ -3427,11 +3434,22 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
             h.round().to_int().max(1),
             st.color,
         ) else
+            ## A picture in it (`<image>`, an avatar) is not drawn here: its
+            ## place is kept, empty, rather than stood for by a label.
+            if w > 0.0 and h > 0.0 and has_tag_below(self.d, id, "image")
+                return atom_of(IMAGE, "", w, h, st)
             return none
         self.svgs[key] = bm
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
     a
+
+## Whether an element `tag` is below node `id`.
+fn has_tag_below(d html.Doc, id int, tag str) bool
+    for c in d.nodes[id].children
+        if d.nodes[c].kind == Element and (d.nodes[c].tag == tag or has_tag_below(d, c, tag))
+            return true
+    false
 
 ## Adds element `id`'s inline content to the pending atoms.
 fn Ctx.inline(mut self, id int, parent St, avail float)
@@ -3536,6 +3554,10 @@ fn Ctx.inline_kids(mut self, id int, st St, avail float)
             ccs := self.element_style(c)
             pos := (ccs.get("position") else "").trim()
             side := (ccs.get("float") else "").trim()
+            if pos == "absolute" or pos == "fixed"
+                ## Out of the line: the block around it places it
+                ## (`absolute_kid`).
+                continue
             if self.is_block(c, ccs)
                 and (ccs.get("display") else "").trim() != "contents"
                 and pos != "absolute"
@@ -4121,65 +4143,91 @@ fn Ctx.lower(mut self, o0 int, h0 int, dy float)
 ## positioned ancestor's box, out of the flow.
 fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
     for c in self.d.kids(id)
-        if self.d.nodes[c].kind == Element and self.visible(c)
-            cs := self.element_style(c)
-            pos := (cs.get("position") else "").trim()
-            if pos != "absolute" and pos != "fixed"
-                continue
-            tag := self.d.nodes[c].tag
-            cst := text_style(tag, self.with_attrs(c, tag, cs), st)
-            bx := box_of(tag, cs, cst, self.aw)
-            ## A percentage `top` is of the containing block's height, known
-            ## once its box ends: such a box waits for the late pass, as one
-            ## anchored by `bottom` does.
-            top_pc := (cs.get("top") else "").contains("%") and not pos.starts_with("f")
-            anchored := (bx.bottom != none and bx.top == none) or top_pc
-            if anchored != late
-                continue
-            fixed := pos == "fixed"
-            ox := if fixed then 0.0 else self.ax
-            oy := if fixed then 0.0 else self.ay
-            ow := if fixed then self.page_w else self.aw
-            ## No `width`: shrink to fit, its content's widest line plus the
-            ## right padding, border and margin (the left ones are in the
-            ## measure), at most the room `left` and `right` leave (CSS 2.1
-            ## §10.3.7).
-            room := ow - (bx.left else 0.0) - (bx.right else 0.0)
-            mut wide := if bw := bx.width then fmin(bw + bx.ml + bx.mr, ow) else fmax(
-                fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room),
-                0.0,
-            )
-            ## Both `left` and `right` with no `width` stretch the box between
-            ## them.
-            if bx.width == none
-                if l := bx.left
-                    if r := bx.right
-                        wide = fmax(ow - l - r, 0.0)
-            mut at := ox
+        self.absolute_kid(c, st, late, boxh)
+
+## Whether the out-of-flow descendants of element `id` (cascaded values
+## `cs`) belong to the block around it: `id` is an inline box (not atomic,
+## not a control) or `display: contents`, which lay out no block of their
+## own (CSS 2.1 §10.1: the containing block is formed by a block ancestor).
+fn Ctx.passes_out_of_flow(mut self, id int, cs Map[str, str]) bool
+    display := (cs.get("display") else "").trim()
+    if display == "contents"
+        return true
+    tag := self.d.nodes[id].tag
+    if CONTROLS.contains(tag) or tag == "svg" or tag == "img" or tag == "br"
+        return false
+    if (cs.get("float") else "none").trim() != "none"
+        return false
+    (display == "" or display == "inline") and not self.is_block(id, cs)
+
+## Child `c` of an absolutes pass: placed when it is absolutely positioned
+## or fixed, searched when it is an inline box or `display: contents` (an
+## out-of-flow box inside one is out of the line, CSS 2.1 §9.3.1).
+fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
+    if self.d.nodes[c].kind == Element and self.visible(c)
+        cs := self.element_style(c)
+        pos := (cs.get("position") else "").trim()
+        if pos != "absolute" and pos != "fixed"
+            if self.passes_out_of_flow(c, cs)
+                ptag := self.d.nodes[c].tag
+                pst := text_style(ptag, self.with_attrs(c, ptag, cs), st)
+                for g in self.d.kids(c)
+                    self.absolute_kid(g, pst, late, boxh)
+            return
+        tag := self.d.nodes[c].tag
+        cst := text_style(tag, self.with_attrs(c, tag, cs), st)
+        bx := box_of(tag, cs, cst, self.aw)
+        ## A percentage `top` is of the containing block's height, known
+        ## once its box ends: such a box waits for the late pass, as one
+        ## anchored by `bottom` does.
+        top_pc := (cs.get("top") else "").contains("%") and not pos.starts_with("f")
+        anchored := (bx.bottom != none and bx.top == none) or top_pc
+        if anchored != late
+            return
+        fixed := pos == "fixed"
+        ox := if fixed then 0.0 else self.ax
+        oy := if fixed then 0.0 else self.ay
+        ow := if fixed then self.page_w else self.aw
+        ## No `width`: shrink to fit, its content's widest line plus the
+        ## right padding, border and margin (the left ones are in the
+        ## measure), at most the room `left` and `right` leave (CSS 2.1
+        ## §10.3.7).
+        room := ow - (bx.left else 0.0) - (bx.right else 0.0)
+        mut wide := if bw := bx.width then fmin(bw + bx.ml + bx.mr, ow) else fmax(
+            fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room),
+            0.0,
+        )
+        ## Both `left` and `right` with no `width` stretch the box between
+        ## them.
+        if bx.width == none
             if l := bx.left
-                at = ox + l
-            elif r := bx.right
-                at = ox + ow - r - wide
-            y0 := self.y
-            p0 := self.pend
-            self.settle()
-            if top_pc
-                self.y = oy + (length(cs.get("top") else "0", cst.size, boxh) else 0.0)
-            elif t := bx.top
-                self.y = oy + t
-            elif late
-                self.y = oy
-            start := self.y
-            o0 := self.ops.len()
-            h0 := self.hits.len()
-            self.pend = 0.0
-            self.block(c, st, at, wide)
-            if late and not top_pc
-                bb := bx.bottom else 0.0
-                delta := oy + boxh - bb - (self.y + self.pend - start) - start
-                self.lower(o0, h0, delta)
-            self.y = y0
-            self.pend = p0
+                if r := bx.right
+                    wide = fmax(ow - l - r, 0.0)
+        mut at := ox
+        if l := bx.left
+            at = ox + l
+        elif r := bx.right
+            at = ox + ow - r - wide
+        y0 := self.y
+        p0 := self.pend
+        self.settle()
+        if top_pc
+            self.y = oy + (length(cs.get("top") else "0", cst.size, boxh) else 0.0)
+        elif t := bx.top
+            self.y = oy + t
+        elif late
+            self.y = oy
+        start := self.y
+        o0 := self.ops.len()
+        h0 := self.hits.len()
+        self.pend = 0.0
+        self.block(c, st, at, wide)
+        if late and not top_pc
+            bb := bx.bottom else 0.0
+            delta := oy + boxh - bb - (self.y + self.pend - start) - start
+            self.lower(o0, h0, delta)
+        self.y = y0
+        self.pend = p0
 
 ## The width node `id` takes when nothing makes it wrap: laid out once in a
 ## very wide column and measured, then taken back.
@@ -4384,6 +4432,12 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     mut bx := box_of(tag, cs, st, w)
     if forced >= 0.0
         bx.height = forced
+    elif self.cb_h >= 0.0
+        hv := (cs.get("height") else "").trim()
+        if pc := hv.strip_suffix("%")
+            if n := number(pc)
+                frame := if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb
+                bx.height = n * self.cb_h / 100.0 + frame
     if forced_w >= 0.0
         ## A flex item's used width is the one its line gave it.
         bx.width = fmax(forced_w - bx.ml - bx.mr, 0.0)
@@ -4467,6 +4521,16 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             set_w = fmax(sw, want.0 + frame)
         else
             set_w = fmax(fmin(want.1 + frame, inner_w), want.0 + frame)
+    if set_w == none and not measuring and forced_w < 0.0
+        if bh := bx.height
+            if bx.aspect > 0.0
+                ## `aspect-ratio` with a set height gives the width (CSS
+                ## Sizing 4 §5.1).
+                set_w = fmin(bh * bx.aspect, inner_w)
+        elif tag == "button" and not in_item
+            ## A button is as wide as its content whatever its `display`
+            ## (HTML §15.5.4: `width: auto` is fit-content).
+            set_w = fmin(self.max_content(id, parent) - bx.ml + bx.pr + bx.br, inner_w)
     if sw := set_w
         if sw < inner_w
             free := inner_w - sw
@@ -4558,6 +4622,8 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.ay = top
         self.aw = border_w
     self.absolutes(id, st, false, 0.0)
+    saved_cb := self.cb_h
+    self.cb_h = if hh := bx.height then fmax(hh - bx.pt - bx.pb - bx.bt - bx.bb, 0.0) else -1.0
     outer_floats := self.floats
     outer_deferred := self.deferred
     if bfc
@@ -4593,6 +4659,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.children(id, st, content_x, content_w)
     if clamps
         self.clamp = clamp0
+    self.cb_h = saved_cb
     self.marker = ""
     self.ax = saved_ax
     self.ay = saved_ay
@@ -4990,7 +5057,8 @@ fn Ctx.row(
 )
     mut aligns := List[int]()
     for k in 0..items.len()
-        aligns.push(if center then ALIGN_CENTER else ALIGN_START)
+        ## `align-self: normal` stretches a grid item (CSS Grid 1 §11.3).
+        aligns.push(if center then ALIGN_CENTER else ALIGN_STRETCH)
     self.row_aligned(items, parent, x, widths, offsets, aligns, min_h)
 
 ## `Ctx.row` with each item's own vertical alignment (`ALIGN_*`).
@@ -5010,6 +5078,7 @@ fn Ctx.row_aligned(
     y0 := self.y
     mut heights := List[float]()
     mut spans := List[(int, int, int, int)]()
+    mut box_ends := List[int]()
     for k in 0..items.len()
         self.y = y0
         self.pend = 0.0
@@ -5024,10 +5093,13 @@ fn Ctx.row_aligned(
             self.force_w = -1.0
         heights.push(self.y + self.pend - y0)
         spans.push((o0, self.ops.len(), h0, self.hits.len()))
+        box_ends.push(self.boxes.len())
     mut tall := min_h
     for h in heights
         tall = fmax(tall, h)
     for k in 0..items.len()
+        if aligns[k] == ALIGN_STRETCH and heights[k] < tall - 0.5 and widths[k] < SHRINK_W
+            self.stretch_item(items[k], parent, widths[k], spans[k].0, box_ends[k], tall)
         mut dy := 0.0
         if aligns[k] == ALIGN_CENTER
             dy = (tall - heights[k]) / 2.0
@@ -5049,6 +5121,40 @@ fn Ctx.row_aligned(
                 )
     self.y = y0 + tall
     self.pend = 0.0
+
+## Stretches item `id` of a row, laid out with its operations from `o0`
+## and its box last before `b1`, to the row's height `tall` (margins
+## included) when its height is `auto` (CSS Flexbox 1 §9.4 step 11, CSS
+## Grid 1 §11.3): its box and its background grow; its content stays.
+fn Ctx.stretch_item(mut self, id int, parent St, w float, o0 int, b1 int, tall float)
+    if self.d.nodes[id].kind != Element or b1 <= 0
+        return
+    b := self.boxes[b1 - 1]
+    if b.node != id
+        return
+    tag := self.d.nodes[id].tag
+    cs := self.element_style(id)
+    bx := box_of(tag, cs, text_style(tag, cs, parent), w)
+    if bx.height != none or tag == "img" or tag == "svg" or tag == "video" or tag == "canvas"
+        return
+    mut h := tall - bx.mt - bx.mb
+    if m := bx.max_height
+        h = fmin(h, m)
+    if h <= b.h + 0.5
+        return
+    self.boxes[b1 - 1] = Box(node: b.node, x: b.x, y: b.y, w: b.w, h, at: b.at)
+    if o0 >= self.ops.len()
+        return
+    match self.ops[o0]
+        Rect(
+            rx,
+            ry,
+            rw,
+            rh,
+            color,
+        ) => if rx == b.x and ry == b.y and rw == b.w and (rh - b.h).abs() < 0.5
+            self.ops[o0] = draw.Op.Rect(x: rx, y: ry, w: rw, h: h, color)
+        _ => return
 
 ## `column-count` (or the count in `columns`): 1 when absent or not a number.
 fn column_count(cs Map[str, str]) int
@@ -5267,12 +5373,22 @@ fn Ctx.flex_order(mut self, items List[int]) List[int]
 ## nested containers measure each node once per layout.
 fn Ctx.item_width(mut self, it int, st St, w float) float
     if self.d.nodes[it].kind == Text
-        return self.max_content(it, st) + 2.0
+        return self.max_content(it, st)
     tag := self.d.nodes[it].tag
     ics := self.element_style(it)
     ib := box_of(tag, ics, text_style(tag, ics, st), w)
     if bw := ib.width
         return bw + ib.ml + ib.mr
+    if bh := ib.height
+        if ib.aspect > 0.0
+            ## `aspect-ratio` with a set height gives the width (CSS Sizing 4
+            ## §5.1).
+            return bh * ib.aspect + ib.ml + ib.mr
+    if tag == "svg"
+        ## Its `width` and `height` attributes (or viewBox) size it, as on a
+        ## line (`svg_atom`).
+        if a := self.svg_atom(it, ics, text_style(tag, ics, st), w)
+            return a.w + ib.ml + ib.mr
     self.max_content(it, st) + ib.pr + ib.br + ib.mr
 
 ## A row flex container (CSS Flexbox 1 §9, one pass): each item's base size
@@ -5303,7 +5419,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut autos := List[(int, int)]()
     for it in items
         if self.d.nodes[it].kind == Text
-            sizes.push(self.max_content(it, st) + 2.0)
+            sizes.push(self.max_content(it, st))
             los.push(0.0)
             his.push(1.0e12)
             grows.push(0.0)
@@ -5323,6 +5439,15 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         grows.push(if measuring then 0.0 else fx.grow)
         shrinks.push(fx.shrink)
         aligns.push(align_of((ics.get("align-self") else "").trim(), align_items))
+        ## A picture's own size, or a set height through `aspect-ratio`
+        ## (CSS Sizing 4 §5.1): no slack for text measure.
+        mut own_w := -1.0
+        if tag == "svg"
+            if a := self.svg_atom(it, ics, ist, w)
+                own_w = a.w
+        elif bh := ib.height
+            if ib.aspect > 0.0 and ib.width == none
+                own_w = bh * ib.aspect
         mut basis := none
         if fx.basis != "auto"
             and fx.basis != "content"
@@ -5332,13 +5457,15 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
             b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
             if measuring
-                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0))
+                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr))
             else
                 sizes.push(b + extra)
         elif bw := ib.width
             sizes.push(bw + ib.ml + ib.mr)
+        elif own_w >= 0.0
+            sizes.push(own_w + ib.ml + ib.mr)
         else
-            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0)
+            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr)
         mut lo := 0.0
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
@@ -5349,6 +5476,8 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             lo = self.min_content(it, st) + ib.pr + ib.br + ib.mr
             if bw := ib.width
                 lo = fmin(lo, bw + ib.ml + ib.mr)
+            if own_w >= 0.0
+                lo = fmin(lo, own_w + ib.ml + ib.mr)
         mut hi := 1.0e12
         if m := ib.max_width
             if not measuring or m < SHRINK_W
@@ -5374,7 +5503,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         mut row_aligns := List[int]()
         for j in k..end
             row_items.push(items[j])
-            row_aligns.push(if aligns[j] == ALIGN_STRETCH then ALIGN_START else aligns[j])
+            row_aligns.push(aligns[j])
         widths := flex_line(
             sizes[k..end],
             hyps[k..end],
@@ -6871,6 +7000,7 @@ pub fn layout_kept(
         var_vals: {},
         force_h: -1.0,
         force_w: -1.0,
+        cb_h: height,
         flex_row: false,
         contents: {},
         editing: editing,
