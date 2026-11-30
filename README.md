@@ -83,7 +83,7 @@ In the window, an attached agent's request to use a site it may not, or to send 
 
 ## Quiet pages, extraction and forms for agents
 
-- Cookie banners, ads and trackers are hidden by default (`hush`, lists in AIL); `--noisy` shows them.
+- Cookie banners, ads and trackers are hidden by default (`hush`, lists in AIL, matched at the start of a class or id token or after `-`/`_`); `--noisy` shows them. The parity and load benchmarks run with `--noisy`, as Chromium hides nothing.
 - `--tables` (JSON), `--csv N` (table N as CSV), `--reader` (main content, title and token count) and `--extract "Price,Stock"` (values by label) read structure out of a page; the MCP tools are `tables`, `reader` and `fields`.
 - `--forms` lists the forms as a schema; the action `fill:{"Label": value}` fills by label and submits.
 - `--at X,Y` and `--where TEXT|ROLE` ground a point or a word in the page model.
