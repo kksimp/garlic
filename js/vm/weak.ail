@@ -103,9 +103,10 @@ fn Vm.observer_stub_new(mut self, name str, args List[Value], new_target Value) 
 ## target once (Intersection Observer §3.2.8 "initial notification",
 ## Resize Observer §3.4.3): a frame (16 ms) after `observe`, the targets
 ## not yet reported reach the callback, intersecting and at their laid-out
-## boxes, so lazy pictures load. Nothing changes after that, since Garlic
-## has no scrolling or resizing a page can see. The targets waiting for
-## their report are the observer's `elems`.
+## boxes, so lazy pictures load. A ResizeObserver reports a target again
+## when a later layout gives it another size (`resize_check`): before the
+## first layout its box is an estimate. The targets waiting for their
+## report are the observer's `elems`.
 fn Vm.observer_method(mut self, name str, m str, this_val Value, args List[Value]) Value ! Thrown
     if m == "deliver"
         return self.observer_deliver(name, arg_at(args, 0))
@@ -117,28 +118,73 @@ fn Vm.observer_method(mut self, name str, m str, this_val Value, args List[Value
                 return type_error("Failed to execute 'observe' on '{name}': parameter 1 is not of type 'Element'.")
             if not o.elems.contains(a0)
                 o.elems.push(a0)
-            if not o.props.contains("{PRIVATE}due")
-                o.props.set("{PRIVATE}due", hidden(Value.Bool(true)))
-                timer_seq += 1
-                timers.push(Timer(
-                        id: timer_seq,
-                        # Resize observations broadcast in the frame; the
-                        # intersection report is a task queued after it.
-                        due: clock_ms + (if name == "ResizeObserver" then 16.0 else 17.0),
-                        seq: timer_seq,
-                        callback: native_fn("{name}.prototype.deliver", "deliver", 1),
-                        args: [this_val],
-                        every: 0.0,
-                        level: timer_level + 1,
-                    ))
+            if name == "ResizeObserver"
+                self.resize_register(this_val)
+            self.observer_due(name, this_val)
             Undef
         "unobserve" =>
             o.elems = [t for t in o.elems if t != a0]
+            if w := obj_of((o.props.get("{PRIVATE}watch") else hidden(Undef)).value)
+                keep := [i for i in 0..w.elems.len() / 2 if w.elems[2 * i] != a0]
+                w.elems = [w.elems[2 * keep[k / 2] + k % 2] for k in 0..2 * keep.len()]
             Undef
         "disconnect" =>
             o.elems = []
+            o.props.remove("{PRIVATE}watch")
             Undef
         _ => array([])
+
+## Queues the report of observer `ov`'s waiting targets, unless one is
+## queued: resize observations broadcast in the frame (16 ms), the
+## intersection report is a task queued after it.
+fn Vm.observer_due(mut self, name str, ov Value)
+    o := obj_of(ov) else return
+    if o.props.contains("{PRIVATE}due")
+        return
+    o.props.set("{PRIVATE}due", hidden(Value.Bool(true)))
+    timer_seq += 1
+    timers.push(Timer(
+        id: timer_seq,
+        due: clock_ms + (if name == "ResizeObserver" then 16.0 else 17.0),
+        seq: timer_seq,
+        callback: native_fn("{name}.prototype.deliver", "deliver", 1),
+        args: [ov],
+        every: 0.0,
+        level: timer_level + 1,
+    ))
+
+## Keeps ResizeObserver `ov` in the page's list (`resize_check`).
+fn Vm.resize_register(mut self, ov Value)
+    key := "{PRIVATE}resize-observers"
+    if got := global_obj.props.get(key)
+        if l := obj_of(got.value)
+            if not l.elems.contains(ov)
+                l.elems.push(ov)
+            return
+    global_obj.props.set(key, hidden(array([ov])))
+
+## After a layout (`Vm.measure`): each target of a ResizeObserver whose
+## border box now has another size than it last reported is reported again
+## (Resize Observer §3.4.4 "gather active observations").
+pub fn Vm.resize_check(mut self)
+    got := global_obj.props.get("{PRIVATE}resize-observers") else return
+    l := obj_of(got.value) else return
+    for ov in l.elems
+        o := obj_of(ov) else continue
+        w := obj_of((o.props.get("{PRIVATE}watch") else hidden(Undef)).value) else continue
+        mut moved := false
+        for i in 0..w.elems.len() / 2
+            t := w.elems[2 * i]
+            id := node_id(t) else continue
+            r := rects.get(id) else continue
+            was := obj_of(w.elems[2 * i + 1]) else continue
+            if was.elems.len() == 2
+                and ((num_of(was.elems[0]) else -1.0) != r[2] or (num_of(was.elems[1]) else -1.0) != r[3])
+                if not o.elems.contains(t)
+                    o.elems.push(t)
+                moved = true
+        if moved
+            self.observer_due("ResizeObserver", ov)
 
 ## Report the waiting targets of observer `ov` to its callback.
 fn Vm.observer_deliver(mut self, name str, ov Value) Value ! Thrown
@@ -156,6 +202,7 @@ fn Vm.observer_deliver(mut self, name str, ov Value) Value ! Thrown
         r := self.rect_value(id)
         if name == "ResizeObserver"
             box := self.rect_of(id)
+            self.resize_seen(o, t, box[2], box[3])
             size := plain()
             size.props.set("inlineSize", data(Value.Num(box[2])))
             size.props.set("blockSize", data(Value.Num(box[3])))
@@ -342,3 +389,17 @@ fn Vm.perf_observer_method(mut self, m str, this_val Value, args List[Value]) Va
         _ =>
             o.elems = []
             Undef
+
+## Records that ResizeObserver `o` reported target `t` at `w` x `h`.
+fn Vm.resize_seen(mut self, o ref JsObject, t Value, w float, h float)
+    size := array([Value.Num(w), Value.Num(h)])
+    if got := o.props.get("{PRIVATE}watch")
+        if l := obj_of(got.value)
+            for i in 0..l.elems.len() / 2
+                if l.elems[2 * i] == t
+                    l.elems[2 * i + 1] = size
+                    return
+            l.elems.push(t)
+            l.elems.push(size)
+            return
+    o.props.set("{PRIVATE}watch", hidden(array([t, size])))
