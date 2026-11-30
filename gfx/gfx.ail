@@ -1153,6 +1153,14 @@ fn text_style(tag str, cs Map[str, str], parent St) St
 
 ## `text_style` with a link's target `href`, node and label given apart
 ## from `cs` (`Ctx.styled`), so a link's cascade is not copied to hold them.
+## The font longhands a font property sets, for `unset` (`element_style`).
+FONT_LONGHANDS := {
+    "font": ["font-size", "font-weight", "font-style"],
+    "font-size": ["font-size"],
+    "font-weight": ["font-weight"],
+    "font-style": ["font-style"],
+}
+
 fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt str) St
     mut st := parent
     if LIST_TAGS.contains(tag)
@@ -1207,7 +1215,10 @@ fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt 
     mut own_kw := -1
     if fs := cs.get("font-size")
         t := fs.trim().to_lower()
-        if t == "smaller" or t == "larger"
+        if t == "inherit" or t == "unset"
+            st.size = parent.size
+            st.kw = parent.kw
+        elif t == "smaller" or t == "larger"
             st.size = if t == "smaller" then parent.size / 1.2 else parent.size * 1.2
             st.kw = if parent.kw >= 0 then 0 else -1
         elif k := size_keyword(t)
@@ -1219,10 +1230,15 @@ fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt 
             relative := (t.ends_with("em") and not t.ends_with("rem")) or t.ends_with("%")
             st.kw = if relative and parent.kw >= 0 then 0 else -1
     if w := cs.get("font-weight")
-        st.bold = page.font_bold(w, parent.bold)
-        st.weight = css_weight(w, parent.weight)
+        if w.trim() == "inherit" or w.trim() == "unset"
+            st.bold = parent.bold
+            st.weight = parent.weight
+        else
+            st.bold = page.font_bold(w, parent.bold)
+            st.weight = css_weight(w, parent.weight)
     if s := cs.get("font-style")
-        st.italic = page.font_italic(s, parent.italic)
+        st.italic = if s.trim() == "inherit"
+            or s.trim() == "unset" then parent.italic else page.font_italic(s, parent.italic)
     if c := cs.get("color")
         ct := c.trim()
         if ct == "inherit" or ct == "currentcolor"
@@ -2294,6 +2310,11 @@ struct Ctx
     ## length, the viewport's for the root), else -1; and the one the next
     ## `block` call, an absolute box, resolves percentages against.
     ah float
+    ## The element whose box `ax`, `ay`, `aw` and `ah` are, or -1.
+    holder int
+    ## The flex container the absolutes pass is placing the children of,
+    ## when it is their containing block too, or -1.
+    flex_cb int
     abs_cb_h float
     page_w float
     col_x float
@@ -2419,6 +2440,26 @@ fn Ctx.visible(mut self, id int) bool
 ## not known here), not the content of a closed `details` other than its
 ## first `summary` (HTML §4.11.1), and not hidden by its style (`hidden_box`).
 fn Ctx.shows(mut self, id int) bool
+    self.shows_but_style(id) and not hidden_box(self.element_style(id))
+
+## Whether an absolutely positioned or fixed element `id` is hidden only by
+## its style (`hidden_box`), not by `display: none`, a `transform` to
+## nothing or `content-visibility`.
+fn Ctx.unseen_box(mut self, id int) bool
+    if self.d.nodes[id].kind != Element or self.visible(id)
+        return false
+    cs := self.element_style(id)
+    pos := (cs.get("position") else "").trim()
+    if pos != "absolute" and pos != "fixed"
+        return false
+    if (cs.get("display") else "").trim() == "none"
+        or (cs.get("content-visibility") else "").trim() == "hidden"
+        or (cs.get("transform") else "").contains("scale")
+        return false
+    self.shows_but_style(id)
+
+## `Ctx.shows` but for `hidden_box`.
+fn Ctx.shows_but_style(mut self, id int) bool
     tag := self.d.nodes[id].tag
     if page.HIDDEN.contains(tag) or self.d.attr(id, "hidden") != none
         return false
@@ -2429,9 +2470,7 @@ fn Ctx.shows(mut self, id int) bool
         return false
     if self.d.attr(id, "popover") != none
         return false
-    if page.closed_child(self.d, id)
-        return false
-    not hidden_box(self.element_style(id))
+    not page.closed_child(self.d, id)
 
 ## Whether cascaded values `cs` hide the box and everything in it without
 ## `display: none`, by the patterns sites use to hide text from the eye
@@ -2539,9 +2578,27 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
             self.root_px,
         )
         if v == INVALID_VAR
+            ## Invalid at computed-value time: the property is `unset`
+            ## (CSS Variables 1 §3.1), so a font one inherits rather than
+            ## taking the tag's own (an `h2`'s 1.5em and bold).
+            for f in FONT_LONGHANDS.get(k) else []
+                if f == k or not r.contains(f)
+                    out[f] = "inherit"
             continue
         if css.is_pending(v)
-            v = css.resolve_pending(k, v) else continue
+            ## A longhand the substituted shorthand leaves out takes its
+            ## initial value (CSS Fonts 4 §3.7: `font` resets them).
+            if got := css.resolve_pending(k, v)
+                v = got
+            elif FONT_LONGHANDS.contains(k)
+                ## With no size the `font` is invalid, so `unset`: its
+                ## longhands inherit; else one it leaves out is `normal`.
+                v = if k != "font-size" and css.resolve_pending(
+                    "font-size",
+                    v,
+                ) != none then "normal" else "inherit"
+            else
+                continue
         if v.contains("light-dark(")
             v = scheme_pick(v, self.used_dark(id))
         if v.contains("env(")
@@ -3893,6 +3950,15 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                     node: -1,
                     anchor: a.st.node,
                 ))
+        elif a.kind == IMAGE and a.node >= 0
+            self.boxes.push(Box(
+                node: a.node,
+                x: cx + a.ox,
+                y: top + a.oy,
+                w: a.pw,
+                h: a.ph,
+                at: self.ops.len(),
+            ))
         elif a.kind == BOX
             for op in a.sub
                 self.ops.push(moved(op, cx, top))
@@ -4128,8 +4194,12 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
         if not (measuring and v.contains("%"))
             w = length(v, st.size, avail0) else -1.0
     if v := cs.get("height")
+        ## A percentage is of the containing block's height when that is
+        ## definite, else `auto` (CSS 2.1 §10.5).
         if not v.contains("%")
             h = length(v, st.size, 0.0) else -1.0
+        elif self.cb_h >= 0.0
+            h = length(v, st.size, self.cb_h) else -1.0
     if w < 0.0 and h < 0.0
         if attr_w > 0.0
             w = attr_w
@@ -4559,8 +4629,10 @@ SVG_PAINT := [
 ## attribute or the style), else its `viewBox`, else 24 points; none when
 ## it draws nothing.
 fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bool) Atom?
-    mut w := (self.d.attr(id, "width") else "0").replace("px", "").to_float() else 0.0
-    mut h := (self.d.attr(id, "height") else "0").replace("px", "").to_float() else 0.0
+    ## The attributes are lengths, units and all (`1em`), a bare number
+    ## being pixels (SVG 2 §8.2).
+    mut w := svg_attr_len(self.d.attr(id, "width") else "", st.size, avail)
+    mut h := svg_attr_len(self.d.attr(id, "height") else "", st.size, 0.0)
     if v := cs.get("width")
         w = length(v, st.size, avail) else w
     if v := cs.get("height")
@@ -4579,6 +4651,12 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
             h = w * vh / vw
         elif h > 0.0
             w = h * vw / vh
+        elif parts.len() == 4 and avail < SHRINK_W and self.measures == 0 and vw > 0.0
+            ## No size but a shape: `width: auto` is 100% of the containing
+            ## block, the height follows the viewBox (SVG 2 §8.2, CSS
+            ## Sizing 3 §5.1 for a picture with a ratio and no size).
+            w = avail
+            h = avail * vh / vw
         else
             w = vw
             h = vh
@@ -4786,6 +4864,10 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
                     ast.lh_px = 0.0
                     ast.lh_zero = false
                 self.add_text(alt, ast)
+            elif images.source_of(self.d, id) != none
+                ## A picture not (yet) known with no text for it is an empty
+                ## box on its line, which still has its strut (HTML §15.4.1).
+                self.atoms.push(atom_of(IMAGE, "", 0.0, 0.0, st))
         return
     if ATOMIC.contains(display) or (tag == "button" and styled_control(cs))
         ## Built before the push: `self.atoms.push(self.box_atom(..))` loses
@@ -5668,8 +5750,13 @@ fn Ctx.lower(mut self, o0 int, h0 int, dy float)
 fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
     if self.measures > 0
         return
+    fc0 := self.flex_cb
+    self.flex_cb = if id == self.holder
+        and self.d.nodes[id].kind == Element
+        and FLOW_FLEX.contains((self.element_style(id).get("display") else "").trim()) then id else -1
     for c in self.d.layout_kids(id)
         self.absolute_kid(c, st, late, boxh)
+    self.flex_cb = fc0
 
 ## Whether the out-of-flow descendants of element `id` (cascaded values
 ## `cs`) belong to the block around it: `id` is an inline box (not atomic,
@@ -5690,6 +5777,32 @@ fn Ctx.passes_out_of_flow(mut self, id int, cs Map[str, str]) bool
 ## or fixed, searched when it is an inline box or `display: contents` (an
 ## out-of-flow box inside one is out of the line, CSS 2.1 §9.3.1).
 fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
+    if self.unseen_box(c)
+        ## Hidden from the eye (`hidden_box`) but laid out: it keeps its
+        ## box, with nothing drawn and nothing in it (a screen reader's 1 by
+        ## 1 text, the box `getBoundingClientRect` reports).
+        o0 := self.ops.len()
+        h0 := self.hits.len()
+        b0 := self.boxes.len()
+        f0 := self.out_of_flow.len()
+        self.shown[c] = true
+        self.absolute_kid(c, st, late, boxh)
+        self.shown[c] = false
+        mut own := List[Box]()
+        for k in b0..self.boxes.len()
+            b := self.boxes[k]
+            if b.node == c
+                own.push(Box(node: c, x: b.x, y: b.y, w: b.w, h: b.h, at: o0))
+        self.drop_boxes(o0, b0)
+        while self.ops.len() > o0
+            self.ops.pop()
+        while self.hits.len() > h0
+            self.hits.pop()
+        while self.out_of_flow.len() > f0
+            self.out_of_flow.pop()
+        for b in own
+            self.boxes.push(b)
+        return
     if self.d.nodes[c].kind == Element and self.visible(c)
         cs := self.element_style(c)
         pos := (cs.get("position") else "").trim()
@@ -5701,8 +5814,11 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             if self.passes_out_of_flow(c, cs) or (late and (pos == "" or pos == "static"))
                 ptag := self.d.nodes[c].tag
                 pst := self.styled(c, ptag, cs, st)
+                fc0 := self.flex_cb
+                self.flex_cb = -1
                 for g in self.d.layout_kids(c)
                     self.absolute_kid(g, pst, late, boxh)
+                self.flex_cb = fc0
             return
         tag := self.d.nodes[c].tag
         cst := self.styled(c, tag, cs, st)
@@ -5726,7 +5842,16 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         pct_h := self.ah < 0.0
             and ((cs.get("height") else "").contains("%") or (cs.get("min-height") else "").contains("%"))
         bottom_anchor := bx.bottom != none and bx.top == none
-        anchored := not fixed and (bottom_anchor or top_pc or stretch or pct_h)
+        ## A child of a flex container with no inset is placed as if it
+        ## were its only flex item, by `justify-content` and `align-self`
+        ## (CSS Flexbox 1 §4.1): it waits for the container's height.
+        flex_static := self.flex_cb >= 0
+            and not fixed
+            and bx.left == none
+            and bx.right == none
+            and bx.top == none
+            and bx.bottom == none
+        anchored := not fixed and (bottom_anchor or top_pc or stretch or pct_h or flex_static)
         if anchored != late
             return
         ox := if fixed then 0.0 else self.ax
@@ -5744,6 +5869,15 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         ) else (if kw != "" then self.keyword_width(c, st, bx, kw, room) + bx.ml + bx.mr else fmax(fmin(self.item_content(c, st, bx), room), 0.0))
         if pw := percent_width(cs, bx)
             wide = fmin(pw, ow)
+        elif bx.width == none and kw == "" and (tag == "img" or tag == "canvas" or tag == "video")
+            ## A picture's `auto` width is its own, or its height's through
+            ## its shape (CSS 2.1 §10.3.8 with §10.3.2), a percentage
+            ## height being of the containing block's.
+            cb0 := self.cb_h
+            self.cb_h = if late then boxh else self.ah
+            if a := self.image_atom(c, cs, cst, 1.0e9, true)
+                wide = a.w
+            self.cb_h = cb0
         ## Both `left` and `right` with no `width` stretch the box between
         ## them.
         if bx.width == none
@@ -5764,6 +5898,22 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             self.y = oy + t
         elif late or fixed_bottom
             self.y = oy
+        if flex_static
+            fcs := self.element_style(self.flex_cb)
+            fb := box_of(self.d.nodes[self.flex_cb].tag, fcs, st, ow)
+            inner_w := ow - fb.bl - fb.br - fb.pl - fb.pr
+            inner_h := boxh - fb.bt - fb.bb - fb.pt - fb.pb
+            tall := (bx.height else 0.0) + bx.mt + bx.mb
+            col := flex_dir(fcs).starts_with("column")
+            jc := (fcs.get("justify-content") else "").trim()
+            ai := (cs.get("align-self") else "auto").trim()
+            al := if ai == "auto" or ai == "" then (fcs.get("align-items") else "").trim() else ai
+            main_room := if col then inner_h - tall else inner_w - wide
+            cross_room := if col then inner_w - wide else inner_h - tall
+            main := static_shift(jc, main_room)
+            cross := if bx.height == none and not col then 0.0 else static_shift(al, cross_room)
+            at = ox + fb.bl + fb.pl + (if col then cross else main)
+            self.y = oy + fb.bt + fb.pt + (if col then main else cross)
         start := self.y
         o0 := self.ops.len()
         h0 := self.hits.len()
@@ -6019,7 +6169,11 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if tag == "svg"
         ## An icon is drawn; one that draws nothing is stood for by its link's label.
         st0 := self.styled(id, tag, cs, parent)
-        if a := self.svg_atom(id, cs, st0, w, false)
+        if a0 := self.svg_atom(id, cs, st0, w, false)
+            mut a := a0
+            if not inked(st0)
+                ## Nothing is drawn; the line still records its box.
+                a.node = id
             bx0 := box_of(tag, cs, st0, w)
             self.pend = collapse(self.pend, bx0.mt)
             self.atoms.push(a)
@@ -6064,6 +6218,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     mut st := self.styled(id, tag, cs, from)
     st.raise = 0.0
     mut bx := self.elem_box(id, tag, cs, st, w)
+    ## An absolute or fixed box's percentage height resolved against its
+    ## containing block: a set length, which its content overflows.
+    mut out_h := false
     if forced >= 0.0
         bx.height = forced
     else
@@ -6074,12 +6231,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         mut cbh := self.cb_h
         if bx.pos == "absolute"
             cbh = abs_h
-        elif self.cb_h >= 0.0 and bx.pos == "fixed"
+        elif bx.pos == "fixed"
             cbh = self.view_h
         frame := if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb
         if hv.ends_with("%") and cbh >= 0.0
             if pc := length(hv, st.size, cbh)
                 bx.height = pc + frame
+                out_h = true
         mv := (cs.get("min-height") else "").trim()
         if mv.ends_with("%") and cbh >= 0.0
             if pc := length(mv, st.size, cbh)
@@ -6245,13 +6403,20 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if set_w != none
         ## A box with a set width counts in a measure with its right margin,
         ## though it may draw nothing (an icon painted by a background).
-        self.reach = fmax(self.reach, left + border_w + bx.mr)
+        ## A framed box adds it at its end, once (`framed` below).
+        if not framed
+            self.reach = fmax(self.reach, left + border_w + bx.mr)
     ## `aspect-ratio` gives a box with no set height its height from its
     ## width (CSS Sizing 4 §5.1).
     if bx.aspect > 0.0 and bx.height == none and not measuring
         bx.height = border_w / bx.aspect
     content_x := left + bx.bl + bx.pl
-    content_w := fmax(border_w - bx.bl - bx.br - bx.pl - bx.pr, 1.0)
+    ## A box that scrolls keeps its scrollbar's room inside its border
+    ## (CSS Overflow 4 §3.1); the root's is `root_gutter`'s. A hidden box
+    ## (`visibility: hidden`) shows no scrollbar and keeps no room for one,
+    ## as Chromium does (bbc's closed navigation drawer).
+    gutter := if tag == "html" or tag == "body" or st.ghost then 0.0 else box_gutter(cs)
+    content_w := fmax(border_w - bx.bl - bx.br - bx.pl - bx.pr - gutter, 1.0)
     self.pend = collapse(self.pend, bx.mt)
     if clear_to >= 0.0 and self.y + self.pend < clear_to
         self.settle()
@@ -6309,6 +6474,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if tag == "li" and (display.trim() == "" or display.contains("list-item"))
         self.li_marker(id, st, content_x)
     saved_ax := self.ax
+    saved_holder := self.holder
     saved_ay := self.ay
     saved_aw := self.aw
     saved_ah := self.ah
@@ -6318,6 +6484,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     holds := positioned or (tv != "none" and tv != "")
     if holds
         self.ax = left
+        self.holder = id
         self.ay = top
         self.aw = border_w
         self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
@@ -6338,7 +6505,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     ## The document's is the viewport's (the initial containing block).
     self.cb_h = if tag == "#document" then cb_h0 else -1.0
     if hh := bx.height
-        if forced >= 0.0 or not (cs.get("height") else "").contains("%") or cb_h0 >= 0.0
+        ## A percentage of a definite height is definite: the parent's, an
+        ## absolute box's containing block's, or the window's.
+        if forced >= 0.0
+            or not (cs.get("height") else "").contains("%")
+            or cb_h0 >= 0.0
+            or (bx.pos == "absolute" and abs_h >= 0.0)
+            or bx.pos == "fixed"
             self.cb_h = fmax(hh - bx.pt - bx.pb - bx.bt - bx.bb, 0.0)
     if tag == "img" or tag == "canvas" or tag == "video"
         ## A picture made a block (`display: block`, a flex or grid item).
@@ -6385,6 +6558,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     self.cb_h = cb_h0
     self.marker = ""
     self.ax = saved_ax
+    self.holder = saved_holder
     self.ay = saved_ay
     self.aw = saved_aw
     self.ah = saved_ah
@@ -6405,7 +6579,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             ## grows to its content, and so does a table cell, whose height
             ## is a least one (CSS 2.1 §17.5.3; ddg's `border-box` header
             ## cells).
-            if (cs.get("height") else "").contains("%")
+            if ((cs.get("height") else "").contains("%") and not out_h)
                 or display.trim() == "table-cell"
                 or tag == "td"
                 or tag == "th"
@@ -6421,7 +6595,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ## height is not known here (its block's height is), so it cuts
         ## nothing either (html.duckduckgo.com: `html { height: 100%;
         ## overflow: hidden }` cut the whole page).
-        sized := not (cs.get("height") else "").contains("%")
+        sized := out_h or not (cs.get("height") else "").contains("%")
         if cuts
             if hh := bx.height
                 if sized
@@ -6431,11 +6605,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         bottom := self.y
         if holds
             self.ax = left
+            self.holder = id
             self.ay = top
             self.aw = border_w
             self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
             self.absolutes(id, st, true, bottom - top)
             self.ax = saved_ax
+            self.holder = saved_holder
             self.ay = saved_ay
             self.aw = saved_aw
             self.ah = saved_ah
@@ -6618,11 +6794,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             ## absolute boxes placed by `bottom` or a percentage `top`
             ## (a menu's `top: 100%`).
             self.ax = left
+            self.holder = id
             self.ay = top
             self.aw = border_w
             self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
             self.absolutes(id, st, true, fmax(self.y - top, 0.0))
             self.ax = saved_ax
+            self.holder = saved_holder
             self.ay = saved_ay
             self.aw = saved_aw
             self.ah = saved_ah
@@ -6634,6 +6812,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if framed
         inner := fmax(self.reach, self.ops_right(o_start))
         self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
+        if set_w != none
+            ## Its used width (`max-width` capped it) with its right margin.
+            self.reach = fmax(self.reach, left + border_w + bx.mr)
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -9269,6 +9450,8 @@ pub fn layout_cut(
         aw: width,
         ah: height,
         abs_cb_h: -1.0,
+        holder: -1,
+        flex_cb: -1,
         page_w: width,
         col_x: 0.0,
         col_w: width,
@@ -9355,6 +9538,41 @@ fn root_gutter(cs Map[str, str]) float
     if o.contains("hidden") or o.contains("clip")
         return 0.0
     15.0
+
+## The room a box with cascaded values `cs` keeps for a vertical
+## scrollbar: with `overflow-y: scroll`, or `auto` and `scrollbar-gutter:
+## stable`, Chromium's classic scrollbar, 15 px, or 10 px for
+## `scrollbar-width: thin`; none with `scrollbar-width: none`. (An `auto`
+## box gets one only when its content overflows, not known here.)
+## An `<svg>` `width` or `height` attribute in pixels: a number, or a
+## length with a unit; 0 when it is missing, a percentage or not a length.
+fn svg_attr_len(v str, size float, of float) float
+    t := v.trim()
+    if t == "" or t.ends_with("%")
+        return 0.0
+    if n := t.to_float()
+        return n
+    length(t, size, of) else 0.0
+
+## Where `justify-content` or `align-items` value `v` puts a lone flex item
+## in `room` to spare: at the start, the middle or the end.
+fn static_shift(v str, room float) float
+    if v == "center" or v == "safe center"
+        return room / 2.0
+    if v == "flex-end" or v == "end"
+        return room
+    0.0
+
+fn box_gutter(cs Map[str, str]) float
+    o := if v := cs.get("overflow-y") then v.trim() else (if v := cs.get("overflow") then (tokens(v).last() else "") else "")
+    if o != "auto" and o != "scroll"
+        return 0.0
+    sw := (cs.get("scrollbar-width") else "auto").trim()
+    if sw == "none"
+        return 0.0
+    if o == "auto" and not (cs.get("scrollbar-gutter") else "").contains("stable")
+        return 0.0
+    if sw == "thin" then 10.0 else 15.0
 
 ## Display list `ops` in paint order (CSS 2.1 Appendix E, simplified):
 ## in each stacking context its own operations, with the layers of
@@ -10977,3 +11195,70 @@ fn box_with_id(src str, width float, want str) List[float]
     ## holding a wider line, in a flex item sized by its content.
     src := "<body style='margin:0'><div style='display:flex;width:1280px'><div style='flex:1 1 0px;min-width:1px'>main</div><div id=w style='display:flex'><div style='width:320px;overflow:auto'><div style='white-space:nowrap'>a very long line of text that runs past the pane's own right edge by far, far, far, far, far, far</div></div></div></div></body>"
     assert(box_with_id(src, 1280.0, "w")[2] < 322.0)
+
+@test fn defined_matches_plain_elements_and_not_an_undefined_custom_one()
+    src := "<style>body \{ margin: 0 } x-a:not(:defined) \{ display: block; height: 30px } div:defined \{ height: 20px }</style><x-a id=x></x-a><div id=d></div>"
+    assert_eq(box_with_id(src, 1280.0, "x")[3], 30.0)
+    assert_eq(box_with_id(src, 1280.0, "d")[3], 20.0)
+
+@test fn a_font_var_without_a_size_leaves_the_font_inherited()
+    ## reddit's `h2 \{ font: var(--font-title) }` naming only a family.
+    src := "<style>body \{ margin: 0; font-size: 14px; line-height: 20px } :root \{ --f: normal sans-serif } h2 \{ margin: 0; font: var(--f) }</style><h2 id=h>Heading</h2>"
+    assert_eq(box_with_id(src, 1280.0, "h")[3], 20.0)
+
+@test fn a_scrolling_box_keeps_room_for_its_scrollbar()
+    src := "<style>body \{ margin: 0 } .s \{ width: 300px; height: 50px; overflow-y: scroll } .t \{ scrollbar-width: thin } .h \{ visibility: hidden }</style><div class=s><div id=a></div></div><div class='s t'><div id=b></div></div><div class='s h'><div id=c></div></div>"
+    assert_eq(box_with_id(src, 1280.0, "a")[2], 285.0)
+    assert_eq(box_with_id(src, 1280.0, "b")[2], 290.0)
+    assert_eq(box_with_id(src, 1280.0, "c")[2], 300.0)
+
+@test fn percentage_heights_in_an_absolute_box_are_exact()
+    ## reddit's media: `absolute inset-0 h-full` in an `aspect-ratio` box,
+    ## with an inline picture of `height: 100%` and content taller than it.
+    src := "<body style='margin:0'><div style='width:400px'><div style='position:relative;aspect-ratio:2'><div id=a style='position:absolute;inset:0;height:100%'><span><div id=b style='height:100%'><img id=i style='width:100%;height:100%' src='data:image/gif;base64,R0lGODlhAQABAAAAACw='></div></span><div style='height:500px'></div></div></div></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "a")[3], 200.0)
+    assert_eq(box_with_id(src, 1280.0, "b")[3], 200.0)
+
+@test fn a_visually_hidden_absolute_box_keeps_its_one_pixel_box()
+    src := "<body style='margin:0'><div style='position:relative;display:flex;justify-content:center;align-items:center;width:40px;height:40px'><span id=s style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(1px,1px,1px,1px)'>Upvote</span></div></body>"
+    b := box_with_id(src, 1280.0, "s")
+    assert_eq(b[2], 1.0)
+    ## A flex container's absolute child with no inset is placed as its
+    ## only item: centred.
+    assert_near(b[0], 19.5, 0.6)
+    assert_near(b[1], 19.5, 0.6)
+
+@test fn an_absolute_picture_takes_its_width_from_its_height()
+    ## apple's promo tiles: `position: absolute; height: 100%; width: auto`.
+    src := "<body style='margin:0'><div style='position:relative;width:600px;height:300px'><img id=i style='position:absolute;bottom:0;height:100%' src='data:image/gif;base64,R0lGODlhAQABAAAAACw='></div></body>"
+    d := html.parse(src)
+    mut sizes := Map[str, List[int]]()
+    sizes["data:image/gif;base64,R0lGODlhAQABAAAAACw="] = [1, 1]
+    s := layout_with(d, "file:///t.html", 1280.0, css.parse("", 0), sizes)
+    for b in s.boxes
+        if (d.attr(b.node, "id") else "") == "i"
+            assert_eq(b.w, 300.0)
+
+@test fn an_unpainted_block_svg_keeps_its_box()
+    src := "<body style='margin:0'><svg id=v style='display:block;opacity:0' width=10 height=10><path d='M0 0L10 10'/></svg></body>"
+    assert_eq(box_with_id(src, 1280.0, "v")[2], 10.0)
+
+@test fn a_fixed_boxs_percentage_height_is_of_the_window()
+    src := "<body style='margin:0'><div id=f style='position:fixed;top:0;right:0;width:100px;height:100%'></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "f")[3], 800.0)
+
+@test fn an_svg_with_only_a_viewbox_fills_its_line()
+    ## ddg's browser icons: a 36 px box holding `<svg viewBox='0 0 44 44'>`.
+    src := "<body style='margin:0'><div style='width:36px'><svg id=v style='display:block' viewBox='0 0 44 44'><path d='M0 0L44 44'/></svg></div><svg id=u style='display:block' width='2em' height='1em' viewBox='0 0 30 14'><path d='M0 0L30 14'/></svg></body>"
+    assert_eq(box_with_id(src, 1280.0, "v")[2], 36.0)
+    assert_eq(box_with_id(src, 1280.0, "u")[2], 32.0)
+
+@test fn a_picture_not_known_with_empty_alt_keeps_its_line()
+    src := "<!DOCTYPE html><body style='margin:0;line-height:20px'><div id=p><img alt='' src='https://example.com/x.png'></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "p")[3], 20.0)
+
+@test fn a_max_width_box_counts_its_right_frame_once_in_a_measure()
+    ## ddg's comparison table: a `max-width: 700px; margin: 0 16px` legend
+    ## sets the width of its shrink-to-fit column.
+    src := "<body style='margin:0'><div id=s style='display:inline-block'><div style='max-width:700px;margin:0 16px 0 0'><p style='margin:0'>long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long</p></div></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "s")[2], 716.0)
