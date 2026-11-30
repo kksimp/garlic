@@ -11,3 +11,6 @@ console.log(s.length, s.charCodeAt(1), s.charCodeAt(2), s.slice(1, 3) === "😀"
 console.log("ABC".toLowerCase(), "straße".toUpperCase(), "İ".length, " \t\n x  ".trim().length);
 console.log(["b", "a", "c"].sort().join(""), "abc" > "abd", "a".codePointAt(0), "abc"[1], "abc"["length"]);
 console.log(String(Symbolless = 1), `${[1, [2, [3]]]}`);
+// A tagged template site gives the same strings object every time (§13.2.8.4).
+function site(s) { return s; } function at() { return site`a${1}b`; }
+console.log(at() === at(), at() === site`a${1}b`, at().raw[1]);
