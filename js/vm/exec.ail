@@ -93,6 +93,7 @@ pub fn Vm.bc_install(mut self, code ref BCode)
         self.bc_ic_aux.push(0)
         self.bc_ic_shape.push(self.root_shape)
         self.bc_ic_holder.push(self.global_obj)
+        self.bc_ic_shape2.push(self.root_shape)
     code.ops = []
     code.consts = []
     code.names = []
@@ -303,19 +304,54 @@ fn Vm.ic_fill(mut self, ic int, o ref JsObject, key str)
     self.bc_ic_index[ic] = j
 
 ## A property write through cache `ic`: an own writable data property of a
-## shared shape. True when it was done.
-fn Vm.ic_set(self, ic int, o ref JsObject, v Value) bool
-    if self.bc_ic_kind[ic] != 1
+## shared shape (kind 1), or a new key that takes a plain object from no
+## properties (kind 2) or from shape `shape` (kind 3) to shape `shape2`.
+## True when it was done.
+fn Vm.ic_set(self, ic int, o ref JsObject, key str, v Value) bool
+    kind := self.bc_ic_kind[ic]
+    if kind == 1
+        t := o.props.t else return false
+        if t.shape != self.bc_ic_shape[ic] or is_frozen(o)
+            return false
+        if o.class == "CSSStyle" or o.class == "DataSet"
+            return false
+        t.vals[self.bc_ic_index[ic]] = v
+        return true
+    if kind != 2 and kind != 3
         return false
+    if o.class != "Object" or not is_extensible(o) or not chain_clear(o, key)
+        return false
+    if kind == 2
+        if o.props.t != none
+            return false
+        o.props.t = ref PropTable(shape: self.bc_ic_shape2[ic], vals: [v], sets: none)
+        return true
     t := o.props.t else return false
-    if t.shape != self.bc_ic_shape[ic] or is_frozen(o)
+    if t.shape != self.bc_ic_shape[ic]
         return false
-    if o.class == "CSSStyle" or o.class == "DataSet"
-        return false
-    t.vals[self.bc_ic_index[ic]] = v
+    t.shape = self.bc_ic_shape2[ic]
+    t.vals.push(v)
     true
 
-fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str)
+## No object on `o`'s prototype chain has `key` or is exotic: a new own
+## data property can be added without a setter or read-only check.
+fn chain_clear(o ref JsObject, key str) bool
+    mut p := o.proto
+    while true
+        match p
+            Obj(x) =>
+                if x.class != "Object" and x.class != "Function"
+                    return false
+                if t := x.props.t
+                    if shape_find(t.shape, key) >= 0
+                        return false
+                p = x.proto
+            Undef | Null | Bool | Num | Str | Big | Sym => return true
+    true
+
+## Fill cache `ic` after `o.key = v` took the slow path; `before` is the
+## shape `o` had (none when it had no properties).
+fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str, before ref Shape?)
     if not ic_cacheable(o, key) or key.starts_with("on")
         return
     t := o.props.t else return
@@ -325,9 +361,24 @@ fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str)
     f := t.shape.flags[i]
     if f.bit_and(ACCESSOR) != 0 or f.bit_and(WRITABLE) == 0
         return
-    self.bc_ic_kind[ic] = 1
-    self.bc_ic_shape[ic] = t.shape
-    self.bc_ic_index[ic] = i
+    if b := before
+        if b == t.shape
+            self.bc_ic_kind[ic] = 1
+            self.bc_ic_shape[ic] = t.shape
+            self.bc_ic_index[ic] = i
+            return
+        if not b.shared or b.keys.len() != i or i != t.shape.keys.len() - 1
+            return
+        self.bc_ic_kind[ic] = 3
+        self.bc_ic_shape[ic] = b
+    else
+        if i != 0 or t.shape.keys.len() != 1
+            return
+        self.bc_ic_kind[ic] = 2
+    if f != ENUMERABLE + WRITABLE + CONFIGURABLE or o.class != "Object"
+        self.bc_ic_kind[ic] = 0
+        return
+    self.bc_ic_shape2[ic] = t.shape
 
 ## `name = v` beyond the compiled scopes (§9.1.1.1.5), with the strictness
 ## of the code assigning.
@@ -491,6 +542,75 @@ fn Vm.bc_leave(
     self.lv_env = env
     self.lv_this = this_v
     self.lv_fobj = fobj
+
+## Push a frame for compiled `nc`, called from the loop with its callee in
+## register `f` and `argc` arguments after it; the caller goes on at
+## `ret_pc` with the result in its register `dst`. The new frame's base.
+fn Vm.bc_enter(
+    mut self,
+    nc ref BCode,
+    cobj ref JsObject?,
+    cscope ref Env,
+    chome Value,
+    this_arg Value,
+    f int,
+    argc int,
+    base int,
+    ret_pc int,
+    dst int,
+    construct bool,
+) int
+    nb := base + self.lv_code.nregs
+    nregs := nc.nregs
+    need := nb + nregs
+    while self.lv_regs.len() < need
+        self.lv_regs.push(Undef)
+    np := nc.nparams
+    for i in 0..np
+        self.lv_regs[nb + i] = if i < argc then self.lv_regs[f + 2 + i] else Value.Undef
+    for i in np..nregs
+        self.lv_regs[nb + i] = Undef
+    if nc.needs_args
+        self.lv_args = arg_list(self.lv_regs, f + 2, argc)
+    new_this := if construct then this_arg else self.bc_this(nc, this_arg)
+    self.lv_frames.push(SavedFrame(
+        code: self.lv_code,
+        pc: ret_pc,
+        base: base,
+        env: self.lv_env,
+        this_v: self.lv_this,
+        fobj: self.lv_fobj,
+        dst: dst,
+        construct: construct,
+        depth: self.call_depth,
+        url: self.cur_url,
+        stmt: self.cur_stmt,
+    ))
+    self.call_depth += 1
+    if self.trace
+        self.bc_trace_enter(nc, cobj)
+    self.lv_this = new_this
+    self.lv_fobj = cobj
+    self.lv_env = if nc.needs_env then self.bc_env(
+        nc,
+        cscope,
+        cobj,
+        new_this,
+        chome,
+        if construct then self.lv_regs[f] else Value.Undef,
+    ) else cscope
+    self.lv_code = nc
+    self.lv_cs = nc.start
+    self.lv_ks = nc.kstart
+    self.lv_ns = nc.nstart
+    self.lv_ics = nc.icstart
+    self.lv_ss = nc.sstart
+    nb
+
+## `this` for `new f()`: an object whose prototype is `f.prototype`.
+fn Vm.bc_new_this(mut self, fv Value) Value ! Thrown
+    proto := get(fv, "prototype")?
+    Value.Obj(object("Object", if is_obj(proto) then proto else proto_of("Object")))
 
 ## The loop over the frames in the Vm's `lv_` fields. `ffloor` and
 ## `hfloor` are the frame and handler counts below this run.
@@ -674,16 +794,20 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                 bv := self.lv_regs[base + self.bc_ops[pc + 1]]
                 v := self.lv_regs[base + self.bc_ops[pc + 3]]
                 ic := self.lv_ics + self.bc_ops[pc + 4]
+                key := self.bc_names[self.lv_ns + self.bc_ops[pc + 2]]
                 mut done := false
+                mut before := none
                 if o := obj_of(bv)
-                    done = self.ic_set(ic, o, v)
+                    done = self.ic_set(ic, o, key, v)
+                    if not done
+                        if t := o.props.t
+                            before = t.shape
                 if done
                     pc += 5
                 else
-                    key := self.bc_names[self.lv_ns + self.bc_ops[pc + 2]]
                     if _ok := self.put_ok(bv, key, v)
                         if o := obj_of(bv)
-                            self.ic_fill_set(ic, o, key)
+                            self.ic_fill_set(ic, o, key, before)
                         pc += 5
                     else err
                         self.lv_pending = err
@@ -910,51 +1034,19 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                         self.lv_pending = self.range_error("Maximum call stack size exceeded")
                         throwing = true
                     else
-                        nb := base + self.lv_code.nregs
-                        need := nb + nc.nregs
-                        while self.lv_regs.len() < need
-                            self.lv_regs.push(Undef)
-                        np := nc.nparams
-                        for i in 0..np
-                            self.lv_regs[nb + i] = if i < argc then self.lv_regs[f + 2 + i] else Value.Undef
-                        for i in np..nc.nregs
-                            self.lv_regs[nb + i] = Undef
-                        if nc.needs_args
-                            self.lv_args = arg_list(self.lv_regs, f + 2, argc)
-                        new_this := self.bc_this(nc, self.lv_regs[f + 1])
-                        self.lv_frames.push(SavedFrame(
-                            code: self.lv_code,
-                            pc: pc + 5,
-                            base: base,
-                            env: self.lv_env,
-                            this_v: self.lv_this,
-                            fobj: self.lv_fobj,
-                            dst: self.bc_ops[pc + 1],
-                            construct: false,
-                            depth: self.call_depth,
-                            url: self.cur_url,
-                            stmt: self.cur_stmt,
-                        ))
-                        self.call_depth += 1
-                        if self.trace
-                            self.bc_trace_enter(nc, cobj)
-                        self.lv_this = new_this
-                        self.lv_fobj = cobj
-                        self.lv_env = if nc.needs_env then self.bc_env(
+                        base = self.bc_enter(
                             nc,
-                            cscope,
                             cobj,
-                            new_this,
+                            cscope,
                             chome,
-                            Undef,
-                        ) else cscope
-                        self.lv_code = nc
-                        self.lv_cs = nc.start
-                        self.lv_ks = nc.kstart
-                        self.lv_ns = nc.nstart
-                        self.lv_ics = nc.icstart
-                        self.lv_ss = nc.sstart
-                        base = nb
+                            self.lv_regs[f + 1],
+                            f,
+                            argc,
+                            base,
+                            pc + 5,
+                            self.bc_ops[pc + 1],
+                            false,
+                        )
                         pc = self.lv_cs
                 elif not is_callable(fv)
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a function")
@@ -984,7 +1076,47 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
             48 =>
                 f := base + self.bc_ops[pc + 2]
                 fv := self.lv_regs[f]
-                if not self.is_constructor(fv)
+                mut callee := none
+                mut cscope := self.lv_env
+                mut chome := Value.Undef
+                mut cobj := none
+                if fo := obj_of(fv)
+                    if c := fo.call
+                        match c
+                            Closure(_, scope, home, is_ctor, info, slot) =>
+                                if is_ctor and info == none
+                                    if slot.state == SLOT_READY
+                                        callee = slot.code
+                                    elif slot.state == SLOT_NEW
+                                        callee = self.bc_code(fo)
+                                cscope = scope
+                                chome = home
+                                cobj = fo
+                            Native | Bound => callee = none
+                if nc := callee
+                    if self.call_depth >= self.max_depth
+                        self.lv_pending = self.range_error("Maximum call stack size exceeded")
+                        throwing = true
+                    else
+                        if this_new := self.bc_new_this(fv)
+                            base = self.bc_enter(
+                                nc,
+                                cobj,
+                                cscope,
+                                chome,
+                                this_new,
+                                f,
+                                self.bc_ops[pc + 3],
+                                base,
+                                pc + 5,
+                                self.bc_ops[pc + 1],
+                                true,
+                            )
+                            pc = self.lv_cs
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                elif not self.is_constructor(fv)
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a constructor")
                     throwing = true
                 else
