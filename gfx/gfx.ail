@@ -1687,6 +1687,9 @@ struct Ctx
     ## (CSS Sizing 3 §5: out-of-flow boxes do not contribute).
     measuring int
     out_of_flow List[int]
+    ## The root element's font size, what `rem` is of (CSS Values 4 §6.1.1),
+    ## or -1 until `Ctx.root_size` works it out.
+    root_px float
     ## Where the next block's border edge must start at the earliest: the
     ## bottom of the floats it clears (`clear`), or -1.
     clear_y float
@@ -1850,6 +1853,52 @@ fn padded_in(cs Map[str, str], names List[str]) bool
                     return true
     false
 
+## The root element's font size in pixels: what `rem` is of. A `rem` in
+## the root's own style is of the initial 16 px (CSS Values 4 §6.1.1).
+fn Ctx.root_size(mut self) float
+    if self.root_px > 0.0
+        return self.root_px
+    self.root_px = 16.0
+    for c in self.d.kids(0)
+        if self.d.nodes[c].kind == Element and self.d.nodes[c].tag == "html"
+            fs := self.element_style(c).get("font-size") else ""
+            self.root_px = length(fs, 16.0, 16.0) else 16.0
+            if self.root_px <= 0.0
+                self.root_px = 16.0
+    self.root_px
+
+## `v` with each `rem` length in pixels, `root` px a rem; `v` itself when
+## the root's size is the initial 16 px, which `length` assumes.
+pub fn rem_px(v str, root float) str
+    if root == 16.0 or not v.contains("rem")
+        return v
+    cs := v.chars()
+    n := cs.len()
+    mut out := List[str]()
+    mut i := 0
+    while i < n
+        c := cs[i]
+        lead := c.is_digit() or (c == '.' and i + 1 < n and cs[i + 1].is_digit())
+        glued := i > 0 and (cs[i - 1].is_alnum() or cs[i - 1] == '#' or cs[i - 1] == '_')
+        if not lead or glued
+            out.push([c].join(""))
+            i += 1
+            continue
+        mut j := i
+        while j < n and (cs[j].is_digit() or cs[j] == '.')
+            j += 1
+        mut k := j
+        while k < n and cs[k].is_alpha()
+            k += 1
+        unit := cs[j..k].join("").to_lower()
+        num := css_float(cs[i..j].join(""))
+        if unit == "rem" and num != none
+            out.push("{(num else 0.0) * root}px")
+        else
+            out.push(cs[i..k].join(""))
+        i = k
+    out.join("")
+
 ## Element `id`'s cascaded values with custom properties substituted,
 ## viewport units in pixels (`viewport_px`), a shorthand's pending values
 ## split (`css.resolve_pending`), the CSS-wide keywords resolved
@@ -1861,6 +1910,7 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
         return Map[str, str]()
     if cached := self.styles.get(id)
         return cached
+    rem := self.root_size()
     mut r := self.cascaded(id)
     self.hints(id, mut r)
     owner := self.var_owner_of(id)
@@ -1872,7 +1922,10 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
             continue
         if k.starts_with("border-")
             bordered = true
-        mut v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+        mut v := rem_px(
+            viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+            rem,
+        )
         if css.is_pending(v)
             v = css.resolve_pending(k, v) else continue
         if v.contains("light-dark(")
@@ -3575,7 +3628,10 @@ fn Ctx.generated(mut self, id int, which int, st St)
         r := css.cascade_rules(self.d, id, sheet, self.prep)
         for k in r.keys()
             if not k.starts_with("--")
-                pcs[k] = viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+                pcs[k] = rem_px(
+                    viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+                    self.root_size(),
+                )
         self.gens[key] = pcs
     content := pcs.get("content") else return
     text := content_text(content, self.d, id) else return
@@ -3894,6 +3950,21 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
                 self.y = fmax(self.y, clear_to)
             self.inline(c, st, w)
 
+## The margin-box width of a float or an absolute box whose `width` is a
+## percentage, within its `min-width` and `max-width`: worked out once
+## against its containing block (`box_of`) and given to `Ctx.block` as
+## `force_w`, which would otherwise take the percentage of the room it is
+## laid out in (CSS 2.1 §10.2, §10.4). None for other widths.
+fn percent_width(cs Map[str, str], bx Bx) float?
+    bw := bx.width else return none
+    if not (cs.get("width") else "").contains("%")
+        return none
+    mut used := bw
+    if m := bx.max_width
+        used = fmin(used, m)
+    used = fmax(used, bx.min_width else 0.0)
+    used + bx.ml + bx.mr
+
 ## Lays out box `id` as a float against the left or right edge of the
 ## column from `x`, `w` wide, at the current line, below `clear_to` (-1 for
 ## none); text then wraps around it. It goes beside the floats already there
@@ -3905,7 +3976,7 @@ fn Ctx.place_float(mut self, id int, st St, x float, w float, right bool, clear_
     fst := text_style(self.d.nodes[id].tag, self.with_attrs(id, self.d.nodes[id].tag, cs), st)
     bx := box_of(self.d.nodes[id].tag, cs, fst, w)
     ## The measured extent already includes the left margin (the box is laid out from x = 0).
-    wide := fmin(
+    wide := if used := percent_width(cs, bx) then fmin(used, w) else fmin(
         (if bw := bx.width then fmax(bw, bx.min_width else 0.0) + bx.ml else self.max_content(id, st) + bx.pr + bx.br)
             + bx.mr,
         w,
@@ -3928,6 +3999,8 @@ fn Ctx.place_float(mut self, id int, st St, x float, w float, right bool, clear_
     o0 := self.ops.len()
     h0 := self.hits.len()
     b0 := self.boxes.len()
+    if used := percent_width(cs, bx)
+        self.force_w = used
     self.block(id, st, fx, wide)
     h := self.y + self.pend - spot.2
     self.y = y0
@@ -4155,6 +4228,8 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
                 fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room),
                 0.0,
             )
+            if pw := percent_width(cs, bx)
+                wide = fmin(pw, ow)
             ## Both `left` and `right` with no `width` stretch the box between
             ## them.
             if bx.width == none
@@ -4180,6 +4255,8 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             h0 := self.hits.len()
             self.pend = 0.0
             reach0 := self.reach
+            if used := percent_width(cs, bx)
+                self.force_w = used
             self.block(c, st, at, wide)
             if self.measuring > 0
                 self.reach = reach0
@@ -5301,12 +5378,15 @@ fn Ctx.item_width(mut self, it int, st St, w float) float
     self.max_content(it, st) + ib.pr + ib.br + ib.mr
 
 ## A flex item's max-content width with its right padding, border and
-## margin, plus 4 px of slack against a text measure that rounds short; an
-## item with no content in flow (empty, or only out-of-flow boxes) is none
-## wide (CSS Flexbox 1 §9.2).
+## margin (CSS Flexbox 1 §9.2). With the estimated text widths (no fonts)
+## 4 px of slack goes on top, against a measure that rounds short; with the
+## fonts' own widths none does (Chromium's items are their text's width:
+## Stack Overflow's left navigation was 12 px wider). An item with no
+## content in flow (empty, or only out-of-flow boxes) is none wide.
 fn Ctx.item_content(mut self, it int, st St, ib Bx) float
     mc := self.max_content(it, st)
-    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 then 4.0 else 0.0)
+    slack := if mc > 0.0 and not self.sheet.book.on then 4.0 else 0.0
+    mc + ib.pr + ib.br + ib.mr + slack
 
 ## A row flex container (CSS Flexbox 1 §9, one pass): each item's base size
 ## is its `flex-basis`, else its width, else its content; lines break when
@@ -6928,6 +7008,7 @@ pub fn layout_kept(
         capping: {},
         measuring: 0,
         out_of_flow: [],
+        root_px: -1.0,
         clear_y: -1.0,
         adjoining: false,
         deferred: [],
@@ -7968,6 +8049,25 @@ fn box_with_id(src str, width float, want str) List[float]
     src := "<body style='margin:0'><div style='display:flex'><div id=e></div><div id=s>side</div></div></body>"
     assert_eq(box_with_id(src, 800.0, "e")[2], 0.0)
     assert_eq(box_with_id(src, 800.0, "s")[0], 0.0)
+
+@test fn a_percentage_width_of_a_float_or_absolute_box_is_of_its_containing_block()
+    ## Stack Overflow's `#mainbar { float: left; width: calc(100% - 324px) }`
+    ## was taken twice: 404 px in a 1052 px column instead of 728.
+    src := "<body style='margin:0'><div style='width:1000px;position:relative'><div id=f style='float:left;width:calc(100% - 300px)'>a</div><div id=r style='float:right;width:30%;max-width:200px'>b</div><div id=a style='position:absolute;top:0;left:0;width:50%'>c</div></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "f")[2], 700.0)
+    r := box_with_id(src, 1280.0, "r")
+    assert_eq(r[2], 200.0)
+    assert_eq(r[0], 800.0)
+    assert_eq(box_with_id(src, 1280.0, "a")[2], 500.0)
+
+@test fn rem_is_of_the_root_elements_font_size()
+    ## Stack Overflow sets `html { font-size: 13px }` (through a variable):
+    ## its `1.4615rem` vote counts are 19 px, not 23.
+    src := "<html style='--b:13px;font-size:var(--b)'><body style='margin:0'><div id=w style='width:10rem;font-size:2rem'>a</div><div id=e style='width:10em;font-size:10px'>b</div></body></html>"
+    assert_eq(box_with_id(src, 1000.0, "w")[2], 130.0)
+    assert_eq(box_with_id(src, 1000.0, "e")[2], 100.0)
+    assert_eq(rem_px("calc(1rem + 2px) 0.5rem", 10.0), "calc(10.0px + 2px) 5.0px")
+    assert_eq(rem_px("1rem", 16.0), "1rem")
 
 @test fn max_width_caps_a_shrink_to_fit_width()
     src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
