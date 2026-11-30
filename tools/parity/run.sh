@@ -14,7 +14,7 @@
 #                                       (document order) whose box diverges from Chromium's
 # Each site is captured by Chromium and then loaded by Garlic straight after, so a live page is the
 # same page for both. Chromium runs headful under xvfb-run (headless gets bot walls); a capture whose
-# final status is 429 or 503 is retried once. Rows whose reference is not the page (status not 200,
+# final status is 429 or 503, or that wrote nothing, is retried once. Rows whose reference is not the page (status not 200,
 # under 20 words, or listed in exclude.txt) print why and are left out of the mean.
 # Environment: PARITY_SCHEME=dark runs both browsers in the dark system colour scheme (light by
 # default), AIL_DIR (../ail), PARITY_OUT (/tmp/parity), PARITY_SHOTS=0 skips Garlic's window pictures
@@ -106,7 +106,7 @@ capture() {   # capture NAME URL ENGINE
     for try in 1 2; do
         (cd "$here" && PARITY_ENGINE="$3" PARITY_FF_PROFILE="${ff:-}" timeout 150 "${xv[@]}" node chromium.js "$1" "$2" "$out") 2>> "$out/errors.log"
         st="$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get("final_status", c.get("status")))' "$out/$1.$3.json" 2>/dev/null)"
-        case "$st" in 429|503) [ "$try" = 1 ] && sleep 5 ;; *) break ;; esac
+        case "$st" in 429|503|'') [ "$try" = 1 ] && sleep 20 ;; *) break ;; esac   # '' : no capture
     done
 }
 [ "$mode" = --first-diff ] || python3 "$here/score.py" --head
@@ -141,7 +141,8 @@ for s in "${sites[@]}"; do
 done
 python3 "$here/score.py" --mean "$out" "${names[@]}"
 [ "$mode" = --firefox ] && python3 "$here/score.py" --mean "$out" "${names[@]}" --as firefox | sed 's/^MEAN   /MEAN-ff/'
-# Floors (floor.txt: NAME PARITY PLACED, "-" for none): any row under its floor fails the run.
+# Floors (floor.txt: NAME PARITY PLACED, "-" for none; PARITY without `look`, so pictures or none
+# give the same verdict): any row under its floor fails the run.
 python3 - "$here/floor.txt" "$out" "${names[@]}" <<'PY'
 import json, os, sys
 floors = {}
@@ -157,7 +158,7 @@ for name in sys.argv[3:]:
     if not os.path.exists(path):
         print(f"floor: {name} has no score"); bad += 1; continue
     r = json.load(open(path))
-    for key, want in zip(("parity", "placed"), floors[name]):
+    for key, want in zip(("parity3", "placed"), floors[name]):
         if want != "-" and (r.get(key) is None or r[key] < float(want)):
             print(f"floor: {name} {key} {r.get(key)} is under its floor {want}"); bad += 1
 sys.exit(1 if bad else 0)

@@ -9,6 +9,8 @@
   score.py NAME OUTDIR --as firefox   scores OUTDIR/NAME.firefox.{json,png} (another browser's capture) in
                                       Garlic's place: the calibration row, what a second real browser reaches.
   score.py --mean OUTDIR NAME...      the mean row over the named sites that have a valid reference
+  score.py --runs OUTDIR...           per site, the median over runs of PARITY_OUT directories and half
+                                      the range (how far a run strays): the baseline and stability table
   score.py --first-diff NAME OUTDIR [N]  the first N elements, in document order, whose box diverges from
                                       Chromium's (gap to the previous sibling, height, x or width)
 
@@ -439,7 +441,7 @@ def score(name, out, subject="garlic"):
         "chromium_status": c.get("final_status", c.get("status", 0)), "statuses": c.get("statuses", []),
         "engine": c.get("engine", ""), "captured_at": c.get("captured_at", ""),
         "chromium_words": n, "garlic_words": len(gw),
-        "parity": r1(sum(parts) / len(parts)), "content": r1(f1), "recall": r1(rec), "precision": r1(prec),
+        "parity": r1(sum(parts) / len(parts)), "parity3": r1(sum(parts[:3 if blocks is not None else 2]) / (3 if blocks is not None else 2)), "content": r1(f1), "recall": r1(rec), "precision": r1(prec),
         "words": r1(100.0 * local / n) if n else 0.0, "blocks": blocks, "look": lk,
         "fold": r1(100.0 * fold / foldn) if foldn else None, "placed": r1(100.0 * placed / n) if n else 0.0,
         "p24": r1(100.0 * p24 / n) if n else 0.0, "flow": r1(100.0 * flow / max(n - 1, 1)),
@@ -526,16 +528,16 @@ def first_diff(name, out, limit=10, T=3.0):
 # ---- Rows ----------------------------------------------------------------------------------
 
 COLS = ["parity", "content", "words", "blocks", "look", "fold", "placed", "p24", "flow"]
-HEAD = f"{'site':<16}" + "".join(f"{k:>7}" for k in COLS) + "  words(c/g)  reference"
+HEAD = f"{'site':<16}" + "".join(f"{k:>8}" for k in COLS) + "  words(c/g)  reference"
 
 
 def row(r):
     f = lambda v: "-" if v is None else f"{v:.1f}"
     name = r["name"] + ("/" + r["subject"][:2] if r["subject"] != "garlic" else "")
-    ref = r["valid"] or "ok"
+    ref = (r["valid"] or "ok").split(":")[0]
     if r.get("error"):
         ref += " garlic-" + r["error"]
-    return f"{name:<16}" + "".join(f"{f(r[k]):>7}" for k in COLS) + f"  {r['chromium_words']}/{r['garlic_words']}  {ref}"
+    return f"{name:<16}" + "".join(f"{f(r[k]):>8}" for k in COLS) + f"  {r['chromium_words']}/{r['garlic_words']}  {ref}"
 
 
 def mean_row(out, names, suffix=""):
@@ -547,17 +549,48 @@ def mean_row(out, names, suffix=""):
             continue
         r = json.load(open(p))
         if r["valid"]:
-            left.append(f"{n} ({r['valid']})")
+            left.append(f"{n} ({r['valid'].split(':')[0]})")
         else:
             rs.append(r)
     line = f"{'MEAN':<16}"
     for k in COLS:
         vs = [r[k] for r in rs if r.get(k) is not None]
-        line += f"{sum(vs) / len(vs):>7.1f}" if vs else f"{'-':>7}"
+        line += f"{sum(vs) / len(vs):>8.1f}" if vs else f"{'-':>8}"
     passing = sum(1 for r in rs if r["parity"] >= 95 and all(r.get(k) is None or r[k] >= 90 for k in ("content", "words", "blocks", "look")))
     print(line + f"  ({len(rs)} of {len(names)} sites; {passing} pass: parity >= 95, no part under 90)")
     if left:
         print("  left out: " + ", ".join(left))
+
+
+def runs(dirs):
+    import statistics
+    names = []
+    for d in dirs:
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".score.json") and f.count(".") == 2 and f[:-11] not in names:
+                names.append(f[:-11])
+    print(f"{'site':<16}" + "".join(f"{k:>13}" for k in COLS) + "  reference per run")
+    meds = {k: [] for k in COLS}
+    rngs = {k: [] for k in COLS}
+    for n in names:
+        rs = [json.load(open(f"{d}/{n}.score.json")) for d in dirs if os.path.exists(f"{d}/{n}.score.json")]
+        ok = [r for r in rs if not r["valid"]]
+        line = f"{n:<16}"
+        for k in COLS:
+            vs = [r[k] for r in (ok or rs) if r.get(k) is not None]
+            if not vs:
+                line += f"{'-':>13}"
+                continue
+            med, half = statistics.median(vs), (max(vs) - min(vs)) / 2
+            line += f"{med:>7.1f} ±{half:<4.1f}"
+            if ok:
+                meds[k].append(med)
+                if len(vs) > 1:
+                    rngs[k].append(2 * half)
+        print(line + "  " + ", ".join((r["valid"] or "ok").split(":")[0] for r in rs))
+    print(f"{'MEAN':<16}" + "".join(f"{sum(v) / len(v):>7.1f} n={len(v):<3}" if v else f"{'-':>13}" for v in (meds[k] for k in COLS)))
+    print(f"{'range: mean':<16}" + "".join(f"{sum(v) / len(v):>7.1f}      " if v else f"{'-':>13}" for v in (rngs[k] for k in COLS)))
+    print(f"{'range: max':<16}" + "".join(f"{max(v):>7.1f}      " if v else f"{'-':>13}" for v in (rngs[k] for k in COLS)))
 
 
 if __name__ == "__main__":
@@ -571,6 +604,8 @@ if __name__ == "__main__":
             suffix = "." + a[k + 1]
             a = a[:k] + a[k + 2:]
         mean_row(a[1], a[2:], suffix)
+    elif a[0] == "--runs":
+        runs(a[1:])
     elif a[0] == "--first-diff":
         first_diff(a[1], a[2], int(a[3]) if len(a) > 3 else 10)
     else:

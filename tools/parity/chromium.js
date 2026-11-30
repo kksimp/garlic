@@ -13,8 +13,12 @@
 // No user-agent change and no flag that hides automation (navigator.webdriver stays true).
 const pw = require('playwright');
 const fs = require('fs');
+const [name, url, out, w = '1280', h = '800'] = process.argv.slice(2);
+// xvfb-run swallows this process's standard error: failures go to OUTDIR/errors.log.
+const fail = (e) => { try { fs.appendFileSync(`${out}/errors.log`, `capture: ${name}: ${String(e).split('\n')[0]}\n`); } catch (e2) {} process.exit(1); };
+process.on('unhandledRejection', fail);
+process.on('uncaughtException', fail);
 (async () => {
-  const [name, url, out, w = '1280', h = '800'] = process.argv.slice(2);
   const eng = process.env.PARITY_ENGINE || 'chromium';
   const headful = process.env.PARITY_HEADLESS !== '1' && !!process.env.DISPLAY;
   const opts = { viewport: { width: +w, height: +h }, colorScheme: process.env.PARITY_SCHEME || 'light', deviceScaleFactor: 1, locale: 'en-US', timezoneId: 'UTC' };
@@ -31,7 +35,12 @@ const fs = require('fs');
   try {
     const r = await page.goto(url, { waitUntil: 'load', timeout: 45000 });
     status = r ? r.status() : 0;
-  } catch (e) { console.error(`${eng}: ${name}: ${String(e).split('\n')[0]}`); }
+  } catch (e) {
+    // xvfb-run swallows this process's standard error: the log goes to OUTDIR/errors.log.
+    fs.appendFileSync(`${out}/errors.log`, `${eng}: ${name}: ${String(e).split('\n')[0]}\n`);
+    // a load that timed out still answered: its status is the last navigation's
+    if (statuses.length) status = statuses[statuses.length - 1];
+  }
   const wall = status !== 200 && status !== 304 && !/^file:/.test(url);
   if (wall && process.env.PARITY_SO_WAIT !== '1') {
     // Not the page (a bot check or an error): record the answer and stop here, before the page's
