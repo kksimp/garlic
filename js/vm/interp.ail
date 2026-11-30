@@ -20,6 +20,10 @@ pub struct Vm
     pub cur_url str
     pub cur_stmt syntax.Stmt
     pub step_count int
+    ## Samples of the running script and function by "URL NAME", one per
+    ## `DEADLINE_STEPS` statements while `prof_on` (Garlic's `--js-prof`).
+    pub prof Map[str, int]
+    pub prof_on bool
     ## 0 for no limit.
     pub step_limit int
     ## Wall-clock time (`time.now_ms()`) past which a statement stops the
@@ -252,6 +256,13 @@ pub fn Vm.tick(mut self) ! Thrown
         return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
     if self.deadline > 0 and self.step_count % DEADLINE_STEPS == 0 and self.past_deadline()
         return self.time_limit()
+
+## Counts the running script and function (`prof`), every
+## `DEADLINE_STEPS` statements while `prof_on`.
+fn Vm.prof_sample(mut self)
+    name := if self.calls.len() > 0 then self.calls[self.calls.len() - 1].name else "(top)"
+    key := "{self.cur_url} {name}"
+    self.prof[key] = (self.prof.get(key) else 0) + 1
 
 ## Whether the wall clock is past `deadline`; it sets `timed_out` then.
 fn Vm.past_deadline(mut self) bool
@@ -789,8 +800,11 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Th
     self.step_count += 1
     if self.step_count > self.step_limit and self.step_limit > 0
         return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
-    if self.deadline > 0 and self.step_count % DEADLINE_STEPS == 0 and self.past_deadline()
-        return self.time_limit()
+    if self.step_count % DEADLINE_STEPS == 0
+        if self.prof_on
+            self.prof_sample()
+        if self.deadline > 0 and self.past_deadline()
+            return self.time_limit()
     if self.trace
         # The statement itself (shared, not copied); `at_text` finds its
         # position only when an error is made.
@@ -1253,17 +1267,10 @@ fn is_anonymous_fn(e syntax.Expr) bool
 fn set_fn_name(v Value, name str)
     match v
         Obj(o) =>
-            if p := o.props.get("name")
-                if p.value == Str("")
-                    o.props.set("name", Prop(
-                        value: Str(name),
-                        get: Undef,
-                        set: Undef,
-                        accessor: false,
-                        enumerable: false,
-                        writable: false,
-                        configurable: true,
-                    ))
+            i := o.props.find("name")
+            if i >= 0 and not o.props.is_accessor_at(i) and o.props.value_at(i) == Str("")
+                # Same attributes (configurable only): the value alone changes.
+                o.props.set_value_at(i, Str(name))
         Undef | Null | Bool | Num | Str | Big | Sym => return
 
 pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
@@ -1622,8 +1629,13 @@ pub fn expr_text(e syntax.Expr) str
 fn Vm.unary(mut self, op str, operand syntax.Expr, env ref Env) Value ! Thrown
     if op == "typeof"
         if name := ident_name(operand)
-            if not self.is_declared(name, env)
-                return Value.Str("undefined")
+            # One walk up the scopes when the name is found; a name that
+            # is not declared anywhere is "undefined" (§13.5.3.1).
+            v := self.lookup(name, env) else err
+                if not self.is_declared(name, env)
+                    return Value.Str("undefined")
+                return err
+            return Value.Str(type_of(v))
         return Value.Str(type_of(self.eval(operand, env)?))
     if op == "delete"
         return Value.Bool(self.delete_expr(operand, env)?)
@@ -1634,7 +1646,7 @@ fn Vm.unary(mut self, op str, operand syntax.Expr, env ref Env) Value ! Thrown
         "!" => Value.Bool(not truthy(v))
         "-" => Value.Num(-self.to_number(v)?)
         "+" => Value.Num(self.to_number(v)?)
-        "~" => Value.Num(to_int32(self.to_number(v)?).bit_not().to_float())
+        "~" => Value.Num(int32_of(self.to_number(v)?).bit_not().to_float())
         "void" => Undef
         _ => return self.syntax_error("Unknown operator {op}")
 
@@ -1692,6 +1704,17 @@ pub fn Vm.binary(mut self, op str, a Value, b Value) Value ! Thrown
                                 and y.floor() == y
                                 return Value.Num((x.to_int() % y.to_int()).to_float())
                             return Value.Num(fmod(x, y))
+                        "/" => return Value.Num(x / y)
+                        "&" => return Value.Num(int32_of(x).bit_and(int32_of(y)).to_float())
+                        "|" => return Value.Num(int32_of(x).bit_or(int32_of(y)).to_float())
+                        "^" => return Value.Num(int32_of(x).bit_xor(int32_of(y)).to_float())
+                        "<<" =>
+                            k := int32_of(y).bit_and(31)
+                            return Value.Num(to_int32(int32_of(x).shl(k).bit_and(0xFFFFFFFF).to_float()).to_float())
+                        ">>" => return Value.Num(int32_of(x).shr(int32_of(y).bit_and(31)).to_float())
+                        ">>>" =>
+                            u := int32_of(x).bit_and(0xFFFFFFFF)
+                            return Value.Num(u.shr(int32_of(y).bit_and(31)).to_float())
                         _ => return self.binary_slow(op, a, b)
                 Str(y) =>
                     if op == "+"
@@ -1717,6 +1740,13 @@ pub fn Vm.binary(mut self, op str, a Value, b Value) Value ! Thrown
                     return self.binary_slow(op, a, b)
                 Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
         Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
+
+## ToInt32 (§7.1.6) with no float arithmetic for a number already in the
+## int32 range (truncation toward zero is what ToInt32 does there).
+fn int32_of(x float) int
+    if x > -2147483649.0 and x < 2147483648.0
+        return x.to_int()
+    to_int32(x)
 
 ## `x + y` on two strings, RangeError past MAX_STRING. Out of `binary`, so
 ## its frame, which every nested expression takes, stays small.
@@ -2027,66 +2057,37 @@ pub fn Vm.make_function_slot(
     if self.trace
         ## The script it was made in, for the stack of an error in it.
         o.prim = Str(self.cur_url)
-    o.props.put(
-        "length",
-        Prop(
-            value: Num(param_count(f).to_float()),
-            get: Undef,
-            set: Undef,
-            accessor: false,
-            enumerable: false,
-            writable: false,
-            configurable: true,
-        ),
-        self.root_shape,
-    )
-    o.props.put(
-        "name",
-        Prop(
-            value: Str(f.name else ""),
-            get: Undef,
-            set: Undef,
-            accessor: false,
-            enumerable: false,
-            writable: false,
-            configurable: true,
-        ),
-        self.root_shape,
-    )
+    length := Value.Num(param_count(f).to_float())
+    name := Value.Str(f.name else "")
+    # `length` and `name` are configurable only; `prototype` is writable only
+    # (§10.2.4 SetFunctionLength, §10.2.9 SetFunctionName, §10.2.5 MakeConstructor).
     if is_ctor
-        proto := plain()
-        proto.props.put("constructor", hidden(Obj(o)), self.root_shape)
-        o.props.put(
-            "prototype",
-            Prop(
-                value: Obj(proto),
-                get: Undef,
-                set: Undef,
-                accessor: false,
-                enumerable: false,
-                writable: true,
-                configurable: false,
-            ),
+        # The `prototype` object waits for its first use (`made_prototype`):
+        # most closures never construct. Its id is kept now.
+        self.next_id += 1
+        o.lazy_proto = true
+        o.props = props_of(
             self.root_shape,
+            ["length", "name"],
+            [CONFIGURABLE, CONFIGURABLE],
+            [length, name],
         )
     elif f.is_gen
         # Each generator function has its own prototype for the generators
         # it makes (§27.3.4.3, §27.4.4.3), with no `constructor`.
-        o.props.put(
-            "prototype",
-            Prop(
-                value: Obj(object(
-                    "Object",
-                    proto_of(if f.is_async then "AsyncGenerator" else "Generator"),
-                )),
-                get: Undef,
-                set: Undef,
-                accessor: false,
-                enumerable: false,
-                writable: true,
-                configurable: false,
-            ),
+        gp := object("Object", proto_of(if f.is_async then "AsyncGenerator" else "Generator"))
+        o.props = props_of(
             self.root_shape,
+            ["length", "name", "prototype"],
+            [CONFIGURABLE, CONFIGURABLE, WRITABLE],
+            [length, name, Obj(gp)],
+        )
+    else
+        o.props = props_of(
+            self.root_shape,
+            ["length", "name"],
+            [CONFIGURABLE, CONFIGURABLE],
+            [length, name],
         )
     Obj(o)
 
@@ -2211,15 +2212,24 @@ fn Vm.run_params_and_body(mut self, fun syntax.Func, env ref Env, args List[Valu
     # (no `this` of its own): an arrow call copies no list.
     if not fun.is_arrow
         env.args = args
-    for i in 0..fun.params.len()
-        v := if i < args.len() then args[i] else Undef
-        self.bind_pattern(fun.params[i], v, env, "param")?
+    n := fun.params.len()
+    if fun.scope.slots.xs.len() > 0
+        # Plain parameters (`Func.slots`): the scope's table made at once,
+        # parameters then `var`s, with no binding added one at a time.
+        env.vars = slot_vars(fun.scope.slots, n, args)
+    else
+        for i in 0..n
+            v := if i < args.len() then args[i] else Undef
+            self.bind_pattern(fun.params[i], v, env, "param")?
     if r := fun.rest
-        tail := if fun.params.len() < args.len() then args[fun.params.len()..] else List[Value]()
+        tail := if n < args.len() then args[n..] else List[Value]()
         self.bind_pattern(r, array(tail), env, "param")?
     if body := fun.expr
         return self.eval(body, env)
-    self.hoist_vars(fun.body, env, true)
+    if fun.scope.slots.xs.len() == 0
+        for name in fun.scope.vars
+            if not env.vars.contains(name)
+                env.vars.set(name, Binding(value: Undef, mutable: true, ready: true))
     f := self.exec_block(fun.body, env)?
     match f
         Ret(v) => v
@@ -2353,6 +2363,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         strict: true,
         pos: c.pos,
         text: c.text,
+        scope: syntax.no_func_scope(),
     )
     mut implicit := true
     for m in c.members

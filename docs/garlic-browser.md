@@ -193,12 +193,40 @@ way the editor's screen does (ADR 0181).
   long script, since the script could not be resumed and the page would
   break.
 - **Time limit**: the same check is the load's watchdog. A page's scripts
-  get 10 s of wall-clock time per load (`SCRIPT_MS`, `--script-ms N`, 0 for
-  none), in the window and headless; the engine reads the clock every
-  4,096 statements (`Vm.deadline`), and past it the scripts stop for good
-  as the 5,000,000-step limit stops them: `js.stopped` and `js.timed_out`
-  in `--timings`, and the status line says "scripts stopped". Script
-  callbacks after the load (clicks, input) have no time limit.
+  get 10 s of their own running time per document (`SCRIPT_MS`,
+  `--script-ms N`, 0 for none), in the window and headless: the deadline
+  moves on by the time spent fetching what the scripts asked for
+  (`Serving.waited`), so a slow server does not eat the scripts' budget,
+  and every hop (a script navigation or refresh, at most 5) starts a new
+  engine with a fresh 10 s. The engine reads the clock every 4,096
+  statements (`Vm.deadline`), and past it the scripts stop for good, as the
+  step limit stops them; the step limit is 50,000,000 statements per
+  document (`SCRIPT_STEPS`, `--script-steps N`, 0 for none), a guard against
+  a clock that does not move rather than the working limit (until
+  2026-11-30 it was 5,000,000 and stopped X and YouTube before 10 s).
+  `js.stopped` and `js.timed_out` in `--timings`, and the status line says
+  "scripts stopped". Script callbacks after the load (clicks, input) have
+  no time limit. A page whose scripts send the browser back to its own
+  address is followed once (`MAX_SELF_HOPS`); after that its scripts' DOM
+  is shown (`js.reloads.stopped`; BBC News reloads itself after its
+  hydration fails).
+- **Script benchmark** (`tools/jsbench.sh`, `images/replay.ail`):
+  `GARLIC_RECORD=DIR` keeps every request `images.request` sends and its
+  answer in `DIR/net/` (by a hash of method, address and body; the first
+  answer wins) and the page clock in `DIR/clock.txt`; `GARLIC_REPLAY=DIR`
+  answers from there, and a request that was not recorded fails as a refused
+  connection, as do WebSockets. Both fix the page clock to the recorded one
+  and `crypto.getRandomValues` to a fixed sequence (`Math.random` is seeded
+  always), so a replayed load runs the same statements every time.
+  `tools/jsbench.sh record` records the sites of `tools/jsbench/sites.txt`
+  (DuckDuckGo, X, BBC News, YouTube), `tools/jsbench.sh` replays them and
+  prints `js.steps`, `script.run` and CPU seconds per run, and
+  `tools/jsbench.sh cg` instructions under callgrind. The recordings of
+  2026-11-30 (7 MB) are in `/mnt/project-files/garlic/jsbench`
+  (`JSBENCH_DIR`). `--js-prof` prints where the statements went, one sample
+  per 4,096 by script and function (`jsprof: STEPS URL FUNCTION`), and
+  `--dom-dump` prints the document after the scripts in the html5lib tree
+  format.
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at
   a time), its `<script src>`, its module graph (a level at a time, with its
   `<link rel=modulepreload>` addresses in the first) and its pictures go out
