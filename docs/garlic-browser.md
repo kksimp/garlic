@@ -475,8 +475,10 @@ module lays the document out in CSS pixels, with no cells:
   of a size relative to a keyword), never under a length; `smaller` and
   `larger` divide and multiply by 1.2. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
   word is drawn at its own x, as one string, and its spacing counts in
-  shrink-to-fit widths); the words of two text nodes with nothing between
-  are two strings;
+  shrink-to-fit widths, negative spacing too); the words of two text nodes
+  with nothing between are two strings; a line takes words up to its width
+  with only float noise over (`FIT_SLACK`, as Chromium's 1/64 px units); a
+  list in a list has no block margins;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
   than its line between characters, `word-break: break-all` cuts any word
   that overflows, `anywhere` and `break-all` also in min-content; a soft
@@ -498,7 +500,12 @@ module lays the document out in CSS pixels, with no cells:
   lacks come from the faces fontconfig gives Chromium on Linux, in its
   order (DejaVu Sans, the CJK faces, Loma, FreeSans, FreeSerif, Unifont),
   else 0.6 em (1 em for CJK); emoji from Noto Color Emoji first, a skin
-  tone or a joined emoji taking no room. TrueType and CFF (`.otf`) faces and collections are read; widths are
+  tone or a joined emoji taking no room. With `line-height: normal` a word
+  drawn partly from fallback faces is as tall as the most room above and
+  below the baseline any of them takes (rounded ascent and descent, the
+  line gap's lower half above: `Book.line_room`, `Book.fallback_line`), as
+  Chromium unites a line's used fonts. Right-to-left words in a
+  left-to-right line are drawn in reverse order (`ltr_visual_order`). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
   side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
@@ -554,8 +561,10 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
-  stretch to the line, `min-height` sets a line's least height, and a
-  row's `::before` and `::after` are items too), grid
+  stretch to the line, `min-height` sets a line's least height, a row's
+  `::before` and `::after` are items too, and a column's centred or
+  end-aligned item is as wide as its width or content within its
+  `max-width` and `min-width`), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
   `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it), a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths

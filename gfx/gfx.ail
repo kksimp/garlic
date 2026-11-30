@@ -970,6 +970,9 @@ struct St
     ## The absolute size keyword (`KEYWORDS`) the font size is, 0 when it
     ## is relative to one, -1 when a length set it.
     kw int = 4
+    ## How many `ul`, `ol`, `menu`, `dir` and `dl` elements this one is in,
+    ## itself included.
+    lists int = 0
     ## `overflow-wrap` (`word-wrap`) and `word-break` as `wrap_of` reads them.
     ow int = 0
     wb int = 0
@@ -1095,8 +1098,13 @@ fn gradient_first(v str) int?
 
 ## The style of text inside element `tag` with the cascaded values `cs`,
 ## given its parent's.
+## The list elements whose nesting drops a list's margins (HTML §15.3.8).
+LIST_TAGS := {"ul", "ol", "menu", "dir", "dl"}
+
 fn text_style(tag str, cs Map[str, str], parent St) St
     mut st := parent
+    if LIST_TAGS.contains(tag)
+        st.lists += 1
     if m := HEADING_SIZE.get(tag)
         st.size = parent.size * m
         st.bold = true
@@ -1458,6 +1466,10 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         _ => b.mt = 0.0
     if tag == "ul" or tag == "ol" or tag == "menu"
         b.pl = 40.0
+    if LIST_TAGS.contains(tag) and st.lists > 1
+        ## A list in a list has no block margins (HTML §15.3.8).
+        b.mt = 0.0
+        b.mb = 0.0
     if tag == "body"
         b.mt = 8.0
         b.mb = 8.0
@@ -1931,6 +1943,9 @@ struct Ctx
     gens Map[int, Map[str, str]]
     ## `add_text` calls so far (`Atom.run`).
     runs int = 0
+    ## The place, text and width with its spacing of each letter- or
+    ## word-spaced string, by operation index (`Ctx.str_w`).
+    spaced_w Map[int, (float, str, float)]
     ## The root element's font size in pixels, what `rem` is (CSS Values 4
     ## §6.1.1).
     root_px float
@@ -2711,6 +2726,43 @@ fn visual_order(line List[Atom]) List[Atom]
             k -= 1
     out
 
+## Whether a word of `line` is right-to-left (`bidi_class`).
+fn has_rtl(line List[Atom]) bool
+    for a in line
+        if a.kind == WORD and bidi_class(a.text) < 0
+            return true
+    false
+
+## The atoms of a line in a left-to-right paragraph in the order they are
+## drawn (UAX #9 at paragraph level 0, simplified): each run of
+## right-to-left words, with the neutrals between them, is reversed.
+fn ltr_visual_order(line List[Atom]) List[Atom]
+    n := line.len()
+    mut strong := List[int]()
+    for a in line
+        strong.push(if a.kind == WORD then bidi_class(a.text) else 0)
+    mut out := List[Atom]()
+    mut k := 0
+    while k < n
+        if strong[k] < 0
+            ## The run ends at its last right-to-left word before a
+            ## left-to-right one.
+            mut e := k
+            mut f := k + 1
+            while f < n and strong[f] <= 0
+                if strong[f] < 0
+                    e = f
+                f += 1
+            mut j := e
+            while j >= k
+                out.push(line[j])
+                j -= 1
+            k = e + 1
+        else
+            out.push(line[k])
+            k += 1
+    out
+
 ## 1 for text whose first strong letter is left-to-right (or a digit), -1
 ## for a right-to-left one (Hebrew, Arabic and their blocks), 0 for none.
 fn bidi_class(t str) int
@@ -2799,6 +2851,16 @@ fn Ctx.word_atom(mut self, text str, st St) Atom
         w += st.ls * text.chars().len().to_float()
     mut a := atom_of(WORD, text, w, line_px(st), st)
     a.run = self.runs
+    if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and beyond_latin(text)
+        ## With `line-height: normal`, the faces that draw the characters
+        ## the font lacks widen the word's box (CSS Inline 3 §4.3.1).
+        fb := st.book.fallback_line(st.face, text, st.size)
+        own := st.book.line_room(st.face, st.size)
+        above := own.0
+        below := own.1
+        if fb.0 > above or fb.1 > below
+            a.base = fmax(above, fb.0)
+            a.h = a.base + fmax(below, fb.1)
     a
 
 fn Ctx.space_atom(mut self, st St) Atom
@@ -2929,7 +2991,9 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
                 b -= 1
             if b >= 0 and line[b].kind == SPACE
                 kept = line[b].st.nowrap
-            if not a.glue and lw + unit > room + 0.5 and not kept
+            ## Chromium fits a line to 1/64 px (`LayoutUnit`): only float
+            ## noise is let through.
+            if not a.glue and lw + unit > room + FIT_SLACK and not kept
                 if self.has_content(line)
                     self.emit(line, lx, room, align, 0.0)
                     line = []
@@ -2946,6 +3010,10 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
 ## ends: `justify` lines it up at the start (CSS Text 3 §7.2.2).
 fn last_align(align str) str
     if align == "justify" then "left" else align
+
+## How far a line's words may pass its width and still fit: float noise
+## only, as Chromium's layout units are 1/64 px.
+FIT_SLACK := 0.02
 
 WRAP_WORD := 1
 WRAP_ANY := 2
@@ -3101,6 +3169,8 @@ fn atom_asc(a Atom) float
         if a.va == "text-bottom"
             return a.h - a.size * 0.2
         return (if a.base >= 0.0 then a.base else a.h) + a.st.raise
+    if a.kind == WORD and a.base >= 0.0
+        return a.base + a.st.raise
     if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK)
         return half_leading(a.h, a.st) + a.st.book.ascent(a.st.face, a.size) + a.st.raise
     (a.h - a.size) / 2.0 + a.size * 0.9 + a.st.raise
@@ -3141,6 +3211,22 @@ fn normal_line(size float, font str) float
 ## leading (the line height less the font's ascent and descent), as the
 ## text's box sits in Chromium (CSS 2.1 §10.8.1); negative under a tight
 ## `line-height`.
+## Whether `t` has a character past the Latin blocks (U+0300 on), which
+## a fallback face may draw.
+fn beyond_latin(t str) bool
+    for c in t.chars()
+        if c.code() >= 0x300
+            return true
+    false
+
+## How far below atom `a`'s top its text's ascent starts: the half
+## leading, or for a word widened by fallback faces (`Atom.base`) the room
+## above the font's own ascent.
+fn text_drop(a Atom) float
+    if a.kind == WORD and a.base >= 0.0 and a.st.face >= 0
+        return a.base - a.st.book.ascent(a.st.face, a.size)
+    half_leading(a.h, a.st)
+
 fn half_leading(h float, st St) float
     if st.face >= 0
         return (h - st.book.ascent(st.face, st.size) - st.book.descent(st.face, st.size)) / 2.0
@@ -3153,9 +3239,13 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     while line.len() > 0 and line[line.len() - 1].kind == SPACE
         line.pop()
     ## A right-to-left line is drawn in visual order, word by word.
-    turned := self.rtl and line.len() > 1
+    mut turned := self.rtl and line.len() > 1
     if turned
         line = visual_order(line)
+    elif line.len() > 1 and has_rtl(line)
+        ## Right-to-left words in a left-to-right line run right to left.
+        line = ltr_visual_order(line)
+        turned = true
     if line.len() == 0
         self.settle()
         if self.clamp == 0
@@ -3215,7 +3305,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 y: self.y
                     + asc -
                     atom_asc(first)
-                    + (if first.kind == WORD then half_leading(first.h, first.st) else 0.0),
+                    + (if first.kind == WORD then text_drop(first) else 0.0),
                 text: self.marker,
                 font: "sans",
                 size: first.size,
@@ -3260,7 +3350,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 if not a.st.clear
                     self.ops.push(draw.Op.Str(
                         x: cx,
-                        y: top + half_leading(a.h, a.st),
+                        y: top + text_drop(a),
                         text: text.trim_end(),
                         font: font_of(a.st),
                         size: a.size,
@@ -3269,6 +3359,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                         italic: a.st.italic,
                         underline: a.st.underline,
                     ))
+                    if a.st.ls != 0.0 or a.st.wsp != 0.0
+                        self.spaced_w[self.ops.len() - 1] = (cx, text.trim_end(), ink_w)
                 if a.st.href != ""
                     self.hits.push(Hit(
                         x: cx,
@@ -4978,11 +5070,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
             ) else extent
             Str(x, _, t, font, size, _, bold, italic, _) => extent = if x < SHRINK_W then fmax(
                 extent,
-                fmin(
-                    x
-                        + (if self.sheet.book.on then run_width(self.sheet.book, t, size, bold, italic, font) else text_width(t, size, bold, st.mono)),
-                    cut,
-                ),
+                fmin(x + self.str_w(k, x, t, font, size, bold, italic, st.mono), cut),
             ) else extent
             Pic(x, _, w, _, _) => extent = if x + w < SHRINK_W then fmax(
                 extent,
@@ -5588,6 +5676,32 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
 ## short of the far side of a measuring column (as `Ctx.extent` reads them,
 ## without its clips). Rectangles are left out: a box's own background and
 ## border end at its frame, and a box inside counts by `reach`.
+## The width of string operation `k` (`x`, `t`): with letter or word
+## spacing, the width `emit` gave its words (`spaced_w`), which the host's
+## own advances lack; else the text's width.
+fn Ctx.str_w(
+    mut self,
+    k int,
+    x float,
+    t str,
+    font str,
+    size float,
+    bold bool,
+    italic bool,
+    mono bool,
+) float
+    if e := self.spaced_w.get(k)
+        if e.0 == x and e.1 == t
+            return e.2
+    if self.sheet.book.on then run_width(
+        self.sheet.book,
+        t,
+        size,
+        bold,
+        italic,
+        font,
+    ) else text_width(t, size, bold, mono)
+
 fn Ctx.ops_right(mut self, o0 int) float
     mut r := 0.0
     for k in o0..self.ops.len()
@@ -5595,8 +5709,7 @@ fn Ctx.ops_right(mut self, o0 int) float
             Rect(_, _, _, _, _) => r = r
             Str(x, _, t, font, size, _, bold, italic, _) => r = if x < SHRINK_W then fmax(
                 r,
-                x
-                    + (if self.sheet.book.on then run_width(self.sheet.book, t, size, bold, italic, font) else text_width(t, size, bold, false)),
+                x + self.str_w(k, x, t, font, size, bold, italic, false),
             ) else r
             Pic(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, x + w) else r
             Clip(_, _, _, _) => r = r
@@ -6210,19 +6323,31 @@ fn Ctx.item_width(mut self, it int, st St, w float) float
     tag := self.d.nodes[it].tag
     ics := self.element_style(it)
     ib := box_of(tag, ics, text_style(tag, ics, st), w)
+    ## `max-width` and then `min-width` limit the border box (CSS 2.1
+    ## §10.4).
+    mut bw := self.item_border_w(it, st, w, tag, ics, ib)
+    if m := ib.max_width
+        bw = fmin(bw, m)
+    if m := ib.min_width
+        bw = fmax(bw, m)
+    bw + ib.ml + ib.mr
+
+## Item `it`'s border-box width before its limits (`Ctx.item_width`).
+fn Ctx.item_border_w(mut self, it int, st St, w float, tag str, ics Map[str, str], ib Bx) float
     if bw := ib.width
-        return bw + ib.ml + ib.mr
+        return bw
     if bh := ib.height
         if ib.aspect > 0.0
             ## `aspect-ratio` with a set height gives the width (CSS Sizing 4
             ## §5.1).
-            return bh * ib.aspect + ib.ml + ib.mr
+            return bh * ib.aspect
     if tag == "svg"
         ## Its `width` and `height` attributes (or viewBox) size it, as on a
         ## line (`svg_atom`).
         if a := self.svg_atom(it, ics, text_style(tag, ics, st), w)
-            return a.w + ib.ml + ib.mr
-    self.max_content(it, st) + ib.pr + ib.br + ib.mr
+            return a.w
+    ## The measure is laid out from 0, so it holds the left margin.
+    self.max_content(it, st) - ib.ml + ib.pr + ib.br
 
 ## A flex item's max-content width with its right padding, border and
 ## margin, plus 0.5 px of slack against a text measure that rounds short; an
@@ -7947,6 +8072,7 @@ pub fn layout_kept(
         afters: css.pseudo_sheet(all, "::after"),
         gens: {},
         root_px: 16.0,
+        spaced_w: {},
     )
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
