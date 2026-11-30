@@ -3665,6 +3665,19 @@ fn Ctx.generated(mut self, id int, which int, st St)
                 self.atoms.push(a)
             return
     elif display != "inline" and display != "contents"
+        clr := (pcs.get("clear") else "").trim()
+        if clr == "left" or clr == "right" or clr == "both"
+            ## A block `::after { content: ""; clear: both }` (a clearfix)
+            ## goes below the floats, so the element's height takes them in
+            ## (CSS 2.1 §9.5.2).
+            self.flush(self.col_x, self.col_w, st.align)
+            mut clear_to := -1.0
+            for f in self.floats
+                if clr == "both" or (clr == "right") == f.right
+                    clear_to = fmax(clear_to, f.y + f.h)
+            if clear_to >= 0.0
+                self.settle()
+                self.y = fmax(self.y, clear_to)
         if text != ""
             self.flush(self.col_x, self.col_w, st.align)
             self.add_text(text, pst)
@@ -5110,22 +5123,58 @@ fn Ctx.row_aligned(
     self.flex_row = false
     self.settle()
     y0 := self.y
+    o_row := self.ops.len()
+    h_row := self.hits.len()
+    b_row := self.boxes.len()
     mut heights := List[float]()
     mut spans := List[(int, int, int, int)]()
+    mut stretch := List[float]()
     for k in 0..items.len()
-        self.y = y0
-        self.pend = 0.0
-        o0 := self.ops.len()
-        h0 := self.hits.len()
-        if self.d.nodes[items[k]].kind == Text
-            self.add_text(self.d.nodes[items[k]].text, parent)
-            self.flush(x + offsets[k], widths[k], parent.align)
-        else
-            self.force_w = if flexed then widths[k] else -1.0
-            self.block(items[k], parent, x + offsets[k], widths[k])
-            self.force_w = -1.0
-        heights.push(self.y + self.pend - y0)
-        spans.push((o0, self.ops.len(), h0, self.hits.len()))
+        stretch.push(-1.0)
+    mut pass := 0
+    while pass < 2
+        heights = []
+        spans = []
+        for k in 0..items.len()
+            self.y = y0
+            self.pend = 0.0
+            o0 := self.ops.len()
+            h0 := self.hits.len()
+            if self.d.nodes[items[k]].kind == Text
+                self.add_text(self.d.nodes[items[k]].text, parent)
+                self.flush(x + offsets[k], widths[k], parent.align)
+            else
+                self.force_w = if flexed then widths[k] else -1.0
+                self.force_h = stretch[k]
+                self.block(items[k], parent, x + offsets[k], widths[k])
+                self.force_w = -1.0
+                self.force_h = -1.0
+            heights.push(self.y + self.pend - y0)
+            spans.push((o0, self.ops.len(), h0, self.hits.len()))
+        pass += 1
+        if pass == 2
+            break
+        mut tall0 := min_h
+        for h in heights
+            tall0 = fmax(tall0, h)
+        ## `align-items: stretch` (the default): an item with an auto
+        ## height and no auto vertical margin is as tall as the line (CSS
+        ## Flexbox 1 §9.4 step 11). The line is laid out again with those.
+        mut again := false
+        for k in 0..items.len()
+            if aligns[k] == ALIGN_STRETCH
+                and heights[k] < tall0 - 0.5
+                and self.d.nodes[items[k]].kind == Element
+                if h := self.stretched_h(items[k], parent, widths[k], tall0)
+                    stretch[k] = h
+                    again = true
+        if not again
+            break
+        self.drop_boxes(o_row, b_row)
+        while self.ops.len() > o_row
+            self.ops.pop()
+        while self.hits.len() > h_row
+            self.hits.pop()
     mut tall := min_h
     for h in heights
         tall = fmax(tall, h)
@@ -5151,6 +5200,27 @@ fn Ctx.row_aligned(
                 )
     self.y = y0 + tall
     self.pend = 0.0
+
+## The border-box height flex item `it`, `w` wide, stretches to in a line
+## `tall` high, or none when its height is set or a vertical margin is
+## `auto` (CSS Flexbox 1 §8.3).
+fn Ctx.stretched_h(mut self, it int, parent St, w float, tall float) float?
+    cs := self.element_style(it)
+    tag := self.d.nodes[it].tag
+    for side in ["margin-top", "margin-bottom"]
+        if (cs.get(side) else "").trim() == "auto"
+            return none
+    if (cs.get("margin") else "").contains("auto")
+        return none
+    bx := box_of(tag, cs, text_style(tag, self.with_attrs(it, tag, cs), parent), w)
+    if bx.height != none
+        return none
+    mut h := tall - bx.mt - bx.mb
+    if m := bx.max_height
+        h = fmin(h, m)
+    if h <= 0.0
+        return none
+    h
 
 ## `column-count` (or the count in `columns`): 1 when absent or not a number.
 fn column_count(cs Map[str, str]) int
@@ -5487,7 +5557,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         mut row_aligns := List[int]()
         for j in k..end
             row_items.push(items[j])
-            row_aligns.push(if aligns[j] == ALIGN_STRETCH then ALIGN_START else aligns[j])
+            row_aligns.push(aligns[j])
         widths := flex_line(
             sizes[k..end],
             hyps[k..end],
@@ -8068,6 +8138,18 @@ fn box_with_id(src str, width float, want str) List[float]
     assert_eq(box_with_id(src, 1000.0, "e")[2], 100.0)
     assert_eq(rem_px("calc(1rem + 2px) 0.5rem", 10.0), "calc(10.0px + 2px) 5.0px")
     assert_eq(rem_px("1rem", 16.0), "1rem")
+
+@test fn a_clearfix_after_takes_the_floats_into_the_height()
+    src := "<style>.c::after\{content:'';display:table;clear:both}</style><body style='margin:0'><div id=o class=c><div style='float:left;width:100px;height:300px'>f</div></div><div id=n>next</div></body>"
+    assert_eq(box_with_id(src, 1000.0, "o")[3], 300.0)
+    assert_eq(box_with_id(src, 1000.0, "n")[1], 300.0)
+
+@test fn flex_items_stretch_to_the_lines_height()
+    ## Stack Overflow's left sidebar is as tall as the question column.
+    src := "<body style='margin:0'><div style='display:flex'><div id=s style='width:100px'>nav</div><div id=t style='width:100px;align-self:flex-start'>t</div><div id=m style='width:100px;margin:auto 0'>m</div><div style='width:300px;height:500px'>c</div></div></body>"
+    assert_eq(box_with_id(src, 1000.0, "s")[3], 500.0)
+    assert(box_with_id(src, 1000.0, "t")[3] < 30.0)
+    assert(box_with_id(src, 1000.0, "m")[3] < 30.0)
 
 @test fn max_width_caps_a_shrink_to_fit_width()
     src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
