@@ -801,6 +801,14 @@ struct St
     fade float
     ## `color: transparent`: the text takes its room and is not drawn.
     clear bool
+    ## `letter-spacing` and `word-spacing` in pixels (CSS Text 3 §8.1,
+    ## §8.2): added after each character and to each space.
+    ls float = 0.0
+    wsp float = 0.0
+    ## `text-indent` (CSS Text 3 §8.3) in pixels plus a percentage of the
+    ## block's width.
+    indent float = 0.0
+    indent_pc float = 0.0
 
 ## A block's own box: margins, borders, padding, background and width.
 struct Bx
@@ -1014,7 +1022,27 @@ fn text_style(tag str, cs Map[str, str], parent St) St
     if ws := cs.get("white-space")
         st.pre = ws == "pre" or ws == "pre-wrap" or ws == "pre-line"
         st.nowrap = ws == "nowrap"
+    if v := cs.get("letter-spacing")
+        st.ls = spacing(v, st.size)
+    if v := cs.get("word-spacing")
+        st.wsp = spacing(v, st.size)
+    if v := cs.get("text-indent")
+        st.indent = 0.0
+        st.indent_pc = 0.0
+        for t in tokens(v.trim())
+            if p := t.strip_suffix("%")
+                st.indent_pc = css_float(p) else 0.0
+            elif x := length(t, st.size, 0.0)
+                st.indent = x
     st
+
+## A `letter-spacing` or `word-spacing` value in pixels: `normal` is 0, a
+## percentage is of the font size.
+fn spacing(v str, size float) float
+    t := v.trim()
+    if t == "normal"
+        return 0.0
+    length(t, size, size) else 0.0
 
 ## `line-height: v` into `st`: a number is kept as a multiple, a length or
 ## percentage as pixels (CSS 2.1 §10.8.1), `normal` as neither.
@@ -1156,12 +1184,13 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         b.ml = m.3
         b.ml_auto = m.4
         b.mr_auto = m.5
+    ## `auto` top and bottom margins are 0 in a flow (CSS 2.1 §10.6.3).
     for name in ["margin-top", "margin-block-start", "margin-block"]
         if v := cs.get(name)
-            b.mt = length(v, size, avail) else b.mt
+            b.mt = length(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mt)
     for name in ["margin-bottom", "margin-block-end", "margin-block"]
         if v := cs.get(name)
-            b.mb = length(v, size, avail) else b.mb
+            b.mb = length(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mb)
     for name in ["margin-left", "margin-inline-start", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
@@ -1208,29 +1237,29 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
     if v := cs.get("border-top")
         p := border_part(v, size, st.color, st.under)
         b.bt = p.0
-        b.bcolor = p.1
+        if p.0 > 0.0
+            b.bcolor = p.1
     if v := cs.get("border-bottom")
         p := border_part(v, size, st.color, st.under)
         b.bb = p.0
-        b.bcolor = p.1
+        if p.0 > 0.0
+            b.bcolor = p.1
     if v := cs.get("border-left")
         p := border_part(v, size, st.color, st.under)
         b.bl = p.0
-        b.bcolor = p.1
+        if p.0 > 0.0
+            b.bcolor = p.1
     if v := cs.get("border-right")
         p := border_part(v, size, st.color, st.under)
         b.br = p.0
-        b.bcolor = p.1
+        if p.0 > 0.0
+            b.bcolor = p.1
     if v := cs.get("background-color")
         b.bg = color_over(with_current(v, st.color), st.under)
-    if v := cs.get("background")
-        for t in tokens(with_current(v, st.color))
-            if k := color_over(t, st.under)
-                b.bg = k
-        if b.bg == none
-            b.bg = gradient_first(v)
-        if v.trim() == "none" or v.trim() == "transparent"
-            b.bg = none
+    ## A gradient is drawn in its first stop (the `background` shorthand
+    ## is split into these longhands by `css.expand`).
+    if b.bg == none
+        b.bg = gradient_first(cs.get("background-image") else "")
     ## An icon cut out by a mask picture (`mask-image: url(...)`) is not
     ## drawn as the solid box under it (review W7): `block` paints the mask
     ## picture in the background colour instead (`mask_pics`).
@@ -1488,6 +1517,9 @@ struct Ctx
     ## widths it was given are their used widths (their `width` and
     ## `min-width` are already in them).
     flex_row bool
+    ## The `text-indent` the next line takes: the first line of the block
+    ## whose children are being laid out (`children`), 0 once it is placed.
+    indent float = 0.0
     ## Widest-line widths of nodes, by node.
     contents Map[int, float]
     ## The text field being typed into, drawn with a caret; -1 for none.
@@ -1666,35 +1698,12 @@ fn padded_in(cs Map[str, str], names List[str]) bool
                     return true
     false
 
-## Properties whose value is inherited by default (CSS 2.1 property index),
-## among those Garlic reads: for these `inherit` and `unset` are what the
-## layout does with no value at all.
-INHERITED := {
-    "color",
-    "font",
-    "font-size",
-    "font-weight",
-    "font-style",
-    "font-family",
-    "line-height",
-    "text-align",
-    "text-transform",
-    "white-space",
-    "visibility",
-    "list-style",
-    "list-style-type",
-    "color-scheme",
-    "-webkit-text-fill-color",
-    "overflow-wrap",
-}
-
 ## Element `id`'s cascaded values with custom properties substituted,
-## viewport units in pixels (`viewport_px`), and the CSS-wide keywords
-## resolved (CSS Cascade 4 §7.3): `inherit` on a property that is not
-## inherited takes the parent's value; `initial`, `unset`, `revert` and
-## `revert-layer` drop the value so the tag's default applies, and so do
-## `inherit` and `unset` on an inherited one (the text style already
-## inherits). `display` keeps its keyword for `is_block`.
+## viewport units in pixels (`viewport_px`), a shorthand's pending values
+## split (`css.resolve_pending`), the CSS-wide keywords resolved
+## (`wide_value`), and each border side's width, style and colour joined
+## into the `border-top` and kin that `box_of` reads
+## (`css.compose_borders`). `display` keeps its keyword for `is_block`.
 fn Ctx.element_style(mut self, id int) Map[str, str]
     if self.d.nodes[id].tag == "#document"
         return Map[str, str]()
@@ -1705,29 +1714,66 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
     owner := self.var_owner_of(id)
     none_own := Map[str, str]()
     mut out := Map[str, str]()
+    mut bordered := false
     for k in r.keys()
         if k.starts_with("--")
             continue
+        if k.starts_with("border-")
+            bordered = true
         mut v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+        if css.is_pending(v)
+            v = css.resolve_pending(k, v) else continue
         if v.contains("light-dark(")
             v = scheme_pick(v, self.used_dark(id))
         t := v.trim()
         if k == "display"
             out[k] = v
-        elif t == "inherit" and not INHERITED.contains(k)
-            parent := self.d.nodes[id].parent
-            if pv := self.element_style(parent).get(k)
-                out[k] = pv
         elif t == "inherit"
             or t == "initial"
             or t == "unset"
             or t == "revert"
             or t == "revert-layer"
-            continue
+            if w := self.wide_value(id, k, t)
+                out[k] = w
         else
             out[k] = v
+    if bordered
+        css.compose_borders(mut out)
     self.styles[id] = out
     out
+
+## The value CSS-wide keyword `t` gives longhand `k` on element `id` (CSS
+## Cascade 4 §7.3), or none to leave the tag's default (as `revert` does,
+## the tag defaults standing for the UA sheet). `initial`, and `unset` on
+## a property that is not inherited, take the initial value. `inherit`,
+## and `unset` on an inherited property, take the parent's value: the
+## parent's own for a property that is not inherited; for an inherited
+## one, a value that keeps the parent's text style over the tag's default
+## (`1em`, `inherit`), or the nearest ancestor's.
+fn Ctx.wide_value(mut self, id int, k str, t str) str?
+    inh := css.inherited(k)
+    if t == "revert" or t == "revert-layer"
+        return none
+    if t == "initial" or (t == "unset" and not inh)
+        return css.initial_value(k)
+    if inh and k == "font-size"
+        return "1em"
+    if inh and (k == "font-weight" or k == "font-style" or k == "color")
+        return "inherit"
+    if inh
+        and (k == "line-height" or k == "letter-spacing" or k == "word-spacing" or k == "text-indent")
+        return none
+    mut p := self.d.nodes[id].parent
+    mut guard := 0
+    while p > 0 and guard < 4096
+        guard += 1
+        if self.d.nodes[p].kind == Element
+            if pv := self.element_style(p).get(k)
+                return pv
+            if not inh
+                return none
+        p = self.d.nodes[p].parent
+    none
 
 ## Whether element `id`'s used colour scheme is dark (CSS Color Adjust 1
 ## §2.1): its inherited `color-scheme` lists `dark`, and either the system
@@ -1895,6 +1941,18 @@ fn hint(mut r Map[str, str], name str, v str)
     if not r.contains(name)
         r[name] = v
 
+## Whether `r` has `{pre}{side}{post}` for any physical side.
+fn any_side(r Map[str, str], pre str, post str) bool
+    for side in ["top", "right", "bottom", "left"]
+        if r.contains("{pre}{side}{post}")
+            return true
+    false
+
+## `hint` for each longhand of shorthand `name: v`.
+fn hints_of(mut r Map[str, str], name str, v str)
+    for d in css.expand(name, v, false)
+        hint(mut r, d.name, d.value)
+
 ## A legacy length attribute (`width=85%`, `width=18`) as a CSS length.
 fn attr_length(v str) str?
     t := v.trim()
@@ -1963,7 +2021,9 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
         "table" =>
             if v := self.d.attr(id, "align")
                 a := v.trim().to_lower()
-                if a == "center" and not r.contains("margin")
+                if a == "center"
+                    and not r.contains("margin-left")
+                    and not r.contains("margin-right")
                     hint(mut r, "margin-left", "auto")
                     hint(mut r, "margin-right", "auto")
                 elif a == "left" or a == "right"
@@ -1974,7 +2034,7 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
             if v := self.d.attr(id, "border")
                 bw := css_float(v.trim()) else 1.0
                 if bw > 0.0
-                    hint(mut r, "border", "{bw}px outset #808080")
+                    hints_of(mut r, "border", "{bw}px outset #808080")
         "td" | "th" =>
             if v := self.d.attr(id, "align")
                 if a := attr_align(v)
@@ -1987,7 +2047,7 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
             if t >= 0
                 if v := self.d.attr(t, "cellpadding")
                     if l := attr_length(v)
-                        if not r.contains("padding")
+                        if not any_side(r, "padding-", "")
                             for side in [
                                 "padding-top",
                                 "padding-right",
@@ -1996,8 +2056,8 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
                             ]
                                 hint(mut r, side, l)
                 if v := self.d.attr(t, "border")
-                    if (css_float(v.trim()) else 1.0) > 0.0 and not r.contains("border")
-                        hint(mut r, "border", "1px inset #808080")
+                    if (css_float(v.trim()) else 1.0) > 0.0 and not any_side(r, "border-", "-style")
+                        hints_of(mut r, "border", "1px inset #808080")
         "tr" | "thead" | "tbody" | "tfoot" =>
             if v := self.d.attr(id, "align")
                 if a := attr_align(v)
@@ -2089,10 +2149,19 @@ fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) floa
     text_width(text, size, bold, font == "mono")
 
 fn Ctx.word_atom(mut self, text str, st St) Atom
-    atom_of(WORD, text, self.tw(text, st.size, st.bold, st.italic, font_of(st)), line_px(st), st)
+    mut w := self.tw(text, st.size, st.bold, st.italic, font_of(st))
+    if st.ls != 0.0
+        w += st.ls * text.chars().len().to_float()
+    atom_of(WORD, text, w, line_px(st), st)
 
 fn Ctx.space_atom(mut self, st St) Atom
-    atom_of(SPACE, " ", self.tw(" ", st.size, st.bold, st.italic, font_of(st)), line_px(st), st)
+    atom_of(
+        SPACE,
+        " ",
+        self.tw(" ", st.size, st.bold, st.italic, font_of(st)) + st.ls + st.wsp,
+        line_px(st),
+        st,
+    )
 
 fn Ctx.break_atom(mut self, st St) Atom
     atom_of(BREAK, "", 0.0, line_px(st), st)
@@ -2127,6 +2196,11 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
                 beside := self.line_room(x, w, a)
                 lx = beside.0
                 room = beside.1
+                ## The block's first line starts `text-indent` in.
+                if self.indent != 0.0
+                    lx += self.indent
+                    room -= self.indent
+                    self.indent = 0.0
             if lw + a.w > room + 0.5 and not a.st.nowrap and not a.st.pre
                 if self.has_content(line)
                     self.emit(line, lx, room, align, 0.0)
@@ -2335,10 +2409,16 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             mut text := a.text
             mut run_w := a.w
             mut j := k + 1
-            while j < line.len() and (line[j].kind == WORD or line[j].kind == SPACE) and same_look(
-                line[j].st,
-                a.st,
-            ) and line[j].size == a.size
+            ## With letter or word spacing the host's spacing would be wrong:
+            ## each word is drawn at its own place.
+            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
+            while not spaced
+                and j < line.len()
+                and (line[j].kind == WORD or line[j].kind == SPACE)
+                and same_look(line[j].st, a.st)
+                and line[j].size == a.size
+                and line[j].st.ls == 0.0
+                and line[j].st.wsp == 0.0
                 text = "{text}{line[j].text}"
                 run_w += line[j].w
                 j += 1
@@ -3070,10 +3150,10 @@ ATOMIC := {
 ## border or padding), so it is laid out as a box with its content rather
 ## than drawn as the default grey control (review X8).
 fn styled_control(cs Map[str, str]) bool
-    for name in ["background", "background-color", "border", "padding", "display", "border-radius"]
+    for name in ["background-color", "background-image", "display", "border-radius"]
         if cs.contains(name)
             return true
-    false
+    any_side(cs, "border-", "") or any_side(cs, "padding-", "")
 
 ## Element `id` as one inline-level box (CSS 2.1 §10.3.9: shrink-to-fit
 ## width, at most `avail`): laid out on its own from (0, 0) as a block, with
@@ -3150,9 +3230,12 @@ fn Ctx.children(mut self, id int, st St, x float, w float)
     saved_w := self.col_w
     self.col_x = x
     self.col_w = w
+    saved_indent := self.indent
+    self.indent = st.indent + st.indent_pc * w / 100.0
     for c in self.d.kids(id)
         self.flow_child(c, st, x, w)
     self.flush(x, w, st.align)
+    self.indent = saved_indent
     self.col_x = saved_x
     self.col_w = saved_w
 
@@ -3191,6 +3274,8 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
             ## its top margin included (CSS 2.1 §9.5.2).
             self.clear_y = clear_to
             self.block(c, st, x, w)
+            ## The element's first line was in (or before) this block.
+            self.indent = 0.0
         else
             if clear_to >= 0.0
                 self.settle()
