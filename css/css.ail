@@ -2427,16 +2427,6 @@ fn sources(d html.Doc) List[Source]
 ## Every `<style>` element's sheet and every adopted sheet, in order, as
 ## one sheet. The rules are collected into one list and indexed once.
 pub fn document_sheet(d html.Doc) Sheet
-    mut memo := Map[str, List[Rule]]()
-    document_sheet_kept(d, mut memo)
-
-## `document_sheet` with `memo`, the rules of each source text parsed
-## before (`source_rules`): a page whose scripts add styles builds its
-## sheet again for each change, and parses only the texts that changed.
-pub fn document_sheet_kept(d html.Doc, mut memo Map[str, List[Rule]]) Sheet
-    ## The texts this build reads: the rest leave `memo` at the end (a
-    ## script's `insertRule` makes a new text each time).
-    mut used := Set[str]()
     mut rules := List[Rule]()
     mut layers := List[str]()
     mut shares := Map[int, int]()
@@ -2480,77 +2470,31 @@ pub fn document_sheet_kept(d html.Doc, mut memo Map[str, List[Rule]]) Sheet
             continue
         from := rules.len()
         if srcs[n].adopted
-            source_rules(
-                d.attr(srcs[n].node, ADOPTED) else "",
-                "",
-                true,
-                mut rules,
-                mut layers,
-                mut memo,
-                mut used,
-            )
+            sc := Nest(media: "", layer: -1, layer_name: "", parent: "", start: 0)
+            text := d.attr(srcs[n].node, ADOPTED) else ""
+            rules_of(strip_comments(text).chars(), sc, mut rules, mut layers)
         else
-            style_rules(d, srcs[n].node, mut rules, mut layers, mut memo, mut used)
+            style_rules(d, srcs[n].node, mut rules, mut layers)
         if root >= 0
             for k in from..rules.len()
                 rules[k].scope = root
-    for k in memo.keys()
-        if not used.contains(k)
-            memo.remove(k)
     mut out := build(rules, layers)
     out.shares = shares
     out
 
 ## Appends the rules of `<style>` element `s` to `rules`: its text, then the
 ## rules a script added with `sheet.insertRule` (js/vm/platform.ail).
-fn style_rules(
-    d html.Doc,
-    s int,
-    mut rules List[Rule],
-    mut layers List[str],
-    mut memo Map[str, List[Rule]],
-    mut used Set[str],
-)
-    media := (d.attr(s, "media") else "").trim()
-    source_rules(d.text(s), media, true, mut rules, mut layers, mut memo, mut used)
+fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
+    sc := Nest(
+        media: (d.attr(s, "media") else "").trim(),
+        layer: -1,
+        layer_name: "",
+        parent: "",
+        start: 0,
+    )
+    rules_of(strip_comments(d.text(s)).chars(), sc, mut rules, mut layers)
     if added := d.attr(s, "data-garlic-rules")
-        source_rules(added, media, false, mut rules, mut layers, mut memo, mut used)
-
-## Appends the rules of sheet text `text` in `media` to `rules` (`strip`:
-## its comments are taken out first). A text parsed before comes from
-## `memo`, its rules numbered on from the ones before them; a text that
-## names a cascade layer is parsed each time, since its rules number the
-## layers so far.
-fn source_rules(
-    text str,
-    media str,
-    strip bool,
-    mut rules List[Rule],
-    mut layers List[str],
-    mut memo Map[str, List[Rule]],
-    mut used Set[str],
-)
-    sc := Nest(media: media, layer: -1, layer_name: "", parent: "", start: 0)
-    if text.contains("layer")
-        rules_of((if strip then strip_comments(text) else text).chars(), sc, mut rules, mut layers)
-        return
-    key := "{media}\u{0}{strip}\u{0}{text}"
-    if not memo.contains(key)
-        mut own := List[Rule]()
-        rules_of((if strip then strip_comments(text) else text).chars(), sc, mut own, mut layers)
-        memo[key] = own
-    used.add(key)
-    ## The rule's `order` is its place in the list (`rule_body`).
-    base := rules.len()
-    for r in memo[key]
-        rules.push(Rule(
-            selector: r.selector,
-            decls: r.decls,
-            order: base + r.order,
-            media: r.media,
-            layer: r.layer,
-            scope: r.scope,
-        ))
+        rules_of(added.chars(), sc, mut rules, mut layers)
 
 ## Tests: run with `ail test garlic.ail` (this module's `@test` functions
 ## are picked up with the program's).
@@ -2585,18 +2529,6 @@ fn source_rules(
     assert(selector("a:hover") == none)
     assert(matches(d, a, selector("a:not(:hover):not(:active)")?))
     assert_eq(selector(".x:not(:focus)")?.specificity, 200)
-
-@test fn css_document_sheet_built_again_from_its_memo_numbers_rules_alike()
-    d := html.parse("<style>p, i \{ color: red } @media (min-width: 1px) \{ b \{ color: blue } }</style><style>p \{ color: green }</style><p>x</p>")
-    fresh := document_sheet(d)
-    mut memo := Map[str, List[Rule]]()
-    first := document_sheet_kept(d, mut memo)
-    again := document_sheet_kept(d, mut memo)
-    assert_eq(memo.len(), 2)
-    assert_eq(again.rules.len(), fresh.rules.len())
-    assert_eq([r.order for r in again.rules], [r.order for r in fresh.rules])
-    assert_eq([r.order for r in first.rules], [r.order for r in fresh.rules])
-    assert_eq(cascade(d, d.first("p")?, again)["color"], "green")
 
 @test fn css_pseudo_elements_drop_only_their_own_selector()
     sheet := parse("li::before, li.x, li:after \{ display: none } p::marker \{ color: red }", 0)
