@@ -1634,6 +1634,8 @@ struct Ctx
     ## values by `var_key`. No node keeps a copy of all the names in scope.
     var_owner Map[int, int]
     var_vals Map[str, str]
+    ## `var_key`s whose name no element from that owner up declares.
+    var_none Set[str]
     ## A height the next `block` call must take (a grown column flex item),
     ## or -1.
     force_h float
@@ -2034,13 +2036,24 @@ fn Ctx.var_owner_of(mut self, id int) int
 ## Custom property `name` in the scope whose nearest declaring element is
 ## `owner`: that element's value, else its ancestors'.
 fn Ctx.var_value(mut self, owner int, name str) str?
-    mut o := owner
+    key := var_key(owner, name)
+    if v := self.var_vals.get(key)
+        return v
+    if self.var_none.contains(key)
+        return none
+    mut o := if owner == 0 then -1 else self.var_owner_of(self.d.nodes[owner].parent)
     mut guard := 0
     while o >= 0 and guard < 4096
         guard += 1
         if v := self.var_vals.get(var_key(o, name))
+            ## Kept at `owner` too: the next lookup from there is one step
+            ## (Stack Overflow's hundreds of root variables, read through
+            ## dozens of declaring ancestors).
+            self.var_vals[key] = v
             return v
         o = if o == 0 then -1 else self.var_owner_of(self.d.nodes[o].parent)
+    if owner >= 0
+        self.var_none.add(key)
     none
 
 ## `v` with each `var(--x)` and `var(--x, fallback)` replaced: from `own`
@@ -3615,8 +3628,10 @@ fn Ctx.inline_kids(mut self, id int, st St, avail float)
 ## Pseudo 4 §2). A block one with no text (the clearfix idiom) draws
 ## nothing; one with text takes its own line.
 fn Ctx.generated(mut self, id int, which int, st St)
-    sheet := if which == 0 then self.befores else self.afters
-    if sheet.rules.len() == 0 or self.d.nodes[id].kind != Element
+    ## The sheets are read in place: `sheet := self.befores` would copy a
+    ## whole sheet per element (half the layout time of Stack Overflow).
+    empty := if which == 0 then self.befores.rules.len() == 0 else self.afters.rules.len() == 0
+    if empty or self.d.nodes[id].kind != Element
         return
     key := 2 * id + which
     mut pcs := Map[str, str]()
@@ -3625,7 +3640,13 @@ fn Ctx.generated(mut self, id int, which int, st St)
     else
         owner := self.var_owner_of(id)
         none_own := Map[str, str]()
-        r := css.cascade_rules(self.d, id, sheet, self.prep)
+        r := if which
+            == 0 then css.cascade_rules(self.d, id, self.befores, self.prep) else css.cascade_rules(
+                self.d,
+                id,
+                self.afters,
+                self.prep,
+            )
         for k in r.keys()
             if not k.starts_with("--")
                 pcs[k] = rem_px(
@@ -5484,10 +5505,13 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut aligns := List[int]()
     ## How many `auto` margins each item has before and after it.
     mut autos := List[(int, int)]()
+    ## The `width` that caps a deferred floor in `los`, by item.
+    mut caps := List[float]()
     for it in items
         if self.d.nodes[it].kind == Text
             sizes.push(self.max_content(it, st) + 2.0)
             los.push(0.0)
+            caps.push(1.0e12)
             his.push(1.0e12)
             grows.push(0.0)
             shrinks.push(1.0)
@@ -5511,6 +5535,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             and fx.basis != "content"
             and not (measuring and fx.basis.ends_with("%"))
             basis = length(fx.basis, ist.size, w)
+        mut content_sized := false
         if b0 := basis
             ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
             b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
@@ -5522,22 +5547,46 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             sizes.push(bw + ib.ml + ib.mr)
         else
             sizes.push(self.item_content(it, st, ib))
+            content_sized = true
         mut lo := 0.0
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
         elif not measuring and not ib.clips and fx.shrink > 0.0
-            ## `min-width: auto`: no narrower than its content's narrowest
-            ## layout, nor than a set `width` when that is smaller (CSS
-            ## Flexbox 1 §4.5).
-            lo = self.min_content(it, st) + ib.pr + ib.br + ib.mr
-            if bw := ib.width
-                lo = fmin(lo, bw + ib.ml + ib.mr)
+            under_max := if m := ib.max_width then sizes[sizes.len() - 1]
+                <= m + ib.ml + ib.mr else true
+            if (content_sized or (basis == none and ib.width != none)) and under_max
+                ## Its base size is its max-content width or its `width`,
+                ## at least this floor: it binds only when the line
+                ## shrinks, so it is measured only then (below).
+                lo = -1.0 - ib.pr - ib.br - ib.mr
+                caps.push(if bw := ib.width then bw + ib.ml + ib.mr else 1.0e12)
+            else
+                ## `min-width: auto`: no narrower than its content's
+                ## narrowest layout, nor than a set `width` when that is
+                ## smaller (CSS Flexbox 1 §4.5).
+                lo = self.min_content(it, st) + ib.pr + ib.br + ib.mr
+                if bw := ib.width
+                    lo = fmin(lo, bw + ib.ml + ib.mr)
+        if lo >= 0.0
+            caps.push(1.0e12)
         mut hi := 1.0e12
         if m := ib.max_width
             if not measuring or m < SHRINK_W
                 hi = fmax(m + ib.ml + ib.mr, lo)
         los.push(lo)
         his.push(hi)
+    ## The deferred `min-width: auto` floors (negative: -1 less the right
+    ## padding, border and margin), measured when the items overflow.
+    mut total := gap * (sizes.len() - 1).max(0).to_float()
+    for v in sizes
+        total += v
+    for j in 0..los.len()
+        if los[j] < 0.0
+            los[j] = if total > w + 0.01 then fmin(
+                self.min_content(items[j], st) - 1.0 - los[j],
+                caps[j],
+            ) else 0.0
+            his[j] = fmax(his[j], los[j])
     ## The hypothetical sizes: each base size within its least and most
     ## (CSS Flexbox 1 §9.2); lines break on them.
     mut hyps := List[float]()
@@ -7052,6 +7101,7 @@ pub fn layout_kept(
         cascades: start,
         var_owner: {},
         var_vals: {},
+        var_none: {},
         force_h: -1.0,
         force_w: -1.0,
         flex_row: false,
