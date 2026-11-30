@@ -468,6 +468,10 @@ module lays the document out in CSS pixels, with no cells:
   size. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
   word is drawn at its own x, as one string, and its spacing counts in
   shrink-to-fit widths); a flex item is as wide as its content, no slack;
+  `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
+  than its line between characters, `word-break: break-all` cuts any word
+  that overflows, `anywhere` and `break-all` also in min-content; a soft
+  hyphen takes no room; a line does not break after `/`, as in Chromium;
   `text-indent` moves the first line of a block (lengths and percentages).
 - **Fonts** (`fonts/`, a metrics-only OpenType reader): the command-line
   browser builds a `fonts.Book` of the system's font directories

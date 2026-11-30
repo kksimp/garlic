@@ -876,6 +876,9 @@ struct St
     ## §8.2): added after each character and to each space.
     ls float = 0.0
     wsp float = 0.0
+    ## `overflow-wrap` (`word-wrap`) and `word-break` as `wrap_of` reads them.
+    ow int = 0
+    wb int = 0
     ## `text-indent` (CSS Text 3 §8.3) in pixels plus a percentage of the
     ## block's width.
     indent float = 0.0
@@ -1123,6 +1126,13 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.ls = spacing(v, st.size)
     if v := cs.get("word-spacing")
         st.wsp = spacing(v, st.size)
+    for k in ["word-wrap", "overflow-wrap"]
+        if v := cs.get(k)
+            t := v.trim()
+            st.ow = if t == "anywhere" then WRAP_ANY elif t == "break-word" then WRAP_WORD else 0
+    if v := cs.get("word-break")
+        t := v.trim()
+        st.wb = if t == "break-all" then WRAP_ALL elif t == "break-word" then WRAP_ANY else 0
     if v := cs.get("text-indent")
         st.indent = 0.0
         st.indent_pc = 0.0
@@ -2371,12 +2381,26 @@ fn Ctx.word_atoms(mut self, cs List[char], plain bool, st St)
     if plain
         self.push_word(self.word_atom(text, st))
         return
-    pieces := page.line_pieces(text)
+    pieces := slash_joined(page.line_pieces(text))
     for k in 0..pieces.len()
         if k == 0
             self.push_word(self.word_atom(pieces[k], st))
         else
             self.atoms.push(self.word_atom(pieces[k], st))
+
+## `pieces` with no break after a `/`: Chromium's line breaker keeps
+## `example.com/a/path` and `1/2/3` whole (UAX #14 alone would allow a break
+## after the solidus before a letter).
+fn slash_joined(pieces List[str]) List[str]
+    if pieces.len() < 2
+        return pieces
+    mut out := List[str]()
+    for p in pieces
+        if out.len() > 0 and out[out.len() - 1].ends_with("/")
+            out[out.len() - 1] = "{out[out.len() - 1]}{p}"
+        else
+            out.push(p)
+    out
 
 ## Pushes word atom `w`, glued to the word before it when nothing but inline
 ## box edges (`PAD`) come between and UAX #14 allows no break between the
@@ -2436,7 +2460,10 @@ fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) floa
 ## The width of a run drawn in host font `font` (a family of `book`, or
 ## `sans`, `serif`, `mono`): the face's own advances and kerning when the
 ## book has the family, else the estimate (`text_width`).
-pub fn run_width(book ref fonts.Book, text str, size float, bold bool, italic bool, font str) float
+pub fn run_width(book ref fonts.Book, text0 str, size float, bold bool, italic bool, font str) float
+    ## A soft hyphen takes no room unless the line breaks at it (CSS Text 3
+    ## §5.4); the break is the line's, so the run is measured without it.
+    text := if text0.contains("\u{ad}") then text0.replace("\u{ad}", "") else text0
     if book.on and font != "sans" and font != "serif" and font != "mono"
         k := book.face_for(font, if bold then 700 else 400, italic)
         if k >= 0
@@ -2503,10 +2530,12 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
     mut lw := 0.0
     mut lx := x
     mut room := w
-    pending := self.atoms
+    mut pending := self.atoms
     self.atoms = []
-    for i in 0..pending.len()
-        a := pending[i]
+    mut i := -1
+    while i + 1 < pending.len()
+        i += 1
+        mut a := pending[i]
         if a.kind == BREAK
             self.emit(line, lx, room, align, a.h)
             line = []
@@ -2525,6 +2554,34 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
                     lx += self.indent
                     room -= self.indent
                     self.indent = 0.0
+            ## `overflow-wrap` and `word-break` (CSS Text 3 §5.2, §5.5): a
+            ## word wider than the line, or with `break-all` any word that
+            ## overflows, is cut between characters, the head kept here.
+            wrap := wrap_of(a.st)
+            if a.kind == WORD
+                and wrap > 0
+                and not a.st.nowrap
+                and not (wrap == WRAP_WORD and w <= 1.0)
+                and lw + a.w > room + 0.5
+                mut free := room - lw
+                if wrap != WRAP_ALL and a.w <= room + 0.5
+                    free = -1.0
+                elif wrap != WRAP_ALL
+                    or (free < self.piece_w(a.text.chars()[0..1].join(""), a.st) and self.has_content(line))
+                    if self.has_content(line)
+                        self.emit(line, lx, room, align, 0.0)
+                        line = []
+                        lw = 0.0
+                        beside := self.line_room(x, w, a)
+                        lx = beside.0
+                        room = beside.1
+                    free = room
+                if free >= 0.0
+                    parts := self.split_word(a, free)
+                    if parts.len() == 2
+                        a = parts[0]
+                        pending[i] = parts[0]
+                        pending.insert(i + 1, parts[1])
             ## A line breaks only before an atom that is not glued to the
             ## one before it, and the glued atoms after it go with it.
             mut unit := a.w
@@ -2545,6 +2602,36 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
             lw += a.w
     if self.has_content(line)
         self.emit(line, lx, room, align, 0.0)
+
+WRAP_WORD := 1
+WRAP_ANY := 2
+WRAP_ALL := 3
+
+## How text in `st` may break inside a word: 0 not at all, `WRAP_WORD`
+## (`overflow-wrap: break-word`, not in min-content), `WRAP_ANY`
+## (`anywhere`, `word-break: break-word`) or `WRAP_ALL` (`break-all`).
+fn wrap_of(st St) int
+    if st.wb > 0 then st.wb else st.ow
+
+## The width of piece `text` of a word in `st`, with its letter spacing.
+fn Ctx.piece_w(mut self, text str, st St) float
+    self.tw(text, st.size, st.bold, st.italic, font_of(st)) + st.ls * text.chars().len().to_float()
+
+## Word atom `a` cut in two: the longest head no wider than `room` (one
+## character at least) and the rest; [] when it is one character.
+fn Ctx.split_word(mut self, a Atom, room float) List[Atom]
+    cs := a.text.chars()
+    if cs.len() < 2
+        return []
+    mut k := 1
+    while k + 1 < cs.len() and self.piece_w(cs[0..k + 1].join(""), a.st) <= room + 0.5
+        k += 1
+    head := cs[0..k].join("")
+    tail := cs[k..cs.len()].join("")
+    mut h := atom_of(WORD, head, self.piece_w(head, a.st), a.h, a.st)
+    h.glue = a.glue
+    t := atom_of(WORD, tail, self.piece_w(tail, a.st), a.h, a.st)
+    [h, t]
 
 ## The part of the column from `x`, `w` wide that floats leave free between
 ## `top` and `bottom`, as (left edge, width).
