@@ -1174,11 +1174,14 @@ fn Browser.web_fonts(mut self)
         for f in css.font_faces(self.doc.text(s))
             faces.push(f)
             bases.push(base)
+    mut texts := [self.ld.sheets[u] for u in self.ld.sheets.keys()]
+    for s in self.doc.all("style")
+        texts.push(self.doc.text(s))
     mut urls := List[str]()
     ## The rules that name each address (one file may serve several
     ## families).
     mut users := Map[str, List[int]]()
-    for i in 0..faces.len()
+    for i in face_order(faces, texts)
         f := faces[i]
         if not css.in_range(f.range, 0x61)
             continue
@@ -1252,6 +1255,66 @@ fn Browser.add_fonts(
         self.book.remember(urls[j], k)
         for r in rules[1..rules.len()]
             self.book.reuse(k, faces[r].family)
+
+## The indices of `faces` in the order to fetch them, as far as
+## `MAX_WEB_FONTS` allows: a browser loads only the faces its text uses
+## (CSS Fonts 4 §4.9), so first the faces of families the sheets `texts`
+## name outside `@font-face`, in a weight they ask for (400 and 700
+## always) and upright unless something is italic; then the rest, each
+## group in document order.
+fn face_order(faces List[css.FontFace], texts List[str]) List[int]
+    if faces.len() <= MAX_WEB_FONTS
+        return [i for i in 0..faces.len()]
+    mut weights := Set[int]()
+    weights.add(400)
+    weights.add(700)
+    mut italic := false
+    mut named := Map[str, int]()
+    mut rules := Map[str, int]()
+    for f in faces
+        fam := f.family.to_lower()
+        rules[fam] = (rules.get(fam) else 0) + 1
+    families := rules.keys()
+    for t0 in texts
+        t := without_font_faces(t0.to_lower())
+        if t.contains("italic") or t.contains("oblique")
+            italic = true
+        for part in t.split("font-weight:").slice(1)
+            v := part.split(";")[0].split("}")[0].split("!")[0].trim()
+            w := if v == "bold" then 700 elif v == "normal" then 400 else (v.to_int() else 0)
+            if w > 0
+                weights.add(w)
+        for fam in families
+            named[fam] = (named.get(fam) else 0) + t.count(fam)
+    mut rank := List[int]()
+    for f in faces
+        fam := f.family.to_lower()
+        mut r := 0
+        if (named.get(fam) else 0) == 0
+            r += 4
+        mut wanted := false
+        for w in weights
+            if w >= f.weight_lo and w <= f.weight_hi
+                wanted = true
+        if not wanted
+            r += 1
+        if f.italic and not italic
+            r += 2
+        rank.push(r)
+    [i for i in 0..faces.len()].sorted(by: |i| (rank[i], i))
+
+## Sheet text `t` without its `@font-face` rules.
+fn without_font_faces(t str) str
+    if not t.contains("@font-face")
+        return t
+    mut out := List[str]()
+    for part in t.split("@font-face")
+        if out.len() == 0
+            out.push(part)
+        else
+            at := part.find("}") else -1
+            out.push(part.slice(at + 1, part.chars().len()))
+    out.join(" ")
 
 ## Whether a sheet in media queries `media` (one query list per line, as
 ## `css.Rule.media`) can apply in some window; print-only sheets can't.
@@ -8681,6 +8744,8 @@ fn flat(s gfx.Scene) List[str]
     assert_eq(page.referrer("http://a.com/x", "https://b.com/z"), "http://a.com/")
     assert_eq(page.referrer("file:///tmp/p.html", "https://b.com/"), "")
     assert_eq(page.referrer("", "https://b.com/"), "")
+    ## An address typed without a path is sent with "/".
+    assert_eq(page.referrer("https://a.com", "https://a.com/f.css"), "https://a.com/")
 
 @test fn a_file_url_names_a_path_also_on_a_windows_drive()
     assert_eq(page.file_path("file:///tmp/p.html"), "/tmp/p.html")
@@ -9711,3 +9776,28 @@ fn pic_box(op draw.Op) List[float]
     assert(got.contains("url(\"https://cdn.test/b.svg\" )"))
     assert(got.contains("url(data:image/png;base64,AA)"))
     assert(got.contains("url('https://x.test/m.svg')"))
+
+@test fn web_fonts_the_text_uses_are_fetched_first()
+    mut faces := List[css.FontFace]()
+    for fam in ["Unused", "Body"]
+        for w in [100, 200, 300, 400, 500, 600, 700, 800, 900]
+            for it in [false, true]
+                faces.push(css.FontFace(
+                    family: fam,
+                    urls: ["/{fam}{w}{it}.woff2"],
+                    formats: ["woff2"],
+                    weight_lo: w,
+                    weight_hi: w,
+                    italic: it,
+                    range: "",
+                ))
+    ## The sheets hold the rules themselves too.
+    rules := [
+        "@font-face \{ font-family: {f.family}; font-style: italic; font-weight: 900 }"
+        for f in faces
+    ].join("\n")
+    order := face_order(faces, [rules, "p \{ font-family: Body; font-weight: 300 }"])
+    first := [faces[i] for i in order.slice(0, 3)]
+    assert_eq([f.family for f in first], ["Body", "Body", "Body"])
+    assert_eq([f.weight_lo for f in first], [300, 400, 700])
+    assert_eq([f.italic for f in first], [false, false, false])
