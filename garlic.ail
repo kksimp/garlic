@@ -4311,6 +4311,10 @@ struct Gui
     ## views carry its id alone.
     sent Set[str]
     fresh Set[str]
+    ## Web fonts the host was given, by `web:` id, and those this view
+    ## gives it with their sfnt bytes in base64 (`Book.host_font`).
+    fonts_sent Set[str] = {}
+    fonts_fresh Map[str, str] = {}
     ## Text widths the host measured, by `gfx.probe_key` (std.app.13).
     meas Map[str, float]
     ## Whether the node numbers an agent uses are drawn over the page (Cmd-I).
@@ -4463,6 +4467,7 @@ fn Gui.got_pictures(mut self, f Fetched) bool
                 if not shapes.contains(src)
                     shapes[src] = if w > 0.0 and h > 0.0 then w / h else -1.0
             Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(
+                _,
                 _,
                 _,
                 _,
@@ -4648,9 +4653,11 @@ fn Gui.refresh(mut self)
 ## counted as sent without its data ever reaching the host.
 fn Gui.mark_fresh(mut self)
     self.fresh = {}
+    self.fonts_fresh = {}
     if not self.pixel
         return
     for op in self.display()
+        self.mark_font(op)
         src := pic_src(op)
         ## A mask, or an SVG file at its shown size, is made from its decoded
         ## picture (`images.derive`).
@@ -4661,11 +4668,26 @@ fn Gui.mark_fresh(mut self)
         ) and not self.sent.contains(src)
             self.fresh.add(src)
 
+## Gives the host the web font text operation `op` is drawn in, once: its
+## face rebuilt as an sfnt file, under the id after `web:` (`fN`, or
+## `fN@WEIGHT` for a variable face at a weight), so the window draws the
+## face the text was measured in rather than `sans`.
+fn Gui.mark_font(mut self, op draw.Op)
+    match op
+        Str(_, _, _, font, _, _, _, _, _, _) =>
+            id := font.strip_prefix("web:") else return
+            if self.fonts_sent.contains(id) or self.fonts_fresh.contains(id)
+                return
+            base := "web:{id.split("@")[0]}"
+            ## A face that cannot be rebuilt is not asked for again.
+            self.fonts_fresh[id] = if raw := self.b.book.host_font(base) then raw.base64() else ""
+        Rect | Text | Pic | Clip | Unclip => return
+
 ## The address of picture `op`, "" for any other operation.
 fn pic_src(op draw.Op) str
     match op
         Pic(_, _, _, _, src) => src
-        Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => ""
+        Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _, _) => ""
         Clip(_, _, _, _) | Unclip => ""
 
 ## A click at (`x`, `y`) points in the page area: uses the target there.
@@ -4823,7 +4845,7 @@ fn Gui.marked(self) List[draw.Op]
     for op in self.scene.ops
         k += 1
         match op
-            Str(x, y, t, font, size, fg, bold, _, _) =>
+            Str(x, y, t, font, size, fg, bold, _, _, _) =>
                 if span := sel.get(k - 1)
                     mono := font == "mono"
                     sx := x + gfx.text_width(t.slice(0, span.0), size, bold, mono)
@@ -4882,7 +4904,7 @@ fn Gui.find_step(mut self, needle str, dir int)
     mut ys := List[float]()
     for op in self.scene.ops
         match op
-            Str(_, y, t, _, _, _, _, _, _) => if t.to_lower().contains(want)
+            Str(_, y, t, _, _, _, _, _, _, _) => if t.to_lower().contains(want)
                 ys.push(y)
             Rect(_, _, _, _, _) | Text(
                 _,
@@ -4936,7 +4958,7 @@ fn Gui.selected(self) Map[int, (int, int)]
     for op in self.scene.ops
         k += 1
         match op
-            Str(x, y, t, font, size, _, bold, _, _) =>
+            Str(x, y, t, font, size, _, bold, _, _, _) =>
                 h := size * 1.3
                 mid := y + h / 2.0
                 if mid < a_line.0 - 2.0 or mid > b_line.1 + 2.0
@@ -4978,7 +5000,7 @@ fn Gui.line_at(self, py float)(float, float)
     mut best_d := 1.0e9
     for op in self.scene.ops
         match op
-            Str(_, y, _, _, size, _, _, _, _) =>
+            Str(_, y, _, _, size, _, _, _, _, _) =>
                 h := size * 1.3
                 inside := py >= y and py <= y + h
                 d := if inside then 0.0 - h else (y + h / 2.0 - py).abs()
@@ -5003,7 +5025,7 @@ fn Gui.column_at(self, px float, line (float, float))(float, float)
     mut runs := List[(float, float)]()
     for op in self.scene.ops
         match op
-            Str(x, y, t, font, size, _, bold, _, _) =>
+            Str(x, y, t, font, size, _, bold, _, _, _) =>
                 mid := y + size * 0.65
                 if mid >= line.0 - 2.0 and mid <= line.1 + 2.0
                     runs.push((x, x + gfx.text_width(t, size, bold, font == "mono")))
@@ -5080,7 +5102,7 @@ fn Gui.selection(self) str
     for op in self.scene.ops
         k += 1
         match op
-            Str(_, y, t, _, size, _, _, _, _) =>
+            Str(_, y, t, _, size, _, _, _, _, _) =>
                 if span := sel.get(k - 1)
                     piece := t.slice(span.0, span.1)
                     mid := y + size * 0.65
@@ -5134,7 +5156,7 @@ fn Gui.text_at(self, x float, y float) str
     mut hit := ""
     for op in self.scene.ops
         match op
-            Str(ox, oy, t, font, size, _, bold, _, _) =>
+            Str(ox, oy, t, font, size, _, bold, _, _, _) =>
                 w := gfx.text_width(t, size, bold, font == "mono")
                 if x >= ox and x < ox + w and y >= oy and y < oy + size * 1.3
                     hit = t
@@ -5183,6 +5205,7 @@ fn id_tag(x float, y float, id int) List[draw.Op]
         bold: true,
         italic: false,
         underline: false,
+        spacing: 0.0,
     )]
 
 ## The node number of every link and control on the page, as the page model and
@@ -6028,6 +6051,9 @@ impl app.App for Garlic
         self.g.b.pump()
         self.g.sent = self.g.sent.union(self.g.fresh)
         self.g.fresh = {}
+        for id in self.g.fonts_fresh.keys()
+            self.g.fonts_sent.add(id)
+        self.g.fonts_fresh = {}
         self.icon_sent = self.icon_sent.union(self.icon_fresh)
         self.icon_fresh = {}
         match ev.kind
@@ -6226,7 +6252,12 @@ impl app.App for Garlic
 
     fn view(self) app.Node
         ## A canvas of 0 by 0 fills the window; the host reports its size.
-        mut page_ops := [to_app(op, self.g) for op in self.g.display()]
+        mut page_ops := List[app.Op]()
+        for id in self.g.fonts_fresh.keys()
+            if self.g.fonts_fresh[id] != ""
+                page_ops.push(app.Op.Font(id, data: self.g.fonts_fresh[id]))
+        for op in self.g.display()
+            page_ops.extend(app_ops(op, self.g))
         page_ops.extend(chrome.status_ops(
             self.theme(),
             self.bubble(),
@@ -6325,6 +6356,46 @@ impl app.App for Garlic
     fn focus(self) str
         self.want
 
+## A drawing operation of the page as `std.app` canvas operations: one,
+## or for letter-spaced text one per character, each where the text's own
+## advances before it and the spacing after each earlier one put it (CSS
+## Text 3 §8.2; the host's text has no spacing of its own).
+fn app_ops(op draw.Op, g Gui) List[app.Op]
+    match op
+        Str(x, y, t, font, size, fg, bold, italic, underline, spacing) =>
+            cs := t.chars()
+            if spacing == 0.0 or cs.len() < 2 or cs.len() > MAX_SPACED
+                return [to_app(op, g)]
+            mut out := List[app.Op]()
+            for i in 0..cs.len()
+                if cs[i].is_space()
+                    continue
+                before := if i == 0 then 0.0 else gfx.run_width(
+                    g.b.book,
+                    cs[0..i].join(""),
+                    size,
+                    bold,
+                    italic,
+                    font,
+                )
+                out.push(app.Op.Str(
+                    x: x + before + spacing * i.to_float(),
+                    y,
+                    text: [cs[i]].join(""),
+                    font,
+                    size,
+                    fg,
+                    bold,
+                    italic,
+                    underline,
+                ))
+            out
+        Rect | Text | Pic | Clip | Unclip => [to_app(op, g)]
+
+## The longest letter-spaced run drawn a character at a time; a longer one
+## is drawn as one string, without its spacing.
+MAX_SPACED := 400
+
 ## A drawing operation of the page, as a `std.app` canvas operation.
 fn to_app(op draw.Op, g Gui) app.Op
     match op
@@ -6342,7 +6413,7 @@ fn to_app(op draw.Op, g Gui) app.Op
             italic: italic,
             underline: underline,
         )
-        Str(x, y, t, font, size, fg, bold, italic, underline) => app.Op.Str(
+        Str(x, y, t, font, size, fg, bold, italic, underline, spacing) => app.Op.Str(
             x: x,
             y: y,
             text: t,
@@ -6586,6 +6657,7 @@ fn op_line(op draw.Op) str
             bold,
             _,
             _,
+            _,
         ) => "str {x.round()},{y.round()} {font.replace(" ", "_")} {size.round()} #{fg.to_hex().pad_left(6, '0')}{if bold then " bold" else ""} {t}"
         Pic(x, y, w, h, src) => "pic {x.round()},{y.round()} {w.round()}x{h.round()} {src}"
 
@@ -6691,6 +6763,7 @@ fn op_words(book ref fonts.Book, op draw.Op) List[str]
             _,
             bold,
             italic,
+            _,
             _,
         ) => word_lines(book, x, y, t, font, size, bold, italic)
         _ => List[str]()
@@ -6805,6 +6878,7 @@ fn marks_svg(s gfx.Scene, width float) str
                 _,
                 size,
                 fg,
+                _,
                 _,
                 _,
                 _,
@@ -7370,7 +7444,7 @@ fn show_ops(ops List[draw.Op]) List[str]
             Clip(_, _, _, _) | Unclip => out = out
             Rect(x, y, w, h, _) => out.push("rect@{x},{y} {w}x{h}")
             Text(x, y, text, _, _, _, _) => out.push("{text}@{x},{y}")
-            Str(x, y, text, _, _, _, _, _, _) => out.push("{text}@{x},{y}")
+            Str(x, y, text, _, _, _, _, _, _, _) => out.push("{text}@{x},{y}")
             Pic(x, y, w, h, src) => out.push("pic@{x},{y} {w}x{h} {src}")
     out
 
@@ -7390,6 +7464,7 @@ fn show_ops(ops List[draw.Op]) List[str]
             assert_eq(fg, draw.LINK_FG)
             assert(underline)
         Rect(_, _, _, _, _) | Str(
+            _,
             _,
             _,
             _,
@@ -8015,6 +8090,7 @@ fn len_starting(ts List[str], prefix str) int
                 _,
                 _,
                 _,
+                _,
             ) => pw = pw
     assert_eq(pw, 15.0)
 
@@ -8066,6 +8142,7 @@ fn len_starting(ts List[str], prefix str) int
                 _,
                 _,
                 _,
+                _,
             ) => top = top
     assert(top > before[1])
     assert(top + 200.0 < after[1] + 1.0)
@@ -8084,7 +8161,7 @@ fn pixel_text(ops List[draw.Op]) List[str]
     mut out := List[str]()
     for op in ops
         match op
-            Str(x, y, text, _, _, _, _, _, _) => out.push("{text}@{x.round()},{y.round()}")
+            Str(x, y, text, _, _, _, _, _, _, _) => out.push("{text}@{x.round()},{y.round()}")
             Rect(_, _, _, _, _) | Text(
                 _,
                 _,
@@ -8167,6 +8244,7 @@ fn pixels(src str, width float) gfx.Scene
             Rect(_, _, w, _, c) => if c == 0xff0000 and w > 200.0
                 found = true
             Text(_, _, _, _, _, _, _) | Str(
+                _,
                 _,
                 _,
                 _,
@@ -8284,7 +8362,7 @@ fn bench_kept(d html.Doc, pixels css.Sheet)
     mut texts := List[(str, int)]()
     for op in s.ops
         match op
-            Str(_, _, t, _, _, fg, _, _, _) => texts.push((t, fg))
+            Str(_, _, t, _, _, fg, _, _, _, _) => texts.push((t, fg))
             Rect(_, _, _, _, _) | Text(
                 _,
                 _,
@@ -8314,6 +8392,7 @@ fn bench_kept(d html.Doc, pixels css.Sheet)
                 _,
                 _,
                 _,
+                _,
             ) | Text(_, _, _, _, _, _, _) | Pic(_, _, _, _, _) | Clip(_, _, _, _) | Unclip => dot = dot
     assert(dot)
 
@@ -8334,7 +8413,7 @@ fn bench_kept(d html.Doc, pixels css.Sheet)
             draw.Op.Pic(x, y, w, h, src) => got.push([w, h])
             draw.Op.Rect(_, _, _, _, _) => 0
             draw.Op.Text(_, _, _, _, _, _, _) => 0
-            draw.Op.Str(_, _, _, _, _, _, _, _, _) => 0
+            draw.Op.Str(_, _, _, _, _, _, _, _, _, _) => 0
     assert_eq(got, [[37.0, 29.0], [74.0, 58.0]])
 
 PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
@@ -8354,7 +8433,7 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
             draw.Op.Pic(x, y, w, h, src) => got.push([w, h])
             draw.Op.Rect(_, _, _, _, _) => 0
             draw.Op.Text(_, _, _, _, _, _, _) => 0
-            draw.Op.Str(_, _, _, _, _, _, _, _, _) => 0
+            draw.Op.Str(_, _, _, _, _, _, _, _, _, _) => 0
     assert_eq(got, [[20.0, 10.0]])
 
 @test fn the_screen_model_names_links_and_colours()
@@ -8467,6 +8546,7 @@ fn flat(s gfx.Scene) List[str]
                 _,
                 _,
                 _,
+                _,
             ) => out.push("{t}@{x.round().to_int()},{y.round().to_int()}")
             Rect(
                 x,
@@ -8505,7 +8585,7 @@ fn flat(s gfx.Scene) List[str]
     mut max_right := 0.0
     for op in s.ops
         match op
-            Str(x, _, t, _, size, _, _, _, _) => max_right = max_right.max(x + gfx.text_width(
+            Str(x, _, t, _, size, _, _, _, _, _) => max_right = max_right.max(x + gfx.text_width(
                 t,
                 size,
                 false,
@@ -8545,6 +8625,7 @@ fn flat(s gfx.Scene) List[str]
                 starts.push(x)
                 ends.push(x + w)
             Str(
+                _,
                 _,
                 _,
                 _,
@@ -9284,6 +9365,7 @@ fn fwd_slashes(p str) str
                 _,
                 _,
                 _,
+                _,
             ) => found = found
     assert(found)
     assert_eq(s.bits.len(), 1)
@@ -9540,7 +9622,7 @@ fn pic_box(op draw.Op) List[float]
     match op
         Clip(_, _, _, _) | Unclip => []
         Pic(x, y, w, h, _) => [x, y, w, h]
-        Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _) => []
+        Rect(_, _, _, _, _) | Text(_, _, _, _, _, _, _) | Str(_, _, _, _, _, _, _, _, _, _) => []
 
 @test fn pictures_still_coming_keep_their_room_and_arrive_in_a_step()
     dir := "{env.cwd()}/images/testdata"

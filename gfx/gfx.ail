@@ -1011,7 +1011,10 @@ struct Bx
     br float
     bb float
     bl float
+    ## The border colour of the last side set (rounded borders are drawn
+    ## in it), and each side's own: top, right, bottom, left.
     bcolor int
+    bcolors List[int]
     width float?
     max_width float?
     height float?
@@ -1496,6 +1499,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         bb: 0.0,
         bl: 0.0,
         bcolor: st.color,
+        bcolors: [st.color, st.color, st.color, st.color],
         width: none,
         max_width: none,
         height: none,
@@ -1620,6 +1624,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         b.bclear = if p.1 == CLEAR_BORDER then 15 else 0
         if p.1 != CLEAR_BORDER
             b.bcolor = p.1
+            b.bcolors = [p.1, p.1, p.1, p.1]
     if v := cs.get("border-width")
         m := sides(v, size, avail)
         b.bt = m.0
@@ -1627,7 +1632,19 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         b.bb = m.2
         b.bl = m.3
     if v := cs.get("border-color")
-        b.bcolor = color_over(with_current(v, st.color), st.under) else b.bcolor
+        ## One to four colours, top, right, bottom, left, as `margin`
+        ## gives its sides (CSS Backgrounds 3 §4.1).
+        mut cols := List[int]()
+        for t in tokens(with_current(v, st.color))
+            cols.push(color_over(t, st.under) else b.bcolor)
+        if cols.len() > 0
+            b.bcolors = [
+                cols[0],
+                cols[1 % cols.len()],
+                cols[2 % cols.len()],
+                cols[(if cols.len() == 4 then 3 elif cols.len() >= 2 then 1 else 0)],
+            ]
+            b.bcolor = cols[0]
     if v := cs.get("border-top")
         p := border_part(v, size, st.color, st.under)
         b.bt = p.0
@@ -1637,6 +1654,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
             b.bclear = b.bclear & 14
             if p.0 > 0.0
                 b.bcolor = p.1
+            b.bcolors[0] = p.1
     if v := cs.get("border-bottom")
         p := border_part(v, size, st.color, st.under)
         b.bb = p.0
@@ -1646,6 +1664,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
             b.bclear = b.bclear & 11
             if p.0 > 0.0
                 b.bcolor = p.1
+            b.bcolors[2] = p.1
     if v := cs.get("border-left")
         p := border_part(v, size, st.color, st.under)
         b.bl = p.0
@@ -1655,6 +1674,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
             b.bclear = b.bclear & 7
             if p.0 > 0.0
                 b.bcolor = p.1
+            b.bcolors[3] = p.1
     if v := cs.get("border-right")
         p := border_part(v, size, st.color, st.under)
         b.br = p.0
@@ -1664,6 +1684,7 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
             b.bclear = b.bclear & 13
             if p.0 > 0.0
                 b.bcolor = p.1
+            b.bcolors[1] = p.1
     if v := cs.get("background-color")
         b.bg = color_over(with_current(v, st.color), st.under)
     ## A gradient is drawn in its first stop (the `background` shorthand
@@ -2051,6 +2072,62 @@ fn rounded(x float, y float, w float, h float, r float, fill int) List[draw.Op]
         ))
         i += step
     out
+
+## Only the border, `t` wide, of the rounded rectangle (`x`, `y`, `w`,
+## `h`, radius `r`) in `color`: what is under a box with no background
+## shows through it (reddit's ad frame, laid over its picture, drew white
+## over it when the inside was filled).
+fn rounded_ring(x float, y float, w float, h float, r float, t float, color int) List[draw.Op]
+    rr := fmin(r, fmin(w, h) / 2.0)
+    iw := w - 2.0 * t
+    ih := h - 2.0 * t
+    if iw <= 0.0 or ih <= 0.0
+        return rounded(x, y, w, h, r, color)
+    ri := fmin(fmax(rr - t, 0.0), fmin(iw, ih) / 2.0)
+    band := fmax(rr, t + ri).ceil()
+    mut out := List[draw.Op]()
+    if h > 2.0 * band
+        out.push(draw.Op.Rect(x: x, y: y + band, w: t, h: h - 2.0 * band, color: color))
+        out.push(draw.Op.Rect(x: x + w - t, y: y + band, w: t, h: h - 2.0 * band, color: color))
+    mut i := 0.0
+    while i < h
+        if i >= band and i < h - band
+            i = h - band
+            continue
+        rh := fmin(1.0, h - i)
+        yc := i + rh / 2.0
+        oi := corner_inset(rr, h, yc)
+        if yc < t or yc > h - t
+            out.push(draw.Op.Rect(x: x + oi, y: y + i, w: w - 2.0 * oi, h: rh, color: color))
+        else
+            side := t + corner_inset(ri, ih, yc - t) - oi
+            out.push(draw.Op.Rect(x: x + oi, y: y + i, w: side, h: rh, color: color))
+            out.push(draw.Op.Rect(x: x + w - oi - side, y: y + i, w: side, h: rh, color: color))
+        i += rh
+    out
+
+## How far in from its side a rounded rectangle `h` high with corners of
+## radius `r` starts at `yc` down from its top.
+fn corner_inset(r float, h float, yc float) float
+    d := if yc < r then r - yc elif yc > h - r then yc - (h - r) else 0.0
+    if d <= 0.0 or r <= 0.0
+        return 0.0
+    r - (r * r - fmin(d, r) * fmin(d, r)).pow(0.5)
+
+@test fn a_rounded_border_with_no_background_leaves_its_inside_clear()
+    ops := rounded_ring(0.0, 0.0, 100.0, 60.0, 8.0, 1.0, 0xe6e6e6)
+    mut inside := 0
+    mut top := false
+    for op in ops
+        match op
+            Rect(x, y, w, h, _) =>
+                if x < 50.0 and x + w > 50.0 and y < 30.0 and y + h > 30.0
+                    inside += 1
+                if y == 0.0 and x < 50.0 and x + w > 50.0
+                    top = true
+            _ => inside = inside
+    assert(inside == 0, "nothing covers the middle")
+    assert(top, "the top edge is drawn")
 
 ## One piece of an inline run: a word, a space, a line break, an image or
 ## a form control.
@@ -3778,6 +3855,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 bold: false,
                 italic: false,
                 underline: false,
+                spacing: 0.0,
             ))
         self.marker = ""
     mut k := 0
@@ -3823,6 +3901,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                         bold: a.st.bold,
                         italic: a.st.italic,
                         underline: a.st.underline,
+                        spacing: a.st.ls,
                     ))
                     if a.st.ls != 0.0 or a.st.wsp != 0.0
                         self.spaced_w[self.ops.len() - 1] = (cx, text.trim_end(), ink_w)
@@ -3853,6 +3932,12 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                     h: a.ph,
                     src: a.src,
                 ))
+                for op in a.sub
+                    self.ops.push(moved(
+                        op,
+                        cx + a.ox + (a.cw - a.pw) / 2.0,
+                        py + a.oy + (a.ch - a.ph) / 2.0,
+                    ))
             elif a.text != ""
                 self.alt_in_box(a, cx, py)
             if a.st.href != ""
@@ -3928,6 +4013,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 bold: false,
                 italic: false,
                 underline: false,
+                spacing: 0.0,
             ))
         ## A picture's or inline box's margin box counts in a measure, painted
         ## or not: its right margin, border and padding draw nothing.
@@ -3990,6 +4076,7 @@ fn Ctx.alt_line(mut self, text str, x float, y0 float, size float, room float, s
         bold: false,
         italic: false,
         underline: false,
+        spacing: 0.0,
     ))
 
 ## The longest start of `text` that is at most `room` pixels wide at `size`.
@@ -4198,7 +4285,11 @@ fn background_url(cs Map[str, str]) str
         return css_url(v)
     css_url(cs.get("background") else "")
 
-## The address inside the first `url(...)` of `v`, unquoted; "" for none.
+## The address inside the first `url(...)` of `v`, unquoted; "" for none
+## and for a bad url: an unquoted one holding a quote, `(` or a space
+## before its `)` (CSS Syntax 3 §4.3.6; the fixture's unquoted
+## `url(data:image/svg+xml;utf8,<svg xmlns='...'>)` draws nothing in
+## Chromium).
 pub fn css_url(v str) str
     at := v.find("url(") else return ""
     cs := v.chars()
@@ -4213,6 +4304,17 @@ pub fn css_url(v str) str
         return cs[i + 1..j].join("")
     mut j := i
     while j < cs.len() and cs[j] != ')'
+        c := cs[j]
+        if c == '"' or c == '\'' or c == '('
+            return ""
+        if c == '\\'
+            j += 1
+        elif c.is_space()
+            mut k := j
+            while k < cs.len() and cs[k].is_space()
+                k += 1
+            if k < cs.len() and cs[k] != ')'
+                return ""
         j += 1
     cs[i..j].join("").trim()
 
@@ -4584,6 +4686,7 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
         self.svgs[key] = bm
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
+    a.sub = self.svg_texts(id, w, h, st)
     if not edges
         return a
     ## Inline, its `vertical-align`, margins, borders and padding, as an
@@ -4595,6 +4698,96 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
     a.w = w + sane(bx.ml + bx.bl + bx.pl + bx.mr + bx.br + bx.pr)
     a.h = h + a.oy + sane(bx.mb + bx.bb + bx.pb)
     a
+
+## The `<text>` elements of inline `<svg>` `id`, drawn `w` by `h`, as text
+## operations from its top left (SVG 2 §11.4): each at its `x` and
+## baseline `y` through the `viewBox` (centred, `meet`), in its
+## `font-size` and `fill`, placed by `text-anchor`. The rasteriser draws
+## no text (`svg.SKIPPED`), so a chart's labels or a logo's word were lost.
+fn Ctx.svg_texts(mut self, id int, w float, h float, st St) List[draw.Op]
+    mut out := List[draw.Op]()
+    if not has_tag_below(self.d, id, "text")
+        return out
+    mut vw := w
+    mut vh := h
+    mut vx := 0.0
+    mut vy := 0.0
+    nums := svg_numbers(self.d.attr(id, "viewBox") else "")
+    if nums.len() == 4 and nums[2] > 0.0 and nums[3] > 0.0
+        vx = nums[0]
+        vy = nums[1]
+        vw = nums[2]
+        vh = nums[3]
+    sc := fmin(w / vw, h / vh)
+    ox := (w - vw * sc) / 2.0 - vx * sc
+    oy := (h - vh * sc) / 2.0 - vy * sc
+    mut queue := [id]
+    mut i := 0
+    while i < queue.len()
+        n := queue[i]
+        i += 1
+        for c in self.d.nodes[n].children
+            if self.d.nodes[c].kind != Element
+                continue
+            tag := self.d.nodes[c].tag
+            if tag == "defs"
+                or tag == "symbol"
+                or tag == "clippath"
+                or tag == "mask"
+                or tag == "pattern"
+                continue
+            cs := self.element_style(c)
+            if (cs.get("display") else "").trim() == "none" or hidden_box(cs)
+                continue
+            if tag != "text"
+                queue.push(c)
+                continue
+            text := self.d.text(c).trim()
+            if text == ""
+                continue
+            xs := svg_numbers(self.d.attr(c, "x") else "0")
+            ys := svg_numbers(self.d.attr(c, "y") else "0")
+            tx := if xs.len() > 0 then xs[0] else 0.0
+            ty := if ys.len() > 0 then ys[0] else 0.0
+            fs := cs.get("font-size") else (self.d.attr(c, "font-size") else "")
+            size := (length(fs, st.size, st.size) else st.size) * sc
+            fill := (cs.get("fill") else (self.d.attr(c, "fill") else "black")).trim()
+            if fill == "none" or size <= 0.0
+                continue
+            ink := if fill.to_lower()
+                == "currentcolor" then st.color else (color_over(fill, st.under) else 0)
+            bold := (cs.get("font-weight") else (self.d.attr(c, "font-weight") else "")).trim()
+            heavy := bold == "bold" or bold == "bolder" or (bold.to_int() else 400) >= 600
+            wide := self.tw(text, size, heavy, false, "sans")
+            anchor := (cs.get("text-anchor") else (self.d.attr(c, "text-anchor") else "start")).trim()
+            mut x := ox + tx * sc
+            if anchor == "middle"
+                x -= wide / 2.0
+            elif anchor == "end"
+                x -= wide
+            out.push(draw.Op.Str(
+                x,
+                y: oy + ty * sc - (size * 0.905).round(),
+                text,
+                font: "sans",
+                size,
+                fg: tint(ink, st),
+                bold: heavy,
+                italic: false,
+                underline: false,
+                spacing: 0.0,
+            ))
+    out
+
+## The numbers of an SVG list attribute (`viewBox`, `x`), split at spaces
+## and commas.
+fn svg_numbers(v str) List[float]
+    mut out := List[float]()
+    for part in v.replace(",", " ").split(" ")
+        if part.trim() != ""
+            if x := css_float(part.trim())
+                out.push(x)
+    out
 
 ## Whether an element `tag` is below node `id`.
 fn has_tag_below(d html.Doc, id int, tag str) bool
@@ -5340,7 +5533,7 @@ fn lowered(op draw.Op, dy float) draw.Op
             italic,
             underline,
         )
-        Str(x, y, t, font, size, fg, bold, italic, underline) => draw.Op.Str(
+        Str(x, y, t, font, size, fg, bold, italic, underline, spacing) => draw.Op.Str(
             x,
             y: y + dy,
             text: t,
@@ -5350,6 +5543,7 @@ fn lowered(op draw.Op, dy float) draw.Op
             bold,
             italic,
             underline,
+            spacing: spacing,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(x, y: y + dy, w, h, src)
         Clip(x, y, w, h) => draw.Op.Clip(x, y: y + dy, w, h)
@@ -5368,7 +5562,7 @@ fn moved(op draw.Op, dx float, dy float) draw.Op
             italic,
             underline,
         )
-        Str(x, y, t, font, size, fg, bold, italic, underline) => draw.Op.Str(
+        Str(x, y, t, font, size, fg, bold, italic, underline, spacing) => draw.Op.Str(
             x: x + dx,
             y: y + dy,
             text: t,
@@ -5378,6 +5572,7 @@ fn moved(op draw.Op, dx float, dy float) draw.Op
             bold,
             italic,
             underline,
+            spacing: spacing,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(x: x + dx, y: y + dy, w, h, src)
         Clip(x, y, w, h) => draw.Op.Clip(x: x + dx, y: y + dy, w, h)
@@ -5403,7 +5598,7 @@ fn scaled(op draw.Op, ox float, oy float, sx float, sy float) draw.Op
             italic,
             underline,
         )
-        Str(x, y, t, font, size, fg, bold, italic, underline) => draw.Op.Str(
+        Str(x, y, t, font, size, fg, bold, italic, underline, spacing) => draw.Op.Str(
             x: ox + (x - ox) * sx,
             y: oy + (y - oy) * sy,
             text: t,
@@ -5413,6 +5608,7 @@ fn scaled(op draw.Op, ox float, oy float, sx float, sy float) draw.Op
             bold,
             italic,
             underline,
+            spacing: spacing * sx,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(
             x: ox + (x - ox) * sx,
@@ -5460,7 +5656,7 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                         self.ops[k] = no_op()
                 elif rl != x or rt != oy or rr != x + w or rb != oy + h
                     self.ops[k] = draw.Op.Rect(x: rl, y: rt, w: rr - rl, h: rb - rt, color: c)
-            Str(x, oy, txt, font, size, fg, bold, italic, underline) =>
+            Str(x, oy, txt, font, size, fg, bold, italic, underline, spacing) =>
                 txt_w := run_width(self.sheet.book, txt, size, bold, italic, font)
                 if oy + size * 0.6 > y1 or oy + size * 0.4 < cy or x >= x1 or x + txt_w <= cx
                     self.ops[k] = no_op()
@@ -5486,6 +5682,7 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                         bold,
                         italic,
                         underline,
+                        spacing,
                     )
             Pic(x, oy, w, h, _) =>
                 if x >= x1 or x + w <= cx or oy >= y1 or oy + h <= cy
@@ -5878,7 +6075,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
                 extent,
                 fmin(x + w, cut),
             ) else extent
-            Str(x, _, t, font, size, _, bold, italic, _) => extent = if x < SHRINK_W then fmax(
+            Str(x, _, t, font, size, _, bold, italic, _, _) => extent = if x < SHRINK_W then fmax(
                 extent,
                 fmin(x + self.str_w(k, x, t, font, size, bold, italic, st.mono), cut),
             ) else extent
@@ -6476,7 +6673,17 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             ## inner one in the fill, before the children.
             fill := st.under
             mut shape := List[draw.Op]()
-            if bx.bt > 0.0 and bx.bclear == 0
+            if bx.bt > 0.0 and bx.bclear == 0 and bx.bg == none
+                shape.extend(rounded_ring(
+                    left,
+                    top,
+                    border_w,
+                    bottom - top,
+                    radius,
+                    bx.bt,
+                    tint(bx.bcolor, st),
+                ))
+            elif bx.bt > 0.0 and bx.bclear == 0
                 shape.extend(rounded(
                     left,
                     top,
@@ -6523,32 +6730,39 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                     color: st.under,
                 )
             if paints and not bare
-                ink := tint(bx.bcolor, st)
                 if bx.bt > 0.0 and (bx.bclear & 1) == 0
-                    self.ops.push(draw.Op.Rect(x: left, y: top, w: border_w, h: bx.bt, color: ink))
+                    self.ops.push(draw.Op.Rect(
+                        x: left,
+                        y: top,
+                        w: border_w,
+                        h: bx.bt,
+                        color: tint(bx.bcolors[0], st),
+                    ))
                 if bx.bb > 0.0 and (bx.bclear & 4) == 0
                     self.ops.push(draw.Op.Rect(
                         x: left,
                         y: bottom - bx.bb,
                         w: border_w,
                         h: bx.bb,
-                        color: ink,
+                        color: tint(bx.bcolors[2], st),
                     ))
+                ## The sides go between the top and bottom borders, so a
+                ## side of another colour does not cover their ends.
                 if bx.bl > 0.0 and (bx.bclear & 8) == 0
                     self.ops.push(draw.Op.Rect(
                         x: left,
-                        y: top,
+                        y: top + bx.bt,
                         w: bx.bl,
-                        h: bottom - top,
-                        color: ink,
+                        h: bottom - top - bx.bt - bx.bb,
+                        color: tint(bx.bcolors[3], st),
                     ))
                 if bx.br > 0.0 and (bx.bclear & 2) == 0
                     self.ops.push(draw.Op.Rect(
                         x: left + border_w - bx.br,
-                        y: top,
+                        y: top + bx.bt,
                         w: bx.br,
-                        h: bottom - top,
-                        color: ink,
+                        h: bottom - top - bx.bt - bx.bb,
+                        color: tint(bx.bcolors[1], st),
                     ))
         if slot >= 0 and paints and not bare and bx.bg != none
             if v := cs.get("box-shadow")
@@ -6656,10 +6870,10 @@ fn Ctx.ops_right(mut self, o0 int) float
         cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
         match self.ops[k]
             Rect(_, _, _, _, _) => r = r
-            Str(x, _, t, font, size, _, bold, italic, _) => r = if x < SHRINK_W then fmax(r, fmin(
-                x + self.str_w(k, x, t, font, size, bold, italic, false),
-                cut,
-            )) else r
+            Str(x, _, t, font, size, _, bold, italic, _, _) => r = if x < SHRINK_W then fmax(
+                r,
+                fmin(x + self.str_w(k, x, t, font, size, bold, italic, false), cut),
+            ) else r
             Pic(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, fmin(x + w, cut)) else r
             Clip(x, _, w, _) => edges.push(fmin(x + w, cut))
             Unclip => if edges.len() > 0
@@ -7215,7 +7429,7 @@ fn shifted(op draw.Op, dy float) draw.Op
             italic,
             underline,
         )
-        Str(x, y, t, font, size, fg, bold, italic, underline) => draw.Op.Str(
+        Str(x, y, t, font, size, fg, bold, italic, underline, spacing) => draw.Op.Str(
             x,
             y: y + dy,
             text: t,
@@ -7225,6 +7439,7 @@ fn shifted(op draw.Op, dy float) draw.Op
             bold,
             italic,
             underline,
+            spacing: spacing,
         )
         Pic(x, y, w, h, src) => draw.Op.Pic(x, y: y + dy, w, h, src)
         Clip(x, y, w, h) => draw.Op.Clip(x, y: y + dy, w, h)
@@ -8978,22 +9193,33 @@ fn Ctx.finish_cell(mut self, l Laid, g Grid, st St, top float, tall float)
                 color: tint(bg, cst),
             )
     if l.edge_slot >= 0
-        ink := tint(bx.bcolor, cst)
-        self.ops[l.edge_slot] = draw.Op.Rect(x: l.x, y: top, w: l.w, h: bx.bt, color: ink)
+        self.ops[l.edge_slot] = draw.Op.Rect(
+            x: l.x,
+            y: top,
+            w: l.w,
+            h: bx.bt,
+            color: tint(bx.bcolors[0], cst),
+        )
         self.ops[l.edge_slot + 1] = draw.Op.Rect(
             x: l.x,
             y: top + tall - bx.bb,
             w: l.w,
             h: bx.bb,
-            color: ink,
+            color: tint(bx.bcolors[2], cst),
         )
-        self.ops[l.edge_slot + 2] = draw.Op.Rect(x: l.x, y: top, w: bx.bl, h: tall, color: ink)
+        self.ops[l.edge_slot + 2] = draw.Op.Rect(
+            x: l.x,
+            y: top + bx.bt,
+            w: bx.bl,
+            h: tall - bx.bt - bx.bb,
+            color: tint(bx.bcolors[3], cst),
+        )
         self.ops[l.edge_slot + 3] = draw.Op.Rect(
             x: l.x + l.w - bx.br,
-            y: top,
+            y: top + bx.bt,
             w: bx.br,
-            h: tall,
-            color: ink,
+            h: tall - bx.bt - bx.bb,
+            color: tint(bx.bcolors[1], cst),
         )
 
 ## Lays `d` out in a column `width` pixels wide with `sheet` (the linked
@@ -9688,7 +9914,7 @@ fn rect_in(s Scene, want int) List[float]
 fn text_at(s Scene, word str) List[float]
     for op in s.ops
         match op
-            Str(x, y, t, _, _, _, _, _, _) =>
+            Str(x, y, t, _, _, _, _, _, _, _) =>
                 if t.starts_with(word)
                     return [x, y]
             Rect | Text | Pic | Clip | Unclip => continue
@@ -9698,7 +9924,7 @@ fn text_at(s Scene, word str) List[float]
 fn at_with(s Scene, word str) List[float]
     for op in s.ops
         match op
-            Str(x, y, t, _, _, _, _, _, _) =>
+            Str(x, y, t, _, _, _, _, _, _, _) =>
                 if t.contains(word)
                     return [x, y]
             Rect | Text | Pic | Clip | Unclip => continue
@@ -9708,7 +9934,7 @@ fn at_with(s Scene, word str) List[float]
 fn run_with(s Scene, word str) str
     for op in s.ops
         match op
-            Str(_, _, t, _, _, _, _, _, _) =>
+            Str(_, _, t, _, _, _, _, _, _, _) =>
                 if t.contains(word)
                     return t
             Rect | Text | Pic | Clip | Unclip => continue
@@ -9817,6 +10043,35 @@ fn rect_colors(s Scene) List[int]
     ## White fading to transparent over the white page stays white, never black.
     assert(not cs.contains(0x000000))
 
+@test fn a_letter_spaced_run_carries_its_spacing_for_the_window()
+    s := test_scene("<p style='letter-spacing: 3px; margin: 0'>spaced out</p><p>plain</p>", 400.0)
+    mut got := List[(str, float)]()
+    for op in s.ops
+        match op
+            Str(_, _, t, _, _, _, _, _, _, spacing) => got.push((t, spacing))
+            Rect | Text | Pic | Clip | Unclip => continue
+    assert_eq(got, [("spaced", 3.0), ("out", 3.0), ("plain", 0.0)])
+
+@test fn each_border_side_is_drawn_in_its_own_colour()
+    ## fx-cascade's `.b2`: a grey top and, after the reset, a left border of
+    ## the text colour; and `border-color` with two values.
+    src := "<style>body \{ margin: 0; color: #000000 } .b2 \{ border: 0; border-top: 12px solid #888888; border-left-width: 6px; border-left-style: solid; height: 20px } .two \{ border: 2px solid; border-color: #ff0000 #0000ff; height: 10px }</style><div class=b2></div><div class=two></div>"
+    s := test_scene(src, 200.0)
+    mut tops := List[int]()
+    mut lefts := List[int]()
+    for op in s.ops
+        match op
+            Rect(x, y, w, h, c) =>
+                if y == 0.0 and h == 12.0
+                    tops.push(c)
+                if x == 0.0 and w == 6.0
+                    lefts.push(c)
+            Text | Str | Pic | Clip | Unclip => continue
+    assert_eq(tops, [0x888888])
+    assert_eq(lefts, [0x000000])
+    cs := rect_colors(s)
+    assert(cs.contains(0xff0000) and cs.contains(0x0000ff))
+
 @test fn a_clear_border_keeps_its_width_and_draws_nothing()
     src := "<style>body \{ margin: 0; color: #ff0000 } button \{ border-width: 1px 1px medium; border-style: solid solid none; border-color: rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) currentcolor; background: none; padding: 0 } i \{ display: block; border: 2px solid #0000; height: 4px } </style><button>go</button><i></i>"
     s := test_scene(src, 200.0)
@@ -9841,6 +10096,15 @@ fn rect_colors(s Scene) List[int]
     assert(greys[greys.len() - 1] < greys[0])
     inset := "<style>body \{ margin: 0 } div \{ height: 40px; background: #ffffff; box-shadow: inset 0 0 4px #000 }</style><div></div>"
     assert([c for c in rect_colors(test_scene(inset, 200.0)) if c != 0xffffff].len() == 0)
+
+@test fn an_inline_svgs_text_is_drawn_at_its_baseline_through_the_viewbox()
+    src := "<body style='margin: 0'><svg width=240 height=80 viewBox='0 0 120 40'><circle cx=20 cy=20 r=18 fill='blue'/><text x=45 y=25>svg text</text><text x=60 y=10 text-anchor=end fill=none>gone</text></svg></body>"
+    s := test_scene(src, 400.0)
+    at := text_at(s, "svg text")
+    ## x 45 and baseline 25 at twice the scale; 32 px text, its ascent 29.
+    assert_eq(at[0], 90.0)
+    assert_eq(at[1], 50.0 - 29.0)
+    assert_eq(text_at(s, "gone").len(), 0)
 
 @test fn an_inline_svg_takes_the_page_css_of_its_paths()
     ## Tailwind's `hidden` on a path hides it; a class paints another.
@@ -9945,7 +10209,7 @@ fn rect_colors(s Scene) List[int]
 fn ink_of(s Scene, word str) int
     for op in s.ops
         match op
-            Str(_, _, t, _, _, fg, _, _, _) =>
+            Str(_, _, t, _, _, fg, _, _, _, _) =>
                 if t.starts_with(word)
                     return fg
             Rect | Text | Pic | Clip | Unclip => continue
@@ -10122,7 +10386,7 @@ fn line_tops(s Scene) List[float]
     mut out := List[float]()
     for op in s.ops
         match op
-            Str(_, y, _, _, _, _, _, _, _) =>
+            Str(_, y, _, _, _, _, _, _, _, _) =>
                 if not out.contains(y)
                     out.push(y)
             Rect | Text | Pic | Clip | Unclip => continue
@@ -10133,7 +10397,7 @@ fn line_text(s Scene, y float) str
     mut out := List[str]()
     for op in s.ops
         match op
-            Str(_, y0, t, _, _, _, _, _, _) =>
+            Str(_, y0, t, _, _, _, _, _, _, _) =>
                 if y0 == y
                     out.push(t)
             Rect | Text | Pic | Clip | Unclip => continue
@@ -10378,6 +10642,9 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     assert_eq(pics[11], [0.0, 120.0, 100.0, 50.0])
     assert_eq(s.wants, ["file:///new.png"])
     assert_eq(css_url("url( \"a b.png\" ) no-repeat"), "a b.png")
+    assert_eq(css_url("url( a.png )"), "a.png")
+    assert_eq(css_url("url(data:image/svg+xml;utf8,<svg x='1'/>)"), "")
+    assert_eq(css_url("url(a b.png)"), "")
 
 @test fn mask_icons_take_their_colour_and_svg_pictures_their_shown_size()
     src := "<style>body \{ margin: 0; color: #ff0000 } i \{ display: block; width: 16px; height: 16px; background-color: currentColor; -webkit-mask: url(i.svg) no-repeat center / contain }</style><i></i><img src=a.svg width=40 height=20>"
@@ -10540,7 +10807,7 @@ fn box_with_id(src str, width float, want str) List[float]
     mut bullets := 0
     for op in s.ops
         match op
-            Str(_, _, t, _, _, _, _, _, _) =>
+            Str(_, _, t, _, _, _, _, _, _, _) =>
                 if t == "\u{2022}"
                     bullets += 1
             Rect | Text | Pic | Clip | Unclip => continue
