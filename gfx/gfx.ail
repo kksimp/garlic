@@ -462,7 +462,8 @@ pub fn rem_px(v str, root float) str
     while i < n
         c := cs[i]
         lead := c.is_digit() or (c == '.' and i + 1 < n and cs[i + 1].is_digit())
-        glued := i > 0 and (cs[i - 1].is_alnum() or cs[i - 1] == '#' or cs[i - 1] == '_')
+        glued := i > 0
+            and (cs[i - 1].is_alnum() or cs[i - 1] == '#' or cs[i - 1] == '_' or cs[i - 1] == '-' and i > 1 and cs[i - 2].is_alnum())
         if not lead or glued
             out.push([c].join(""))
             i += 1
@@ -1026,6 +1027,13 @@ struct Bx
     ## `box-sizing: border-box`. The sizes above are border-box sizes either
     ## way: `box_of` adds the padding and border to content-box ones.
     border_box bool
+    ## The sides whose border colour is clear (`CLEAR_BORDER`): 1 top,
+    ## 2 right, 4 bottom, 8 left. They keep their width but are not drawn.
+    bclear int
+    ## A `linear-gradient()` background ("" for none), drawn in bands over
+    ## `grad_under`, the colour under the box; `bg` is its first stop.
+    grad str
+    grad_under int
 
 fn Bx.boxed(self) bool
     self.bg != none or self.bt > 0.0 or self.br > 0.0 or self.bb > 0.0 or self.bl > 0.0
@@ -1061,9 +1069,22 @@ fn border_part(v str, size float, ink int, under int)(float, int)
             w = 5.0
         elif k := color_over(t, under)
             c = k
-        elif t == "transparent"
-            shown = false
+        elif clear_color(t)
+            c = CLEAR_BORDER
     (if shown then w else 0.0, c)
+
+## A border colour that draws nothing: the border keeps its width (CSS
+## Backgrounds 3 §4.3) and is not painted (`Bx.bclear`).
+CLEAR_BORDER := -1
+
+## Whether `t` is a colour fully transparent: `transparent`, or an `rgba()`,
+## `hsla()` or `#rrggbbaa` of opacity 0.
+fn clear_color(t str) bool
+    l := t.trim().to_lower()
+    if l == "transparent"
+        return true
+    known := l.starts_with("rgb") or l.starts_with("hsl") or l.starts_with("#")
+    known and color_over(l, 0) == none and color_over(l, 0xffffff) == none
 
 ## The font-size keywords and their sizes in pixels.
 fn size_keyword(v str) float?
@@ -1436,6 +1457,9 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         aspect: 0.0,
         clips: overflow_clips(cs),
         border_box: false,
+        grad: "",
+        grad_under: st.under,
+        bclear: 0,
     )
     size := st.size
     match tag
@@ -1536,7 +1560,9 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
         b.br = p.0
         b.bb = p.0
         b.bl = p.0
-        b.bcolor = p.1
+        b.bclear = if p.1 == CLEAR_BORDER then 15 else 0
+        if p.1 != CLEAR_BORDER
+            b.bcolor = p.1
     if v := cs.get("border-width")
         m := sides(v, size, avail)
         b.bt = m.0
@@ -1548,29 +1574,48 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
     if v := cs.get("border-top")
         p := border_part(v, size, st.color, st.under)
         b.bt = p.0
-        if p.0 > 0.0
-            b.bcolor = p.1
+        if p.1 == CLEAR_BORDER
+            b.bclear = b.bclear | 1
+        else
+            b.bclear = b.bclear & 14
+            if p.0 > 0.0
+                b.bcolor = p.1
     if v := cs.get("border-bottom")
         p := border_part(v, size, st.color, st.under)
         b.bb = p.0
-        if p.0 > 0.0
-            b.bcolor = p.1
+        if p.1 == CLEAR_BORDER
+            b.bclear = b.bclear | 4
+        else
+            b.bclear = b.bclear & 11
+            if p.0 > 0.0
+                b.bcolor = p.1
     if v := cs.get("border-left")
         p := border_part(v, size, st.color, st.under)
         b.bl = p.0
-        if p.0 > 0.0
-            b.bcolor = p.1
+        if p.1 == CLEAR_BORDER
+            b.bclear = b.bclear | 8
+        else
+            b.bclear = b.bclear & 7
+            if p.0 > 0.0
+                b.bcolor = p.1
     if v := cs.get("border-right")
         p := border_part(v, size, st.color, st.under)
         b.br = p.0
-        if p.0 > 0.0
-            b.bcolor = p.1
+        if p.1 == CLEAR_BORDER
+            b.bclear = b.bclear | 2
+        else
+            b.bclear = b.bclear & 13
+            if p.0 > 0.0
+                b.bcolor = p.1
     if v := cs.get("background-color")
         b.bg = color_over(with_current(v, st.color), st.under)
     ## A gradient is drawn in its first stop (the `background` shorthand
     ## is split into these longhands by `css.expand`).
     if b.bg == none
-        b.bg = gradient_first(cs.get("background-image") else "")
+        layer := top_commas(cs.get("background-image") else "")[0]
+        b.bg = gradient_first(layer)
+        if b.bg != none and layer.starts_with("linear-gradient(")
+            b.grad = layer
     ## An icon cut out by a mask picture (`mask-image: url(...)`) is not
     ## drawn as the solid box under it (review W7): `block` paints the mask
     ## picture in the background colour instead (`mask_pics`).
@@ -1684,6 +1729,247 @@ fn overflow_clips(cs Map[str, str]) bool
     false
 
 # ---- Layout ---------------------------------------------------------------
+
+## The channels of colour `c` and its opacity, 0 to 1 (`[r, g, b, a]`):
+## from the colour over black (its premultiplied channels) and over white.
+## All zero for a transparent or unknown colour.
+fn rgba_of(c str) List[float]
+    on_black := color_over(c, 0) else return [0.0, 0.0, 0.0, 0.0]
+    on_white := color_over(c, 0xffffff) else on_black
+    gap := (on_white / 65536 - on_black / 65536)
+        + (on_white / 256 % 256 - on_black / 256 % 256)
+        + (on_white % 256 - on_black % 256)
+    a := fmax(0.0, fmin(1.0, 1.0 - gap.to_float() / 765.0))
+    if a <= 0.0
+        return [0.0, 0.0, 0.0, 0.0]
+    [
+        (on_black / 65536).to_float() / a,
+        (on_black / 256 % 256).to_float() / a,
+        (on_black % 256).to_float() / a,
+        a,
+    ]
+
+## The most rectangles one blurred shadow is drawn in.
+SHADOW_STEPS := 4
+
+## The first outer `box-shadow` of a box at (`x`, `y`, `w`, `h`) with corner
+## radius `r`, over `under`, drawn before its background (CSS Backgrounds 3
+## §7.1): rectangles from the blur's outer edge in, each a share of the
+## shadow's opacity, since the host has no blur. An `inset` shadow draws
+## nothing here.
+fn shadow_ops(v str, x float, y float, w float, h float, r float, under int, st St) List[draw.Op]
+    first := top_commas(v)[0]
+    if first.contains("inset") or first.trim() == "none"
+        return []
+    mut lens := List[float]()
+    mut ink := List[str]()
+    for t in tokens(first)
+        if lens.len() < 4
+            if x0 := length(t, st.size, 0.0)
+                if t.chars()[0].is_digit() or t.starts_with("-") or t.starts_with(".")
+                    lens.push(x0)
+                    continue
+        ink.push(t)
+    if lens.len() < 2
+        return []
+    blur := if lens.len() > 2 then fmax(lens[2], 0.0) else 0.0
+    spread := if lens.len() > 3 then lens[3] else 0.0
+    c := rgba_of(with_current(if ink.len() > 0 then ink.join(" ") else "currentcolor", st.color))
+    a := c[3] * fmin(st.fade, 1.0)
+    if a < 0.01
+        return []
+    steps := if blur < 1.0 then 1 else SHADOW_STEPS
+    share := 1.0 - (1.0 - a).pow(1.0 / steps.to_float())
+    mut out := List[draw.Op]()
+    mut below := under
+    for i in 0..steps
+        ## From half the blur outside the spread edge to half inside.
+        reach := if steps
+            == 1 then spread else spread + blur * (0.5 - i.to_float() / (steps - 1).to_float())
+        col := mix(
+            c[0].round().to_int(),
+            c[1].round().to_int(),
+            c[2].round().to_int(),
+            share,
+            below,
+        ) else below
+        below = col
+        rx := x + lens[0] - reach
+        ry := y + lens[1] - reach
+        rw := w + 2.0 * reach
+        rh := h + 2.0 * reach
+        if rw > 0.0 and rh > 0.0
+            out.extend(rounded(rx, ry, rw, rh, fmax(r + reach, 0.0), col))
+    out
+
+## A colour stop of a linear gradient: its place on the gradient line in
+## pixels (negative until placed) and its premultiplied channels, 0 to 255,
+## with its opacity, 0 to 1.
+struct Stop
+    at float
+    r float
+    g float
+    b float
+    a float
+
+## The most bands a gradient is drawn in.
+MAX_BANDS := 96
+
+## A `linear-gradient(...)` over the box (`x`, `y`, `w`, `h`) as bands of
+## solid colour (the host fills only rectangles) over `under`: the axis
+## nearest its direction (`to bottom` by default, CSS Images 3 §3.1), its
+## stops placed as written and the rest spread between them (§3.4.3),
+## colours mixed premultiplied (CSS Images 4 §3.5.2). Empty when it has
+## fewer than two stops Garlic reads.
+fn gradient_bands(v str, under int, x float, y float, w float, h float, st St) List[draw.Op]
+    at := v.find("(") else return []
+    inner := v.slice(at + 1, v.chars().len()).trim()
+    body := inner.strip_suffix(")") else inner
+    mut parts := top_commas(body)
+    mut deg := 180.0
+    first := parts[0].trim().to_lower()
+    if first.starts_with("to ")
+        deg = if first.contains("top") then 0.0 elif first.contains("right")
+            and not first.contains("bottom") then 90.0 elif first.contains("left")
+            and not first.contains("bottom") then 270.0 else 180.0
+        parts = parts[1..]
+    elif first.ends_with("deg")
+        deg = (first.strip_suffix("deg") else "180").to_float() else 180.0
+        parts = parts[1..]
+    elif first.ends_with("turn")
+        deg = 360.0 * ((first.strip_suffix("turn") else "0.5").to_float() else 0.5)
+        parts = parts[1..]
+    ## The nearest axis: 0 up, 1 right, 2 down, 3 left.
+    axis := ((deg / 90.0).round().to_int() % 4 + 4) % 4
+    len := if axis == 1 or axis == 3 then w else h
+    if len < 1.0
+        return []
+    mut stops := List[Stop]()
+    for part in parts
+        ts := tokens(part)
+        if ts.len() == 0
+            continue
+        mut ink := List[str]()
+        mut places := List[float]()
+        for t in ts
+            if p := length(t, st.size, len)
+                if t.chars()[0].is_digit()
+                    or t.starts_with("-")
+                    or t.starts_with(".")
+                    or t.starts_with("calc(")
+                    places.push(p)
+                    continue
+            ink.push(t)
+        if ink.len() == 0
+            continue
+        c := with_current(ink.join(" "), st.color)
+        mut stop := Stop(at: -1.0, r: 0.0, g: 0.0, b: 0.0, a: 0.0)
+        ## Over black a colour is its premultiplied channels; over white
+        ## too, its opacity shows. None either way: transparent.
+        if on_black := color_over(c, 0)
+            on_white := color_over(c, 0xffffff) else on_black
+            gap := (on_white / 65536 - on_black / 65536)
+                + (on_white / 256 % 256 - on_black / 256 % 256)
+                + (on_white % 256 - on_black % 256)
+            stop.r = (on_black / 65536).to_float()
+            stop.g = (on_black / 256 % 256).to_float()
+            stop.b = (on_black % 256).to_float()
+            stop.a = fmax(0.0, fmin(1.0, 1.0 - gap.to_float() / 765.0))
+        if places.len() == 0
+            stops.push(stop)
+        for p in places
+            stop.at = p
+            stops.push(stop)
+    n := stops.len()
+    if n < 2
+        return []
+    if stops[0].at < 0.0
+        stops[0].at = 0.0
+    if stops[n - 1].at < 0.0
+        stops[n - 1].at = len
+    ## Each stop at least as far as the one before; unplaced runs spread
+    ## evenly between their placed neighbours.
+    mut k := 1
+    while k < n
+        if stops[k].at >= 0.0
+            stops[k].at = fmax(stops[k].at, stops[k - 1].at)
+            k += 1
+            continue
+        mut e := k
+        while stops[e].at < 0.0
+            e += 1
+        stops[e].at = fmax(stops[e].at, stops[k - 1].at)
+        span := stops[e].at - stops[k - 1].at
+        for j in k..e
+            stops[j].at = stops[k - 1].at + span * (j - k + 1).to_float() / (e - k + 1).to_float()
+        k = e + 1
+    step := fmax(2.0, (len / MAX_BANDS.to_float()).ceil())
+    mut out := List[draw.Op]()
+    mut from := 0.0
+    mut last := -1
+    while from < len
+        size := fmin(step, len - from)
+        mid := from + size / 2.0
+        ## `mid` along the line from its start: the axis's far end for `to
+        ## top` and `to left`.
+        along := if axis == 0 or axis == 3 then len - mid else mid
+        c := stop_color(stops, along, under)
+        if c == last and out.len() > 0
+            match out[out.len() - 1]
+                Rect(rx, ry, rw, rh, rc) =>
+                    out[out.len() - 1] = if axis == 1 or axis == 3 then draw.Op.Rect(
+                        x: rx,
+                        y: ry,
+                        w: rw + size,
+                        h: rh,
+                        color: rc,
+                    ) else draw.Op.Rect(x: rx, y: ry, w: rw, h: rh + size, color: rc)
+                _ => out = out
+        else
+            mut ink := c
+            if st.fade < 0.98
+                ink = mix(c / 65536, c / 256 % 256, c % 256, st.fade, under) else under
+            out.push(
+                if axis == 1 or axis == 3 then draw.Op.Rect(
+                    x: x + from,
+                    y: y,
+                    w: size,
+                    h: h,
+                    color: ink,
+                ) else draw.Op.Rect(x: x, y: y + from, w: w, h: size, color: ink),
+            )
+        last = c
+        from += size
+    out
+
+## The colour of the gradient `stops` at `at` pixels along its line, over
+## `under`.
+fn stop_color(stops List[Stop], at float, under int) int
+    n := stops.len()
+    mut lo := stops[0]
+    mut hi := stops[0]
+    if at >= stops[n - 1].at
+        lo = stops[n - 1]
+        hi = lo
+    elif at > stops[0].at
+        for k in 1..n
+            if stops[k].at >= at
+                lo = stops[k - 1]
+                hi = stops[k]
+                break
+    t := if hi.at > lo.at then (at - lo.at) / (hi.at - lo.at) else 0.0
+    a := lo.a + (hi.a - lo.a) * t
+    ## Premultiplied channels, then over `under`.
+    r := lo.r + (hi.r - lo.r) * t
+    g := lo.g + (hi.g - lo.g) * t
+    b := lo.b + (hi.b - lo.b) * t
+    ur := (under / 65536).to_float()
+    ug := (under / 256 % 256).to_float()
+    ub := (under % 256).to_float()
+    nr := (r + ur * (1.0 - a)).round().to_int().max(0).min(255)
+    ng := (g + ug * (1.0 - a)).round().to_int().max(0).min(255)
+    nb := (b + ub * (1.0 - a)).round().to_int().max(0).min(255)
+    nr * 65536 + ng * 256 + nb
 
 ## `color` over the rounded rectangle (`x`, `y`, `w`, `h`) with corners of
 ## radius `r`: a few strips, since the host fills only rectangles.
@@ -2115,6 +2401,8 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
             viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
             self.root_px,
         )
+        if v == INVALID_VAR
+            continue
         if css.is_pending(v)
             v = css.resolve_pending(k, v) else continue
         if v.contains("light-dark(")
@@ -2246,8 +2534,12 @@ fn Ctx.cascaded(mut self, id int) Map[str, str]
     self.cascades[id] = r
     r
 
-## The value a custom property in a reference cycle computes to: `subst_at`
-## takes a `var()`'s fallback for it (CSS Variables 1 §2.3).
+## The value of a guaranteed-invalid custom property (CSS Variables 1
+## §2.2, §2.3, §3): one in a reference cycle, one declared `initial` (the
+## csstools `light-dark()` toggle on mdn), or one naming an invalid or
+## missing property with no fallback. A `var()` of it takes its fallback;
+## a property whose value holds it is invalid at computed-value time and
+## is dropped.
 INVALID_VAR := "<invalid custom property>"
 
 ## Resolves the element's own custom property `k` from its declared values
@@ -2267,7 +2559,7 @@ fn Ctx.own_var(mut self, k str, raw Map[str, str], mut own Map[str, str], mut bu
     busy.remove(k)
     if (own.get(k) else "") == INVALID_VAR
         return
-    own[k] = self.subst_at(v, own, up)
+    own[k] = if v.trim() == "initial" then INVALID_VAR else self.subst_at(v, own, up)
 
 ## The custom property names `v`'s `var()`s name, in order.
 fn var_names(v str) List[str]
@@ -2336,7 +2628,9 @@ fn Ctx.var_value(mut self, owner int, name str) str?
 
 ## `v` with each `var(--x)` and `var(--x, fallback)` replaced: from `own`
 ## first (the element's own earlier declarations), then from the scope of
-## declaring element `owner`.
+## declaring element `owner`. A custom property declared `initial` (the
+## csstools `light-dark()` toggle on mdn) is `INVALID_VAR`, and so is a
+## value that names one without a fallback.
 fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
     if not v.contains("var(")
         return v
@@ -2363,14 +2657,16 @@ fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
         stop := if comma >= 0 then comma else close
         name := out.slice(at + 4, stop).trim()
         fallback := if comma >= 0 then out.slice(comma + 1, close).trim() else ""
-        mut val := fallback
+        mut val := if comma >= 0 then fallback else INVALID_VAR
         if mine := own.get(name)
             val = mine
         elif found := self.var_value(owner, name)
             val = found
-        if val == INVALID_VAR
+        if val.contains(INVALID_VAR) and comma >= 0
             val = fallback
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
+    if out.contains(INVALID_VAR)
+        return INVALID_VAR
     out
 
 fn Ctx.is_block(mut self, id int, cs Map[str, str]) bool
@@ -4046,6 +4342,41 @@ fn Ctx.control_atom(mut self, id int, st St) Atom?
     a.node = id
     a
 
+## The paint the page's style sheets give the elements inside `<svg>`
+## `id`, by node: only those with one of `SVG_PAINT` set.
+fn Ctx.svg_styles(mut self, id int) Map[int, Map[str, str]]
+    mut out := Map[int, Map[str, str]]()
+    mut queue := [c for c in self.d.nodes[id].children]
+    mut i := 0
+    while i < queue.len() and i < 20000
+        n := queue[i]
+        i += 1
+        if self.d.nodes[n].kind != Element
+            continue
+        cs := self.element_style(n)
+        mut mine := Map[str, str]()
+        for k in SVG_PAINT
+            if v := cs.get(k)
+                mine[k] = v
+        if mine.len() > 0
+            out[n] = mine
+        for c in self.d.nodes[n].children
+            queue.push(c)
+    out
+
+## The properties `svg_styles` passes to the SVG painter.
+SVG_PAINT := [
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "opacity",
+    "display",
+    "visibility",
+    "color",
+]
+
 ## An inline `<svg>` as a picture atom: its size from `width`/`height` (the
 ## attribute or the style), else its `viewBox`, else 24 points; none when
 ## it draws nothing.
@@ -4080,12 +4411,13 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
         h = 0.0
     key := "svg:{id}:{w.round().to_int()}x{h.round().to_int()}:{st.color.to_hex()}"
     if not self.svgs.contains(key)
-        bm := images.svg_render(
+        bm := images.svg_render_styled(
             self.d,
             id,
             w.round().to_int().max(1),
             h.round().to_int().max(1),
             st.color,
+            self.svg_styles(id),
         ) else
             ## A picture in it (`<image>`, an avatar) is not drawn here: its
             ## place is kept, empty, rather than stood for by a label.
@@ -4333,10 +4665,12 @@ fn Ctx.gen_style(mut self, id int, which int) Map[str, str]
     ) else css.cascade_rules(self.d, id, self.afters, self.prep)
     for k in r.keys()
         if not k.starts_with("--")
-            pcs[k] = rem_px(
+            v := rem_px(
                 viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
                 self.root_px,
             )
+            if v != INVALID_VAR
+                pcs[k] = v
     self.gens[key] = pcs
     pcs
 
@@ -5666,12 +6000,17 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             bottom - top,
         ) * (0.0 - bx.radius) / 100.0 else bx.radius
         uniform := bx.bt == bx.br and bx.br == bx.bb and bx.bb == bx.bl
-        if radius >= 1.0 and uniform and slot >= 0
+        clear_ring := bx.bg == none and (bx.bt <= 0.0 or bx.bclear != 0)
+        if radius >= 1.0 and uniform and slot >= 0 and clear_ring
+            ## A clear rounded border on no background: nothing to draw
+            ## (the slot stays an empty rectangle).
+            slot = slot
+        elif radius >= 1.0 and uniform and slot >= 0
             ## Rounded corners: an outer shape in the border colour and an
             ## inner one in the fill, before the children.
             fill := st.under
             mut shape := List[draw.Op]()
-            if bx.bt > 0.0
+            if bx.bt > 0.0 and bx.bclear == 0
                 shape.extend(rounded(
                     left,
                     top,
@@ -5695,7 +6034,21 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 self.ops.insert(slot + k, shape[k])
             self.layers_moved(slot, shape.len() - 1)
         else
-            if slot >= 0 and bx.bg != none
+            bands := if bx.grad != "" then gradient_bands(
+                bx.grad,
+                bx.grad_under,
+                left,
+                top,
+                border_w,
+                bottom - top,
+                st,
+            ) else List[draw.Op]()
+            if slot >= 0 and bands.len() > 0
+                self.ops[slot] = bands[0]
+                for k in 1..bands.len()
+                    self.ops.insert(slot + k, bands[k])
+                self.layers_moved(slot, bands.len() - 1)
+            elif slot >= 0 and bx.bg != none
                 self.ops[slot] = draw.Op.Rect(
                     x: left,
                     y: top,
@@ -5705,9 +6058,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 )
             if paints and not bare
                 ink := tint(bx.bcolor, st)
-                if bx.bt > 0.0
+                if bx.bt > 0.0 and (bx.bclear & 1) == 0
                     self.ops.push(draw.Op.Rect(x: left, y: top, w: border_w, h: bx.bt, color: ink))
-                if bx.bb > 0.0
+                if bx.bb > 0.0 and (bx.bclear & 4) == 0
                     self.ops.push(draw.Op.Rect(
                         x: left,
                         y: bottom - bx.bb,
@@ -5715,7 +6068,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                         h: bx.bb,
                         color: ink,
                     ))
-                if bx.bl > 0.0
+                if bx.bl > 0.0 and (bx.bclear & 8) == 0
                     self.ops.push(draw.Op.Rect(
                         x: left,
                         y: top,
@@ -5723,7 +6076,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                         h: bottom - top,
                         color: ink,
                     ))
-                if bx.br > 0.0
+                if bx.br > 0.0 and (bx.bclear & 2) == 0
                     self.ops.push(draw.Op.Rect(
                         x: left + border_w - bx.br,
                         y: top,
@@ -5731,6 +6084,21 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                         h: bottom - top,
                         color: ink,
                     ))
+        if slot >= 0 and paints and not bare and bx.bg != none
+            if v := cs.get("box-shadow")
+                shadow := shadow_ops(
+                    v,
+                    left,
+                    top,
+                    border_w,
+                    bottom - top,
+                    radius,
+                    bx.grad_under,
+                    st,
+                )
+                for k in 0..shadow.len()
+                    self.ops.insert(slot + k, shadow[k])
+                self.layers_moved(slot, shadow.len())
         self.pend = bx.mb
     else
         self.pend = collapse(self.pend, bx.mb)
@@ -8674,6 +9042,85 @@ fn run_with(s Scene, word str) str
     assert_near(r[0], 200.0, 1.0)
     assert_near(r[1], l[1], 0.5)
     assert_eq(run_with(s, "before"), "before inside after")
+
+## The colours of the scene's rectangles, in order.
+fn rect_colors(s Scene) List[int]
+    mut out := List[int]()
+    for op in s.ops
+        match op
+            Rect(_, _, _, _, c) => out.push(c)
+            Text | Str | Pic | Clip | Unclip => continue
+    out
+
+@test fn a_linear_gradient_is_drawn_in_bands_from_stop_to_stop()
+    src := "<style>body \{ margin: 0 } div \{ height: 100px; background: linear-gradient(to bottom, #ff0000, #0000ff) } p \{ height: 50px; margin: 0; background: linear-gradient(90deg, #ffffff 0 50%, #0000 100%) }</style><div></div><p></p>"
+    cs := rect_colors(test_scene(src, 200.0))
+    ## The red end on top, the blue at the bottom, mixes between.
+    reds := [c for c in cs if c / 65536 >= 240 and c % 256 > 0 and c % 256 < 16]
+    blues := [c for c in cs if c % 256 >= 240 and c / 65536 > 0 and c / 65536 < 16]
+    assert(reds.len() > 0 and blues.len() > 0)
+    assert(cs.len() > 20)
+    ## White fading to transparent over the white page stays white, never black.
+    assert(not cs.contains(0x000000))
+
+@test fn a_clear_border_keeps_its_width_and_draws_nothing()
+    src := "<style>body \{ margin: 0; color: #ff0000 } button \{ border-width: 1px 1px medium; border-style: solid solid none; border-color: rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) currentcolor; background: none; padding: 0 } i \{ display: block; border: 2px solid #0000; height: 4px } </style><button>go</button><i></i>"
+    s := test_scene(src, 200.0)
+    cs := rect_colors(s)
+    assert(not cs.contains(0x000000))
+    assert(not cs.contains(0xff0000))
+    assert_near(text_at(s, "go")[0], 1.0, 0.6)
+
+@test fn a_custom_property_declared_initial_takes_the_fallback()
+    src := "<style>:root \{ --off: initial; --on: var(--off) #00ff00; --c: var(--on, #ff0000) } body \{ margin: 0 } div \{ height: 10px; background: var(--c) }</style><div></div>"
+    assert(rect_colors(test_scene(src, 100.0)).contains(0xff0000))
+    ## Declared after the one that names it, on the same element.
+    later := "<style>:root \{ --text: var(--toggle, var(--black)); --toggle: var(--off) #ffffff; --off: initial; --black: #0000ff } body \{ margin: 0 } div \{ height: 10px; background: var(--text) }</style><div></div>"
+    assert(rect_colors(test_scene(later, 100.0)).contains(0x0000ff))
+
+@test fn a_box_shadow_is_drawn_under_the_box_and_fades_out()
+    src := "<style>body \{ margin: 0 } div \{ margin: 20px; height: 40px; background: #ffffff; box-shadow: 0 4px 8px rgba(0, 0, 0, .5) }</style><div></div>"
+    cs := rect_colors(test_scene(src, 200.0))
+    greys := [c for c in cs if c != 0xffffff and c / 65536 == c % 256]
+    assert(greys.len() >= 3)
+    ## The darkest share is under the box, the lightest at the blur's edge.
+    assert(greys[greys.len() - 1] < greys[0])
+    inset := "<style>body \{ margin: 0 } div \{ height: 40px; background: #ffffff; box-shadow: inset 0 0 4px #000 }</style><div></div>"
+    assert([c for c in rect_colors(test_scene(inset, 200.0)) if c != 0xffffff].len() == 0)
+
+@test fn an_inline_svg_takes_the_page_css_of_its_paths()
+    ## Tailwind's `hidden` on a path hides it; a class paints another.
+    src := "<style>body \{ margin: 0 } .hidden \{ display: none } .red \{ fill: #ff0000 }</style><svg width=10 height=10 viewBox='0 0 10 10'><path class=red d='M0 0H10V10H0Z'/><path class=hidden fill='#0000ff' d='M0 0H10V10H0Z'/></svg>"
+    s := test_scene(src, 100.0)
+    mut found := false
+    for k in s.bits.keys()
+        if k.starts_with("svg:")
+            data := s.bits[k].data
+            found = data != ""
+    assert(found)
+
+@test fn a_row_flex_item_is_painted_as_tall_as_its_line()
+    src := "<style>body \{ margin: 0 } .r \{ display: flex } .a \{ height: 300px; width: 100px; background: #ff0000 } .b \{ flex: 1; background: #00ff00; border-bottom: 2px solid #0000ff } .c \{ align-self: start; width: 20px; background: #ffff00 }</style><div class=r><div class=a></div><div class=b>x</div><div class=c>y</div></div>"
+    s := test_scene(src, 600.0)
+    g := rect_in(s, 0x00ff00)
+    assert_near(g[3], 300.0, 0.5)
+    assert_near(rect_in(s, 0x0000ff)[1], 298.0, 0.5)
+    assert(rect_in(s, 0xffff00)[3] < 30.0)
+
+@test fn a_fixed_box_anchored_by_bottom_sits_on_the_windows_bottom()
+    src := "<style>body \{ margin: 0 } .f \{ position: fixed; right: 10px; bottom: max(3vw, env(safe-area-inset-bottom, 0px)); width: 50px; height: 20px; background: #ff0000 }</style><p>hello</p><div class=f></div>"
+    d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), 400.0, 600.0, false)
+    s := layout_env(d, "file:///t.html", 400.0, 600.0, all, {}, {}, -1)
+    r := rect_in(s, 0xff0000)
+    assert_near(r[0], 340.0, 0.5)
+    assert_near(r[1], 600.0 - 12.0 - 20.0, 0.5)
+
+@test fn a_min_height_column_grows_its_row_and_the_row_centres_in_its_items()
+    src := "<style>body \{ margin: 0 } .p \{ display: flex; flex-direction: column; min-height: 400px } .r \{ display: flex; flex: 1 } .b \{ flex: 1; display: flex; align-items: center; background: #00ff00 } .c \{ width: 50px; height: 50px; background: #0000ff } .f \{ height: 40px }</style><div class=p><div class=r><div class=b><div class=c></div></div></div><div class=f>foot</div></div>"
+    s := test_scene(src, 400.0)
+    assert_near(rect_in(s, 0x00ff00)[3], 360.0, 0.5)
+    assert_near(rect_in(s, 0x0000ff)[1], 155.0, 0.5)
 
 @test fn flex_one_shares_the_row_equally_whatever_the_content()
     src := """
