@@ -28,6 +28,14 @@ xvfb-run -a -s "-screen 0 ${w}x$((h + chrome_h + 6))x24 -nolisten tcp" bash -c '
     if grep -q "timings: nav.total" "$tmp/app.log" 2>/dev/null; then loaded=1; break; fi
     sleep 0.25
   done
+  # Garlic lays the page out again for the WIDTH the window was given; a big page (the
+  # frozen stackoverflow) takes seconds, and the screen does not change meanwhile. Wait
+  # until its CPU time stops growing (under 0.1 s in a second) before comparing pictures.
+  cpu() { awk "{ print \$14 + \$15 }" "/proc/$pid/stat" 2>/dev/null || echo 0; }
+  for _ in $(seq 1 "${PARITY_WAIT:-40}"); do
+    c0="$(cpu)"; sleep 1; c1="$(cpu)"
+    [ $((c1 - c0)) -lt 10 ] && break
+  done
   prev=""; same=0
   need=$([ "$loaded" = 1 ] && echo 2 || echo 3)
   for i in $(seq 1 "${PARITY_WAIT:-40}"); do
