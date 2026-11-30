@@ -198,6 +198,12 @@ BC_RETHROW := 104
 BC_APPEND := 105
 ## FLATTEN r: before a read of a binding that `APPEND`s: a rope becomes its string.
 BC_FLATTEN := 106
+## SUPERCALL d f argc n: `super(...)` (§13.3.7.1), the arguments from f+2.
+BC_SUPERCALL := 107
+## SUPERCALLSPREAD d f n: the arguments are an array in f+2.
+BC_SUPERCALLSPREAD := 108
+## SUPERGET d k: `super[k]` (§13.3.7.1), k a key string, `this` the receiver.
+BC_SUPERGET := 109
 
 ## Binding kinds.
 K_VAR := 0
@@ -892,8 +898,9 @@ fn expr_native(e syntax.Expr) bool
             if optional
                 return false
             match callee
-                Super | Chain => false
-                Member => member_simple(callee)
+                Super => true
+                Chain => false
+                Member => member_simple(callee) or super_member(callee)
                 Paren(inner, _) =>
                     match inner
                         Member => member_simple(inner)
@@ -901,7 +908,7 @@ fn expr_native(e syntax.Expr) bool
                             true
                 Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | PrivName | Yield | Await =>
                     true
-        Member => member_simple(e)
+        Member => member_simple(e) or super_member(e)
 
 ## An optional chain the compiler handles: member and call links with no
 ## `super` and no private name, over any object.
@@ -1020,6 +1027,23 @@ fn member_simple(e syntax.Expr) bool
                     true
         Paren(inner, _) => member_simple(inner)
         Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
+            false
+
+## `super.x` or `super[x]`, not optional, with no private name.
+fn super_member(e syntax.Expr) bool
+    match e
+        Member(object, prop, _, optional, _) =>
+            if optional
+                return false
+            match prop
+                PrivName => return false
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | Yield | Await =>
+                    _ := 0
+            match object
+                Super => true
+                Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                    false
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
             false
 
 fn ident_of(e syntax.Expr) str?
@@ -1603,6 +1627,9 @@ fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
             self.call_args(BC_NEW, BC_NEWSPREAD, args, f, d, expr_text_of(callee))?
             self.top = mark
         Member(object, prop, computed, _, _) =>
+            if super_member(e)
+                self.super_get(prop, computed, d)?
+                return
             mark := self.top
             if c := member_parts(e)
                 b := self.operand(c.object)?
@@ -1700,6 +1727,21 @@ fn Gen.yield_op(mut self, d int, s int)
     at := self.here() - 1
     self.return_reg(d)
     self.land(at)
+
+## `super.key` or `super[prop]` into `d`.
+fn Gen.super_get(mut self, prop syntax.Expr, computed bool, d int) ! Refused
+    mark := self.top
+    k := self.temp()
+    if computed
+        self.emit2(BC_TOKEY, k, self.operand(prop)?)
+    else
+        key := match prop
+            Ident(n, _) => n
+            Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                return refuse("super key")
+        self.emit2(BC_LOADK, k, self.konst(Value.Str(key)))
+    self.emit2(BC_SUPERGET, d, k)
+    self.top = mark
 
 ## Whether register `r` belongs to a variable (not a temporary).
 fn Gen.is_binding_reg(self, r int) bool
@@ -2135,6 +2177,24 @@ fn Gen.make_closure(mut self, f syntax.Func, kind str, d int, home int, named bo
 fn Gen.call(mut self, callee syntax.Expr, args List[syntax.Expr], d int) ! Refused
     mark := self.top
     f := self.temps(2)
+    match callee
+        Super =>
+            self.call_args(BC_SUPERCALL, BC_SUPERCALLSPREAD, args, f, d, "super")?
+            self.top = mark
+            return
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+            _ := 0
+    if super_member(callee)
+        match callee
+            Member(_, prop, computed, _, _) =>
+                self.super_get(prop, computed, f)?
+                self.top = f + 2
+                self.expr(syntax.Expr.This(syntax.expr_pos(callee)), f + 1)?
+                self.call_args(BC_CALL, BC_CALLSPREAD, args, f, d, expr_text_of(callee))?
+                self.top = mark
+                return
+            Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | Paren | PrivName | Yield | Await =>
+                return refuse("super call")
     if c := member_parts(callee)
         self.expr(c.object, f + 1)?
         self.top = f + 2
@@ -2903,10 +2963,18 @@ pub fn compile_function(f syntax.Func, chain ref SChain?, derived bool) ref BCod
     nparams := f.params.len()
     g.top = nparams
     g.nregs = nparams
+    mut has_default := false
+    for p in f.params
+        match p
+            PatDefault => has_default = true
+            PatId | PatTarget | PatObj | PatArr => _ := 0
     for i in 0..nparams
         if n := param_name(f.params[i])
             if simple_param(f.params[i])
-                g.declare(n, K_PARAM, i)
+                j := g.declare(n, K_PARAM, i)
+                if has_default
+                    # Read with a dead-zone check until it is bound.
+                    g.scopes[0].inited[j] = false
                 continue
         for n in pattern_names(f.params[i])
             g.declare(n, K_PARAM, -1)
@@ -2938,11 +3006,22 @@ pub fn compile_function(f syntax.Func, chain ref SChain?, derived bool) ref BCod
     if f.rest != none
         rest_t = g.temp()
         g.emit2(BC_REST, rest_t, nparams)
-    # Parameters, in order (§10.2.11).
+    # Parameters, in order (§10.2.11). With a default value among them, a
+    # later parameter is in its dead zone while an earlier default runs:
+    # the arguments wait in temporaries.
+    mut arg_t := -1
+    if has_default
+        arg_t = g.temps(nparams)
+        for i in 0..nparams
+            if simple_param(f.params[i])
+                g.emit2(BC_MOVE, arg_t + i, i)
+                g.emit1(BC_LOADTDZ, i)
     for i in 0..nparams
         p := f.params[i]
         if simple_param(p)
             n := param_name(p) else ""
+            if arg_t >= 0
+                g.emit2(BC_MOVE, i, arg_t + i)
             match p
                 PatDefault(_, value, _) =>
                     g.emit2(BC_JNOTUNDEF, i, -1)

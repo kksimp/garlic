@@ -245,7 +245,9 @@ walker as before, so correctness never depends on it.
   await` and `yield*` in an async generator keep the function on the tree
   walker.
 - *Class constructors* compile; a derived one reads `this` from its scope,
-  which `super(...)` (a fallback) binds. They are called through
+  which `super(...)` (`SUPERCALL`) binds; `super.x` and `super.m()` are
+  `SUPERGET`. While a default value runs, the later parameters are in
+  their dead zone (the arguments wait in temporaries). They are called through
   `Vm.construct` (`slow_call`), which runs the field initialisers.
 - *Strings built with `+=`*: a `+=` on a register binding whose string
   passes 2 KB makes a rope (`APPEND`: the pieces in an internal object no
@@ -265,7 +267,7 @@ walker as before, so correctness never depends on it.
   `break` or `continue` inside sets a completion register and goes through
   the `finally`).
 - *Fallbacks.* An expression or statement the compiler does not handle yet
-  (classes, `super`, pattern assignment, tagged templates, ...) is one
+  (class expressions, pattern assignment, tagged templates, ...) is one
   instruction that the tree walker runs in the current scope; the names in
   it are then kept in `Env` slots. Whole functions stay on the tree walker
   for `with`, direct `eval`, `break` or `continue` out of a fallback
@@ -279,7 +281,8 @@ walker as before, so correctness never depends on it.
   limit and the deadline mean the same. (The tree walker's generator
   machine also counts its own instructions, so a compiled generator counts
   a little fewer.)
-- `GARLIC_BC_DEBUG=1` prints refused functions and compiles over 20 ms.
+- `GARLIC_BC_DEBUG=1` prints refused functions, compiles over 20 ms and
+  each fallback node as it runs (`bcfallback KIND LINE:COL FUNCTION`).
 Rejected: a stack machine (more instructions per statement, each a
 dispatch); keeping names in compiled scopes and looking them up (the cost
 being removed); compiling every function eagerly (most of a bundle never
