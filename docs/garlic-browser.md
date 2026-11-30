@@ -560,7 +560,7 @@ module lays the document out in CSS pixels, with no cells:
   within `min-width` and `max-width`), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
-  `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it) except on a table cell, where it is a least height, a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
+  `min-content`/`max-content` tracks do not stretch (a `min-content` track takes its items' narrowest layout), nor do auto tracks under a `justify-content` other than `normal`/`stretch`, which places them; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it) except on a table cell, where it is a least height, a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
   (floats, inline-blocks, cells) that take `min-width` as a floor and stop
   at `max-width`, a `display: table` element with a `table-caption` child
   as wide as its other children, floats per block formatting context
@@ -600,7 +600,9 @@ module lays the document out in CSS pixels, with no cells:
   also `translateX/Y`, `translate3d`, `matrix`) move a laid-out box; one moved
   wholly off the page's side is not drawn (parked menus). Absolutes without
   `width` shrink to fit; a percentage `top` is of the containing block's
-  height, also for a box inside static blocks (the late pass looks through them). Paint order: positioned and transformed boxes are layers, sorted
+  height, also for a box inside static blocks (the late pass looks through them); `top` and `bottom`
+  with no `height` stretch the box between them, and a percentage `height` or `min-height` is of the
+  positioned ancestor's height (laid in the late pass when only that knows it). Paint order: positioned and transformed boxes are layers, sorted
   stably by `z-index` within stacking contexts after the display list is
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
   `auto` margins on flex items take the free space. A fixed box anchored
