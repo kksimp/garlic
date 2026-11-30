@@ -40,7 +40,8 @@ DuckSans), while Garlic loaded them; that cost mdn about 30 parity points. Pages
 - A final status of 429 or 503 is retried once (hn answers 503 after many fetches in a short time).
 - A row is `ref-invalid` (left out of the mean, reason printed) when the final status is not 200, the
   page has under 20 words, or the site is in `exclude.txt`: amazon (an interstitial that needs a click, in
-  every browser) and github (this container's proxy blocks github.com for Garlic).
+  every browser) and github (std.net traps out of memory on github.com through this container's proxy:
+  an ail runtime bug, see exclude.txt).
 - Words: every visible word (`\S+`) of the DOM and open shadow trees, with its exact x and width, cut by
   the overflow clips that contain it (`<body>` overflow is the viewport's; fixed and absolute boxes escape
   static ancestors' clips). Boxes: every element with a size, in document order, by tag path

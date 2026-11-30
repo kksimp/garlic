@@ -198,6 +198,17 @@ fn image_options() net.Options
     mut o := options()
     o.headers["accept"] = "image/webp,image/apng,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5"
     o.headers.remove("accept-encoding")
+    ## Fetch Metadata: `images.job` adds the site per address.
+    o.headers["sec-fetch-mode"] = "no-cors"
+    o.headers["sec-fetch-dest"] = "image"
+    o
+
+## The headers for a web font (CSS Fonts §4.9: a CORS request).
+fn font_options() net.Options
+    mut o := image_options()
+    o.headers["accept"] = "*/*"
+    o.headers["sec-fetch-mode"] = "cors"
+    o.headers["sec-fetch-dest"] = "font"
     o
 
 ## The text of `url`: `http` and `https` through `net.request` (which
@@ -382,6 +393,9 @@ fn fetch_got(
             navigation,
             true,
             cond_headers(have, url),
+            ## Besides documents, only classic scripts come this way
+            ## (`script_source`).
+            "no-cors script",
             mut cj,
             perf,
         )
@@ -468,6 +482,8 @@ struct Want
     body str = ""
     ctype str = ""
     creds bool = true
+    ## Its Fetch mode and destination (`walk_on`).
+    meta str = "no-cors script"
 
 ## A `Walked` for a request no lane got to (a lane that trapped).
 fn not_fetched(url str) Walked
@@ -494,7 +510,7 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
         w := wants[0]
         s := page.scheme(w.url)
         if s == "http" or s == "https"
-            return [walk("GET", w.url, "", "", w.from, false, true, w.cond, mut cj, perf)]
+            return [walk("GET", w.url, "", "", w.from, false, true, w.cond, w.meta, mut cj, perf)]
         return [file_walk(w.url)]
     queue := Channel[int](n)
     for k in 0..n
@@ -585,6 +601,7 @@ fn text_lane(
                 false,
                 w.creds,
                 w.cond,
+                w.meta,
                 true,
                 mut own,
                 nt,
@@ -708,7 +725,7 @@ fn run_job(job BgJob) Fetched
         mut cj := job.cj
         walked = fetch_many(job.wants, mut cj, new_perf())
     elif job.kind == 2
-        fonts := images.fetch_bytes(job.urls, job.from, job.cj, image_options())
+        fonts := images.fetch_bytes(job.urls, job.from, job.cj, font_options())
         return Fetched(
             serial: job.serial,
             kind: 2,
@@ -746,17 +763,19 @@ fn file_walk(url str) Walked
 fn fetch_gots(
     urls List[str],
     from str,
+    meta str,
     mut cj jar.Jar,
     mut cache Map[str, Cached],
     perf ref Perf,
 ) List[Got]
-    fetch_gots_with(urls, from, mut cj, mut cache, perf, {})
+    fetch_gots_with(urls, from, meta, mut cj, mut cache, perf, {})
 
 ## `fetch_gots`, taking the answers fetched ahead in the background
 ## (`Background`) from `pre` by address instead of asking again.
 fn fetch_gots_with(
     urls List[str],
     from str,
+    meta str,
     mut cj jar.Jar,
     mut cache Map[str, Cached],
     perf ref Perf,
@@ -778,7 +797,7 @@ fn fetch_gots_with(
                 tally(perf, "cache.fresh", 1)
                 out[i] = Got(url: h.final_url, text: h.text, ok: true, status: 0)
                 continue
-        wants.push(Want(url: u, from: from, cond: cond_headers(have, u)))
+        wants.push(Want(url: u, from: from, cond: cond_headers(have, u), meta: meta))
         slots.push(i)
         haves.push(have)
     mut got := List[Walked]()
@@ -873,12 +892,13 @@ fn walk(
     navigation bool,
     creds bool,
     extra Map[str, str],
+    meta str,
     mut cj jar.Jar,
     perf ref Perf,
 ) Walked
     nt := images.new_tally()
     t0 := time.now_ms()
-    w := walk_on(method, url, body, ctype, from, navigation, creds, extra, false, mut cj, nt)
+    w := walk_on(method, url, body, ctype, from, navigation, creds, extra, meta, false, mut cj, nt)
     trace_net(method, url, w, t0)
     count_retries(perf, nt)
     tally(perf, "requests", w.requests)
@@ -889,7 +909,9 @@ fn walk(
 
 ## `walk`, with a sub-resource's shorter limits when `alone` (a lane),
 ## counting TLS retries in `nt`. The cookies each hop sets go into `cj` and
-## into `Walked.cookies`.
+## into `Walked.cookies`. `meta` is the request's Fetch mode and
+## destination ("no-cors script"): each hop sends its `Sec-Fetch-*`
+## headers (`page.fetch_meta`), as browsers do.
 fn walk_on(
     method str,
     url str,
@@ -899,6 +921,7 @@ fn walk_on(
     navigation bool,
     creds bool,
     extra Map[str, str],
+    meta str,
     alone bool,
     mut cj jar.Jar,
     nt images.NetTally,
@@ -921,7 +944,17 @@ fn walk_on(
     mut stored := List[str]()
     mut got := 0
     mut sent := 0
+    parts := if navigation then ["navigate", "document"] else meta.split(" ")
+    mode := parts[0]
+    dest := if parts.len() > 1 then parts[1] else "empty"
+    mut site := ""
     for _ in 0..MAX_HOPS
+        site = page.fetch_site(site, from, cur)
+        for k in ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"]
+            o.headers.remove(k)
+        fm := page.fetch_meta(site, mode, dest, navigation and from == "", cur)
+        for k in fm.keys()
+            o.headers[k] = fm[k]
         cookie := if creds then cj.header_from(cur, from, navigation and m == "GET") else ""
         via_page := page.referrer(from, cur)
         if via_page != ""
@@ -1264,7 +1297,7 @@ fn Browser.web_fonts(mut self)
         tally(self.perf, "fonts", urls.len())
         return
     t0 := time.now_ms()
-    got := images.fetch_bytes(urls, self.url, self.cj, image_options())
+    got := images.fetch_bytes(urls, self.url, self.cj, font_options())
     spent(self.perf, "fetch.fonts", t0)
     tally(self.perf, "fonts", urls.len())
     self.add_fonts(urls, got, faces, users)
@@ -1472,7 +1505,7 @@ fn prefetch_sheets(
     while level.len() > 0
         wanted := [u for u in level if not memo.contains(u)]
         t0 := time.now_ms()
-        got := fetch_gots(wanted, url, mut cj, mut cache, perf)
+        got := fetch_gots(wanted, url, "no-cors style", mut cj, mut cache, perf)
         spent(perf, "fetch.sheets", t0)
         for k in 0..wanted.len()
             memo[wanted[k]] = if got[k].ok then got[k].text else ""
@@ -1988,7 +2021,7 @@ fn page_scripts(
     t_scripts := time.now_ms()
     urls := script_addresses(d, at)
     tally(perf, "scripts", urls.len())
-    got := fetch_gots_with(urls, at, mut cj, mut cache, perf, pre)
+    got := fetch_gots_with(urls, at, "no-cors script", mut cj, mut cache, perf, pre)
     for k in 0..urls.len()
         scripts[script_url(urls[k])] = if got[k].ok then got[k].text else ""
     spent(perf, "fetch.scripts", t_scripts)
@@ -2071,7 +2104,15 @@ fn prefetch_module_graph(
     while level.len() > 0 and count < MAX_MODULES
         batch := level[0..level.len().min(MAX_MODULES - count)]
         count += batch.len()
-        got := fetch_gots_with([local_url(u) for u in batch], at, mut cj, mut cache, perf, pre)
+        got := fetch_gots_with(
+            [local_url(u) for u in batch],
+            at,
+            "cors script",
+            mut cj,
+            mut cache,
+            perf,
+            pre,
+        )
         mut deeper := List[str]()
         for k in 0..batch.len()
             tally(perf, "modules", 1)
@@ -2318,6 +2359,7 @@ fn Serving.fetch_ahead(
             from: at,
             cond: cors_headers(at, u),
             creds: origin_of(at) == origin_of(u),
+            meta: "cors script",
         ))
     for ask in self.asks
         key := "a {ask.id}"
@@ -2350,7 +2392,7 @@ fn script_got(
 ) str?
     if pre.len() == 0
         return script_source(url, from, mut cj, mut cache, perf)
-    got := fetch_gots_with([url], from, mut cj, mut cache, perf, pre)
+    got := fetch_gots_with([url], from, "no-cors script", mut cj, mut cache, perf, pre)
     if not got[0].ok
         return none
     got[0].text
@@ -2388,6 +2430,7 @@ fn reply_want(ask jsdom.Ask, from str) Want?
         body: a.body,
         ctype: a.ctype,
         creds: origin_of(from) == origin_of(ask.url),
+        meta: "cors empty",
     )
 
 ## `script_reply` for `w`, the response `Serving.fetch_ahead` got for it.
@@ -2498,6 +2541,7 @@ fn module_source(u str, from str, mut cj jar.Jar, perf ref Perf) str?
             false,
             origin_of(from) == origin_of(real),
             cors_headers(from, real),
+            "cors script",
             mut cj,
             perf,
         )
@@ -2634,7 +2678,19 @@ fn script_reply(ask jsdom.Ask, from str, mut cj jar.Jar, perf ref Perf) str
     if o != ""
         extra["origin"] = o
     same := origin_of(from) == origin_of(ask.url)
-    w := walk(ask.method, ask.url, a.body, a.ctype, from, false, same, extra, mut cj, perf)
+    w := walk(
+        ask.method,
+        ask.url,
+        a.body,
+        a.ctype,
+        from,
+        false,
+        same,
+        extra,
+        "cors empty",
+        mut cj,
+        perf,
+    )
     reply_of(w, from)
 
 ## What a script gets for its request's response `w` (JSON for the engine):
@@ -7630,6 +7686,52 @@ fn testdata() str
     assert_eq(options().headers["accept-encoding"], "gzip, deflate, br, zstd")
     assert(not image_options().headers.contains("accept-encoding"))
 
+## Fetch Metadata: a typed address is `none` through its redirects; a
+## page's request is as related as its least related hop.
+@test fn fetch_metadata_follows_the_spec()
+    assert_eq(page.fetch_site("", "", "https://github.com/a"), "none")
+    assert_eq(page.fetch_site("none", "", "https://x.test/"), "none")
+    from := "https://github.com/torvalds/linux"
+    assert_eq(page.fetch_site("", from, "https://github.com/x.js"), "same-origin")
+    assert_eq(page.fetch_site("", from, "https://api.github.com/x"), "same-site")
+    assert_eq(page.fetch_site("", from, "http://github.com/x"), "cross-site")
+    assert_eq(page.fetch_site("", from, "https://github.githubassets.com/a.css"), "cross-site")
+    assert_eq(page.fetch_site("cross-site", from, "https://github.com/x"), "cross-site")
+    assert_eq(page.fetch_site("same-site", from, "https://github.com/x"), "same-site")
+    assert_eq(page.fetch_site("", "https://10.0.0.1/", "https://10.0.0.2/"), "cross-site")
+    nav := page.fetch_meta("none", "navigate", "document", true, "https://github.com/")
+    assert_eq(nav["sec-fetch-site"], "none")
+    assert_eq(nav["sec-fetch-mode"], "navigate")
+    assert_eq(nav["sec-fetch-dest"], "document")
+    assert_eq(nav["sec-fetch-user"], "?1")
+    sub := page.fetch_meta("same-origin", "no-cors", "script", true, "https://a.test/x.js")
+    assert(not sub.contains("sec-fetch-user"))
+    ## Not to plain http, except the loopback hosts.
+    assert_eq(page.fetch_meta("none", "navigate", "document", true, "http://a.test/").len(), 0)
+    assert_eq(
+        page.fetch_meta("none", "navigate", "document", true, "http://127.0.0.1:8000/").len(),
+        4,
+    )
+    pic := page.with_fetch_meta(
+        image_options().headers,
+        from,
+        "https://avatars.githubusercontent.com/u/1",
+    )
+    assert_eq(pic["sec-fetch-site"], "cross-site")
+    assert_eq(pic["sec-fetch-mode"], "no-cors")
+    assert_eq(pic["sec-fetch-dest"], "image")
+    plain := page.with_fetch_meta(image_options().headers, from, "http://a.test/p.png")
+    assert(not plain.contains("sec-fetch-mode"))
+    assert(not plain.contains("sec-fetch-site"))
+    assert_eq(
+        page.with_fetch_meta(
+            font_options().headers,
+            from,
+            "https://github.com/f.woff2",
+        )["sec-fetch-dest"],
+        "font",
+    )
+
 @test fn data_tables_line_up_in_columns()
     src := """
         <table><thead><tr><th>Lang</th><th>Site</th></tr></thead>
@@ -9836,7 +9938,7 @@ fn fwd_slashes(p str) str
     mut cj := jar.new()
     mut cache := Map[str, Cached]()
     perf := new_perf()
-    got := fetch_gots(urls, "{testdata()}/index.html", mut cj, mut cache, perf)
+    got := fetch_gots(urls, "{testdata()}/index.html", "no-cors style", mut cj, mut cache, perf)
     assert_eq([g.url for g in got], urls)
     last := urls.len() - 1
     for k in 0..last
@@ -9850,6 +9952,7 @@ fn fwd_slashes(p str) str
     mixed := fetch_gots(
         ["data:text/css,a", urls[0], "data:text/css,b"],
         "",
+        "no-cors style",
         mut cj,
         mut cache,
         perf,
@@ -9857,7 +9960,7 @@ fn fwd_slashes(p str) str
     assert_eq(mixed[0].text, "a")
     assert_eq(mixed[1].text, got[0].text)
     assert_eq(mixed[2].text, "b")
-    assert_eq(fetch_gots([], "", mut cj, mut cache, perf).len(), 0)
+    assert_eq(fetch_gots([], "", "no-cors style", mut cj, mut cache, perf).len(), 0)
 
 ## The box of picture `op` (x, y, w, h); empty for any other operation.
 fn pic_box(op draw.Op) List[float]
@@ -10141,6 +10244,50 @@ fn pic_box(op draw.Op) List[float]
         assert_eq(got[k].text, fs.read_text("{testdata()}/{picked[k]}") else "")
     assert_eq(perf.counts.get("requests") else 0, 12)
     assert_eq(perf.counts.get("requests.failed") else 0, 0)
+
+## The `Sec-Fetch-*` headers a request came with, as `site mode dest user`;
+## `/hop` sends it on to `localhost` on the same port (another site).
+fn echo_fetch_meta(req net.Request) net.Response
+    if req.path == "/hop"
+        port := (req.headers.get("host") else "").split(":").last() else ""
+        return http.redirect("http://localhost:{port}/echo")
+    h := req.headers
+    http.text(
+        200,
+        "{h.get("sec-fetch-site") else "-"} {h.get("sec-fetch-mode") else "-"} {h.get("sec-fetch-dest") else "-"} {h.get("sec-fetch-user") else "-"}",
+    )
+
+@needs(net, net.serve) @test fn requests_carry_fetch_metadata_through_redirects()
+    srv := net.serve("127.0.0.1:0") else
+        assert(false)
+        return
+    t := spawn http.run(srv, echo_fetch_meta)
+    base := "http://{srv.addr()}"
+    mut cj := jar.new()
+    perf := new_perf()
+    ## A typed address: `none`, and the user asked for it.
+    typed := walk("GET", "{base}/echo", "", "", "", true, true, {}, "", mut cj, perf)
+    ## A page's script, then the same request sent on to another site.
+    from := "{base}/index.html"
+    script := walk(
+        "GET",
+        "{base}/echo",
+        "",
+        "",
+        from,
+        false,
+        true,
+        {},
+        "no-cors script",
+        mut cj,
+        perf,
+    )
+    hopped := walk("GET", "{base}/hop", "", "", from, false, true, {}, "cors empty", mut cj, perf)
+    srv.shutdown()
+    t.wait() else return
+    assert_eq(typed.text, "none navigate document ?1")
+    assert_eq(script.text, "same-origin no-cors script -")
+    assert_eq(hopped.text, "cross-site cors empty -")
 
 @test fn pictures_before_a_scroll_are_those_within_two_screens()
     assert(near_view(0.0, 100.0, 0.0, 600.0))

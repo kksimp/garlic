@@ -106,7 +106,7 @@ way the editor's screen does (ADR 0181).
   load to the update after which its first frame goes out, window only),
   `requests`, `bytes` (as received, before decompression),
   `requests.failed`, `fetch.batches` (side-by-side batches),
-  `net.retries` (requests sent again after a TLS failure; std.net reports
+  `net.retries` (requests sent again after a TLS failure or a reset; std.net reports
   no connection or handshake counts, `AIL_NET_DEBUG=1` prints them),
   `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
   `scripts.inserted`, `modules`, `replies`, `dom.nodes.parsed`,
@@ -252,7 +252,10 @@ way the editor's screen does (ADR 0181).
   pool. A sub-resource has a 3 s connect and 10 s read limit. A `GET` or
   `HEAD` that fails with kind `tls` is sent again once: ail's TLS client
   loses resumed sessions when several tasks handshake at once
-  (`bad_record_mac`); remove the retry when ail fixes it. Documents, sheets
+  (`bad_record_mac`); remove the retry when ail fixes it. One that fails
+  with kind `closed` (a reset: a proxy that loses its tunnel can only
+  reset) is sent again once too, as browsers retry an idempotent request.
+  Documents, sheets
   and scripts offer `gzip, deflate, br, zstd` and `body_text` undoes them
   (std.net offers no `zstd`); pictures set no `Accept-Encoding`, so std.net
   offers and undoes `gzip`, `deflate` and `br`. Before 2026-11-29 each lane
@@ -261,6 +264,19 @@ way the editor's screen does (ADR 0181).
   TLS handshake: MDN `fetch.sheets` 2.5-3.1 s, now about 50 ms; BBC lost
   6-11 of 52 requests per load, now none. Rejected: keeping the HTTP/1.1
   lanes (no HTTP/2, a handshake per origin per lane and batch).
+- **Fetch Metadata** (`page.fetch_site`, `page.fetch_meta`): every request
+  to an `https` or loopback address carries `Sec-Fetch-Site`, `-Mode` and
+  `-Dest` (W3C Fetch Metadata Request Headers), and a typed address also
+  `Sec-Fetch-User: ?1`. The site is `none` for a typed address, else the
+  least related hop of the redirect chain (`walk_on` sets it per hop;
+  pictures and fonts per address, std.net following their redirects).
+  Modes and destinations: documents `navigate`/`document`, classic scripts
+  `no-cors`/`script`, modules `cors`/`script`, sheets `no-cors`/`style`,
+  pictures `no-cors`/`image`, fonts `cors`/`font`, a page's `fetch` and
+  XMLHttpRequest `cors`/`empty`. A site is the host's last two labels (no
+  public suffix list, as std.net.jar). Every browser sends them; without
+  them this container's egress proxy answered `github.com` pages 403
+  (it lets a request with `Sec-Fetch-Site` through as a browser's).
 - **Background fetches** (the window): two tasks (`fetcher`) take jobs from
   two queues, the page's scripts (with its module preloads) once its
   render-blocking sheets are in, and the pictures near the window once its first frame
