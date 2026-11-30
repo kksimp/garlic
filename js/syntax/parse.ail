@@ -102,6 +102,10 @@ struct Ctx
 
 pub struct Parser
     lx Lexer
+    ## The whole script's source, and where this parser's text starts in it
+    ## (a lazily parsed body's), in bytes (`text_since`).
+    source ref Source
+    base int
     tok Token
     ## Where the last token consumed ends.
     last_end int
@@ -201,8 +205,12 @@ fn parse_goal(source str, module bool, lazy bool) Program ! JsError
 fn new_parser(source str, module bool, lazy bool) Parser ! JsError
     mut empty := new_lexer("")
     first := empty.next(false)?
+    lx := new_lexer(source)
+    utf8 := lx.utf8
     Parser(
-        lx: new_lexer(source),
+        lx: lx,
+        source: ref Source(text: source, utf8: utf8),
+        base: 0,
         tok: first,
         last_end: 0,
         ahead: [],
@@ -245,14 +253,22 @@ fn Parser.peek(mut self) Token ! JsError
         self.ahead.push(self.lx.next(false)?)
     self.ahead[0]
 
-## The source from `p` to the last token consumed.
-fn Parser.source_since(self, p Pos) str
-    # Every function keeps its text, nested ones too: a slice of the
-    # source, not a copy of the characters joined again.
-    self.lx.text_of(p.offset, self.last_end)
+## The source from `p` to the last token consumed, as a place in the
+## script's source: nested functions share it, with no copy each.
+fn Parser.text_since(self, p Pos) SrcText
+    self.text_between(self.lx.offset_of(p), self.last_end)
+
+## Characters `from` to `to` of this parser's text, as a place in the
+## script's source.
+fn Parser.text_between(self, from int, to int) SrcText
+    SrcText(
+        src: self.source,
+        from: self.base + self.lx.byte_offset(from),
+        to: self.base + self.lx.byte_offset(to),
+    )
 
 fn Parser.pos(self) Pos
-    Pos(line: self.tok.line, col: self.tok.col, offset: self.tok.start)
+    at(self.tok.line, self.tok.col)
 
 fn Parser.is_p(self, s str) bool
     self.tok.kind == Punct and self.tok.text == s
@@ -272,7 +288,7 @@ fn Parser.expect(mut self, s str) ! JsError
         return self.unexpected()
 
 fn Parser.fail_at(self, msg str, p Pos) JsError
-    JsError(msg: msg, line: p.line, col: p.col)
+    JsError(msg: msg, line: line_of(p), col: col_of(p))
 
 fn Parser.fail(self, msg str) JsError
     self.fail_at(msg, self.pos())
@@ -752,7 +768,7 @@ fn Parser.statements_until_end(mut self, close str) Body ! JsError
                             octal_directive[0],
                         )
                 elif first.octal
-                    octal_directive.push(Pos(line: first.line, col: first.col, offset: first.start))
+                    octal_directive.push(at(first.line, first.col))
         out.push(s)
     Body(stmts: out, strict: self.strict)
 
@@ -1402,7 +1418,7 @@ fn Parser.drop_covers(mut self, before int)
 fn Parser.check_covers(self, before int) ! JsError
     if self.covers.len() > before
         at := self.covers[before]
-        if self.proto_dups.contains(at.offset)
+        if self.proto_dups.contains(int(at))
             return self.fail_at("Duplicate __proto__ fields are not allowed in object literals", at)
         return self.fail_at("Invalid shorthand property initializer", at)
 
@@ -1534,7 +1550,7 @@ fn Parser.arrow(
         is_gen: false,
         strict: strict,
         pos: p,
-        text: self.source_since(p),
+        text: self.text_since(p),
         scope: skipped else func_scope(params, body, strict),
     )
     self.check_params(f, true)?
@@ -2090,7 +2106,7 @@ fn Parser.object_literal(mut self) Expr ! JsError
                     if has_proto
                         # Reported unless the literal becomes a pattern.
                         self.covers.push(pp)
-                        self.proto_dups.add(pp.offset)
+                        self.proto_dups.add(int(pp))
                     has_proto = true
                 self.maybe_pattern = true
                 props.push(Init(key, self.assign(false)?, false, pp))
@@ -2277,7 +2293,7 @@ fn Parser.function_rest(mut self, name str?, p Pos) Func ! JsError
         is_gen: false,
         strict: strict,
         pos: p,
-        text: self.source_since(p),
+        text: self.text_since(p),
         scope: skipped else func_scope(params, body, strict),
     )
     if strict
@@ -2357,7 +2373,7 @@ fn Parser.class(mut self, is_stmt bool) Class ! JsError
                     is_gen: false,
                     strict: true,
                     pos: mp,
-                    text: "",
+                    text: no_text(),
                     scope: func_scope([], body, true),
                 )
                 members.push(ClassMember(
@@ -2432,4 +2448,4 @@ fn Parser.class(mut self, is_stmt bool) Class ! JsError
             ))
     self.next()?
     self.strict = old_strict
-    Class(name: name, superclass: superclass, members: members, pos: p, text: self.source_since(p))
+    Class(name: name, superclass: superclass, members: members, pos: p, text: self.text_since(p))

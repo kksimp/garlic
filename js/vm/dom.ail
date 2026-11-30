@@ -665,6 +665,20 @@ fn Vm.walk_tag(self, id int, tag str, mut out List[int])
     for i in 0..n
         self.walk_tag(dom[id].children[i], tag, mut out)
 
+## The first element under `id` (not itself) whose tag is `tag`, in
+## document order, or -1: `document.body` stops at the body, not past
+## every element of the page.
+fn Vm.first_tag(self, id int, tag str) int
+    n := dom[id].children.len()
+    for i in 0..n
+        c := dom[id].children[i]
+        if dom[c].kind == 1 and dom[c].tag == tag
+            return c
+        got := self.first_tag(c, tag)
+        if got >= 0
+            return got
+    -1
+
 ## Every element under `id` (not itself), in document order.
 pub fn Vm.elements_under(self, id int) List[int]
     mut out := List[int]()
@@ -1877,10 +1891,8 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
     id := node_id(this_val) else return type_error("Illegal invocation")
     n := dom[id]
     if n.kind == 9 and p == "title"
-        for e in self.elements_under(id)
-            if dom[e].tag == "title"
-                return Value.Str(collapse_space(self.text_content(e)))
-        return Value.Str("")
+        e := self.first_tag(id, "title")
+        return Value.Str(if e >= 0 then collapse_space(self.text_content(e)) else "")
     if id == 0 and p == "hidden"
         return Value.Bool(false)
     if attr := reflected_attr(p)
@@ -2051,10 +2063,8 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
         "baseURI" => Value.Str(self.base_uri())
         "documentElement" => self.node_value(self.first_element(n.children, false))
         "head" | "body" =>
-            for e in self.elements_under(id)
-                if dom[e].tag == p
-                    return self.node_value(e)
-            Null
+            e := self.first_tag(id, p)
+            if e >= 0 then self.node_value(e) else Null
         "domain" => Value.Str(url_part(location_href, "hostname"))
         "all" => self.all_collection()
         "implementation" => proto_of("{PRIVATE}implementation")
@@ -2753,8 +2763,20 @@ fn Vm.style_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             id := int_of(num_of(o.prim) else -1.0)
             if id >= 0
                 self.sync_style(o, id)
-        _ => return Value.Str(if p := o.props.get(key) then (str_of(p.value) else "") else "")
+        _ =>
+            if p := o.props.get(key)
+                return Value.Str(str_of(p.value) else "")
+            if key.starts_with("--")
+                if at := o.props.get(COMPUTED_OF)
+                    if n := num_of(at.value)
+                        look := custom_style
+                        return Value.Str(look(int_of(n), key))
+            return Value.Str("")
     Undef
+
+## The hidden property of a computed style object (`getComputedStyle`): its
+## element's node, for the custom properties it is asked for.
+COMPUTED_OF := "{PRIVATE}computed-of"
 
 # ---------------------------------------------------------------- events
 
@@ -3665,6 +3687,8 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 o.props.set(style_key(k), data(Str(got[k])))
             for pair in style_pairs(self.attr_of(id, "style") else "")
                 o.props.set(style_key(pair.name), data(Str(pair.value)))
+            ## Custom properties are asked for by name (`style_method`).
+            o.props.set(COMPUTED_OF, hidden(Num(id.to_float())))
             if o.props.get("display") == none
                 o.props.set(
                     "display",

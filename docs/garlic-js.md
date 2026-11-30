@@ -337,6 +337,21 @@ backtracker (`btregex.ail`). Each pattern is compiled once per engine and
 kept by "flags/source" (`Vm.rx`, up to 2,000), and its matcher is passed by
 `ref`, never copied; `lastIndex` stays on each RegExp object.
 
+The backtracker also runs first on the patterns std.regex can run: a
+std.regex search copies its compiled pattern, DFAs and all, which costs
+more than a short search. It gets a budget of `2000 + 4n` steps for `n`
+code units left; past it the search goes to std.regex, and a pattern that
+passes it four times stays there. It is not tried for the `u` and `v`
+flags, `\p`, or `i` on text beyond ASCII, where its case folding and
+classes differ. It searches the whole subject, so `^`, `$`, `\b` and
+lookbehind see what precedes `lastIndex` and `\r` ends a line under `m`;
+std.regex is given the text from `lastIndex` on and knows only `\n`.
+
+The backtracker keeps an undo trail of capture writes, not copies of the
+captures, at each backtrack point, and tries only the start positions whose
+code unit one of the program's leading instructions takes (`bt_leads`).
+Sticky (`y`) searches are run as global ones.
+
 **A script can't take the browser down.** A prototype cycle is a TypeError
 ("Cyclic __proto__ value"; `Reflect.setPrototypeOf` gives false). Calls in
 progress are limited to 4,000 (`MAX_DEPTH`), a native that calls back into
@@ -443,6 +458,10 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   them as the `value` and `checked` attributes, as its own form input does.
 - Layout isn't known to scripts: sizes and rectangles are 0, and
   `getComputedStyle` reads only the `style` attribute.
+- In Garlic, `getComputedStyle` gives the browser's resolved values
+  (`gfx.Styler`), then the inline style. Custom properties are not named
+  properties of the result, as in Chromium: `getPropertyValue("--x")`
+  asks the browser for that one (`Session.custom_styles`).
 - **Chrome's surface** (`vm/browser.ail`). Pages check that built-ins are
   real by calling them on the wrong object, reading their source, or
   comparing a frame's built-ins with the page's. So the window, document,
@@ -858,8 +877,12 @@ exactly sized while small, with a hash index of positions past 8 keys. An
 object's keys and attributes are a `Shape` (a hidden class) shared by every
 object that gained the same keys in the same order through assignments,
 literals or `make_function`, found by transitions from `Vm.root_shape`;
-the object keeps only a list of values (an accessor's getter there, its
-setter in `sets`). A shared shape never changes: an attribute change, a
+the object keeps only its values: eight inline slots in its `PropTable`
+(`s0`..`s7`, read through `val` and `set_val`), the rest in an overflow
+list made on the ninth key (an accessor's getter there, its setter in
+`sets`). A closure holds its function's tree through a `FuncCell` shared by
+every closure of that function expression (`FnSlot.fc`), not a copy of it:
+an object of three keys is 7 heap blocks, not 9, and a closure 7, not 15. A shared shape never changes: an attribute change, a
 delete or a built-in's `props.set` gives the object a shape of its own.
 Shared shapes stop at 32 keys, 64 transitions per shape (4,096 from the
 root, where every object starts) and 50,000 per engine. A key with other
@@ -950,6 +973,21 @@ SyntaxError by the function's first call, not before the script runs.
 pass so); `testdata/run/lazy-*.js` always run lazily. On the YouTube replay
 41,149 bodies are skipped and 5,883 parsed later; parsing and the
 collection of its trees fell from 9.7 to 6.6 G instructions.
+
+**Smaller trees** (2026-11-30, round 5). A node's position is one int,
+`syntax.Pos`, a distinct type packing line and column (`at`, `line_of`,
+`col_of`), not a struct block; the parser finds a position's offset from
+its lexer's line starts (`Lexer.offset_of`). The lexer keeps one string per
+distinct name (`Lexer.names`), shared by every node that spells it. A
+function's or class's source text and a skipped body are a `SrcText`: the
+script's one `Source` (its text, and its UTF-8 bytes when it is not ASCII)
+with byte offsets, so a function nested n deep no longer holds n copies of
+its text; `toString` slices it when called. The 9.8 MB YouTube bundle
+parsed in full: 2.9M to 1.9M live blocks, 222 to 188 MB, 0.83 to 0.80 s.
+Live heap at the end of the replays: Stack Overflow 751 to 657 MB, BBC
+News 443 to 378 MB. Not done: dropping a compiled function's body freed
+nothing measurable, since its parent's tree and the script cache
+(`Preludes.scripts`, about 30 MB on BBC News) still hold it.
 
 Typed array elements read and written with a number key in compiled code
 skip the key text (`typed_of`, `Vm.view_index_get`, `Vm.view_index_set`);

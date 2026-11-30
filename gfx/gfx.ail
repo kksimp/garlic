@@ -12214,8 +12214,8 @@ fn box_with_id(src str, width float, want str) List[float]
 
 ## A page's styles as its scripts read them (CSSOM §9, `getComputedStyle`):
 ## each element's resolved values (`element_style`), the inherited ones it
-## does not set from its ancestors, every custom property in scope with
-## its `var()`s substituted, and `font-size` in pixels. Built on the first
+## does not set from its ancestors, and `font-size` in pixels; custom
+## properties one by one (`custom`). Built on the first
 ## question (`c`), so a page whose scripts never ask pays nothing.
 pub struct Styler
     ## The page as the scripts have changed it (`changed`).
@@ -12239,6 +12239,9 @@ pub struct Styler
     ## `REBUILD_MS` caps for a page that asks between many changes.
     built int
     spent_ms int
+    ## What each element passes down of `SHOWN_INHERITED`: a question
+    ## walks no ancestors.
+    passed Map[int, Map[str, str]]
 
 ## A `Styler` for `d` at `url` with its linked sheets `sheet`, in a window
 ## `w` by `h` CSS pixels with a dark or light colour scheme.
@@ -12257,6 +12260,7 @@ pub fn styler(d html.Doc, url str, sheet css.Sheet, w float, h float, dark bool)
         sheets: false,
         built: 0,
         spent_ms: 0,
+        passed: {},
     )
 
 ## The most time a page's questions may spend building styles again after
@@ -12305,8 +12309,34 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
         self.c = none
         self.done = {}
         self.px = {}
+        self.passed = {}
     if got := self.done.get(id)
         return got
+    cx := self.ctx() else return Map[str, str]()
+    ## The build's own tree: the scripts' may have moved on since.
+    if id >= cx.d.nodes.len() or cx.d.nodes[id].tag != tag
+        return Map[str, str]()
+    ## An element out of the document has no computed style (CSSOM §9:
+    ## Chromium answers ""): the script's inline style alone.
+    mut up := id
+    mut hops := 0
+    while up > 0 and hops < 100000
+        up = cx.d.nodes[up].parent
+        hops += 1
+    if up != 0
+        return Map[str, str]()
+    mut out := cx.element_style(id)
+    ## Inherited values, nearest ancestor first.
+    for k, v in self.passed_by(cx, cx.d.nodes[id].parent)
+        if not out.contains(k)
+            out[k] = v
+    size := self.font_px(cx, id)
+    out["font-size"] = if size == size.floor() then "{size.to_int()}px" else "{size}px"
+    self.done[id] = out
+    out
+
+## The styles' context, built on the first question.
+fn Styler.ctx(mut self) ref Ctx?
     if self.c == none
         t0 := time.now_ms()
         self.stale = false
@@ -12331,47 +12361,33 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
             made.root_px = made.root_font(root)
         self.c = ref made
         self.spent_ms += time.now_ms() - t0
-    cx := self.c else return Map[str, str]()
-    ## The build's own tree: the scripts' may have moved on since.
-    if id >= cx.d.nodes.len() or cx.d.nodes[id].tag != tag
+    self.c
+
+## Custom property `name` (`--x`) of element `id` with its `var()`s
+## substituted, "" when none is in scope or it is invalid.
+pub fn Styler.custom(mut self, id int, name str) str
+    if id <= 0 or id >= self.d.nodes.len() or self.d.nodes[id].kind != Element
+        return ""
+    cx := self.ctx() else return ""
+    if id >= cx.d.nodes.len()
+        return ""
+    v := cx.var_value(cx.var_owner_of(id), name) else return ""
+    if v == INVALID_VAR then "" else v
+
+## The `SHOWN_INHERITED` values node `id` passes to its children: its own,
+## else its nearest element ancestor's.
+fn Styler.passed_by(mut self, cx ref Ctx, id int) Map[str, str]
+    if id <= 0 or id >= cx.d.nodes.len()
         return Map[str, str]()
-    ## An element out of the document has no computed style (CSSOM §9:
-    ## Chromium answers ""): the script's inline style alone.
-    mut up := id
-    mut hops := 0
-    while up > 0 and hops < 100000
-        up = cx.d.nodes[up].parent
-        hops += 1
-    if up != 0
-        return Map[str, str]()
-    mut out := cx.element_style(id)
-    ## Inherited values and custom properties, nearest ancestor first.
-    mut p := cx.d.nodes[id].parent
-    mut guard := 0
-    while p > 0 and guard < 4096
-        guard += 1
-        if cx.d.nodes[p].kind == Element
-            st := cx.element_style(p)
-            for k in SHOWN_INHERITED
-                if not out.contains(k)
-                    if v := st.get(k)
-                        out[k] = v
-        p = cx.d.nodes[p].parent
-    mut q := id
-    guard = 0
-    owner := cx.var_owner_of(id)
-    while q > 0 and guard < 4096
-        guard += 1
-        if cx.d.nodes[q].kind == Element
-            for k in cx.cascaded(q).keys()
-                if k.starts_with("--") and not out.contains(k)
-                    v := cx.var_value(owner, k) else ""
-                    if v != INVALID_VAR
-                        out[k] = v
-        q = cx.d.nodes[q].parent
-    size := self.font_px(cx, id)
-    out["font-size"] = if size == size.floor() then "{size.to_int()}px" else "{size}px"
-    self.done[id] = out
+    if got := self.passed.get(id)
+        return got
+    mut out := self.passed_by(cx, cx.d.nodes[id].parent)
+    if cx.d.nodes[id].kind == Element
+        st := cx.element_style(id)
+        for k in SHOWN_INHERITED
+            if v := st.get(k)
+                out[k] = v
+    self.passed[id] = out
     out
 
 ## Element `id`'s font size in pixels, from its parent's (16 at the top):
@@ -12411,7 +12427,7 @@ fn Styler.font_px(mut self, cx ref Ctx, id int) float
         return
     got := s.computed(a, "a")
     assert(got.get("font-size") == "17px")
-    assert(got.get("--nav") == "17px")
+    assert(s.custom(a, "--nav") == "17px")
     b := d.first("b") else
         assert(false)
         return
