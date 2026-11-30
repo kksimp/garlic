@@ -34,6 +34,8 @@ pub struct Vm
     pub next_id int
     ## The shape scripts' objects start from (props.ail).
     pub root_shape ref Shape
+    ## The shape of a function's own `length` and `name` (`fn_props`).
+    pub fn_shape ref Shape?
     pub call_depth int
     ## The script calls in progress when `trace` is on, outermost first, for
     ## the stack an error records (`stack_text`).
@@ -174,13 +176,33 @@ pub struct Vm
     pub bc_ic_shape2 List[ref Shape]
     ## `true` and `false`, made once.
     pub v_true Value
+    ## `this` of a sloppy call with none: the global object.
+    pub v_global Value
+    ## Each installed code's places and sizes, META ints a row (exec.ail).
+    pub bc_meta List[int]
+    ## Small whole numbers, boxed once (exec.ail `Vm.num`).
+    pub bc_nums List[Value]
     pub v_false Value
     ## The bytecode loop's state (exec.ail `bc_run`): the register stack,
     ## the frames and handlers, and the running frame.
     pub lv_regs List[Value]
-    pub lv_frames List[SavedFrame]
+    ## The frames waiting for a call to return, `lv_nf` of them (exec.ail
+    ## `bc_enter`): FI ints each in `lv_fi`, and one entry each in the
+    ## other lists. Entries past `lv_nf` are stale and reused.
+    pub lv_nf int
+    pub lv_fi List[int]
+    pub lv_fc List[ref BCode]
+    pub lv_fe List[ref Env]
+    pub lv_ft List[Value]
+    ## The frames' function objects; the global object stands for none (FI_FO).
+    pub lv_fo List[ref JsObject]
+    ## While tracing: each frame's script and statement.
+    pub lv_furl List[str]
+    pub lv_fst List[syntax.Stmt]
     pub lv_hs List[BHandler]
     pub lv_code ref BCode
+    ## The running code's meta row (`bc_meta`), and its places.
+    pub lv_mi int
     pub lv_cs int
     pub lv_ks int
     pub lv_ns int
@@ -192,6 +214,11 @@ pub struct Vm
     pub lv_args List[Value]
     pub lv_pending Thrown
     pub lv_ret Value
+    ## The generator or async frame the loop runs at its floor (exec.ail
+    ## `bc_resume`), and why the loop stopped: 0 a return, 1 a `yield`,
+    ## 2 an `await`, 3 a generator's parameters bound.
+    pub lv_gen ref BcGen?
+    pub lv_susp int
 
 ## How a statement ended (§6.2.4 Completion Records); a throw is the `Thrown` error.
 pub enum Flow
@@ -2068,8 +2095,12 @@ pub fn Vm.make_function_slot(
     if self.trace
         ## The script it was made in, for the stack of an error in it.
         o.prim = Str(self.cur_url)
-    length := Value.Num(param_count(f).to_float())
-    name := Value.Str(f.name else "")
+    if not slot.named
+        slot.len_v = Value.Num(param_count(f).to_float())
+        slot.name_v = Value.Str(f.name else "")
+        slot.named = true
+    length := slot.len_v
+    name := slot.name_v
     # `length` and `name` are configurable only; `prototype` is writable only
     # (§10.2.4 SetFunctionLength, §10.2.9 SetFunctionName, §10.2.5 MakeConstructor).
     if is_ctor
@@ -2077,12 +2108,7 @@ pub fn Vm.make_function_slot(
         # most closures never construct. Its id is kept now.
         self.next_id += 1
         o.lazy_proto = true
-        o.props = props_of(
-            self.root_shape,
-            ["length", "name"],
-            [CONFIGURABLE, CONFIGURABLE],
-            [length, name],
-        )
+        o.props = self.fn_props(length, name)
     elif f.is_gen
         # Each generator function has its own prototype for the generators
         # it makes (§27.3.4.3, §27.4.4.3), with no `constructor`.
@@ -2094,13 +2120,16 @@ pub fn Vm.make_function_slot(
             [length, name, Obj(gp)],
         )
     else
-        o.props = props_of(
-            self.root_shape,
-            ["length", "name"],
-            [CONFIGURABLE, CONFIGURABLE],
-            [length, name],
-        )
+        o.props = self.fn_props(length, name)
     Obj(o)
+
+## A function's own `length` and `name`, with the shape of every function's.
+fn Vm.fn_props(mut self, length Value, name Value) Props
+    if sh := self.fn_shape
+        return Props(t: ref PropTable(shape: sh, vals: [length, name], sets: none))
+    sh := shape_child(shape_child(self.root_shape, "length", CONFIGURABLE), "name", CONFIGURABLE)
+    self.fn_shape = sh
+    Props(t: ref PropTable(shape: sh, vals: [length, name], sets: none))
 
 ## The number of parameters before the first default or rest (§15.1.5).
 fn param_count(f syntax.Func) int
@@ -2139,6 +2168,8 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
                 name := fun.name else "anonymous"
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
             if code := self.bc_code(o)
+                if code.resumable
+                    return self.bc_start_resumable(o, fun, code, scope, home, this_val, args)
                 return self.bc_call(o, code, scope, home, this_val, args, Undef)
             env := self.function_env(o, fun, scope, home, this_val, Undef)
             if fun.is_gen or fun.is_async
@@ -2262,16 +2293,19 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
         Closure(fun, scope, home, is_ctor, info, _) =>
             if not is_ctor
                 return self.type_error("{fun.name else "anonymous"} is not a constructor")
-            if info == none
-                if code := self.bc_code(o)
-                    proto := get(new_target, "prototype")?
-                    obj := Value.Obj(object(
-                        "Object",
-                        if is_obj(proto) then proto else proto_of("Object"),
-                    ))
-                    result := self.bc_call(o, code, scope, home, obj, args, new_target)?
-                    return if is_obj(result) then result else obj
             derived := if i := info then i.derived else false
+            if code := self.bc_code(o)
+                if derived
+                    return self.bc_construct_derived(o, code, scope, home, args, new_target)
+                proto := get(new_target, "prototype")?
+                obj := Value.Obj(object(
+                    "Object",
+                    if is_obj(proto) then proto else proto_of("Object"),
+                ))
+                if i := info
+                    self.init_fields(obj, i)?
+                result := self.bc_call(o, code, scope, home, obj, args, new_target)?
+                return if is_obj(result) then result else obj
             mut this_obj := Value.Undef
             if not derived
                 proto := get(new_target, "prototype")?
@@ -2397,7 +2431,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         env: class_env,
         home: Obj(proto),
         is_ctor: true,
-        slot: ref FnSlot(state: SLOT_REFUSED, code: none, chain: none, why: "class"),
+        slot: self.bc_slot_of(ctor_fn),
         class_info: ClassInfo(
             fields: fields,
             field_keys: field_keys,
