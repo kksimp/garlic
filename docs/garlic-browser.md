@@ -504,8 +504,22 @@ module lays the document out in CSS pixels, with no cells:
   `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`, `border`,
   `nowrap`, `<center>` and `<font>` are hints below author CSS; quirks-mode
   tables reset the inherited font size and alignment),
-  flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`), grid
-  tracks (`repeat`, `fr`, `minmax`), images with `width`/`height` attributes (an unsized one takes the size its
+  flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
+  break on sizes within `min-width` (`auto`: the content's narrowest layout)
+  and `max-width`, and grow and shrink with the §9.7 freeze loop), grid
+  tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
+  `lo` and grows before `fr` tracks, which keep their own least width;
+  `min-content`/`max-content` tracks do not stretch), shrink-to-fit widths
+  (floats, inline-blocks, cells) that take `min-width` as a floor and stop
+  at `max-width`, a `display: table` element with a `table-caption` child
+  as wide as its other children, floats per block formatting context
+  (floats, flex and grid items, `overflow`, `flow-root`, inline-blocks and
+  tables keep their floats and see none from outside; such a box goes
+  beside the floats around it or below them, and holds its floats;
+  same-side floats stack, a line whose first word does not fit beside them
+  moves below, `clear` puts the border edge below the floats, and a float
+  met while its block's top margin is still open moves down with the
+  collapsed margin), images with `width`/`height` attributes (an unsized one takes the size its
   header gives: `images.prefetch` fetches them side by side, see
   "Side-by-side fetches"). Pictures stay `bytes` from the response to the host: `image.dims` reads the
   size from a PNG, JPEG, GIF or WebP header and `image.decode` (std.image, chosen by the first bytes, never
@@ -529,8 +543,9 @@ module lays the document out in CSS pixels, with no cells:
   height. Paint order: positioned and transformed boxes are layers, sorted
   stably by `z-index` within stacking contexts after the display list is
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
-  `auto` margins on flex items take the free space.
-- **Not yet**: floats (partly), relative offsets on inline boxes,
+  `auto` margins on flex items take the free space. `position: relative`
+  and `sticky` do not stop margins collapsing.
+- **Not yet**: relative offsets on inline boxes,
   interactive form controls in pixel mode, page-model boxes with pixel
   rectangles, a host text-measuring call. Unverified on a real window.
 
