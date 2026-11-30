@@ -146,8 +146,10 @@ way the editor's screen does (ADR 0181).
   style sheets fetched, its scripts sent to the background fetch, and it is
   laid out with `<noscript>` hidden: this frame is the first paint (the
   first page of a window waits for the host's page size, not laid out
-  first at a guessed one; the pixel window lays the text cells out only in
-  (5)); (2) its scripts come from the background (the step waits for the
+  first at a guessed one, and lays out only the page's top, two windows
+  deep, with the rest laid out at the next update (`gfx.layout_cut`); the
+  pixel window lays the text cells out only in (5)); each sheet is parsed
+  once per load and its `@font-face` rules read once; (2) its scripts come from the background (the step waits for the
   `fetched` event, not blocking the window), its modules are fetched and
   its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
@@ -478,7 +480,14 @@ module lays the document out in CSS pixels, with no cells:
   shrink-to-fit widths, negative spacing too); the words of two text nodes
   with nothing between are two strings; a line takes words up to its width
   with only float noise over (`FIT_SLACK`, as Chromium's 1/64 px units); a
-  list in a list has no block margins;
+  list in a list has no block margins; a line breaks after a hyphen between
+  digits (`2299-` `0984`, as ICU) and before a `nowrap` box when what
+  precedes it wraps (a citation after `.`); `line-height: 0` is no line
+  height (`St.lh_zero`), not `normal`; an inline box's edges sit on the
+  line as its text does; an empty floated `::before` or `::after` of a set
+  size is a float the lines go around (Wikipedia's caption corner); a
+  `counter()` takes its list style (`lower-alpha`, `roman`); a picture's
+  percentage width is of its containing block;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
   than its line between characters, `word-break: break-all` cuts any word
   that overflows, `anywhere` and `break-all` also in min-content; a soft
@@ -508,7 +517,10 @@ module lays the document out in CSS pixels, with no cells:
   left-to-right line are drawn in reverse order (`ltr_visual_order`). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
-  side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
+  side by side (24 at most, once per address; first the faces of families
+  the sheets use, in the weights they name, upright unless something is
+  italic; in the window in the background, so the first frame does not
+  wait: the page is laid out again in them when they arrive) and read from TTF/OTF, WOFF
   (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
@@ -568,12 +580,13 @@ module lays the document out in CSS pixels, with no cells:
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
   stretch to the line, `min-height` sets a line's least height, a row's
-  `::before` and `::after` are items too, and a column's centred or
+  `::before` and `::after` are items too, `auto` margins share no space
+  while a row is measured, and a column's centred or
   end-aligned item is as wide as its width or content within its
   `max-width` and `min-width`), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
-  `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it), a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
+  `min-content`/`max-content` tracks do not stretch (a `min-content` track takes its items' narrowest layout), nor do auto tracks under a `justify-content` other than `normal`/`stretch`, which places them; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it) except on a table cell, where it is a least height, a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
   (floats, inline-blocks, cells) that take `min-width` as a floor and stop
   at `max-width`, a `display: table` element with a `table-caption` child
   as wide as its other children, floats per block formatting context
@@ -588,7 +601,8 @@ module lays the document out in CSS pixels, with no cells:
   "Side-by-side fetches"). Pictures stay `bytes` from the response to the host: `image.dims` reads the
   size from a PNG, JPEG, GIF or WebP header and `image.decode` (std.image, chosen by the first bytes, never
   the address; a JPEG turned upright by its EXIF orientation) gives the RGBA pixels, sent as
-  `img.pixels.base64()`. AVIF and JPEG XL candidates are skipped while another remains. An SVG file is drawn
+  `img.pixels.base64()`. A picture from another origin whose response is HTML, JSON or XML with
+  `X-Content-Type-Options: nosniff` is blocked, as Fetch's ORB does (`images.orb_blocks`). AVIF and JPEG XL candidates are skipped while another remains. An SVG file is drawn
   again at the size it is shown (`images.svg_key`). `background-image: url()` is drawn with
   `background-size`, `background-position` and `background-repeat` (whole tiles only; `cover` is stretched,
   since `draw.Op` has no clip); its picture is fetched after the first layout (`Scene.wants`) and the page is
@@ -622,7 +636,9 @@ module lays the document out in CSS pixels, with no cells:
   also `translateX/Y`, `translate3d`, `matrix`) move a laid-out box; one moved
   wholly off the page's side is not drawn (parked menus). Absolutes without
   `width` shrink to fit; a percentage `top` is of the containing block's
-  height. Paint order: positioned and transformed boxes are layers, sorted
+  height, also for a box inside static blocks (the late pass looks through them); `top` and `bottom`
+  with no `height` stretch the box between them, and a percentage `height` or `min-height` is of the
+  positioned ancestor's height (laid in the late pass when only that knows it). Paint order: positioned and transformed boxes are layers, sorted
   stably by `z-index` within stacking contexts after the display list is
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
   `auto` margins on flex items take the free space. A fixed box anchored
