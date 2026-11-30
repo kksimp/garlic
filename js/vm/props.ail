@@ -11,6 +11,8 @@
 ## changes; an object that changes an attribute, deletes a key, or adds keys
 ## through `Props.set` (built-ins) has a shape of its own, changed in place.
 
+use syntax
+
 ## Keys a table searches in order before it builds an index.
 SMALL_TABLE := 8
 
@@ -151,6 +153,15 @@ fn shape_child(sh ref Shape, k str, f int) ref Shape
     sh.next = ref Transitions(to: {k: c})
     tree.made += 1
     c
+
+## A table of `keys` (none repeated) with attribute bits `flags` and data
+## values `vals`, on the shared shapes from `root`: what `put` of each in
+## turn makes, with no table grown key by key.
+pub fn props_of(root ref Shape, keys List[str], flags List[int], vals List[Value]) Props
+    mut sh := root
+    for i in 0..keys.len()
+        sh = shape_child(sh, keys[i], flags[i])
+    Props(t: ref PropTable(shape: sh, vals: vals, sets: none))
 
 ## Give the table a shape of its own before changing its keys or attributes.
 fn own_shape(t ref PropTable)
@@ -370,19 +381,26 @@ pub fn Props.copy(self) Props
 
 ## A scope's bindings, as `Props` keeps properties: names, values and
 ## flags in lists of their own (a list of `Binding` structs is copied struct
-## by struct whenever it is stored); bindings are never removed.
+## by struct whenever it is stored); bindings are never removed. A function
+## call's table starts on the function's own list of names
+## (`syntax.FuncScope.slots`), shared until a name is added, and a
+## per-iteration copy shares its loop scope's names the same way.
 pub struct Vars
     t ref VarTable?
 
 pub struct VarTable
-    names List[str]
+    names ref syntax.NameList
+    ## Whether `names` is this table's alone; a shared list is copied before
+    ## a name is added (`own_names`).
+    own bool
     vals List[Value]
-    ## READY and MUTABLE bits.
+    ## READY and MUTABLE bits by position; a binding past the list's end is
+    ## both (`DEFAULT_FLAGS`), so a call's table needs no list of them.
     flags List[int]
-    index ref KeyIndex?
 
 READY := 1
 MUTABLE := 2
+DEFAULT_FLAGS := 3
 
 pub fn no_vars() Vars
     Vars(t: none)
@@ -390,13 +408,44 @@ pub fn no_vars() Vars
 fn binding_flags(b Binding) int
     (if b.ready then READY else 0) + (if b.mutable then MUTABLE else 0)
 
+fn flag_at(t ref VarTable, i int) int
+    if i < t.flags.len() then t.flags[i] else DEFAULT_FLAGS
+
+fn set_flag(t ref VarTable, i int, f int)
+    if i < t.flags.len()
+        t.flags[i] = f
+        return
+    if f == DEFAULT_FLAGS
+        return
+    while t.flags.len() < i
+        t.flags.push(DEFAULT_FLAGS)
+    t.flags.push(f)
+
+## Gives the table a list of names of its own before one is added.
+fn own_names(t ref VarTable)
+    if t.own
+        return
+    xs := t.names.xs
+    t.names = ref syntax.NameList(
+        xs: xs,
+        index: if xs.len() > SMALL_TABLE then name_index(xs) else none,
+    )
+    t.own = true
+
+fn name_index(xs List[str]) ref syntax.NameIndex
+    mut at := Map[str, int]()
+    for i in 0..xs.len()
+        at[xs[i]] = i
+    ref syntax.NameIndex(at: at)
+
 ## The position of `name` in the table's lists, or -1.
 pub fn Vars.find(self, name str) int
     t := self.t else return -1
-    if ix := t.index
+    nl := t.names
+    if ix := nl.index
         return ix.at.get(name) else -1
-    for i in 0..t.names.len()
-        if t.names[i] == name
+    for i in 0..nl.xs.len()
+        if nl.xs[i] == name
             return i
     -1
 
@@ -408,11 +457,8 @@ pub fn Vars.get(self, name str) Binding?
     if i < 0
         return none
     t := self.t else return none
-    Binding(
-        value: t.vals[i],
-        mutable: has_flag(t.flags[i], MUTABLE),
-        ready: has_flag(t.flags[i], READY),
-    )
+    f := flag_at(t, i)
+    Binding(value: t.vals[i], mutable: has_flag(f, MUTABLE), ready: has_flag(f, READY))
 
 ## The binding at position `i` (from `find`), read in place.
 pub fn Vars.value_at(self, i int) Value
@@ -421,11 +467,11 @@ pub fn Vars.value_at(self, i int) Value
 
 pub fn Vars.ready_at(self, i int) bool
     t := self.t else return false
-    has_flag(t.flags[i], READY)
+    i >= t.flags.len() or has_flag(t.flags[i], READY)
 
 pub fn Vars.mutable_at(self, i int) bool
     t := self.t else return false
-    has_flag(t.flags[i], MUTABLE)
+    i >= t.flags.len() or has_flag(t.flags[i], MUTABLE)
 
 pub fn Vars.set_value_at(self, i int, v Value)
     t := self.t else return
@@ -435,37 +481,62 @@ pub fn Vars.set_value_at(self, i int, v Value)
 pub fn Vars.set(mut self, name str, b Binding)
     f := binding_flags(b)
     t := self.t else
-        self.t = ref VarTable(names: [name], vals: [b.value], flags: [f], index: none)
+        self.t = ref VarTable(
+            names: ref syntax.NameList(xs: [name], index: none),
+            own: true,
+            vals: [b.value],
+            flags: if f == DEFAULT_FLAGS then [] else [f],
+        )
         return
     i := self.find(name)
     if i >= 0
         t.vals[i] = b.value
-        t.flags[i] = f
+        set_flag(t, i, f)
         return
-    n := t.names.len()
+    own_names(t)
+    nl := t.names
+    n := nl.xs.len()
     if n < SMALL_TABLE
-        t.names = t.names.concat([name])
+        # Exactly sized while small: a push would reserve 16 slots.
+        nl.xs = nl.xs.concat([name])
         t.vals = t.vals.concat([b.value])
-        t.flags = t.flags.concat([f])
-        return
-    t.names.push(name)
-    t.vals.push(b.value)
-    t.flags.push(f)
-    if ix := t.index
-        ix.at[name] = n
     else
-        t.index = index_of_keys(t.names)
+        nl.xs.push(name)
+        t.vals.push(b.value)
+    if ix := nl.index
+        ix.at[name] = n
+    elif n + 1 > SMALL_TABLE
+        nl.index = name_index(nl.xs)
+    set_flag(t, n, f)
+
+## A function call's table on `names` (`syntax.FuncScope.slots`, shared):
+## the first `n` bound to `args` (undefined past their end), the rest
+## undefined; all ready and mutable.
+pub fn slot_vars(names ref syntax.NameList, n int, args List[Value]) Vars
+    k := names.xs.len()
+    m := if n < args.len() then n else args.len()
+    vals := if m == k then args[0..k] else [if i < m then args[i] else Value.Undef for i in 0..k]
+    Vars(t: ref VarTable(names: names, own: false, vals: vals, flags: []))
 
 pub fn Vars.len(self) int
     t := self.t else return 0
-    t.names.len()
+    t.names.xs.len()
 
-## An independent copy (a per-iteration scope, §14.7.4.4).
+## An independent copy (a per-iteration scope, §14.7.4.4); both tables then
+## share the names until either adds one.
 pub fn Vars.copy(self) Vars
     t := self.t else return no_vars()
-    Vars(t: ref VarTable(
-        names: t.names,
-        vals: t.vals,
-        flags: t.flags,
-        index: if t.names.len() > SMALL_TABLE then index_of_keys(t.names) else none,
-    ))
+    t.own = false
+    Vars(t: ref VarTable(names: t.names, own: false, vals: t.vals, flags: t.flags))
+
+@test fn shared_names_are_copied_before_a_name_is_added()
+    mut a := no_vars()
+    a.set("x", Binding(value: Value.Num(1.0), mutable: true, ready: true))
+    mut b := a.copy()
+    b.set("y", Binding(value: Value.Num(2.0), mutable: false, ready: false))
+    assert(a.find("y") < 0)
+    assert(b.find("x") == 0 and b.find("y") == 1)
+    assert(not b.mutable_at(1) and not b.ready_at(1) and b.ready_at(0))
+    for i in 0..20
+        b.set("v{i}", Binding(value: Value.Undef, mutable: true, ready: true))
+    assert(b.find("v19") == 21 and a.len() == 1)

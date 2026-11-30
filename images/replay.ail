@@ -1,0 +1,99 @@
+## Recording and replaying a load's network (docs/garlic-browser.md,
+## "Script benchmark"). With `GARLIC_RECORD=DIR` every request `request`
+## sends is kept in `DIR/net/`; with `GARLIC_REPLAY=DIR` requests are
+## answered from there and nothing goes to the network, so a page's scripts
+## see the same bytes on every run (`tools/jsbench.sh`). A request is found
+## by its method, address and body, else by its method and address alone; a
+## request that was never recorded fails as a refused connection.
+
+use std.net
+use std.fs
+use std.hash
+
+## The recording directory being written, or "".
+pub fn record_dir() str
+    env.get("GARLIC_RECORD") else ""
+
+## The recording directory being replayed, or "".
+pub fn replay_dir() str
+    env.get("GARLIC_REPLAY") else ""
+
+## Whether a recording is written or replayed: the page's clock and random
+## numbers then repeat (`fixed_clock`).
+pub fn replaying() bool
+    record_dir() != "" or replay_dir() != ""
+
+## The page clock (ms since 1970) a recorded load runs at: the time of the
+## recording, kept in `DIR/clock.txt`, so dates and timestamps in requests
+## are the same when replayed. `now` when not recording or replaying.
+pub fn fixed_clock(now int) int
+    dir := if replay_dir() != "" then replay_dir() else record_dir()
+    if dir == ""
+        return now
+    file := "{dir}/clock.txt"
+    if fs.exists(file)
+        t := fs.read_text(file) else return now
+        return t.trim().to_int() else now
+    if record_dir() != ""
+        fs.make_dir(dir) else return now
+        fs.write_text(file, "{now}\n") else return now
+    now
+
+fn key_of(method str, url str, body str) str
+    hash.sha256("{method} {url}\n{body}")
+
+## Keeps what `method` `url` (with `body`) got: `r`, or the failure `err`,
+## unless an answer to the same request is kept already.
+pub fn record(method str, url str, body str, r net.RawResponse?, err str)
+    dir := "{record_dir()}/net"
+    fs.make_dir(dir) else return
+    mut meta := ["{method} {url}"]
+    if got := r
+        meta.push("status {got.status}")
+        for name in got.all_headers.keys()
+            for v in got.all_headers[name]
+                meta.push("h {name}: {v}")
+    else
+        meta.push("error {err}")
+    text := meta.join("\n")
+    data := if got := r then got.data else b""
+    for key in [key_of(method, url, body), key_of(method, url, "")]
+        ## The first answer is kept: a page that asks again (a service
+        ## worker fetching the page itself) may get a different one.
+        if fs.exists("{dir}/{key}.meta")
+            continue
+        fs.write_text("{dir}/{key}.meta", text) else return
+        fs.write_bytes("{dir}/{key}.body", data) else return
+
+## What the recording says `method` `url` (with `body`) got.
+pub fn replay(method str, url str, body str) net.RawResponse ! net.NetError
+    dir := "{replay_dir()}/net"
+    mut key := key_of(method, url, body)
+    if not fs.exists("{dir}/{key}.meta")
+        key = key_of(method, url, "")
+    meta := fs.read_text("{dir}/{key}.meta") else
+        return net.NetError(url: url, kind: Refused, message: "not in the recording")
+    mut status := 0
+    mut headers := Map[str, str]()
+    mut all := Map[str, List[str]]()
+    for line in meta.lines()
+        if line.starts_with("status ")
+            status = line.slice(7, line.chars().len()).to_int() else 0
+        elif line.starts_with("error ")
+            return net.NetError(url: url, kind: Other, message: line.slice(6, line.chars().len()))
+        elif line.starts_with("h ")
+            rest := line.slice(2, line.chars().len())
+            at := rest.find(": ") else continue
+            name := rest.slice(0, at)
+            v := rest.slice(at + 2, rest.chars().len())
+            if not headers.contains(name)
+                headers[name] = v
+            mut vs := all.get(name) else List[str]()
+            vs.push(v)
+            all[name] = vs
+    data := fs.read_bytes("{dir}/{key}.body") else b""
+    net.RawResponse(status: status, headers: headers, data: data, all_headers: all)
+
+@test fn replay_key_ignores_nothing()
+    assert(key_of("GET", "https://a/", "") != key_of("POST", "https://a/", ""))
+    assert(key_of("POST", "https://a/", "x") != key_of("POST", "https://a/", ""))

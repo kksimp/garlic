@@ -105,8 +105,9 @@ dependency and imports `garlicjs.vm` from `tools/garlic/jsdom`.
 
 In Garlic (`tools/garlic/jsdom`, `load_doc` in `garlic.ail`), a page's
 scripts run after it is parsed, with external scripts fetched first, a
-budget of 1 s of virtual time and 5,000,000 steps, and the real time as the
-clock. Their changes are replayed into Garlic's tree. A classic script a
+budget of 1 s of virtual time, 50,000,000 steps and 10 s of running time
+(docs/garlic-browser.md, "Time limit"), and the real time as the clock (the
+recorded time when a load is recorded or replayed, `tools/jsbench.sh`). Their changes are replayed into Garlic's tree. A classic script a
 script inserts (`fetch-script`, `Outcome.missing`) is fetched by the browser
 and run with `Session.script`, which fires `load` or `error` on its element;
 up to 64 per round, not counted against the 32 `fetch` replies. Once the

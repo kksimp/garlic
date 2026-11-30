@@ -1596,6 +1596,9 @@ struct Loading
     reload bool
     ## Hops fetched (refreshes and script navigations), `MAX_REFRESHES` at most.
     hops int
+    ## Hops whose scripts sent the browser back to the page's own address
+    ## (a reload), `MAX_SELF_HOPS` at most.
+    self_hops int
     ## The page's HTTP status when it was 400 or more, else 0.
     status int
     ## The page as parsed, its scripts not yet run.
@@ -1618,7 +1621,9 @@ struct Loading
     last_paint int
     changed bool
     ## When the page's scripts stop for good (`time.now_ms()`, 0 for never):
-    ## `script_ms` after its engine starts (`jsdom.Session.limit_time`).
+    ## `script_ms` after its engine starts (`jsdom.Session.limit_time`),
+    ## moved on by the time spent waiting for the network
+    ## (`Serving.waited`), so the limit counts the scripts' own time.
     deadline int
     ## The page's scripts fetched in the background from its first frame
     ## on (`Browser.send_scripts`): the batch's serial, whether it was sent and
@@ -1649,6 +1654,17 @@ fn script_ms() int
         return v.to_int() else SCRIPT_MS
     SCRIPT_MS
 
+## How many statements a page's scripts may run per document before they
+## are stopped for good: a guard against a clock that does not move, set
+## well past what the time limit (`SCRIPT_MS`) lets a page run; `--script-steps
+## N` changes it, 0 for no limit.
+SCRIPT_STEPS := 50000000
+
+fn script_steps() int
+    if v := flag(env.args(), "--script-steps")
+        return v.to_int() else SCRIPT_STEPS
+    SCRIPT_STEPS
+
 ## About how long one slice of a page's scripts runs in the window (ms)
 ## before the window handles its events and draws a frame.
 SCRIPT_SLICE_MS := 40
@@ -1678,6 +1694,7 @@ fn idle_load() Loading
         via: "",
         reload: false,
         hops: 0,
+        self_hops: 0,
         status: 0,
         d: html.parse(""),
         sheets: {},
@@ -1843,6 +1860,8 @@ struct Serving
     wanted List[jsdom.ScriptAsk]
     work int
     late int
+    ## Time spent fetching what the scripts asked for (ms).
+    waited int
     polled bool
     worked bool
     done bool
@@ -1862,6 +1881,7 @@ fn serving(first jsdom.Outcome) Serving
         wanted: first.missing,
         work: 0,
         late: 0,
+        waited: 0,
         polled: false,
         worked: false,
         done: false,
@@ -1893,6 +1913,7 @@ fn Serving.turn(
         t0 := time.now_ms()
         src := script_source(local_url(want.url), at, mut cj, mut cache, perf)
         spent(perf, "fetch.scripts", t0)
+        self.waited += time.now_ms() - t0
         tally(perf, "scripts.inserted", 1)
         self.out.net.push(if src != none then "GET {want.url} (script)" else "GET {want.url} (script, failed)")
         t1 := time.now_ms()
@@ -1905,6 +1926,7 @@ fn Serving.turn(
         t0 := time.now_ms()
         src := module_source(want, at, mut cj, perf)
         spent(perf, "fetch.modules", t0)
+        self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
         t1 := time.now_ms()
         more = live.module(mut d, want, src else "", src != none, 1000.0)
@@ -1916,6 +1938,7 @@ fn Serving.turn(
         t0 := time.now_ms()
         reply := script_reply(ask, at, mut cj, perf)
         spent(perf, "fetch.replies", t0)
+        self.waited += time.now_ms() - t0
         tally(perf, "replies", 1)
         t1 := time.now_ms()
         more = live.reply(mut d, ask.id, reply, 1000.0)
@@ -1998,6 +2021,10 @@ fn socket_op(
     if op.op == "open"
         asked := op.url.replace("ws://", "http://").replace("wss://", "https://")
         cookie := cj.header_from(asked, at, false)
+        ## A replayed load (`images.replay`) does not reach the network.
+        if images.replaying()
+            _ := live.ws_event(mut d, op.id, "error", "", 0, 1000.0)
+            return live.ws_event(mut d, op.id, "close", "", 1006, 1000.0)
         opened := ws.connect(op.url, op.text, origin_of(at), cookie) else err
             _ := live.ws_event(mut d, op.id, "error", "", 0, 1000.0)
             return live.ws_event(mut d, op.id, "close", "", 1006, 1000.0)
@@ -2681,7 +2708,7 @@ fn Browser.script_step(mut self)
         self.ld.serving.done = true
         self.scripts_done()
         return
-    now := time.now_ms().to_float()
+    now := images.fixed_clock(time.now_ms()).to_float()
     t_run := time.now_ms()
     mut live := jsdom.begin(
         self.ld.d,
@@ -2691,10 +2718,12 @@ fn Browser.script_step(mut self)
         now,
         self.zone,
         1000.0,
-        5000000,
+        script_steps(),
         self.workers,
     )
     live.scheme(self.dark)
+    if env.args().contains("--js-prof")
+        live.profile()
     self.ld.live = live
     spent(self.perf, "script.run", t_run)
     limit := script_ms()
@@ -2738,7 +2767,7 @@ fn Browser.serve_step(mut self)
     slice := self.slice_ms()
     at := self.ld.at
     before := self.ld.serving.out.changes
-    live.limit_time(self.ld.deadline)
+    live.limit_time(self.ld.script_deadline())
     while not self.ld.serving.done
         self.ld.serving.turn(
             mut live,
@@ -2749,6 +2778,7 @@ fn Browser.serve_step(mut self)
             mut self.cache,
             self.perf,
         )
+        live.limit_time(self.ld.script_deadline())
         if slice > 0 and time.now_ms() - t0 >= slice
             break
     live.limit_time(0)
@@ -2786,6 +2816,24 @@ fn Browser.paint_progress(mut self)
     self.pics_due = true
     tally(self.perf, "repaints.during.load", 1)
 
+## When the page's scripts stop for good: `deadline` moved on by the time
+## spent fetching for them; 0 for never.
+fn Loading.script_deadline(self) int
+    if self.deadline == 0 then 0 else self.deadline + self.serving.waited
+
+## How many times a load follows its scripts back to the page's own
+## address (`Loading.self_hops`).
+MAX_SELF_HOPS := 1
+
+## Whether `a` and `b` are the same document: the same address without
+## the fragment.
+fn same_document(a str, b str) bool
+    a.split("#")[0] == b.split("#")[0]
+
+@test fn same_document_ignores_the_fragment()
+    assert(same_document("https://a.test/p#x", "https://a.test/p"))
+    assert(not same_document("https://a.test/p?q=1", "https://a.test/p"))
+
 ## The page's load has run and its asks are answered (`serving.done`):
 ## the cookies its scripts set are kept, and the page is done, or the
 ## navigation the scripts or a refresh asked for is the next hop.
@@ -2798,6 +2846,10 @@ fn Browser.scripts_done(mut self)
     mut stop_note := ""
     if live := session
         tally(self.perf, "js.steps", live.steps())
+        if env.args().contains("--js-prof")
+            pr := live.prof()
+            for k in pr.keys()
+                io.eprint("jsprof: {pr[k] * 4096} {k}")
         if live.stopped()
             tally(self.perf, "js.stopped", 1)
             if live.timed_out()
@@ -2810,6 +2862,15 @@ fn Browser.scripts_done(mut self)
         for line in out.console
             io.eprint("console: {line}")
     mut next := local_url(out.url)
+    ## A page that sends the browser back to its own address again and
+    ## again (BBC News reloads itself after its hydration fails) is shown as
+    ## its scripts left it after `MAX_SELF_HOPS` reloads.
+    if next != "" and same_document(next, at)
+        if self.ld.self_hops >= MAX_SELF_HOPS
+            next = ""
+            tally(self.perf, "js.reloads.stopped", 1)
+        else
+            self.ld.self_hops += 1
     if next == "" or (next == at and not out.reload)
         # A `<meta http-equiv=refresh>` in `<noscript>` is for browsers
         # without scripts (HTML §4.12.2).
@@ -6098,6 +6159,7 @@ VALUE_FLAGS := {
     "--budget",
     "--pixel-width",
     "--script-ms",
+    "--script-steps",
 }
 
 ## The command-line target: words (`"ddg ail language"`) search like the
@@ -6334,6 +6396,7 @@ fn main() !
 HEADLESS := [
     "--marks",
     "--pixels-dump",
+    "--dom-dump",
     "--boxes-dump",
     "--session",
     "--print",
@@ -6394,6 +6457,8 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
         )
     elif args.contains("--session")
         b.session()
+    elif args.contains("--dom-dump")
+        print(b.doc.dump())
     elif args.contains("--print")
         print(b.pg.text())
     elif args.contains("--tables")
