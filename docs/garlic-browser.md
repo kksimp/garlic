@@ -292,6 +292,18 @@ way the editor's screen does (ADR 0181).
   public suffix list, as std.net.jar). Every browser sends them; without
   them this container's egress proxy answered `github.com` pages 403
   (it lets a request with `Sec-Fetch-Site` through as a browser's).
+  Since then `html.duckduckgo.com` answers Garlic's search with its 202
+  "bots use DuckDuckGo too" challenge (2026-11-30: 8 of 8 loads, 0 of 8
+  with the `Sec-Fetch-*` headers left out). It is the whole set it keys on,
+  not a wrong value: leaving out any one of `sec-ch-ua`, `Sec-Fetch-Site`,
+  `-Mode`/`-Dest` or `-User` gets the results, a Garlic-only user agent
+  and brand list do not, and curl sending Garlic's exact headers in
+  Garlic's order over HTTP/2 gets the results. So the check is the
+  Chromium request headers over a TLS and HTTP/2 stack that is not
+  Chromium's. Garlic sends what Chromium sends for a typed address and
+  keeps them: dropping one to pass, or copying Chromium's TLS fingerprint,
+  would be bot-check evasion. Round 3 got results only because it sent no
+  `Sec-Fetch-*` at all.
 - **Background fetches** (the window): two tasks (`fetcher`) take jobs from
   two queues, the page's scripts (with its module preloads) once its
   render-blocking sheets are in, and the pictures near the window once its first frame
