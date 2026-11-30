@@ -222,8 +222,10 @@ way the editor's screen does (ADR 0181).
   answer wins) and the page clock in `DIR/clock.txt`; `GARLIC_REPLAY=DIR`
   answers from there, and a request that was not recorded fails as a refused
   connection, as do WebSockets. Both fix the page clock to the recorded one
-  and `crypto.getRandomValues` to a fixed sequence (`Math.random` is seeded
-  always), so a replayed load runs the same statements every time.
+  and `crypto.getRandomValues` and `Math.random` to fixed sequences, so a replayed load runs the same
+  statements every time. Otherwise each load seeds `Math.random` from the clock (`jsdom.random_seed`):
+  a page that samples (Wikipedia's fundraising banner shows on about a quarter of loads) samples as
+  in a browser.
   `tools/jsbench.sh record` records the sites of `tools/jsbench/sites.txt`
   (DuckDuckGo, X, BBC News, YouTube), `tools/jsbench.sh` replays them and
   prints `js.steps`, `script.run` and CPU seconds per run, and
@@ -659,7 +661,12 @@ module lays the document out in CSS pixels, with no cells:
   `initial`, or a missing one with no fallback, is invalid and drops the declaration; custom properties may
   name each other in any order. Each border side has its own colour (`Bx.bcolors`; the sides between the top
   and bottom borders); a rounded border on a box with no background draws only its ring
-  (`rounded_ring`), so what is under it shows through. An inline `<svg>`'s `<text>` is drawn as text through its `viewBox`
+  (`rounded_ring`), so what is under it shows through. `border-radius` takes one to four corners
+  (`Bx.radii`, `rounded_corners`; no elliptical `/` part, no longhands). A rounded box that cuts its
+  overflow paints the corner pieces its content reaches with the colour drawn under it
+  (`Ctx.round_corners`, `resolve_masks`), since the host's `Clip` is a rectangle. A box-shadow is drawn
+  round a box with no background too. A styled `<button>` stretches in a flex line and centres what it
+  holds; `justify-content: center` overflows both sides. An inline `<svg>`'s `<text>` is drawn as text through its `viewBox`
   (`Ctx.svg_texts`: `font-size`, `fill`, `font-weight`, `text-anchor`). An SVG file without a `viewBox`
   scales to its shown size (`images.file_view`); a PNG whose CRC or Adler-32 is wrong is read as browsers
   read it (`images.repaired_png`); an unquoted `url()` with a quote, `(` or inner space names nothing.

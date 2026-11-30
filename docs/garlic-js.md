@@ -314,7 +314,8 @@ closes the question left open in slice 1.
 `if ... else err`. A run limit is a `Thrown` with `limit` set, which no
 `catch` or `finally` stops.
 
-**Runs repeat exactly.** `Math.random` is a seeded xorshift, `Date.now()`
+**Runs repeat exactly.** `Math.random` is a seeded xorshift (the browser
+seeds it per load, except when recording or replaying), `Date.now()`
 reads a clock the host sets (fixed at 2026-01-01T00:00:00Z when run alone),
 and the local time zone is UTC. An agent replaying a page gets the same page.
 
@@ -506,9 +507,22 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   are a Map and Set that only take objects, a `deref` that always answers
   and a registry that never calls back: nothing is collected while scripts
   run. `IntersectionObserver` and `ResizeObserver` report each observed
-  target once, a frame after `observe` (intersecting, ratio 1, with its
-  layout box), so lazy pictures load; nothing changes after that, since
-  Garlic has no scrolling or resizing the page can see.
+  target a frame after `observe` (intersecting, ratio 1, with its layout
+  box), so lazy pictures load; a `ResizeObserver` reports again when a
+  layout changes a target's size (`Vm.resize_check`; BBC's navigation row
+  fits once laid out). Before layout an element with text and a block
+  `display` is as wide as its container (`Vm.rect_of`). `PerformanceObserver`
+  delivers the `navigation` entry to a `buffered` observer (Wikipedia's
+  Test Kitchen waits for it); `performance.getEntriesByType('navigation')`
+  has it too.
+- `URL`'s attributes have setters (`href`, `protocol`, `host`, `hostname`,
+  `port`, `pathname`, `search`, `hash`), and `searchParams` changes write
+  back to the URL. `getAttribute`, `setAttribute`, `hasAttribute`,
+  `removeAttribute` and `toggleAttribute` lowercase the name on HTML
+  elements only (DOM §4.9), so an SVG's `viewBox` is found as the parser
+  kept it. `getComputedStyle` sees elements and `<style>` sheets scripts
+  added (the engine's mutations are replayed into the browser's
+  `gfx.Styler`).
 - `document.currentScript` is the classic script element running now
   (`Vm.cur_script`), null in modules and callbacks; `Vm.script_arrived`
   runs a script the browser fetched for a `fetch-script` request.
