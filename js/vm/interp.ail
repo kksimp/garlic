@@ -28,6 +28,10 @@ pub struct Vm
     ## `DEADLINE_STEPS` statements while `prof_on` (Garlic's `--js-prof`).
     pub prof Map[str, int]
     pub prof_on bool
+    ## The id of the built-in `String.prototype.charCodeAt`, which compiled
+    ## calls run in place (`fast_cca`): string hashing loops call it per
+    ## character.
+    pub cca_id int
     ## 0 for no limit.
     pub step_limit int
     ## Wall-clock time (`time.now_ms()`) past which a statement stops the
@@ -43,7 +47,14 @@ pub struct Vm
     pub call_depth int
     ## The script calls in progress when `trace` is on, outermost first, for
     ## the stack an error records (`stack_text`).
-    pub calls List[CallSite]
+    pub calls List[str]
+    ## Beside each of `calls` (a function's own name): the function object
+    ## (the global object for none), whose given `name` a frame shows when
+    ## it has no name of its own (`frame_name`, only when a stack is made),
+    ## and the caller's script and statement.
+    pub call_fns List[ref JsObject]
+    pub call_urls List[str]
+    pub call_stmts List[syntax.Stmt]
     ## Past this many script calls in progress, a call throws RangeError
     ## "Maximum call stack size exceeded", which scripts can catch.
     pub max_depth int
@@ -220,9 +231,6 @@ pub struct Vm
     pub lv_ft List[Value]
     ## The frames' function objects; the global object stands for none (FI_FO).
     pub lv_fo List[ref JsObject]
-    ## While tracing: each frame's script and statement.
-    pub lv_furl List[str]
-    pub lv_fst List[syntax.Stmt]
     pub lv_hs List[BHandler]
     pub lv_code ref BCode
     ## The running code's meta row (`bc_meta`), and its places.
@@ -254,10 +262,36 @@ pub enum Flow
 
 ## A script call in progress (when tracing): the function's name, and where
 ## its caller was (script and statement) when it called.
-pub struct CallSite
-    name str
-    url str
-    stmt syntax.Stmt
+## The name a call's frame shows in a `stack`: the function's own, else the
+## `name` it was given (§10.2.9 SetFunctionName: `var f = function () {}`,
+## methods, accessors), else "<anonymous>".
+pub fn frame_name(name str, fobj ref JsObject?) str
+    if name != ""
+        return name
+    fo := fobj else return "<anonymous>"
+    p := fo.props.get("name") else return "<anonymous>"
+    if p.accessor
+        return "<anonymous>"
+    s := str_of(p.value) else return "<anonymous>"
+    if s == "" then "<anonymous>" else s
+
+## A call starts while tracing: `calls` and the lists beside it.
+pub fn Vm.call_push(mut self, name str, fobj ref JsObject?, url str, stmt syntax.Stmt)
+    self.calls.push(name)
+    self.call_fns.push(fobj else self.global_obj)
+    self.call_urls.push(url)
+    self.call_stmts.push(stmt)
+
+pub fn Vm.call_pop(mut self)
+    self.calls.pop()
+    self.call_fns.pop()
+    self.call_urls.pop()
+    self.call_stmts.pop()
+
+## The name call `k` shows in a `stack`.
+fn Vm.call_name(self, k int) str
+    fo := self.call_fns[k]
+    frame_name(self.calls[k], if fo == self.global_obj then none else fo)
 
 ## How many frames an error's `stack` lists, as V8 does by default.
 STACK_FRAMES := 10
@@ -313,7 +347,7 @@ pub fn Vm.tick(mut self) ! Thrown
 ## Counts the running script and function (`prof`), every
 ## `DEADLINE_STEPS` statements while `prof_on`.
 fn Vm.prof_sample(mut self)
-    name := if self.calls.len() > 0 then self.calls[self.calls.len() - 1].name else "(top)"
+    name := if self.calls.len() > 0 then self.call_name(self.calls.len() - 1) else "(top)"
     key := "{self.cur_url} {name}"
     self.prof[key] = (self.prof.get(key) else 0) + 1
 
@@ -355,9 +389,9 @@ pub fn Vm.stack_text(self) str
         if k == 0
             out.push("\n    at {place}")
             break
-        out.push("\n    at {self.calls[k - 1].name} ({place})")
-        url = self.calls[k - 1].url
-        stmt = self.calls[k - 1].stmt
+        out.push("\n    at {self.call_name(k - 1)} ({place})")
+        url = self.call_urls[k - 1]
+        stmt = self.call_stmts[k - 1]
         k -= 1
     out.join("")
 
@@ -2276,7 +2310,7 @@ fn Vm.run_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value !
 fn Vm.run_traced(mut self, fun syntax.Func, env ref Env, args List[Value], saved int) Value ! Thrown
     outer_url := self.cur_url
     outer_stmt := self.cur_stmt
-    self.calls.push(CallSite(name: fun.name else "<anonymous>", url: outer_url, stmt: outer_stmt))
+    self.call_push(fun.name else "", env.func, outer_url, outer_stmt)
     if fo := env.func
         if u := str_of(fo.prim)
             self.cur_url = u
@@ -2288,7 +2322,7 @@ fn Vm.run_traced(mut self, fun syntax.Func, env ref Env, args List[Value], saved
         return err
 
 fn Vm.end_traced(mut self, url str, stmt syntax.Stmt, saved int)
-    self.calls.pop()
+    self.call_pop()
     self.cur_url = url
     self.cur_stmt = stmt
     self.call_depth = saved
@@ -2476,6 +2510,9 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
             fields.push(m)
             field_keys.push(if k := m.key then self.prop_key(k, class_env)? else "")
     ctor := object("Function", ctor_parent)
+    if self.trace
+        ## The script it was made in, as `make_function_slot`.
+        ctor.prim = Str(self.cur_url)
     ctor.call = Closure(
         f: ctor_fn,
         env: class_env,

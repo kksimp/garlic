@@ -257,7 +257,12 @@ walker as before, so correctness never depends on it.
   and the slot: an own data property, one on the prototype, and an added
   key (shape to shape) on a plain object whose prototype chain has no such
   key. An object literal of plain keys gets its final shape from its site.
-  Globals read and write through a cache on the global object.
+  A read also hits on an object of another shape, or of a shape of its own
+  (JSON's objects, prototypes), whose own data property of that key is at
+  the cached place; a string's, number's or boolean's read caches the
+  place on its prototype. Globals read and write through a cache on the
+  global object. A compiled call of the built-in `charCodeAt` on ASCII text
+  runs in place (string hashing loops: styled-components).
 - *Numbers*: `& | ^ << >> >>>` on two numbers take an int32 path; whole
   numbers print without digit work. A `Num` is a heap object in AIL, so
   arithmetic results 0 to 1023 (not -0) share boxes made once (`bc_nums`).
@@ -701,7 +706,8 @@ it comes later for speed, and these frames will move onto it).
   keep their lower-case `tagName`. `document.fonts` is always loaded and a
   `FontFace` loads at once (Garlic draws with its own fonts).
   `elementFromPoint` is the last element in tree order whose box holds the
-  point.
+  point (found natively, `__hitsUnder`; never-drawn elements such as
+  `script` are skipped).
 - Web Crypto (webcrypto.ail, aesgcm.ail): `digest` (SHA-1, SHA-256) and
   secret keys: `importKey`/`generateKey`/`exportKey` as "raw" for AES-GCM
   (`encrypt`/`decrypt`, any IV length, `additionalData`, `tagLength`) and
@@ -829,8 +835,10 @@ literals or `make_function`, found by transitions from `Vm.root_shape`;
 the object keeps only a list of values (an accessor's getter there, its
 setter in `sets`). A shared shape never changes: an attribute change, a
 delete or a built-in's `props.set` gives the object a shape of its own.
-Shared shapes stop at 32 keys, 64 transitions per shape and 50,000 per
-engine. Rare object fields (extensible, frozen, holey, a collection's
+Shared shapes stop at 32 keys, 64 transitions per shape (4,096 from the
+root, where every object starts) and 50,000 per engine. A key with other
+attributes than an assignment's (a function's `length`) has a transition
+of its own, so functions, built-in ones too, share one shape. Rare object fields (extensible, frozen, holey, a collection's
 index) and scope fields (`with` object, `this_ready`, `new.target`, home
 object) sit in one optional record each (`ObjExtra`, `EnvExtra`, read
 through `is_frozen`, `env_home`, ...). `js --run`: 100,000 `{x, y}` objects

@@ -136,7 +136,9 @@ way the editor's screen does (ADR 0181).
 - **Script errors**: `--console` prints the page's console lines and
   uncaught errors with their stack, innermost first, as Chrome shows it
   (`at f (url:line:col)`, ten frames at most); a frame's address is the
-  script the function was made in. A script that does not parse reports
+  script the function was made in (classes, generators and async
+  functions included), and a function with no name of its own shows the
+  one it was given (`var f = function () {}`, a method, `get x`). A script that does not parse reports
   `Uncaught SyntaxError: ... (at url:line:col)` with its own address (a
   module's too). Lines of an inline script count from the start of the
   script, not of the document.
