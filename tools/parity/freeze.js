@@ -13,6 +13,10 @@ const fs = require('fs');
   const page = await ctx.newPage();
   const css = {};
   page.on('response', async (r) => { try { if ((r.headers()['content-type'] || '').includes('css')) css[r.url()] = await r.text(); } catch (e) {} });
+  // The webfonts Chromium loaded, kept beside the page and served by serve.py from the page's own
+  // origin (__PARITY_ORIGIN__), so neither browser needs the font's server or its CORS headers.
+  const fonts = {};
+  page.on('response', async (r) => { try { if (r.request().resourceType() === 'font' && r.status() === 200) fonts[r.url()] = await r.body(); } catch (e) {} });
   let status = 0; const statuses = [];
   page.on('response', (r) => { try { if (r.frame() === page.mainFrame() && r.request().isNavigationRequest()) statuses.push(r.status()); } catch (e) {} });
   try { const r = await page.goto(url, { waitUntil: 'load', timeout: 45000 }); status = r ? r.status() : 0; } catch (e) { console.error(`freeze: ${name}: ${String(e).split('\n')[0]}`); if (statuses.length) status = statuses[statuses.length - 1]; }
@@ -72,7 +76,15 @@ const fs = require('fs');
     const inner = h.getHTML ? h.getHTML({ serializableShadowRoots: true, shadowRoots: roots }) : h.innerHTML;
     return `<!DOCTYPE html>\n<html${attrs}>${inner}</html>`;
   }, css);
-  fs.writeFileSync(`${out}/${name}.html`, html);
-  console.error(`freeze: ${name} status ${status}, ${html.length} bytes, ${Object.keys(css).length} stylesheets`);
+  let page_html = html;
+  const kept = Object.keys(fonts);
+  if (kept.length) fs.mkdirSync(`${out}/${name}.files`, { recursive: true });
+  kept.forEach((u, k) => {
+    const ext = (new URL(u).pathname.match(/\.(woff2|woff|ttf|otf)$/i) || ['', 'woff2'])[1].toLowerCase();
+    fs.writeFileSync(`${out}/${name}.files/${k}.${ext}`, fonts[u]);
+    page_html = page_html.split(`url("${u}")`).join(`url("__PARITY_ORIGIN__/${name}.files/${k}.${ext}")`);
+  });
+  fs.writeFileSync(`${out}/${name}.html`, page_html);
+  console.error(`freeze: ${name} status ${status}, ${page_html.length} bytes, ${Object.keys(css).length} stylesheets, ${kept.length} fonts`);
   await browser.close();
 })();
