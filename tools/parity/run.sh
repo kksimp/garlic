@@ -10,6 +10,7 @@
 # pictures (no GTK or Xvfb needed then), PARITY_REUSE=1 keeps Chromium captures already in
 # PARITY_OUT, GARLIC=path uses a built binary. Prints one row per site and the mean; see score.py
 # for what the columns mean. Needs node with playwright, python3 (Pillow for pictures).
+# Garlic runs with --noisy (nothing hidden by hush), since Chromium hides nothing.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -65,7 +66,7 @@ for s in "${sites[@]}"; do
     fi
     [ -s "$out/$name.chromium.json" ] || { echo "$name  chromium capture failed (see $out/errors.log)"; continue; }
     t0="$(date +%s%N)"
-    timeout "${PARITY_TIMEOUT:-90}" "$bin" $scheme --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
+    timeout "${PARITY_TIMEOUT:-90}" "$bin" $scheme --noisy --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
     rc=$?
     echo "$name rc=$rc ms=$(( ($(date +%s%N) - t0) / 1000000 ))" >> "$out/garlic-runs.log"
     if [ -n "$host" ]; then

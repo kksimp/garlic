@@ -2084,8 +2084,7 @@ MAX_MODULES := 400
 ## The `Origin` header a module script request from page `from` to `url`
 ## carries (Fetch §3.1.7): none to its own origin. Servers such as
 ## redditstatic.com answer `Access-Control-Allow-Origin` only to a request
-## that has it. Script `fetch` and XMLHttpRequest do not send it yet: with
-## it, BBC's consent service answers and its scripts blank the page (gr4).
+## that has it. Script requests use `script_origin`.
 fn cors_headers(from str, url str) Map[str, str]
     o := origin_of(from)
     if o == "" or o == origin_of(url) or not o.starts_with("http")
@@ -2099,22 +2098,108 @@ fn origin_of(u str) str
         return ""
     parts[0..3].join("/")
 
+## A script request unpacked (vm/netapi.ail `ask`): its content type, the
+## headers the page set, and the body as it goes on the wire; `ok` is false
+## for a body Garlic cannot send.
+struct PageAsk
+    ctype str
+    headers Map[str, str]
+    body str
+    ok bool
+
+## Fetch §2.2.2: request headers a page may not set; the browser's own
+## (`User-Agent`, as in Chrome) stay.
+fn forbidden_header(k str) bool
+    match k
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method" | "connection" | "content-length" | "content-type" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "via" | "user-agent" => true
+        _ => k.starts_with("proxy-") or k.starts_with("sec-")
+
+## `packed`: the content type, the headers (name, \u{1}, value, ...), "b64"
+## for a body in base64, and the body, split at the first three newlines.
+## std.net sends a body as text (its `data` option is not built), so a body
+## of bytes goes as its UTF-8 text when it is that; a compressed one
+## (`Content-Encoding` gzip, deflate or br) goes decompressed without the
+## header, which servers take as the same request; any other is refused.
+fn unpack_ask(packed str) PageAsk
+    parts := packed.split("\n")
+    if parts.len() < 4
+        # The older two-part form: type, body.
+        return PageAsk(
+            ctype: parts[0],
+            headers: {},
+            body: parts[1..parts.len()].join("\n"),
+            ok: true,
+        )
+    mut hs := Map[str, str]()
+    fields := parts[1].split("\u{1}")
+    mut i := 0
+    while i + 1 < fields.len()
+        k := fields[i].trim().to_lower()
+        if k != "" and not forbidden_header(k)
+            hs[k] = fields[i + 1]
+        i += 2
+    body := parts[3..parts.len()].join("\n")
+    if parts[2] != "b64"
+        return PageAsk(ctype: parts[0], headers: hs, body, ok: true)
+    raw := bytes.from_base64(body) else return PageAsk(
+        ctype: parts[0],
+        headers: hs,
+        body: "",
+        ok: false,
+    )
+    if text := raw.to_str()
+        return PageAsk(ctype: parts[0], headers: hs, body: text, ok: true)
+    plain := undo_body_encoding(raw, (hs.get("content-encoding") else "").trim().to_lower())
+    if plain.len() > 0
+        if text := plain.to_str()
+            hs.remove("content-encoding")
+            return PageAsk(ctype: parts[0], headers: hs, body: text, ok: true)
+    PageAsk(ctype: parts[0], headers: hs, body: "", ok: false)
+
+## `raw` with content coding `enc` undone, or empty.
+fn undo_body_encoding(raw bytes, enc str) bytes
+    if enc == "gzip" or enc == "x-gzip"
+        return compress.gunzip(raw) else b""
+    if enc == "deflate"
+        return compress.unzlib(raw) else b""
+    if enc == "br"
+        return compress.unbrotli(raw) else b""
+    b""
+
+## The `Origin` a script request carries (Fetch §3.1.7 "append a request
+## `Origin` header"): to another origin always (CORS mode), to its own
+## origin for any method but GET and HEAD.
+fn script_origin(from str, url str, method str) str
+    o := origin_of(from)
+    if o == "" or not o.starts_with("http")
+        return ""
+    if o != origin_of(url) or (method != "GET" and method != "HEAD")
+        return o
+    ""
+
 ## What `fetch` or XMLHttpRequest from the page `from` gets for `ask`, as the
-## JSON the script side reads (jsdom, vm/netapi.ail). Cookies go only to the
-## page's own origin; another origin must allow it with
-## `Access-Control-Allow-Origin` (`*` or the page's origin), else the script
-## sees a network error, as in a browser. Custom request headers and
-## preflights are not sent.
+## JSON the script side reads (jsdom, vm/netapi.ail). The request carries the
+## headers the page set, `Accept: */*` unless it set one, and `Origin` as
+## Fetch says. Cookies go only to the page's own origin; another origin must
+## allow it with `Access-Control-Allow-Origin` (`*` or the page's origin),
+## else the script sees a network error, as in a browser. Preflights are not
+## sent.
 fn script_reply(ask jsdom.Ask, from str, mut cj jar.Jar, perf ref Perf) str
     failed := r"""{"error":true}"""
     s := page.scheme(ask.url)
     if s != "http" and s != "https"
         return failed
-    lines := ask.packed.split("\n")
-    ctype := lines[0]
-    body := lines[1..lines.len()].join("\n")
+    a := unpack_ask(ask.packed)
+    if not a.ok
+        return failed
+    mut extra := a.headers
+    if not extra.contains("accept")
+        extra["accept"] = "*/*"
+    o := script_origin(from, ask.url, ask.method.to_upper())
+    if o != ""
+        extra["origin"] = o
     same := origin_of(from) == origin_of(ask.url)
-    w := walk(ask.method, ask.url, body, ctype, from, false, same, {}, mut cj, perf)
+    w := walk(ask.method, ask.url, a.body, a.ctype, from, false, same, extra, mut cj, perf)
     if w.failure != ""
         return failed
     if origin_of(w.url) != origin_of(from)
@@ -6450,6 +6535,32 @@ fn tree(src str) str
     assert_eq(cors_headers("https://www.reddit.com/r/x/", "https://www.reddit.com/a.js").len(), 0)
     assert_eq(cors_headers("file:///t.html", "https://x.test/a.js").len(), 0)
 
+@test fn script_requests_carry_origin_as_fetch_says()
+    assert_eq(script_origin("https://a.test/p", "https://b.test/x", "GET"), "https://a.test")
+    assert_eq(script_origin("https://a.test/p", "https://a.test/x", "GET"), "")
+    assert_eq(script_origin("https://a.test/p", "https://a.test/x", "POST"), "https://a.test")
+    assert_eq(script_origin("file:///t.html", "https://a.test/x", "POST"), "")
+
+@test fn script_request_headers_and_bodies_unpack()
+    a := unpack_ask("application/json\nx-a\u{1}1\u{1}cookie\u{1}no\u{1}Sec-Fetch-Site\u{1}x\n\nbody\nmore")
+    assert(a.ok)
+    assert_eq(a.ctype, "application/json")
+    assert_eq(a.headers.len(), 1)
+    assert_eq(a.headers["x-a"], "1")
+    assert_eq(a.body, "body\nmore")
+    # Bytes that are UTF-8 go as text.
+    assert_eq(unpack_ask("t\n\nb64\naGk=").body, "hi")
+    # A gzip body goes decompressed, without its Content-Encoding.
+    z := compress.gzip("\{\"a\":1}")
+    g := unpack_ask("application/json\ncontent-encoding\u{1}gzip\nb64\n{z.base64()}")
+    assert(g.ok)
+    assert_eq(g.body, "\{\"a\":1}")
+    assert_eq(g.headers.len(), 0)
+    # Other bytes cannot cross std.net yet.
+    assert(not unpack_ask("t\n\nb64\n/w==").ok)
+    # The older form: type, body.
+    assert_eq(unpack_ask("text/plain\nx").body, "x")
+
 @test fn implied_html_head_and_body()
     assert_eq(tree("Hi"), "| <html>\n|   <head>\n|   <body>\n|     \"Hi\"")
 
@@ -8203,9 +8314,9 @@ fn flat(s gfx.Scene) List[str]
 
 @test fn the_referer_follows_the_origin_policy()
     assert_eq(page.referrer("https://a.com/x?y=1#f", "https://a.com/z"), "https://a.com/x?y=1")
-    assert_eq(page.referrer("https://a.com/x", "https://b.com/z"), "https://a.com")
+    assert_eq(page.referrer("https://a.com/x", "https://b.com/z"), "https://a.com/")
     assert_eq(page.referrer("https://a.com/x", "http://a.com/z"), "")
-    assert_eq(page.referrer("http://a.com/x", "https://b.com/z"), "http://a.com")
+    assert_eq(page.referrer("http://a.com/x", "https://b.com/z"), "http://a.com/")
     assert_eq(page.referrer("file:///tmp/p.html", "https://b.com/"), "")
     assert_eq(page.referrer("", "https://b.com/"), "")
 

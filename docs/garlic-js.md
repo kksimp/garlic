@@ -345,10 +345,18 @@ arrays yet) are a RangeError, not an out-of-memory trap.
 - **`fetch` and XMLHttpRequest** are JavaScript over one native hook
   (`vm/netapi.ail`). A request is a `fetch` host request with a number; the
   browser makes it (cookies for the page's own origin only, CORS by
-  `Access-Control-Allow-Origin`, no preflight or custom headers) and hands
-  the JSON reply to the live engine (`Session.reply`), which runs the
-  page's callback. No script runs twice. Pages restored by Back have no
-  engine, so they make no requests.
+  `Access-Control-Allow-Origin`, no preflight) and hands the JSON reply to
+  the live engine (`Session.reply`), which runs the page's callback. No
+  script runs twice. Pages restored by Back have no engine, so they make no
+  requests. The request carries the headers the page set, less the
+  forbidden names of Fetch §2.2.2; `Accept: */*` unless set; `Origin` to
+  another origin, and to its own for methods other than GET and HEAD
+  (Fetch §3.1.7); and the `Referer` of strict-origin-when-cross-origin.
+  `fetch(request)` takes a Request's method, headers and body; a Request's
+  members are read-only getters, as in Chrome. Bodies of bytes (buffers,
+  Blobs) cross to the browser in base64: std.net sends text only, so bytes
+  that are not UTF-8 go decompressed when `Content-Encoding` is gzip,
+  deflate or br, and otherwise fail as a network error.
 - **Blob and Response are binary-safe** (webapi.ail, netapi.ail). A `Blob`
   keeps its bytes (`_bytes`, a Uint8Array; `_text` decodes them as UTF-8), so
   `arrayBuffer`, `slice`, `FileReader` and `Response.blob/arrayBuffer/bytes`
@@ -579,6 +587,17 @@ it comes later for speed, and these frames will move onto it).
   API; WebGPU is null. `WebAssembly`,
   geolocation and service workers are missing: pages that feature-test
   them report them unsupported.
+- Feature tests answer as Chrome does where Garlic has the feature, so
+  loaders pick their modern bundles (Reddit skips core-js): an array's,
+  typed array's and set's `[Symbol.iterator]` is its `values` function and
+  a map's is `entries`; list iterators inherit from `Iterator.prototype`
+  (the global `Iterator`, with the ES2025 helpers, `Iterator.from`, Set
+  methods and `Promise.try` in esnext.ail); `HTMLScriptElement.noModule`
+  and `supports` (classic, module, importmap); `loading` on images and
+  frames (pictures load eagerly); `IntersectionObserverEntry`, `CloseEvent`
+  and `ValidityState` with `required`, `pattern` and custom messages
+  (platform.ail). `CSS.supports("selector(:has(...))")` stays false, as the
+  style engine has no `:has()`.
 - Media (mediaapi.ail): `navigator.mediaDevices`, `MediaStream`,
   `RTCPeerConnection` (SDP offer/answer, signalling states, data channels,
   transceivers) and `AudioContext`/`OfflineAudioContext` with the common

@@ -50,7 +50,7 @@ LOADBENCH_TIMEOUT="$cap" node "$here/loadbench/chrome.js" "$sites" "$rounds" > "
 # One window run: waits for load.complete.ms (or nav.total and 5 s more, or the cap), then stops.
 garlic_run() {
     local f="$1" url="$2" done_at=0 i
-    AIL_APP_HOST="$host" setsid timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --timings "$url" > "$f" 2>&1 < /dev/null &
+    AIL_APP_HOST="$host" setsid timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --noisy --timings "$url" > "$f" 2>&1 < /dev/null &
     local pid=$!
     for i in $(seq 1 $((cap * 10))); do
         sleep 0.1

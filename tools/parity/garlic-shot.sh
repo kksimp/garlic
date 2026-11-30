@@ -11,7 +11,7 @@ export AIL_APP_HOST="$host" GARLIC_HISTORY="$tmp/history.txt" HOME="$tmp" GDK_BA
 export -n DISPLAY 2>/dev/null
 xvfb-run -a -s "-screen 0 ${w}x$((h + chrome_h + 6))x24 -nolisten tcp" bash -c '
   bin="$0"; url="$1"; out="$2"; w="$3"; h="$4"; ch="$5"; tmp="$6"
-  "$bin" "${PARITY_GARLIC_SCHEME:---light}" "$url" >"$tmp/app.log" 2>&1 &
+  "$bin" "${PARITY_GARLIC_SCHEME:---light}" --noisy "$url" >"$tmp/app.log" 2>&1 &
   pid=$!
   win=""
   for _ in $(seq 1 40); do
