@@ -863,8 +863,12 @@ exactly sized while small, with a hash index of positions past 8 keys. An
 object's keys and attributes are a `Shape` (a hidden class) shared by every
 object that gained the same keys in the same order through assignments,
 literals or `make_function`, found by transitions from `Vm.root_shape`;
-the object keeps only a list of values (an accessor's getter there, its
-setter in `sets`). A shared shape never changes: an attribute change, a
+the object keeps only its values: eight inline slots in its `PropTable`
+(`s0`..`s7`, read through `val` and `set_val`), the rest in an overflow
+list made on the ninth key (an accessor's getter there, its setter in
+`sets`). A closure holds its function's tree through a `FuncCell` shared by
+every closure of that function expression (`FnSlot.fc`), not a copy of it:
+an object of three keys is 7 heap blocks, not 9, and a closure 7, not 15. A shared shape never changes: an attribute change, a
 delete or a built-in's `props.set` gives the object a shape of its own.
 Shared shapes stop at 32 keys, 64 transitions per shape (4,096 from the
 root, where every object starts) and 50,000 per engine. A key with other

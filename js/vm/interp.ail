@@ -2183,7 +2183,14 @@ pub fn Vm.make_function_slot(
     self.closures_made += 1
     o := object("Function", proto_of("Function"))
     is_ctor := kind == "normal" and not f.is_gen and not f.is_async
-    o.call = Closure(f: f, env: env, home: home, is_ctor: is_ctor, class_info: none, slot: slot)
+    o.call = Closure(
+        f: func_cell(slot, f),
+        env: env,
+        home: home,
+        is_ctor: is_ctor,
+        class_info: none,
+        slot: slot,
+    )
     if self.trace
         ## The script it was made in, for the stack of an error in it.
         o.prim = Str(self.cur_url)
@@ -2218,10 +2225,10 @@ pub fn Vm.make_function_slot(
 ## A function's own `length` and `name`, with the shape of every function's.
 fn Vm.fn_props(mut self, length Value, name Value) Props
     if sh := self.fn_shape
-        return Props(t: ref PropTable(shape: sh, vals: [length, name], sets: none))
+        return Props(t: prop_table(sh, [length, name]))
     sh := shape_child(shape_child(self.root_shape, "length", CONFIGURABLE), "name", CONFIGURABLE)
     self.fn_shape = sh
-    Props(t: ref PropTable(shape: sh, vals: [length, name], sets: none))
+    Props(t: prop_table(sh, [length, name]))
 
 ## The number of parameters before the first default or rest (§15.1.5).
 fn param_count(f syntax.Func) int
@@ -2255,27 +2262,27 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
             mut all := bound_args
             all.extend(args)
             self.call(target, bound_this, all)
-        Closure(fun, scope, home, _, info, _) =>
+        Closure(fc, scope, home, _, info, _) =>
             if info != none
-                name := fun.name else "anonymous"
+                name := fc.f.name else "anonymous"
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
             if code := self.bc_code(o)
                 if code.resumable
-                    return self.bc_start_resumable(o, fun, code, scope, home, this_val, args)
+                    return self.bc_start_resumable(o, fc.f, code, scope, home, this_val, args)
                 return self.bc_call(o, code, scope, home, this_val, args, Undef)
-            env := self.function_env(o, fun, scope, home, this_val, Undef)
-            if fun.is_gen or fun.is_async
+            env := self.function_env(o, fc.f, scope, home, this_val, Undef)
+            if fc.f.is_gen or fc.f.is_async
                 # An async function runs to its first `await` now: count it.
                 saved := self.call_depth
                 if saved >= self.max_depth
                     return self.range_error("Maximum call stack size exceeded")
                 self.call_depth += 1
-                r := start_resumable(o, fun, env, args) else err
+                r := start_resumable(o, fc.f, env, args) else err
                     self.call_depth = saved
                     return err
                 self.call_depth = saved
                 return r
-            self.run_body(fun, env, args)
+            self.run_body(fc.f, env, args)
 
 ## A function's scope for one call (§10.2.1.1 PrepareForOrdinaryCall,
 ## §10.2.1.2 OrdinaryCallBindThis).
@@ -2388,9 +2395,9 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
             all.extend(args)
             nt := if new_target == f then target else new_target
             self.construct(target, all, nt)
-        Closure(fun, scope, home, is_ctor, info, _) =>
+        Closure(fc, scope, home, is_ctor, info, _) =>
             if not is_ctor
-                return self.type_error("{fun.name else "anonymous"} is not a constructor")
+                return self.type_error("{fc.f.name else "anonymous"} is not a constructor")
             derived := if i := info then i.derived else false
             if code := self.bc_code(o)
                 if derived
@@ -2411,13 +2418,13 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
                 this_obj = Value.Obj(obj)
                 if i := info
                     self.init_fields(this_obj, i)?
-            env := self.function_env(o, fun, scope, home, this_obj, new_target)
+            env := self.function_env(o, fc.f, scope, home, this_obj, new_target)
             set_env_this_ready(env, not derived)
             mut result := Value.Undef
             if derived and info_implicit(info)
                 result = self.super_construct(env, args)?
             else
-                result = self.run_body(fun, env, args)?
+                result = self.run_body(fc.f, env, args)?
             if is_obj(result)
                 return result
             if derived and result != Value.Undef
@@ -2527,12 +2534,13 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
     if self.trace
         ## The script it was made in, as `make_function_slot`.
         ctor.prim = Str(self.cur_url)
+    ctor_slot := self.bc_slot_of(ctor_fn)
     ctor.call = Closure(
-        f: ctor_fn,
+        f: func_cell(ctor_slot, ctor_fn),
         env: class_env,
         home: Obj(proto),
         is_ctor: true,
-        slot: self.bc_slot_of(ctor_fn),
+        slot: ctor_slot,
         class_info: ClassInfo(
             fields: fields,
             field_keys: field_keys,
@@ -2634,23 +2642,19 @@ fn Vm.make_regexp(mut self, pattern str, flags str) Value
     # A literal in a loop makes one per pass: the values go straight into
     # the first one's shape, not key by key through transitions.
     if sh := self.rx_shape
-        o.props = Props(t: ref PropTable(
-            shape: sh,
-            vals: [
-                Str(pattern),
-                Str(flags),
-                Bool(flags.contains("g")),
-                Bool(flags.contains("i")),
-                Bool(flags.contains("m")),
-                Bool(flags.contains("s")),
-                Bool(flags.contains("u")),
-                Bool(flags.contains("v")),
-                Bool(flags.contains("y")),
-                Bool(flags.contains("d")),
-                Num(0.0),
-            ],
-            sets: none,
-        ))
+        o.props = Props(t: prop_table(sh, [
+            Str(pattern),
+            Str(flags),
+            Bool(flags.contains("g")),
+            Bool(flags.contains("i")),
+            Bool(flags.contains("m")),
+            Bool(flags.contains("s")),
+            Bool(flags.contains("u")),
+            Bool(flags.contains("v")),
+            Bool(flags.contains("y")),
+            Bool(flags.contains("d")),
+            Num(0.0),
+        ]))
         return Obj(o)
     o.props.put("source", hidden(Str(pattern)), self.root_shape)
     o.props.put("flags", hidden(Str(flags)), self.root_shape)

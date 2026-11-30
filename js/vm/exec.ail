@@ -96,7 +96,7 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
         return none
     c := fo.call else return none
     match c
-        Closure(fun, _, _, _, info, slot) =>
+        Closure(fc, _, _, _, info, slot) =>
             if slot.state == SLOT_READY
                 return slot.code
             if slot.state == SLOT_REFUSED
@@ -109,17 +109,17 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                     slot.state = SLOT_REFUSED
                     return none
                 derived = i.derived
-            mut ready := fun
-            if fun.scope.lazy
+            mut ready := fc.f
+            if fc.f.scope.lazy
                 # A syntax error in a lazy body is thrown by the tree walker's call.
-                if g := syntax.ready_body(fun)
+                if g := syntax.ready_body(fc.f)
                     ready = g
                 else err
                     return none
             t0 := if self.bc.debug then time.now_ms() else 0
             if code := compile_function(ready, slot.chain, derived)
                 if self.bc.debug and time.now_ms() - t0 > 20
-                    io.eprint("bytecode: compiled {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col} in {time.now_ms() - t0} ms, {code.ops.len()} ops")
+                    io.eprint("bytecode: compiled {fc.f.name else "<anonymous>"} at {fc.f.pos.line}:{fc.f.pos.col} in {time.now_ms() - t0} ms, {code.ops.len()} ops")
                 self.bc_install(code)
                 if info != none
                     code.slow_call = true
@@ -132,7 +132,7 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                 slot.why = err.why
                 self.bc.refused += 1
                 if self.bc.debug
-                    io.eprint("bytecode: refused {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col}: {err.why}")
+                    io.eprint("bytecode: refused {fc.f.name else "<anonymous>"} at {fc.f.pos.line}:{fc.f.pos.col}: {err.why}")
                 return none
         Native | Bound => none
 
@@ -307,9 +307,9 @@ fn Vm.global_hit(self, ic int, name str) Value?
         return none
     t := self.global_obj.props.t else return none
     i := self.bc_ic_index[ic]
-    if i >= t.vals.len() or t.shape.keys[i] != name or t.shape.flags[i].bit_and(ACCESSOR) != 0
+    if i >= t.n or t.shape.keys[i] != name or t.shape.flags[i].bit_and(ACCESSOR) != 0
         return none
-    t.vals[i]
+    t.val(i)
 
 ## Write the global object's writable data property `name` through cache
 ## `ic`; false when the cache misses.
@@ -320,11 +320,11 @@ fn Vm.global_set(mut self, ic int, name str, v Value) bool
         return false
     t := self.global_obj.props.t else return false
     i := self.bc_ic_index[ic]
-    if i >= t.vals.len() or t.shape.keys[i] != name
+    if i >= t.n or t.shape.keys[i] != name
         return false
     if t.shape.flags[i].bit_and(ACCESSOR + WRITABLE) != WRITABLE
         return false
-    t.vals[i] = v
+    t.set_val(i, v)
     true
 
 fn Vm.global_fill(mut self, ic int, name str)
@@ -353,15 +353,15 @@ fn Vm.ic_get(self, ic int, o ref JsObject, key str) Value?
     if kind == 1 or kind == 6
         t := o.props.t else return none
         if kind == 1 and t.shape == self.bc_ic_shape[ic]
-            return t.vals[self.bc_ic_index[ic]]
+            return t.val(self.bc_ic_index[ic])
         # Another shape (or one that changes in place): the key may still be
         # at the same place, as in objects built alike.
         i := self.bc_ic_index[ic]
-        if i >= t.vals.len() or t.shape.keys[i] != key or t.shape.flags[i].bit_and(ACCESSOR) != 0
+        if i >= t.n or t.shape.keys[i] != key or t.shape.flags[i].bit_and(ACCESSOR) != 0
             return none
         if t.shape != self.bc_ic_shape[ic] and (o.class == "Proxy" or o.class == "Module")
             return none
-        return t.vals[i]
+        return t.val(i)
     if kind == 7
         return none
     if kind == 2
@@ -378,9 +378,9 @@ fn Vm.ic_get(self, ic int, o ref JsObject, key str) Value?
         Undef | Null | Bool | Num | Str | Big | Sym => return none
     ht := h.props.t else return none
     i := self.bc_ic_index[ic]
-    if i >= ht.vals.len() or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
+    if i >= ht.n or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
         return none
-    ht.vals[i]
+    ht.val(i)
 
 fn ic_cacheable(o ref JsObject, key str) bool
     o.class != "Proxy" and o.class != "Module" and key != "length" and not starts_with_digit(key)
@@ -425,7 +425,7 @@ fn Vm.ic_set(self, ic int, o ref JsObject, key str, v Value) bool
             return false
         if o.class == "CSSStyle" or o.class == "DataSet"
             return false
-        t.vals[self.bc_ic_index[ic]] = v
+        t.set_val(self.bc_ic_index[ic], v)
         return true
     if kind != 2 and kind != 3
         return false
@@ -434,13 +434,13 @@ fn Vm.ic_set(self, ic int, o ref JsObject, key str, v Value) bool
     if kind == 2
         if o.props.t != none
             return false
-        o.props.t = ref PropTable(shape: self.bc_ic_shape2[ic], vals: [v], sets: none)
+        o.props.t = prop_table1(self.bc_ic_shape2[ic], v)
         return true
     t := o.props.t else return false
     if t.shape != self.bc_ic_shape[ic]
         return false
     t.shape = self.bc_ic_shape2[ic]
-    t.vals.push(v)
+    t.push(v)
     true
 
 ## A primitive's property read through cache `ic` (kind 7): a data
@@ -451,9 +451,9 @@ fn Vm.ic_prim(self, ic int, bv Value, key str) Value?
         return none
     ht := self.bc_ic_holder[ic].props.t else return none
     i := self.bc_ic_index[ic]
-    if i >= ht.vals.len() or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
+    if i >= ht.n or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
         return none
-    ht.vals[i]
+    ht.val(i)
 
 fn prim_kind(v Value) int
     match v
@@ -1664,10 +1664,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 n := self.bc_ops[pc + 3]
                 ic := self.lv_ics + self.bc_ops[pc + 4]
                 if self.bc_ic_kind[ic] == 4
-                    mut vals := List[Value]()
+                    t := prop_table0(self.bc_ic_shape[ic])
                     for i in 0..n
-                        vals.push(self.lv_regs[first + i])
-                    o.props.t = ref PropTable(shape: self.bc_ic_shape[ic], vals: vals, sets: none)
+                        t.push(self.lv_regs[first + i])
+                    o.props.t = t
                 else
                     for i in 0..n
                         o.props.put(
@@ -1676,7 +1676,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                             self.root_shape,
                         )
                     if t := o.props.t
-                        if t.shape.shared and t.vals.len() == n
+                        if t.shape.shared and t.n == n
                             self.bc_ic_kind[ic] = 4
                             self.bc_ic_shape[ic] = t.shape
                 self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(o)
