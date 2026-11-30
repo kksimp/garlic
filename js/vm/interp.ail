@@ -34,6 +34,8 @@ pub struct Vm
     pub next_id int
     ## The shape scripts' objects start from (props.ail).
     pub root_shape ref Shape
+    ## The shape of a function's own `length` and `name` (`fn_props`).
+    pub fn_shape ref Shape?
     pub call_depth int
     ## The script calls in progress when `trace` is on, outermost first, for
     ## the stack an error records (`stack_text`).
@@ -174,15 +176,33 @@ pub struct Vm
     pub bc_ic_shape2 List[ref Shape]
     ## `true` and `false`, made once.
     pub v_true Value
+    ## `this` of a sloppy call with none: the global object.
+    pub v_global Value
+    ## Each installed code's places and sizes, META ints a row (exec.ail).
+    pub bc_meta List[int]
     ## Small whole numbers, boxed once (exec.ail `Vm.num`).
     pub bc_nums List[Value]
     pub v_false Value
     ## The bytecode loop's state (exec.ail `bc_run`): the register stack,
     ## the frames and handlers, and the running frame.
     pub lv_regs List[Value]
-    pub lv_frames List[SavedFrame]
+    ## The frames waiting for a call to return, `lv_nf` of them (exec.ail
+    ## `bc_enter`): FI ints each in `lv_fi`, and one entry each in the
+    ## other lists. Entries past `lv_nf` are stale and reused.
+    pub lv_nf int
+    pub lv_fi List[int]
+    pub lv_fc List[ref BCode]
+    pub lv_fe List[ref Env]
+    pub lv_ft List[Value]
+    ## The frames' function objects; the global object stands for none (FI_FO).
+    pub lv_fo List[ref JsObject]
+    ## While tracing: each frame's script and statement.
+    pub lv_furl List[str]
+    pub lv_fst List[syntax.Stmt]
     pub lv_hs List[BHandler]
     pub lv_code ref BCode
+    ## The running code's meta row (`bc_meta`), and its places.
+    pub lv_mi int
     pub lv_cs int
     pub lv_ks int
     pub lv_ns int
@@ -2064,8 +2084,12 @@ pub fn Vm.make_function_slot(
     if self.trace
         ## The script it was made in, for the stack of an error in it.
         o.prim = Str(self.cur_url)
-    length := Value.Num(param_count(f).to_float())
-    name := Value.Str(f.name else "")
+    if not slot.named
+        slot.len_v = Value.Num(param_count(f).to_float())
+        slot.name_v = Value.Str(f.name else "")
+        slot.named = true
+    length := slot.len_v
+    name := slot.name_v
     # `length` and `name` are configurable only; `prototype` is writable only
     # (§10.2.4 SetFunctionLength, §10.2.9 SetFunctionName, §10.2.5 MakeConstructor).
     if is_ctor
@@ -2073,12 +2097,7 @@ pub fn Vm.make_function_slot(
         # most closures never construct. Its id is kept now.
         self.next_id += 1
         o.lazy_proto = true
-        o.props = props_of(
-            self.root_shape,
-            ["length", "name"],
-            [CONFIGURABLE, CONFIGURABLE],
-            [length, name],
-        )
+        o.props = self.fn_props(length, name)
     elif f.is_gen
         # Each generator function has its own prototype for the generators
         # it makes (§27.3.4.3, §27.4.4.3), with no `constructor`.
@@ -2090,13 +2109,16 @@ pub fn Vm.make_function_slot(
             [length, name, Obj(gp)],
         )
     else
-        o.props = props_of(
-            self.root_shape,
-            ["length", "name"],
-            [CONFIGURABLE, CONFIGURABLE],
-            [length, name],
-        )
+        o.props = self.fn_props(length, name)
     Obj(o)
+
+## A function's own `length` and `name`, with the shape of every function's.
+fn Vm.fn_props(mut self, length Value, name Value) Props
+    if sh := self.fn_shape
+        return Props(t: ref PropTable(shape: sh, vals: [length, name], sets: none))
+    sh := shape_child(shape_child(self.root_shape, "length", CONFIGURABLE), "name", CONFIGURABLE)
+    self.fn_shape = sh
+    Props(t: ref PropTable(shape: sh, vals: [length, name], sets: none))
 
 ## The number of parameters before the first default or rest (§15.1.5).
 fn param_count(f syntax.Func) int
