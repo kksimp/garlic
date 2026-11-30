@@ -541,7 +541,7 @@ module lays the document out in CSS pixels, with no cells:
   stretch to the line and `min-height` sets a line's least height), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
-  `min-content`/`max-content` tracks do not stretch), shrink-to-fit widths
+  `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter), shrink-to-fit widths
   (floats, inline-blocks, cells) that take `min-width` as a floor and stop
   at `max-width`, a `display: table` element with a `table-caption` child
   as wide as its other children, floats per block formatting context
