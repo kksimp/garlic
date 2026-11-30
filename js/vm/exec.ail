@@ -60,6 +60,7 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                 slot.state = SLOT_REFUSED
                 return none
             if code := compile_function(fun, slot.chain)
+                self.bc_install(code)
                 slot.code = code
                 slot.state = SLOT_READY
                 self.bc.compiled += 1
@@ -72,6 +73,30 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                     io.eprint("bytecode: refused {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col}: {err.why}")
                 return none
         Native | Bound => none
+
+## Move compiled code's instructions, constants, names, caches and
+## statements into the Vm's stores, which the loop reads through `self`
+## (a read through a `ref` is checked; one through `self` is not).
+pub fn Vm.bc_install(mut self, code ref BCode)
+    code.start = self.bc_ops.len()
+    code.kstart = self.bc_consts.len()
+    code.nstart = self.bc_names.len()
+    code.icstart = self.bc_ic_kind.len()
+    code.sstart = self.bc_stmts.len()
+    self.bc_ops.extend(code.ops)
+    self.bc_consts.extend(code.consts)
+    self.bc_names.extend(code.names)
+    self.bc_stmts.extend(code.stmts)
+    for _ in 0..code.ics
+        self.bc_ic_kind.push(0)
+        self.bc_ic_index.push(0)
+        self.bc_ic_aux.push(0)
+        self.bc_ic_shape.push(self.root_shape)
+        self.bc_ic_holder.push(self.global_obj)
+    code.ops = []
+    code.consts = []
+    code.names = []
+    code.stmts = []
 
 ## A function's scope for one call of compiled code (as `function_env`),
 ## with the bindings its layout keeps in slots.
@@ -184,54 +209,54 @@ fn env_up(env ref Env, n int) ref Env
     e
 
 ## The global object's data property `name` through cache `ic`, or none.
-fn Vm.global_hit(self, code ref BCode, ic int, name str) Value?
-    if code.ic_kind[ic] != 1
+fn Vm.global_hit(self, ic int, name str) Value?
+    if self.bc_ic_kind[ic] != 1
         return none
-    if code.ic_aux[ic] != self.global_env.vars.len()
+    if self.bc_ic_aux[ic] != self.global_env.vars.len()
         return none
     t := self.global_obj.props.t else return none
-    i := code.ic_index[ic]
+    i := self.bc_ic_index[ic]
     if i >= t.vals.len() or t.shape.keys[i] != name or t.shape.flags[i].bit_and(ACCESSOR) != 0
         return none
     t.vals[i]
 
-fn Vm.global_fill(self, code ref BCode, ic int, name str)
+fn Vm.global_fill(mut self, ic int, name str)
     if self.global_env.vars.find(name) >= 0
         return
     t := self.global_obj.props.t else return
     i := shape_find(t.shape, name)
     if i < 0 or t.shape.flags[i].bit_and(ACCESSOR) != 0
         return
-    code.ic_kind[ic] = 1
-    code.ic_index[ic] = i
-    code.ic_aux[ic] = self.global_env.vars.len()
+    self.bc_ic_kind[ic] = 1
+    self.bc_ic_index[ic] = i
+    self.bc_ic_aux[ic] = self.global_env.vars.len()
 
 ## A property read through cache `ic`: an own data property of a shared
 ## shape (kind 1), or one on the prototype (kind 2; kind 3 when the object
 ## has no properties of its own).
-fn ic_get(code ref BCode, ic int, o ref JsObject, key str) Value?
-    kind := code.ic_kind[ic]
+fn Vm.ic_get(self, ic int, o ref JsObject, key str) Value?
+    kind := self.bc_ic_kind[ic]
     if kind == 0
         return none
     if kind == 1
         t := o.props.t else return none
-        if t.shape != code.ic_shape[ic]
+        if t.shape != self.bc_ic_shape[ic]
             return none
-        return t.vals[code.ic_index[ic]]
+        return t.vals[self.bc_ic_index[ic]]
     if kind == 2
         t := o.props.t else return none
-        if t.shape != code.ic_shape[ic]
+        if t.shape != self.bc_ic_shape[ic]
             return none
     elif o.props.t != none
         return none
-    h := code.ic_holder[ic]
+    h := self.bc_ic_holder[ic]
     match o.proto
         Obj(p) =>
             if p != h
                 return none
         Undef | Null | Bool | Num | Str | Big | Sym => return none
     ht := h.props.t else return none
-    i := code.ic_index[ic]
+    i := self.bc_ic_index[ic]
     if i >= ht.vals.len() or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
         return none
     ht.vals[i]
@@ -239,16 +264,16 @@ fn ic_get(code ref BCode, ic int, o ref JsObject, key str) Value?
 fn ic_cacheable(o ref JsObject, key str) bool
     o.class != "Proxy" and o.class != "Module" and key != "length" and not starts_with_digit(key)
 
-fn ic_fill(code ref BCode, ic int, o ref JsObject, key str)
+fn Vm.ic_fill(mut self, ic int, o ref JsObject, key str)
     if not ic_cacheable(o, key)
         return
     if t := o.props.t
         i := shape_find(t.shape, key)
         if i >= 0
             if t.shape.shared and t.shape.flags[i].bit_and(ACCESSOR) == 0
-                code.ic_kind[ic] = 1
-                code.ic_shape[ic] = t.shape
-                code.ic_index[ic] = i
+                self.bc_ic_kind[ic] = 1
+                self.bc_ic_shape[ic] = t.shape
+                self.bc_ic_index[ic] = i
             return
         if not t.shape.shared
             return
@@ -260,27 +285,27 @@ fn ic_fill(code ref BCode, ic int, o ref JsObject, key str)
     if j < 0 or pt.shape.flags[j].bit_and(ACCESSOR) != 0
         return
     if t := o.props.t
-        code.ic_kind[ic] = 2
-        code.ic_shape[ic] = t.shape
+        self.bc_ic_kind[ic] = 2
+        self.bc_ic_shape[ic] = t.shape
     else
-        code.ic_kind[ic] = 3
-    code.ic_holder[ic] = p
-    code.ic_index[ic] = j
+        self.bc_ic_kind[ic] = 3
+    self.bc_ic_holder[ic] = p
+    self.bc_ic_index[ic] = j
 
 ## A property write through cache `ic`: an own writable data property of a
 ## shared shape. True when it was done.
-fn ic_set(code ref BCode, ic int, o ref JsObject, v Value) bool
-    if code.ic_kind[ic] != 1
+fn Vm.ic_set(self, ic int, o ref JsObject, v Value) bool
+    if self.bc_ic_kind[ic] != 1
         return false
     t := o.props.t else return false
-    if t.shape != code.ic_shape[ic] or is_frozen(o)
+    if t.shape != self.bc_ic_shape[ic] or is_frozen(o)
         return false
     if o.class == "CSSStyle" or o.class == "DataSet"
         return false
-    t.vals[code.ic_index[ic]] = v
+    t.vals[self.bc_ic_index[ic]] = v
     true
 
-fn ic_fill_set(code ref BCode, ic int, o ref JsObject, key str)
+fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str)
     if not ic_cacheable(o, key) or key.starts_with("on")
         return
     t := o.props.t else return
@@ -290,9 +315,9 @@ fn ic_fill_set(code ref BCode, ic int, o ref JsObject, key str)
     f := t.shape.flags[i]
     if f.bit_and(ACCESSOR) != 0 or f.bit_and(WRITABLE) == 0
         return
-    code.ic_kind[ic] = 1
-    code.ic_shape[ic] = t.shape
-    code.ic_index[ic] = i
+    self.bc_ic_kind[ic] = 1
+    self.bc_ic_shape[ic] = t.shape
+    self.bc_ic_index[ic] = i
 
 ## `name = v` beyond the compiled scopes (§9.1.1.1.5), with the strictness
 ## of the code assigning.
@@ -411,13 +436,20 @@ fn Vm.bc_run(
     args0 List[Value],
 ) Value ! Thrown
     mut code := code0
+    # Where the code's instructions, constants, names, caches and
+    # statements start in the Vm's stores.
+    mut cs := code.start
+    mut ks := code.kstart
+    mut ns := code.nstart
+    mut ics := code.icstart
+    mut ss := code.sstart
     mut env := env0
     mut this_v := this0
     mut fobj := fobj0
     mut regs := regs0
     mut entry_args := args0
     mut base := 0
-    mut pc := 0
+    mut pc := cs
     mut frames := List[SavedFrame]()
     mut hs := List[BHandler]()
     mut throwing := false
@@ -425,99 +457,99 @@ fn Vm.bc_run(
     mut returning := false
     mut ret := Value.Undef
     while true
-        op := code.ops[pc]
+        op := self.bc_ops[pc]
         match op
             0 => pc += 1
             # MOVE d s
             1 =>
-                regs[base + code.ops[pc + 1]] = regs[base + code.ops[pc + 2]]
+                regs[base + self.bc_ops[pc + 1]] = regs[base + self.bc_ops[pc + 2]]
                 pc += 3
             # LOADK d k
             2 =>
-                regs[base + code.ops[pc + 1]] = code.consts[code.ops[pc + 2]]
+                regs[base + self.bc_ops[pc + 1]] = self.bc_consts[ks + self.bc_ops[pc + 2]]
                 pc += 3
             # LOADUNDEF d
             3 =>
-                regs[base + code.ops[pc + 1]] = Undef
+                regs[base + self.bc_ops[pc + 1]] = Undef
                 pc += 2
             # GETREGC d r n
             4 =>
-                v := regs[base + code.ops[pc + 2]]
+                v := regs[base + self.bc_ops[pc + 2]]
                 if is_tdz(v)
-                    pending = self.reference_error("Cannot access '{code.names[code.ops[pc + 3]]}' before initialization")
+                    pending = self.reference_error("Cannot access '{self.bc_names[ns + self.bc_ops[pc + 3]]}' before initialization")
                     throwing = true
                 else
-                    regs[base + code.ops[pc + 1]] = v
+                    regs[base + self.bc_ops[pc + 1]] = v
                     pc += 4
             # GETENV d depth idx
             5 =>
-                e := env_up(env, code.ops[pc + 2])
-                regs[base + code.ops[pc + 1]] = e.vars.value_at(code.ops[pc + 3])
+                e := env_up(env, self.bc_ops[pc + 2])
+                regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(self.bc_ops[pc + 3])
                 pc += 4
             # GETENVC d depth idx n
             6 =>
-                e := env_up(env, code.ops[pc + 2])
-                i := code.ops[pc + 3]
+                e := env_up(env, self.bc_ops[pc + 2])
+                i := self.bc_ops[pc + 3]
                 if not e.vars.ready_at(i)
-                    pending = self.reference_error("Cannot access '{code.names[code.ops[pc + 4]]}' before initialization")
+                    pending = self.reference_error("Cannot access '{self.bc_names[ns + self.bc_ops[pc + 4]]}' before initialization")
                     throwing = true
                 else
-                    regs[base + code.ops[pc + 1]] = e.vars.value_at(i)
+                    regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(i)
                     pc += 5
             # SETENV depth idx s
             7 =>
-                e := env_up(env, code.ops[pc + 1])
-                e.vars.set_value_at(code.ops[pc + 2], regs[base + code.ops[pc + 3]])
+                e := env_up(env, self.bc_ops[pc + 1])
+                e.vars.set_value_at(self.bc_ops[pc + 2], regs[base + self.bc_ops[pc + 3]])
                 pc += 4
             # SETENVC depth idx s n
             8 =>
-                e := env_up(env, code.ops[pc + 1])
-                i := code.ops[pc + 2]
+                e := env_up(env, self.bc_ops[pc + 1])
+                i := self.bc_ops[pc + 2]
                 if not e.vars.ready_at(i)
-                    pending = self.reference_error("Cannot access '{code.names[code.ops[pc + 4]]}' before initialization")
+                    pending = self.reference_error("Cannot access '{self.bc_names[ns + self.bc_ops[pc + 4]]}' before initialization")
                     throwing = true
                 elif not e.vars.mutable_at(i)
                     pending = self.type_error("Assignment to constant variable.")
                     throwing = true
                 else
-                    e.vars.set_value_at(i, regs[base + code.ops[pc + 3]])
+                    e.vars.set_value_at(i, regs[base + self.bc_ops[pc + 3]])
                     pc += 5
             # INITENV depth idx s
             9 =>
-                e := env_up(env, code.ops[pc + 1])
+                e := env_up(env, self.bc_ops[pc + 1])
                 if t := e.vars.t
-                    i := code.ops[pc + 2]
-                    t.vals[i] = regs[base + code.ops[pc + 3]]
+                    i := self.bc_ops[pc + 2]
+                    t.vals[i] = regs[base + self.bc_ops[pc + 3]]
                     t.flags[i] = t.flags[i].bit_or(READY)
                 pc += 4
             # GETNAME d n skip ic
             10 =>
-                name := code.names[code.ops[pc + 2]]
-                e := env_up(env, code.ops[pc + 3])
-                ic := code.ops[pc + 4]
+                name := self.bc_names[ns + self.bc_ops[pc + 2]]
+                e := env_up(env, self.bc_ops[pc + 3])
+                ic := ics + self.bc_ops[pc + 4]
                 mut hit := false
                 if e == self.global_env
-                    if v := self.global_hit(code, ic, name)
-                        regs[base + code.ops[pc + 1]] = v
+                    if v := self.global_hit(ic, name)
+                        regs[base + self.bc_ops[pc + 1]] = v
                         hit = true
                 if hit
                     pc += 5
                 else
                     if v := self.lookup(name, e)
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         if e == self.global_env
-                            self.global_fill(code, ic, name)
+                            self.global_fill(ic, name)
                         pc += 5
                     else err
                         pending = err
                         throwing = true
             # SETNAME n s skip
             11 =>
-                name := code.names[code.ops[pc + 1]]
-                e := env_up(env, code.ops[pc + 3])
+                name := self.bc_names[ns + self.bc_ops[pc + 1]]
+                e := env_up(env, self.bc_ops[pc + 3])
                 if _ok := self.bc_assign_name_ok(
                     name,
-                    regs[base + code.ops[pc + 2]],
+                    regs[base + self.bc_ops[pc + 2]],
                     e,
                     code.strict,
                 )
@@ -527,23 +559,23 @@ fn Vm.bc_run(
                     throwing = true
             # TYPEOFNAME d n skip
             12 =>
-                name := code.names[code.ops[pc + 2]]
-                e := env_up(env, code.ops[pc + 3])
+                name := self.bc_names[ns + self.bc_ops[pc + 2]]
+                e := env_up(env, self.bc_ops[pc + 3])
                 if not self.is_declared(name, e)
-                    regs[base + code.ops[pc + 1]] = Str("undefined")
+                    regs[base + self.bc_ops[pc + 1]] = Str("undefined")
                     pc += 4
                 else
                     if v := self.lookup(name, e)
-                        regs[base + code.ops[pc + 1]] = Str(type_of(v))
+                        regs[base + self.bc_ops[pc + 1]] = Str(type_of(v))
                         pc += 4
                     else err
                         pending = err
                         throwing = true
             # INITNAME n s skip
             13 =>
-                name := code.names[code.ops[pc + 1]]
-                e := env_up(env, code.ops[pc + 3])
-                v := regs[base + code.ops[pc + 2]]
+                name := self.bc_names[ns + self.bc_ops[pc + 1]]
+                e := env_up(env, self.bc_ops[pc + 3])
+                v := regs[base + self.bc_ops[pc + 2]]
                 i := e.vars.find(name)
                 if i >= 0
                     if t := e.vars.t
@@ -554,38 +586,38 @@ fn Vm.bc_run(
                 pc += 4
             # THIS d
             14 =>
-                regs[base + code.ops[pc + 1]] = this_v
+                regs[base + self.bc_ops[pc + 1]] = this_v
                 pc += 2
             # THISARROW d
             15 =>
                 if v := self.this_value(env)
-                    regs[base + code.ops[pc + 1]] = v
+                    regs[base + self.bc_ops[pc + 1]] = v
                     pc += 2
                 else err
                     pending = err
                     throwing = true
             # GETPROP d o n ic
             16 =>
-                bv := regs[base + code.ops[pc + 2]]
-                key := code.names[code.ops[pc + 3]]
-                ic := code.ops[pc + 4]
+                bv := regs[base + self.bc_ops[pc + 2]]
+                key := self.bc_names[ns + self.bc_ops[pc + 3]]
+                ic := ics + self.bc_ops[pc + 4]
                 mut hit := false
                 match bv
                     Obj(o) =>
-                        if v := ic_get(code, ic, o, key)
-                            regs[base + code.ops[pc + 1]] = v
+                        if v := self.ic_get(ic, o, key)
+                            regs[base + self.bc_ops[pc + 1]] = v
                             hit = true
                         else
                             if v := self.get_from(o, key, bv)
-                                regs[base + code.ops[pc + 1]] = v
-                                ic_fill(code, ic, o, key)
+                                regs[base + self.bc_ops[pc + 1]] = v
+                                self.ic_fill(ic, o, key)
                                 hit = true
                             else err
                                 pending = err
                                 throwing = true
                     Undef | Null | Bool | Num | Str | Big | Sym =>
                         if v := self.get(bv, key)
-                            regs[base + code.ops[pc + 1]] = v
+                            regs[base + self.bc_ops[pc + 1]] = v
                             hit = true
                         else err
                             pending = err
@@ -594,38 +626,38 @@ fn Vm.bc_run(
                     pc += 5
             # SETPROP o n s ic
             17 =>
-                bv := regs[base + code.ops[pc + 1]]
-                v := regs[base + code.ops[pc + 3]]
-                ic := code.ops[pc + 4]
+                bv := regs[base + self.bc_ops[pc + 1]]
+                v := regs[base + self.bc_ops[pc + 3]]
+                ic := ics + self.bc_ops[pc + 4]
                 mut done := false
                 if o := obj_of(bv)
-                    done = ic_set(code, ic, o, v)
+                    done = self.ic_set(ic, o, v)
                 if done
                     pc += 5
                 else
-                    key := code.names[code.ops[pc + 2]]
+                    key := self.bc_names[ns + self.bc_ops[pc + 2]]
                     if _ok := self.put_ok(bv, key, v)
                         if o := obj_of(bv)
-                            ic_fill_set(code, ic, o, key)
+                            self.ic_fill_set(ic, o, key)
                         pc += 5
                     else err
                         pending = err
                         throwing = true
             # GETELEM d o key
             18 =>
-                bv := regs[base + code.ops[pc + 2]]
-                kv := regs[base + code.ops[pc + 3]]
+                bv := regs[base + self.bc_ops[pc + 2]]
+                kv := regs[base + self.bc_ops[pc + 3]]
                 mut hit := false
                 if is_indexed_value(bv)
                     if fast := array_fast_get(bv, kv)
-                        regs[base + code.ops[pc + 1]] = fast
+                        regs[base + self.bc_ops[pc + 1]] = fast
                         hit = true
                 if hit
                     pc += 4
                 else
                     if key := self.to_key(kv)
                         if v := self.get(bv, key)
-                            regs[base + code.ops[pc + 1]] = v
+                            regs[base + self.bc_ops[pc + 1]] = v
                             pc += 4
                         else err
                             pending = err
@@ -635,9 +667,9 @@ fn Vm.bc_run(
                         throwing = true
             # SETELEM o key s
             19 =>
-                bv := regs[base + code.ops[pc + 1]]
-                kv := regs[base + code.ops[pc + 2]]
-                v := regs[base + code.ops[pc + 3]]
+                bv := regs[base + self.bc_ops[pc + 1]]
+                kv := regs[base + self.bc_ops[pc + 2]]
+                v := regs[base + self.bc_ops[pc + 3]]
                 if is_array_value(bv) and array_fast_set(bv, kv, v)
                     pc += 4
                 else
@@ -652,14 +684,14 @@ fn Vm.bc_run(
                         throwing = true
             # ADD d a b
             20 =>
-                a := regs[base + code.ops[pc + 2]]
-                b := regs[base + code.ops[pc + 3]]
+                a := regs[base + self.bc_ops[pc + 2]]
+                b := regs[base + self.bc_ops[pc + 3]]
                 mut done := false
                 match a
                     Num(x) =>
                         match b
                             Num(y) =>
-                                regs[base + code.ops[pc + 1]] = Value.Num(x + y)
+                                regs[base + self.bc_ops[pc + 1]] = Value.Num(x + y)
                                 done = true
                             Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
@@ -667,31 +699,31 @@ fn Vm.bc_run(
                     pc += 4
                 else
                     if v := self.bc_add(a, b)
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 4
                     else err
                         pending = err
                         throwing = true
             # SUB, MUL, DIV, MOD, LT, GT, LE, GE, EQ, NE d a b: numbers here, the rest in `binary`
             21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 =>
-                a := regs[base + code.ops[pc + 2]]
-                b := regs[base + code.ops[pc + 3]]
+                a := regs[base + self.bc_ops[pc + 2]]
+                b := regs[base + self.bc_ops[pc + 3]]
                 mut done := false
                 match a
                     Num(x) =>
                         match b
                             Num(y) =>
-                                regs[base + code.ops[pc + 1]] = match op
+                                regs[base + self.bc_ops[pc + 1]] = match op
                                     21 => Value.Num(x - y)
                                     22 => Value.Num(x * y)
                                     23 => Value.Num(x / y)
                                     24 => num_mod(x, y)
-                                    25 => Value.Bool(x < y)
-                                    26 => Value.Bool(x > y)
-                                    27 => Value.Bool(x <= y)
-                                    28 => Value.Bool(x >= y)
-                                    31 => Value.Bool(x == y)
-                                    _ => Value.Bool(x != y)
+                                    25 => if x < y then self.v_true else self.v_false
+                                    26 => if x > y then self.v_true else self.v_false
+                                    27 => if x <= y then self.v_true else self.v_false
+                                    28 => if x >= y then self.v_true else self.v_false
+                                    31 => if x == y then self.v_true else self.v_false
+                                    _ => if x != y then self.v_true else self.v_false
                                 done = true
                             Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
@@ -699,97 +731,96 @@ fn Vm.bc_run(
                     pc += 4
                 else
                     if v := self.binary(op_text(op), a, b)
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 4
                     else err
                         pending = err
                         throwing = true
             # SEQ, SNE d a b
             29 =>
-                regs[base + code.ops[pc + 1]] = Value.Bool(regs[base + code.ops[pc + 2]] == regs[base + code.ops[pc + 3]])
+                regs[base + self.bc_ops[pc + 1]] = if regs[base + self.bc_ops[pc + 2]] == regs[base + self.bc_ops[pc + 3]] then self.v_true else self.v_false
                 pc += 4
             30 =>
-                regs[base + code.ops[pc + 1]] = Value.Bool(regs[base + code.ops[pc + 2]] != regs[base + code.ops[pc + 3]])
+                regs[base + self.bc_ops[pc + 1]] = if regs[base + self.bc_ops[pc + 2]] != regs[base + self.bc_ops[pc + 3]] then self.v_true else self.v_false
                 pc += 4
             # BINOP d a b n
             33 =>
                 if v := self.binary(
-                    code.names[code.ops[pc + 4]],
-                    regs[base + code.ops[pc + 2]],
-                    regs[base + code.ops[pc + 3]],
+                    self.bc_names[ns + self.bc_ops[pc + 4]],
+                    regs[base + self.bc_ops[pc + 2]],
+                    regs[base + self.bc_ops[pc + 3]],
                 )
-                    regs[base + code.ops[pc + 1]] = v
+                    regs[base + self.bc_ops[pc + 1]] = v
                     pc += 5
                 else err
                     pending = err
                     throwing = true
             # NOT d s
             34 =>
-                regs[base + code.ops[pc + 1]] = Value.Bool(not truthy(regs[base + code.ops[pc + 2]]))
+                regs[base + self.bc_ops[pc + 1]] = if not truthy(regs[base + self.bc_ops[pc + 2]]) then self.v_true else self.v_false
                 pc += 3
             # NEG, TONUM d s
             35 | 36 =>
-                v := regs[base + code.ops[pc + 2]]
+                v := regs[base + self.bc_ops[pc + 2]]
                 mut done := false
                 match v
                     Num(x) =>
-                        regs[base + code.ops[pc + 1]] = if op == 35 then Value.Num(-x) else v
+                        regs[base + self.bc_ops[pc + 1]] = if op == 35 then Value.Num(-x) else v
                         done = true
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                 if done
                     pc += 3
                 else
                     if r := self.bc_unary(if op == 35 then "-" else "+", v)
-                        regs[base + code.ops[pc + 1]] = r
+                        regs[base + self.bc_ops[pc + 1]] = r
                         pc += 3
                     else err
                         pending = err
                         throwing = true
             # TYPEOF d s
             37 =>
-                regs[base + code.ops[pc + 1]] = Str(type_of(regs[base + code.ops[pc + 2]]))
+                regs[base + self.bc_ops[pc + 1]] = Str(type_of(regs[base + self.bc_ops[pc + 2]]))
                 pc += 3
             # UNOP d s n
             38 =>
-                if r := self.bc_unary(code.names[code.ops[pc + 3]], regs[base + code.ops[pc + 2]])
-                    regs[base + code.ops[pc + 1]] = r
+                if r := self.bc_unary(self.bc_names[ns + self.bc_ops[pc + 3]], regs[base + self.bc_ops[pc + 2]])
+                    regs[base + self.bc_ops[pc + 1]] = r
                     pc += 4
                 else err
                     pending = err
                     throwing = true
             # INC, DEC d s
             39 | 40 =>
-                v := regs[base + code.ops[pc + 2]]
+                v := regs[base + self.bc_ops[pc + 2]]
                 mut done := false
                 match v
                     Num(x) =>
-                        regs[base + code.ops[pc + 1]] = Value.Num(if op == 39 then x + 1.0 else x - 1.0)
+                        regs[base + self.bc_ops[pc + 1]] = Value.Num(if op == 39 then x + 1.0 else x - 1.0)
                         done = true
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                 if done
                     pc += 3
                 else
                     if r := self.bc_step(v, op == 39)
-                        regs[base + code.ops[pc + 1]] = r
+                        regs[base + self.bc_ops[pc + 1]] = r
                         pc += 3
                     else err
                         pending = err
                         throwing = true
             # JMP to
-            41 => pc = code.ops[pc + 1]
+            41 => pc = cs + self.bc_ops[pc + 1]
             # JT s to
-            42 => pc = if truthy(regs[base + code.ops[pc + 1]]) then code.ops[pc + 2] else pc + 3
+            42 => pc = if truthy(regs[base + self.bc_ops[pc + 1]]) then cs + self.bc_ops[pc + 2] else pc + 3
             # JF s to
-            43 => pc = if truthy(regs[base + code.ops[pc + 1]]) then pc + 3 else code.ops[pc + 2]
+            43 => pc = if truthy(regs[base + self.bc_ops[pc + 1]]) then pc + 3 else cs + self.bc_ops[pc + 2]
             # JNOTNULLISH s to
-            44 => pc = if is_nullish(regs[base + code.ops[pc + 1]]) then pc
-                + 3 else code.ops[pc + 2]
+            44 => pc = if is_nullish(regs[base + self.bc_ops[pc + 1]]) then pc + 3 else cs + self.bc_ops[pc + 2]
             # JNOTUNDEF s to
-            45 => pc = if regs[base + code.ops[pc + 1]] == Undef then pc + 3 else code.ops[pc + 2]
+            45 => pc = if regs[base + self.bc_ops[pc + 1]] == Undef then pc + 3 else cs + self.bc_ops[pc + 2]
             # CALL d f argc n
             46 =>
-                f := base + code.ops[pc + 2]
-                argc := code.ops[pc + 3]
+                f := base + self.bc_ops[pc + 2]
+                argc := self.bc_ops[pc + 3]
                 fv := regs[f]
                 mut callee := none
                 mut cscope := env
@@ -831,7 +862,7 @@ fn Vm.bc_run(
                             env: env,
                             this_v: this_v,
                             fobj: fobj,
-                            dst: code.ops[pc + 1],
+                            dst: self.bc_ops[pc + 1],
                             construct: false,
                             depth: self.call_depth,
                             url: self.cur_url,
@@ -851,86 +882,91 @@ fn Vm.bc_run(
                             Undef,
                         ) else cscope
                         code = nc
+                        cs = nc.start
+                        ks = nc.kstart
+                        ns = nc.nstart
+                        ics = nc.icstart
+                        ss = nc.sstart
                         base = nb
-                        pc = 0
+                        pc = cs
                 elif not is_callable(fv)
-                    pending = self.type_error("{code.names[code.ops[pc + 4]]} is not a function")
+                    pending = self.type_error("{self.bc_names[ns + self.bc_ops[pc + 4]]} is not a function")
                     throwing = true
                 else
                     if v := self.call(fv, regs[f + 1], arg_list(regs, f + 2, argc))
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 5
                     else err
                         pending = err
                         throwing = true
             # CALLSPREAD d f n
             47 =>
-                f := base + code.ops[pc + 2]
+                f := base + self.bc_ops[pc + 2]
                 fv := regs[f]
                 if not is_callable(fv)
-                    pending = self.type_error("{code.names[code.ops[pc + 3]]} is not a function")
+                    pending = self.type_error("{self.bc_names[ns + self.bc_ops[pc + 3]]} is not a function")
                     throwing = true
                 else
                     if v := self.call(fv, regs[f + 1], spread_list(regs[f + 2]))
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 4
                     else err
                         pending = err
                         throwing = true
             # NEW d f argc n
             48 =>
-                f := base + code.ops[pc + 2]
+                f := base + self.bc_ops[pc + 2]
                 fv := regs[f]
                 if not self.is_constructor(fv)
-                    pending = self.type_error("{code.names[code.ops[pc + 4]]} is not a constructor")
+                    pending = self.type_error("{self.bc_names[ns + self.bc_ops[pc + 4]]} is not a constructor")
                     throwing = true
                 else
-                    if v := self.construct(fv, arg_list(regs, f + 2, code.ops[pc + 3]), fv)
-                        regs[base + code.ops[pc + 1]] = v
+                    if v := self.construct(fv, arg_list(regs, f + 2, self.bc_ops[pc + 3]), fv)
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 5
                     else err
                         pending = err
                         throwing = true
             # NEWSPREAD d f n
             49 =>
-                f := base + code.ops[pc + 2]
+                f := base + self.bc_ops[pc + 2]
                 fv := regs[f]
                 if not self.is_constructor(fv)
-                    pending = self.type_error("{code.names[code.ops[pc + 3]]} is not a constructor")
+                    pending = self.type_error("{self.bc_names[ns + self.bc_ops[pc + 3]]} is not a constructor")
                     throwing = true
                 else
                     if v := self.construct(fv, spread_list(regs[f + 2]), fv)
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 4
                     else err
                         pending = err
                         throwing = true
             # RET s
             50 =>
-                ret = regs[base + code.ops[pc + 1]]
+                ret = regs[base + self.bc_ops[pc + 1]]
                 returning = true
             # CLOSURE d site
             51 =>
-                regs[base + code.ops[pc + 1]] = self.bc_closure(code, code.ops[pc + 2], env, Undef)
+                regs[base + self.bc_ops[pc + 1]] = self.bc_closure(code, self.bc_ops[pc + 2], env, Undef)
                 pc += 3
             # NEWOBJ d
             52 =>
-                regs[base + code.ops[pc + 1]] = Obj(self.plain())
+                regs[base + self.bc_ops[pc + 1]] = Obj(self.plain())
                 pc += 2
             # INITPROP o n s
             53 =>
-                if o := obj_of(regs[base + code.ops[pc + 1]])
+                if o := obj_of(regs[base + self.bc_ops[pc + 1]])
                     o.props.put(
-                        code.names[code.ops[pc + 2]],
-                        data(regs[base + code.ops[pc + 3]]),
+                        self.bc_names[ns + self.bc_ops[pc + 2]],
+                        data(regs[base + self.bc_ops[pc + 3]]),
                         self.root_shape,
                     )
                 pc += 4
             # INITPROPC o key s
             54 =>
-                if o := obj_of(regs[base + code.ops[pc + 1]])
-                    if key := self.to_key(regs[base + code.ops[pc + 2]])
-                        if _ok := self.define_ok(o, key, data(regs[base + code.ops[pc + 3]]))
+                if o := obj_of(regs[base + self.bc_ops[pc + 1]])
+                    if key := self.to_key(regs[base + self.bc_ops[pc + 2]])
+                        if _ok := self.define_ok(o, key, data(regs[base + self.bc_ops[pc + 3]]))
                             pc += 4
                         else err
                             pending = err
@@ -942,8 +978,8 @@ fn Vm.bc_run(
                     pc += 4
             # OBJSPREAD o s
             55 =>
-                if o := obj_of(regs[base + code.ops[pc + 1]])
-                    if _ok := self.bc_obj_spread_ok(o, regs[base + code.ops[pc + 2]])
+                if o := obj_of(regs[base + self.bc_ops[pc + 1]])
+                    if _ok := self.bc_obj_spread_ok(o, regs[base + self.bc_ops[pc + 2]])
                         pc += 3
                     else err
                         pending = err
@@ -952,17 +988,17 @@ fn Vm.bc_run(
                     pc += 3
             # NEWARR d
             56 =>
-                regs[base + code.ops[pc + 1]] = self.array([])
+                regs[base + self.bc_ops[pc + 1]] = self.array([])
                 pc += 2
             # ARRPUSH a s
             57 =>
-                if o := obj_of(regs[base + code.ops[pc + 1]])
-                    o.elems.push(regs[base + code.ops[pc + 2]])
+                if o := obj_of(regs[base + self.bc_ops[pc + 1]])
+                    o.elems.push(regs[base + self.bc_ops[pc + 2]])
                 pc += 3
             # ARRSPREAD a s
             58 =>
-                if o := obj_of(regs[base + code.ops[pc + 1]])
-                    if items := self.iterate(regs[base + code.ops[pc + 2]])
+                if o := obj_of(regs[base + self.bc_ops[pc + 1]])
+                    if items := self.iterate(regs[base + self.bc_ops[pc + 2]])
                         o.elems.extend(items)
                         pc += 3
                     else err
@@ -972,25 +1008,25 @@ fn Vm.bc_run(
                     pc += 3
             # ARRHOLE a
             59 =>
-                if o := obj_of(regs[base + code.ops[pc + 1]])
+                if o := obj_of(regs[base + self.bc_ops[pc + 1]])
                     o.elems.push(hole())
                     set_holey(o, true)
                 pc += 2
             # SETFNNAME s n
             60 =>
-                set_fn_name(regs[base + code.ops[pc + 1]], code.names[code.ops[pc + 2]])
+                set_fn_name(regs[base + self.bc_ops[pc + 1]], self.bc_names[ns + self.bc_ops[pc + 2]])
                 pc += 3
             # EVALEXPR d x
             61 =>
-                if v := self.eval(code.exprs[code.ops[pc + 2]], env)
-                    regs[base + code.ops[pc + 1]] = v
+                if v := self.eval(code.exprs[self.bc_ops[pc + 2]], env)
+                    regs[base + self.bc_ops[pc + 1]] = v
                     pc += 3
                 else err
                     pending = err
                     throwing = true
             # EXECSTMT x
             62 =>
-                if flow := self.exec(code.stmts[code.ops[pc + 1]], env)
+                if flow := self.exec(self.bc_stmts[ss + self.bc_ops[pc + 1]], env)
                     match flow
                         Ret(v) =>
                             ret = v
@@ -1016,18 +1052,18 @@ fn Vm.bc_run(
                     throwing = true
                 else
                     if self.trace
-                        self.cur_stmt = code.stmts[code.ops[pc + 1]]
+                        self.cur_stmt = self.bc_stmts[ss + self.bc_ops[pc + 1]]
                     pc += 2
             # THROW s
             64 =>
-                pending = self.thrown(regs[base + code.ops[pc + 1]])
+                pending = self.thrown(regs[base + self.bc_ops[pc + 1]])
                 throwing = true
             # TRYPUSH catch exc
             65 =>
                 hs.push(BHandler(
                     frame: frames.len(),
-                    pc: code.ops[pc + 1],
-                    reg: base + code.ops[pc + 2],
+                    pc: cs + self.bc_ops[pc + 1],
+                    reg: base + self.bc_ops[pc + 2],
                     env: env,
                 ))
                 pc += 3
@@ -1038,7 +1074,7 @@ fn Vm.bc_run(
             # PUSHSCOPE layout
             67 =>
                 e := new_env(env, false)
-                e.vars = layout_vars(code, code.ops[pc + 1])
+                e.vars = layout_vars(code, self.bc_ops[pc + 1])
                 env = e
                 pc += 2
             # POPSCOPE
@@ -1051,8 +1087,8 @@ fn Vm.bc_run(
                 pc += 1
             # FORIN it s, ITERINIT it s
             70 | 71 =>
-                it := base + code.ops[pc + 1]
-                subject := regs[base + code.ops[pc + 2]]
+                it := base + self.bc_ops[pc + 1]
+                subject := regs[base + self.bc_ops[pc + 2]]
                 if v := self.bc_iter_start(subject, op == 70)
                     regs[it] = v
                     if is_array_value(v) and op == 71 or op == 70
@@ -1070,33 +1106,33 @@ fn Vm.bc_run(
                     throwing = true
             # ITERNEXT d it to
             72 =>
-                it := base + code.ops[pc + 2]
+                it := base + self.bc_ops[pc + 2]
                 st := regs[it + 1]
                 match st
                     Num(p) =>
                         i := p.to_int()
                         if a := obj_of(regs[it])
                             if i < a.elems.len()
-                                regs[base + code.ops[pc + 1]] = a.elems[i]
+                                regs[base + self.bc_ops[pc + 1]] = a.elems[i]
                                 regs[it + 1] = Num(p + 1.0)
                                 pc += 4
                             else
-                                pc = code.ops[pc + 3]
+                                pc = cs + self.bc_ops[pc + 3]
                         else
-                            pc = code.ops[pc + 3]
+                            pc = cs + self.bc_ops[pc + 3]
                     Undef | Null | Bool | Str | Big | Sym | Obj =>
                         if v := self.bc_iter_step(regs[it], st)
                             if is_tdz(v)
-                                pc = code.ops[pc + 3]
+                                pc = cs + self.bc_ops[pc + 3]
                             else
-                                regs[base + code.ops[pc + 1]] = v
+                                regs[base + self.bc_ops[pc + 1]] = v
                                 pc += 4
                         else err
                             pending = err
                             throwing = true
             # ITERCLOSE it, ITERCLOSEQ it
             73 | 74 =>
-                it := base + code.ops[pc + 1]
+                it := base + self.bc_ops[pc + 1]
                 if is_obj(regs[it + 1])
                     regs[it + 1] = Num(0.0)
                     if _ok := self.close_iterator_ok(regs[it])
@@ -1111,11 +1147,11 @@ fn Vm.bc_run(
                     pc += 2
             # STRCAT d a b
             75 =>
-                a := regs[base + code.ops[pc + 2]]
-                b := regs[base + code.ops[pc + 3]]
+                a := regs[base + self.bc_ops[pc + 2]]
+                b := regs[base + self.bc_ops[pc + 3]]
                 if s := self.to_string(b)
                     if v := self.concat(str_of(a) else "", s)
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 4
                     else err
                         pending = err
@@ -1126,20 +1162,20 @@ fn Vm.bc_run(
             # DELPROP d o n
             76 =>
                 if v := self.bc_delete(
-                    regs[base + code.ops[pc + 2]],
-                    code.names[code.ops[pc + 3]],
+                    regs[base + self.bc_ops[pc + 2]],
+                    self.bc_names[ns + self.bc_ops[pc + 3]],
                     code.strict,
                 )
-                    regs[base + code.ops[pc + 1]] = v
+                    regs[base + self.bc_ops[pc + 1]] = v
                     pc += 4
                 else err
                     pending = err
                     throwing = true
             # DELELEM d o key
             77 =>
-                if key := self.to_key(regs[base + code.ops[pc + 3]])
-                    if v := self.bc_delete(regs[base + code.ops[pc + 2]], key, code.strict)
-                        regs[base + code.ops[pc + 1]] = v
+                if key := self.to_key(regs[base + self.bc_ops[pc + 3]])
+                    if v := self.bc_delete(regs[base + self.bc_ops[pc + 2]], key, code.strict)
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 4
                     else err
                         pending = err
@@ -1149,25 +1185,25 @@ fn Vm.bc_run(
                     throwing = true
             # ARGUMENTS d
             78 =>
-                regs[base + code.ops[pc + 1]] = self.make_arguments(entry_args)
+                regs[base + self.bc_ops[pc + 1]] = self.make_arguments(entry_args)
                 pc += 2
             # REST d n
             79 =>
-                n := code.ops[pc + 2]
+                n := self.bc_ops[pc + 2]
                 tail := if n < entry_args.len() then entry_args[n..] else List[Value]()
-                regs[base + code.ops[pc + 1]] = self.array(tail)
+                regs[base + self.bc_ops[pc + 1]] = self.array(tail)
                 pc += 3
             # BINDPAT s p mode
             80 =>
-                mode := match code.ops[pc + 3]
+                mode := match self.bc_ops[pc + 3]
                     0 => "var"
                     1 => "let"
                     2 => "const"
                     3 => "param"
                     _ => "assign"
                 if _ok := self.bind_pattern_ok(
-                    code.pats[code.ops[pc + 2]],
-                    regs[base + code.ops[pc + 1]],
+                    code.pats[self.bc_ops[pc + 2]],
+                    regs[base + self.bc_ops[pc + 1]],
                     env,
                     mode,
                 )
@@ -1177,7 +1213,7 @@ fn Vm.bc_run(
                     throwing = true
             # LOADTDZ d
             81 =>
-                regs[base + code.ops[pc + 1]] = tdz()
+                regs[base + self.bc_ops[pc + 1]] = tdz()
                 pc += 2
             # THROWCONST n
             82 =>
@@ -1185,75 +1221,109 @@ fn Vm.bc_run(
                 throwing = true
             # GETLEN d o
             83 =>
-                bv := regs[base + code.ops[pc + 2]]
+                bv := regs[base + self.bc_ops[pc + 2]]
                 mut done := false
                 match bv
                     Obj(o) =>
                         if is_array_like(o)
-                            regs[base + code.ops[pc + 1]] = Value.Num(o.elems.len().to_float())
+                            regs[base + self.bc_ops[pc + 1]] = Value.Num(o.elems.len().to_float())
                             done = true
                     Str(s) =>
-                        regs[base + code.ops[pc + 1]] = Value.Num(self.unit_count(s).to_float())
+                        regs[base + self.bc_ops[pc + 1]] = Value.Num(self.unit_count(s).to_float())
                         done = true
                     Undef | Null | Bool | Num | Big | Sym => done = false
                 if done
                     pc += 3
                 else
                     if v := self.get(bv, "length")
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 3
                     else err
                         pending = err
                         throwing = true
             # TONUMERIC d s
             84 =>
-                v := regs[base + code.ops[pc + 2]]
+                v := regs[base + self.bc_ops[pc + 2]]
                 match v
                     Num | Big =>
-                        regs[base + code.ops[pc + 1]] = v
+                        regs[base + self.bc_ops[pc + 1]] = v
                         pc += 3
                     Undef | Null | Bool | Str | Sym | Obj =>
                         if n := self.to_number(v)
-                            regs[base + code.ops[pc + 1]] = Value.Num(n)
+                            regs[base + self.bc_ops[pc + 1]] = Value.Num(n)
                             pc += 3
                         else err
                             pending = err
                             throwing = true
             # CASEJ v t to
-            85 => pc = if regs[base + code.ops[pc + 1]]
-                == regs[base + code.ops[pc + 2]] then code.ops[pc + 3] else pc + 4
+            85 => pc = if regs[base + self.bc_ops[pc + 1]] == regs[base + self.bc_ops[pc + 2]] then cs + self.bc_ops[pc + 3] else pc + 4
             # TOKEY d s
             86 =>
-                if v := self.bc_tokey(regs[base + code.ops[pc + 2]])
-                    regs[base + code.ops[pc + 1]] = v
+                if v := self.bc_tokey(regs[base + self.bc_ops[pc + 2]])
+                    regs[base + self.bc_ops[pc + 1]] = v
                     pc += 3
                 else err
                     pending = err
                     throwing = true
             # REGEXP d n_pattern n_flags
             88 =>
-                regs[base + code.ops[pc + 1]] = self.make_regexp(
-                    code.names[code.ops[pc + 2]],
-                    code.names[code.ops[pc + 3]],
+                regs[base + self.bc_ops[pc + 1]] = self.make_regexp(
+                    self.bc_names[ns + self.bc_ops[pc + 2]],
+                    self.bc_names[ns + self.bc_ops[pc + 3]],
                 )
                 pc += 4
             # METHOD d site home
             89 =>
-                regs[base + code.ops[pc + 1]] = self.bc_closure(
+                regs[base + self.bc_ops[pc + 1]] = self.bc_closure(
                     code,
-                    code.ops[pc + 2],
+                    self.bc_ops[pc + 2],
                     env,
-                    regs[base + code.ops[pc + 3]],
+                    regs[base + self.bc_ops[pc + 3]],
                 )
                 pc += 4
             # SETFNNAME_R s k
             90 =>
-                if key := self.to_key(regs[base + code.ops[pc + 2]])
-                    set_fn_name(regs[base + code.ops[pc + 1]], key)
+                if key := self.to_key(regs[base + self.bc_ops[pc + 2]])
+                    set_fn_name(regs[base + self.bc_ops[pc + 1]], key)
                     pc += 3
                 else err
                     pending = err
                     throwing = true
+            # JCMP kind a b to: jump unless `a OP b`
+            91 =>
+                kind := self.bc_ops[pc + 1]
+                a := regs[base + self.bc_ops[pc + 2]]
+                b := regs[base + self.bc_ops[pc + 3]]
+                mut res := 0
+                if kind == 4
+                    res = if a == b then 1 else 2
+                elif kind == 5
+                    res = if a != b then 1 else 2
+                else
+                    match a
+                        Num(x) =>
+                            match b
+                                Num(y) =>
+                                    yes := match kind
+                                        0 => x < y
+                                        1 => x > y
+                                        2 => x <= y
+                                        3 => x >= y
+                                        6 => x == y
+                                        _ => x != y
+                                    res = if yes then 1 else 2
+                                Undef | Null | Bool | Str | Big | Sym | Obj => res = 0
+                        Undef | Null | Bool | Str | Big | Sym | Obj => res = 0
+                if res == 0
+                    if v := self.binary(jcmp_text(kind), a, b)
+                        res = if truthy(v) then 1 else 2
+                    else err
+                        pending = err
+                        throwing = true
+                if res == 1
+                    pc += 5
+                elif res == 2
+                    pc = cs + self.bc_ops[pc + 4]
             _ =>
                 pending = self.syntax_error("bad bytecode {op}")
                 throwing = true
@@ -1271,6 +1341,11 @@ fn Vm.bc_run(
                 self.cur_stmt = fr.stmt
             self.call_depth = fr.depth
             code = fr.code
+            cs = code.start
+            ks = code.kstart
+            ns = code.nstart
+            ics = code.icstart
+            ss = code.sstart
             pc = fr.pc
             base = fr.base
             env = fr.env
@@ -1298,6 +1373,11 @@ fn Vm.bc_run(
                     self.cur_stmt = fr.stmt
                 self.call_depth = fr.depth
                 code = fr.code
+                cs = code.start
+                ks = code.kstart
+                ns = code.nstart
+                ics = code.icstart
+                ss = code.sstart
                 pc = fr.pc
                 base = fr.base
                 env = fr.env
@@ -1342,6 +1422,17 @@ fn num_mod(x float, y float) Value
         and y.floor() == y
         return Value.Num((x.to_int() % y.to_int()).to_float())
     Value.Num(fmod(x, y))
+
+fn jcmp_text(kind int) str
+    match kind
+        0 => "<"
+        1 => ">"
+        2 => "<="
+        3 => ">="
+        4 => "==="
+        5 => "!=="
+        6 => "=="
+        _ => "!="
 
 fn op_text(op int) str
     match op
