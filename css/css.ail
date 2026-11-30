@@ -17,6 +17,7 @@
 ## selector that needs `:hover` is dropped at parse (it could never match).
 
 use html
+use fonts
 
 ## One declaration: `name: value [!important]`, the name lowercase. The
 ## value is lowercase except inside quoted strings and `url(...)`.
@@ -101,6 +102,9 @@ pub struct Sheet
     ## (`prefers-color-scheme: dark`); the layout reads it for `light-dark()`
     ## and the canvas (CSS Color Adjust 1).
     pub dark bool
+    ## The faces text is measured with (`fonts.Book`): shared by every copy
+    ## of the sheet; off unless the browser sets the system's.
+    pub book ref fonts.Book
 
 ## Where the parser is: the media queries, layer and enclosing style
 ## rule's selector list ("" at the top level) of the rules it reads.
@@ -567,6 +571,7 @@ fn build(rules List[Rule], layers List[str]) Sheet
         layers,
         need: [],
         dark: false,
+        book: ref fonts.off(),
     )
     add_needs(mut s)
     for k in 0..s.rules.len()
@@ -2203,3 +2208,140 @@ pub fn document_sheet(d html.Doc) Sheet
     assert_eq(cascade(d, dark, sheet)["color"], "red")
     assert_eq(cascade(d, h, sheet)["color"], "green")
     assert_eq(cascade(d, h, sheet)["display"], "block")
+
+# ---- @font-face ---------------------------------------------------------------
+
+## One `@font-face` rule (CSS Fonts 4 §4): its family (lower case,
+## unquoted), its sources in order (the `url()` text as written, and the
+## `format()` hint, "" without one), its weight range and whether it is
+## italic or oblique, and its `unicode-range` ("" for every character).
+pub struct FontFace
+    pub family str
+    pub urls List[str]
+    pub formats List[str]
+    pub weight_lo int
+    pub weight_hi int
+    pub italic bool
+    pub range str
+
+## The `@font-face` rules of style sheet text `src`, wherever they sit
+## (inside `@media` and `@supports` too).
+pub fn font_faces(src str) List[FontFace]
+    mut out := List[FontFace]()
+    if not src.to_lower().contains("@font-face")
+        return out
+    cs := strip_comments(src).chars()
+    low := cs.join("").to_lower().chars()
+    mut i := 0
+    n := cs.len()
+    while i + 10 < n
+        if low[i] == '@' and low[i + 1..i + 10].join("") == "font-face"
+            mut j := i + 10
+            while j < n and cs[j] != '{'
+                j += 1
+            if j >= n
+                break
+            close := block_end(cs, j).min(n)
+            if f := font_face(cs[j + 1..close].join(""))
+                out.push(f)
+            i = close + 1
+        else
+            i += 1
+    out
+
+fn font_face(body str) FontFace?
+    mut f := FontFace(
+        family: "",
+        urls: [],
+        formats: [],
+        weight_lo: 400,
+        weight_hi: 400,
+        italic: false,
+        range: "",
+    )
+    for part in split_decls(body)
+        colon := part.find(":") else continue
+        name := part.slice(0, colon).trim().to_lower()
+        value := part.slice(colon + 1, part.len()).trim()
+        if name == "font-family"
+            f.family = value.replace("\"", "").replace("'", "").trim().to_lower()
+        elif name == "font-weight"
+            ws := value.to_lower().split(" ").filter(|w| w.trim() != "")
+            if ws.len() > 0
+                f.weight_lo = face_weight(ws[0])
+                f.weight_hi = if ws.len() > 1 then face_weight(ws[1]) else f.weight_lo
+        elif name == "font-style"
+            t := value.to_lower()
+            f.italic = t.starts_with("italic") or t.starts_with("oblique")
+        elif name == "unicode-range"
+            f.range = value.to_lower()
+        elif name == "src"
+            for s in split_top(value)
+                t := s.trim()
+                at := t.to_lower().find("url(") else continue
+                close := t.find(")") else continue
+                if close <= at + 4
+                    continue
+                u := t.slice(at + 4, close).trim().replace("\"", "").replace("'", "")
+                mut fmt := ""
+                if fa := t.to_lower().find("format(")
+                    rest := t.slice(fa + 7, t.len())
+                    fmt = rest
+                        .slice(0, rest.find(")") else rest.len())
+                        .replace("\"", "")
+                        .replace("'", "")
+                        .trim()
+                        .to_lower()
+                f.urls.push(u)
+                f.formats.push(fmt)
+    if f.family == "" or f.urls.len() == 0
+        return none
+    f
+
+fn face_weight(w str) int
+    t := w.trim()
+    if t == "bold"
+        return 700
+    if t == "normal"
+        return 400
+    t.to_int() else ((t.to_float() else 400.0).to_int())
+
+## Whether code point `c` is in a `unicode-range` value `range` ("" holds
+## every character): `U+0-7F`, `U+0025-00FF`, `U+4??`, comma separated.
+pub fn in_range(range str, c int) bool
+    if range == ""
+        return true
+    for part in range.split(",")
+        t := part.trim().to_lower().replace("u+", "")
+        mut lo := 0
+        mut hi := 0
+        if dash := t.find("-")
+            lo = hex_val(t.slice(0, dash))
+            hi = hex_val(t.slice(dash + 1, t.len()))
+        elif t.contains("?")
+            lo = hex_val(t.replace("?", "0"))
+            hi = hex_val(t.replace("?", "f"))
+        else
+            lo = hex_val(t)
+            hi = lo
+        if c >= lo and c <= hi
+            return true
+    false
+
+fn hex_val(s str) int
+    mut v := 0
+    for ch in s.trim().chars()
+        d := ch.to_digit(16) else return v
+        v = v * 16 + d
+    v
+
+@test fn font_face_rules_give_family_sources_weights_and_ranges()
+    fs := font_faces("@media screen \{ @font-face \{ font-family: 'Inter Var'; src: url(/f/inter.woff2) format('woff2'), url(\"/f/inter.woff\") format(\"woff\"); font-weight: 100 900; font-style: normal; unicode-range: U+0000-00FF, U+4?? } } p \{ color: red }")
+    assert_eq(fs.len(), 1)
+    assert_eq(fs[0].family, "inter var")
+    assert_eq(fs[0].urls, ["/f/inter.woff2", "/f/inter.woff"])
+    assert_eq(fs[0].formats, ["woff2", "woff"])
+    assert_eq((fs[0].weight_lo, fs[0].weight_hi), (100, 900))
+    assert(in_range(fs[0].range, 0x41))
+    assert(in_range(fs[0].range, 0x4a0))
+    assert(not in_range(fs[0].range, 0x3000))

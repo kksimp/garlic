@@ -427,15 +427,44 @@ module lays the document out in CSS pixels, with no cells:
   the content box unless `box-sizing: border-box` (buttons and selects are
   border-box by default).
 - **Text**: proportional, sized by `font-size`, `line-height`, `text-align`,
-  weight, style, color, underline; every word is drawn at its own x from a
-  Helvetica advance-width table, because the host cannot measure text yet
-  (so drift between fonts never accumulates). `line-height: normal` is the
-  font's rounded ascent, descent and gap as Chromium has them (18 px for
-  16 px sans or serif, 19 px mono); a length or percentage is inherited as
-  pixels; text sits half its leading below the line top. `sup`, `sub` and
-  `vertical-align: super | sub | <length>` shift the baseline. An `a`
-  without `href` is plain text. The `font` shorthand sets size, line
-  height and family.
+  weight, style, color, underline; every word is drawn at its own x (so
+  drift between fonts never accumulates). Widths come from the font files
+  (see "Fonts" below); without one, from a Helvetica advance-width table.
+  `line-height: normal` is the face's ascent, descent and line gap, each
+  rounded to whole pixels as Chromium does (Liberation Sans or Serif 18 px
+  at 16 px, DejaVu Sans Mono 19, Inter 20); a length or percentage is
+  inherited as pixels; text sits half its leading below the line top.
+  `sup`, `sub` and `vertical-align: super | sub | <length>` shift the
+  baseline. An `a` without `href` is plain text. The `font` shorthand sets
+  size, weight, line height and family.
+- **Fonts** (`fonts/`, a metrics-only OpenType reader): the command-line
+  browser builds a `fonts.Book` of the system's font directories
+  (`/usr/share/fonts`, `~/.local/share/fonts`, macOS and Windows ones;
+  `GARLIC_FONT_DIRS` replaces them, `GARLIC_FONTS=off` keeps the estimate)
+  and puts it on the page's sheet (`css.Sheet.book`); tests use none. A
+  `font-family` list resolves by Chromium's table on Linux (`fonts.ALIASES`:
+  `sans-serif`, Arial, Helvetica to Liberation Sans; `serif`, Times and any
+  list that matches nothing to Liberation Serif; `monospace` to DejaVu Sans
+  Mono; Courier to Liberation Mono; `system-ui`, `-apple-system`, Segoe UI
+  to Inter; `GARLIC_FONT_ALIAS` adds entries), then to a face by CSS Fonts 4
+  §5.2 weight and style matching. A run's width is its `hmtx` advances plus
+  GPOS `kern` pair adjustments (else the `kern` table), kerning included
+  across the gap between a word and the space after it; characters the face
+  lacks come from DejaVu Sans and the CJK faces, else 0.6 em (1 em for
+  CJK). TrueType and CFF (`.otf`) faces and collections are read; widths are
+  cached per face. Web fonts: the `@font-face` rules of the linked sheets and
+  `<style>` elements whose `unicode-range` holds Latin letters are fetched
+  side by side (24 at most, once per address) and read from TTF/OTF, WOFF
+  (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
+  Variable faces are measured at the CSS weight and an optical size of the
+  font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
+  `font` is the face's family (`Liberation Sans`, `Inter SemiBold`) or
+  `web:fN[@WEIGHT]`, so the window's host draws and measures the face
+  that was measured; `--pixels-dump` writes it with `_` for spaces. Not
+  yet: shaping beyond pair kerning (Arabic joining forms, Indic), `gvar`
+  advances of a variable font without `HVAR`, kerning variations,
+  `size-adjust`, and sending web font bytes to the window's host (it draws
+  `web:` text in `sans`).
 - **Blocks**: lists with markers, tables (CSS 2.1 §17.5.2.2 automatic
   layout: a cell grid with `colspan`/`rowspan`, column minimum and maximum
   widths measured by laying cells out at 1 px and unbounded, shrink-to-fit
@@ -471,7 +500,7 @@ module lays the document out in CSS pixels, with no cells:
   stably by `z-index` within stacking contexts after the display list is
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
   `auto` margins on flex items take the free space.
-- **Not yet**: floats (partly), relative offsets on inline boxes, web fonts,
+- **Not yet**: floats (partly), relative offsets on inline boxes,
   interactive form controls in pixel mode, page-model boxes with pixel
   rectangles, a host text-measuring call. Unverified on a real window.
 
