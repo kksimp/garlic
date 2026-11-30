@@ -2232,6 +2232,11 @@ struct Ctx
     ## length, the viewport's for the root), else -1; and the one the next
     ## `block` call, an absolute box, resolves percentages against.
     ah float
+    ## The element whose box `ax`, `ay`, `aw` and `ah` are, or -1.
+    holder int
+    ## The flex container the absolutes pass is placing the children of,
+    ## when it is their containing block too, or -1.
+    flex_cb int
     abs_cb_h float
     page_w float
     col_x float
@@ -2357,6 +2362,26 @@ fn Ctx.visible(mut self, id int) bool
 ## not known here), not the content of a closed `details` other than its
 ## first `summary` (HTML §4.11.1), and not hidden by its style (`hidden_box`).
 fn Ctx.shows(mut self, id int) bool
+    self.shows_but_style(id) and not hidden_box(self.element_style(id))
+
+## Whether an absolutely positioned or fixed element `id` is hidden only by
+## its style (`hidden_box`), not by `display: none`, a `transform` to
+## nothing or `content-visibility`.
+fn Ctx.unseen_box(mut self, id int) bool
+    if self.d.nodes[id].kind != Element or self.visible(id)
+        return false
+    cs := self.element_style(id)
+    pos := (cs.get("position") else "").trim()
+    if pos != "absolute" and pos != "fixed"
+        return false
+    if (cs.get("display") else "").trim() == "none"
+        or (cs.get("content-visibility") else "").trim() == "hidden"
+        or (cs.get("transform") else "").contains("scale")
+        return false
+    self.shows_but_style(id)
+
+## `Ctx.shows` but for `hidden_box`.
+fn Ctx.shows_but_style(mut self, id int) bool
     tag := self.d.nodes[id].tag
     if page.HIDDEN.contains(tag) or self.d.attr(id, "hidden") != none
         return false
@@ -2367,9 +2392,7 @@ fn Ctx.shows(mut self, id int) bool
         return false
     if self.d.attr(id, "popover") != none
         return false
-    if page.closed_child(self.d, id)
-        return false
-    not hidden_box(self.element_style(id))
+    not page.closed_child(self.d, id)
 
 ## Whether cascaded values `cs` hide the box and everything in it without
 ## `display: none`, by the patterns sites use to hide text from the eye
@@ -5505,8 +5528,11 @@ fn Ctx.lower(mut self, o0 int, h0 int, dy float)
 fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
     if self.measures > 0
         return
+    fc0 := self.flex_cb
+    self.flex_cb = if id == self.holder and self.d.nodes[id].kind == Element and FLOW_FLEX.contains((self.element_style(id).get("display") else "").trim()) then id else -1
     for c in self.d.layout_kids(id)
         self.absolute_kid(c, st, late, boxh)
+    self.flex_cb = fc0
 
 ## Whether the out-of-flow descendants of element `id` (cascaded values
 ## `cs`) belong to the block around it: `id` is an inline box (not atomic,
@@ -5527,6 +5553,32 @@ fn Ctx.passes_out_of_flow(mut self, id int, cs Map[str, str]) bool
 ## or fixed, searched when it is an inline box or `display: contents` (an
 ## out-of-flow box inside one is out of the line, CSS 2.1 §9.3.1).
 fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
+    if self.unseen_box(c)
+        ## Hidden from the eye (`hidden_box`) but laid out: it keeps its
+        ## box, with nothing drawn and nothing in it (a screen reader's 1 by
+        ## 1 text, the box `getBoundingClientRect` reports).
+        o0 := self.ops.len()
+        h0 := self.hits.len()
+        b0 := self.boxes.len()
+        f0 := self.out_of_flow.len()
+        self.shown[c] = true
+        self.absolute_kid(c, st, late, boxh)
+        self.shown[c] = false
+        mut own := List[Box]()
+        for k in b0..self.boxes.len()
+            b := self.boxes[k]
+            if b.node == c
+                own.push(Box(node: c, x: b.x, y: b.y, w: b.w, h: b.h, at: o0))
+        self.drop_boxes(o0, b0)
+        while self.ops.len() > o0
+            self.ops.pop()
+        while self.hits.len() > h0
+            self.hits.pop()
+        while self.out_of_flow.len() > f0
+            self.out_of_flow.pop()
+        for b in own
+            self.boxes.push(b)
+        return
     if self.d.nodes[c].kind == Element and self.visible(c)
         cs := self.element_style(c)
         pos := (cs.get("position") else "").trim()
@@ -5538,8 +5590,11 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             if self.passes_out_of_flow(c, cs) or (late and (pos == "" or pos == "static"))
                 ptag := self.d.nodes[c].tag
                 pst := self.styled(c, ptag, cs, st)
+                fc0 := self.flex_cb
+                self.flex_cb = -1
                 for g in self.d.layout_kids(c)
                     self.absolute_kid(g, pst, late, boxh)
+                self.flex_cb = fc0
             return
         tag := self.d.nodes[c].tag
         cst := self.styled(c, tag, cs, st)
@@ -5563,7 +5618,16 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         pct_h := self.ah < 0.0
             and ((cs.get("height") else "").contains("%") or (cs.get("min-height") else "").contains("%"))
         bottom_anchor := bx.bottom != none and bx.top == none
-        anchored := not fixed and (bottom_anchor or top_pc or stretch or pct_h)
+        ## A child of a flex container with no inset is placed as if it
+        ## were its only flex item, by `justify-content` and `align-self`
+        ## (CSS Flexbox 1 §4.1): it waits for the container's height.
+        flex_static := self.flex_cb >= 0
+            and not fixed
+            and bx.left == none
+            and bx.right == none
+            and bx.top == none
+            and bx.bottom == none
+        anchored := not fixed and (bottom_anchor or top_pc or stretch or pct_h or flex_static)
         if anchored != late
             return
         ox := if fixed then 0.0 else self.ax
@@ -5601,6 +5665,22 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             self.y = oy + t
         elif late or fixed_bottom
             self.y = oy
+        if flex_static
+            fcs := self.element_style(self.flex_cb)
+            fb := box_of(self.d.nodes[self.flex_cb].tag, fcs, st, ow)
+            inner_w := ow - fb.bl - fb.br - fb.pl - fb.pr
+            inner_h := boxh - fb.bt - fb.bb - fb.pt - fb.pb
+            tall := (bx.height else 0.0) + bx.mt + bx.mb
+            col := flex_dir(fcs).starts_with("column")
+            jc := (fcs.get("justify-content") else "").trim()
+            ai := (cs.get("align-self") else "auto").trim()
+            al := if ai == "auto" or ai == "" then (fcs.get("align-items") else "").trim() else ai
+            main_room := if col then inner_h - tall else inner_w - wide
+            cross_room := if col then inner_w - wide else inner_h - tall
+            main := static_shift(jc, main_room)
+            cross := if bx.height == none and not col then 0.0 else static_shift(al, cross_room)
+            at = ox + fb.bl + fb.pl + (if col then cross else main)
+            self.y = oy + fb.bt + fb.pt + (if col then main else cross)
         start := self.y
         o0 := self.ops.len()
         h0 := self.hits.len()
@@ -6155,6 +6235,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if tag == "li" and (display.trim() == "" or display.contains("list-item"))
         self.li_marker(id, st, content_x)
     saved_ax := self.ax
+    saved_holder := self.holder
     saved_ay := self.ay
     saved_aw := self.aw
     saved_ah := self.ah
@@ -6164,6 +6245,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     holds := positioned or (tv != "none" and tv != "")
     if holds
         self.ax = left
+        self.holder = id
         self.ay = top
         self.aw = border_w
         self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
@@ -6237,6 +6319,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     self.cb_h = cb_h0
     self.marker = ""
     self.ax = saved_ax
+    self.holder = saved_holder
     self.ay = saved_ay
     self.aw = saved_aw
     self.ah = saved_ah
@@ -6283,11 +6366,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         bottom := self.y
         if holds
             self.ax = left
+            self.holder = id
             self.ay = top
             self.aw = border_w
             self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
             self.absolutes(id, st, true, bottom - top)
             self.ax = saved_ax
+            self.holder = saved_holder
             self.ay = saved_ay
             self.aw = saved_aw
             self.ah = saved_ah
@@ -6453,11 +6538,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             ## absolute boxes placed by `bottom` or a percentage `top`
             ## (a menu's `top: 100%`).
             self.ax = left
+            self.holder = id
             self.ay = top
             self.aw = border_w
             self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
             self.absolutes(id, st, true, fmax(self.y - top, 0.0))
             self.ax = saved_ax
+            self.holder = saved_holder
             self.ay = saved_ay
             self.aw = saved_aw
             self.ah = saved_ah
@@ -9092,6 +9179,8 @@ pub fn layout_cut(
         aw: width,
         ah: height,
         abs_cb_h: -1.0,
+        holder: -1,
+        flex_cb: -1,
         page_w: width,
         col_x: 0.0,
         col_w: width,
@@ -9184,6 +9273,15 @@ fn root_gutter(cs Map[str, str]) float
 ## stable`, Chromium's classic scrollbar, 15 px, or 10 px for
 ## `scrollbar-width: thin`; none with `scrollbar-width: none`. (An `auto`
 ## box gets one only when its content overflows, not known here.)
+## Where `justify-content` or `align-items` value `v` puts a lone flex item
+## in `room` to spare: at the start, the middle or the end.
+fn static_shift(v str, room float) float
+    if v == "center" or v == "safe center"
+        return room / 2.0
+    if v == "flex-end" or v == "end"
+        return room
+    0.0
+
 fn box_gutter(cs Map[str, str]) float
     o := if v := cs.get("overflow-y") then v.trim() else (if v := cs.get("overflow") then (tokens(v).last() else "") else "")
     if o != "auto" and o != "scroll"
