@@ -36,8 +36,13 @@ xvfb-run -a -s "-screen 0 ${w}x$((h + chrome_h + 6))x24 -nolisten tcp" bash -c '
     c0="$(cpu)"; sleep 1; c1="$(cpu)"
     [ $((c1 - c0)) -lt 10 ] && break
   done
+  # The window resize can wait behind the first load step and then lay the page out again after
+  # the load ends, when the old picture is still up: the picture must stay the same for longer
+  # than the load spent on pixel layouts (`layout.pixels`), or apple is taken at 1000 points wide.
+  sleep 0.5
+  px="$(awk "/timings: layout.pixels/ { print int(\$3 / 1000) + 1; exit }" "$tmp/app.log" 2>/dev/null)"
   prev=""; same=0
-  need=$([ "$loaded" = 1 ] && echo 2 || echo 3)
+  need=$([ "$loaded" = 1 ] && echo $(( 2 + ${px:-0} )) || echo 3)
   for i in $(seq 1 "${PARITY_WAIT:-40}"); do
     sleep 1
     import -window root "$tmp/s.png" 2>/dev/null || continue

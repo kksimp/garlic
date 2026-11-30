@@ -1,0 +1,179 @@
+## Tests of text measuring in the layout: spacing in shrink-to-fit widths,
+## one string per spaced word and per text node, nested padding in
+## shrink-to-fit widths, and `rem` against the root's font size.
+## Run with `ail test garlic.ail`.
+
+use draw
+use fonts
+
+## The texts of the strings drawn, in order.
+fn strings(s Scene) List[str]
+    mut out := List[str]()
+    for op in s.ops
+        match op
+            Str(_, _, t, _, _, _, _, _, _) => out.push(t)
+            Rect | Text | Pic | Clip | Unclip => continue
+    out
+
+@test fn letter_spacing_widens_a_shrink_to_fit_box()
+    ## A flex item, an inline-block and a float are as wide as their spaced
+    ## text, so it keeps to one line (CSS Text 3 §8.2).
+    for wrap in ["display: flex", "display: block"]
+        inner := if wrap == "display: flex" then "span" else "span style=\"display: inline-block\""
+        src := "<style>body \{ margin: 0 }</style><div style=\"{wrap}\"><{inner}><i style=\"letter-spacing: 3px\">ab cd</i></span><b>x</b></div>"
+        s := test_scene(src, 400.0)
+        assert_near(text_at(s, "cd")[1], text_at(s, "ab")[1], 0.5)
+        ## Two letters of `cd` and their spacing, with no slack after.
+        cd := text_width("cd", 16.0, false, false) + 6.0
+        assert_near(text_at(s, "x")[0], text_at(s, "cd")[0] + cd, 0.5)
+    float := test_scene(
+        "<style>body \{ margin: 0 }</style><div style=\"float: left; letter-spacing: 3px\">ab cd</div><p>x</p>",
+        400.0,
+    )
+    assert_near(text_at(float, "cd")[1], text_at(float, "ab")[1], 0.5)
+
+@test fn a_flex_item_is_as_wide_as_its_text()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><div style=\"display: flex\"><span>ab</span><span>x</span></div>",
+        400.0,
+    )
+    assert_near(text_at(s, "x")[0], text_width("ab", 16.0, false, false), 0.5)
+
+@test fn a_spaced_word_broken_at_a_hyphen_is_one_string()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><p style=\"letter-spacing: 1px\">pop-ups now</p>",
+        400.0,
+    )
+    assert(strings(s).contains("pop-ups"))
+    assert(strings(s).contains("now"))
+
+@test fn rem_is_the_root_font_size()
+    src := "<html style=\"font-size: 62.5%\"><body style=\"margin: 0\"><p style=\"font-size: 1.4rem; margin: 0\">small</p><p style=\"margin: 0; padding-left: 2rem\">pad</p></body></html>"
+    s := test_scene(src, 400.0)
+    assert_eq(size_of(s, "small")[0], 14.0)
+    assert_near(text_at(s, "pad")[0], 20.0, 0.5)
+    ## Without a root size, 16 pixels.
+    plain := test_scene("<p style=\"font-size: 2rem\">big</p>", 400.0)
+    assert_eq(size_of(plain, "big")[0], 32.0)
+    assert_eq(rem_px("calc(-1.5rem + 2px) 3rem", 10.0), "calc(-15.0px + 2px) 30.0px")
+    assert_eq(rem_px("1rem", 16.0), "1rem")
+
+@test fn overflow_wrap_cuts_a_word_wider_than_the_line()
+    long := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for v in [
+        "overflow-wrap: anywhere",
+        "overflow-wrap: break-word",
+        "word-wrap: break-word",
+        "word-break: break-word",
+    ]
+        s := test_scene(
+            "<style>body \{ margin: 0 }</style><p style=\"width: 100px; {v}\">x {long}</p>",
+            400.0,
+        )
+        ## `x` keeps its line; the long word starts the next and is cut.
+        parts := strings(s)
+        assert_eq(parts[0], "x")
+        assert(parts.len() > 2)
+        for t in parts
+            assert(text_width(t, 16.0, false, false) <= 100.5)
+    plain := test_scene(
+        "<style>body \{ margin: 0 }</style><p style=\"width: 100px\">x {long}</p>",
+        400.0,
+    )
+    assert_eq(strings(plain).len(), 2)
+
+@test fn break_all_fills_the_line_before_cutting()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><p style=\"width: 100px; word-break: break-all\">xx abcdefghijklmnopqrstuvwxyz</p>",
+        400.0,
+    )
+    ## The second word starts on the first line, so the first string is
+    ## both words' head.
+    parts := strings(s)
+    assert(parts[0].starts_with("xx ab"))
+    assert(parts.len() > 2)
+
+@test fn a_soft_hyphen_takes_no_room()
+    assert_near(
+        run_width(ref fonts.off(), "hy\u{ad}phen", 16.0, false, false, "sans"),
+        text_width("hyphen", 16.0, false, false),
+        0.01,
+    )
+
+@test fn a_line_does_not_break_after_a_solidus()
+    assert_eq(slash_glued(["example.com/", "a/", "path"]), ["example.com/a/path"])
+    assert_eq(slash_glued(["foo-", "bar"]), ["foo-", "bar"])
+
+@test fn justify_widens_the_spaces_of_all_lines_but_the_last()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><p style=\"width: 100px; text-align: justify\">aa bb cc dd ee ff gg hh ii jj kk</p>",
+        400.0,
+    )
+    ## Each word of the first line is its own string; the line ends at the
+    ## right edge.
+    y0 := text_at(s, "aa")[1]
+    mut right := 0.0
+    for t in strings(s)
+        at := text_at(s, t)
+        if at[1] == y0
+            right = right.max(at[0] + text_width(t, 16.0, false, false))
+    assert_near(right, 100.0, 0.5)
+    ## The last line ("kk") starts at the left.
+    assert_eq(text_at(s, "kk")[0], 0.0)
+
+@test fn monospace_takes_the_fixed_size_only_from_a_keyword()
+    s := test_scene(
+        "<p><code>a</code></p><p style=\"font-size: small\"><code>b</code></p><p style=\"font-size: 16px\"><code>c</code></p><p><code style=\"font-family: Menlo, monospace\">d</code></p><p style=\"font-size: 120%\"><tt>e</tt></p>",
+        400.0,
+    )
+    assert_eq(size_of(s, "a")[0], 13.0)
+    assert_eq(size_of(s, "b")[0], 12.0)
+    assert_eq(size_of(s, "c")[0], 16.0)
+    assert_eq(size_of(s, "d")[0], 16.0)
+    assert_near(size_of(s, "e")[0], 15.6, 0.01)
+
+@test fn a_nested_box_s_padding_counts_in_a_shrink_to_fit_width()
+    ## The flex item holds a padded box; its text keeps to one line.
+    for d in ["display: block", "display: flex"]
+        s := test_scene(
+            "<style>body \{ margin: 0 }</style><div style=\"display: flex\"><div><div style=\"{d}; padding: 0 8px\">ab cd</div></div></div>",
+            400.0,
+        )
+        assert_eq(text_at(s, "ab cd")[0], 8.0)
+
+@test fn two_text_nodes_with_nothing_between_are_two_strings()
+    s := test_scene("<p>see<sup>[1]</sup>, then</p>", 400.0)
+    assert(strings(s).contains("see"))
+    assert(strings(s).contains("[1]"))
+
+@test fn negative_letter_spacing_narrows_a_shrink_to_fit_box()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><div style=\"display: flex\"><span style=\"letter-spacing: -2px\">abcd</span><b>x</b></div>",
+        400.0,
+    )
+    assert_near(text_at(s, "x")[0], text_width("abcd", 16.0, false, false) - 8.0, 0.5)
+
+@test fn a_list_in_a_list_has_no_block_margins()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><ul><li>a<ul><li>b</li></ul></li></ul><div><ol><li>c</li></ol></div><p>d</p>",
+        400.0,
+    )
+    ## `b` is on the line after `a`; the outer list's margin stays.
+    assert_near(text_at(s, "b")[1] - text_at(s, "a")[1], 18.0, 1.0)
+    assert_near(text_at(s, "a")[1], 16.0, 1.0)
+    assert(text_at(s, "d")[1] - text_at(s, "c")[1] > 30.0)
+
+@test fn a_centred_column_item_is_capped_by_its_max_width()
+    s := test_scene(
+        "<style>body \{ margin: 0 }</style><div style=\"display: flex; flex-direction: column; align-items: center\"><section style=\"width: 100%; max-width: 200px\">a</section></div>",
+        400.0,
+    )
+    assert_eq(text_at(s, "a")[0], 100.0)
+
+@test fn right_to_left_words_in_a_left_to_right_line_are_reversed()
+    s := test_scene("<p>a \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} b</p>", 400.0)
+    shalom := text_at(s, "\u{5e9}\u{5dc}\u{5d5}\u{5dd}")[0]
+    olam := text_at(s, "\u{5e2}\u{5d5}\u{5dc}\u{5dd}")[0]
+    assert(olam < shalom)
+    assert(text_at(s, "a")[0] < olam)
+    assert(shalom < text_at(s, "b")[0])

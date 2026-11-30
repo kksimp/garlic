@@ -38,11 +38,17 @@ pub struct Neg
 ## `:is()`/`:where()` (`negate` false: one of `sels` must match the
 ## element) or `:not()` with a list or complex selectors (`negate` true:
 ## none may). `weight` is the specificity it adds: the largest of `sels`,
-## 0 for `:where()` (Selectors 4, 17).
+## 0 for `:where()` (Selectors 4, 17). `:has()` (`leads` not empty): one
+## of `sels` must match an element that stands in relation `leads[k]`
+## (" ", ">", "+" or "~") to this one (Selectors 4, 4.5).
 pub struct Alts
     pub negate bool
     pub sels List[Selector]
     pub weight int
+    pub leads List[str] = []
+    ## `:host-context()`: one of `sels` matches the element or one of its
+    ## shadow-including ancestors.
+    pub context bool = false
 
 ## A compound selector: a `Neg`'s tests plus the simple `:not(...)` ones,
 ## none of which may hold, and the `:is()`/`:where()`/`:not(list)` ones.
@@ -69,6 +75,9 @@ pub struct Selector
     pub parts List[Compound]
     pub comb List[str]
     pub specificity int
+    ## Whether a compound uses `:has()`: the element's style then depends
+    ## on its descendants and later siblings.
+    pub has bool = false
 
 ## A style rule; `order` is its position, for the cascade. `media` holds
 ## the media queries it sits in, one per line, all of which must match;
@@ -174,7 +183,7 @@ USED := {
     "font-size",
     "line-height",
     "text-align",
-    "text-decoration",
+    "text-decoration-line",
     "border",
     "border-top",
     "border-right",
@@ -210,6 +219,8 @@ USED := {
     "overflow-x",
     "overflow-y",
     "overflow-wrap",
+    "word-wrap",
+    "word-break",
     "opacity",
     "clip",
     "clip-path",
@@ -281,6 +292,14 @@ USED := {
     "text-indent",
     "column-width",
     "-webkit-line-clamp",
+    "box-shadow",
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "scrollbar-gutter",
+    "direction",
 }
 
 ## Removes `/* ... */` comments.
@@ -457,18 +476,49 @@ fn style_rule(prelude str, body List[char], sc Nest, mut rules List[Rule], mut l
 ## a selector without `&` is a descendant of it.
 fn nest(child str, parent str) str
     if parent == ""
-        return if child.contains("&") then child.replace("&", ":root") else child
+        return if has_amp(child) then amp_to(child, ":root") else child
     p := if one_compound(parent) then parent.trim() else ":is({parent})"
     mut out := List[str]()
     for text in split_top(child)
         t := text.trim()
         if t == ""
             continue
-        if t.contains("&")
-            out.push(t.replace("&", p))
+        if has_amp(t)
+            out.push(amp_to(t, p))
         else
             out.push("{p} {t}")
     out.join(", ")
+
+## Whether selector text `t` has a nesting selector `&` (not `\&`, an
+## escaped one in a Tailwind class name such as `.s\:\[\&\.x\]`).
+fn has_amp(t str) bool
+    mut esc := false
+    for c in t.chars()
+        if esc
+            esc = false
+        elif c == '\\'
+            esc = true
+        elif c == '&'
+            return true
+    false
+
+## Selector text `t` with each nesting selector `&` (not an escaped one)
+## replaced by `p`.
+fn amp_to(t str, p str) str
+    mut out := List[str]()
+    mut esc := false
+    for c in t.chars()
+        if esc
+            esc = false
+            out.push("{c}")
+        elif c == '\\'
+            esc = true
+            out.push("{c}")
+        elif c == '&'
+            out.push(p)
+        else
+            out.push("{c}")
+    out.join("")
 
 ## Whether selector text `s` is a single compound selector: no `,` and no
 ## combinator outside parentheses and brackets.
@@ -625,7 +675,7 @@ fn index_keys(c Compound) List[str]
     if c.tag != ""
         return [c.tag]
     for alt in c.alts
-        if alt.negate
+        if alt.negate or alt.context
             continue
         mut keys := List[str]()
         for sel in alt.sels
@@ -1205,11 +1255,11 @@ pub fn declarations(body str) List[Decl]
     out
 
 ## Parses one complex selector, or none when Garlic doesn't support it
-## (pseudo-elements such as `::before`, `:has()`) or when it can never
+## (pseudo-elements such as `::before`) or when it can never
 ## match (it needs `:hover`, `:focus` and kin), so the rule is dropped;
 ## the other selectors of its list keep it. Selectors Level 4: type, `*`,
 ## `#id`, `.class` (with `\` escapes), `[attr]` and its operators,
-## `:not()`, `:is()`, `:where()`, `:first-child`, `:nth-child()` and kin,
+## `:not()`, `:is()`, `:where()`, `:has()`, `:first-child`, `:nth-child()` and kin,
 ## `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, and the ` `,
 ## `>`, `+`, `~` combinators.
 pub fn selector(text str) Selector?
@@ -1217,6 +1267,28 @@ pub fn selector(text str) Selector?
     if not can_match(s)
         return none
     s
+
+## The hex escape that starts at `cs[i]`, just after a backslash: the
+## character its one to six hex digits name and how many characters it
+## takes, one white space after the digits included (CSS Syntax 3 §4.3.7).
+fn hex_escape(cs List[char], i int)(char, int)?
+    mut n := 0
+    mut k := i
+    while k < cs.len() and k - i < 6
+        d := hex_digit(cs[k]) else break
+        n = n * 16 + d
+        k += 1
+    if k == i
+        return none
+    if k < cs.len() and (cs[k] == ' ' or cs[k] == '\t' or cs[k] == '\n')
+        k += 1
+    c := if n == 0 or n > 0x10ffff then '\u{fffd}' else (char.from_code(n) else '\u{fffd}')
+    (c, k - i)
+
+## The value of hex digit `c`, or none.
+fn hex_digit(c char) int?
+    at := "0123456789abcdef".find("{c}".to_lower())?
+    at
 
 ## Whether selector `s` may match some element: none of its compounds
 ## needs a pseudo-class that never holds.
@@ -1242,6 +1314,13 @@ fn parse_selector(text str) Selector?
         ch := if i < cs.len() then cs[i] else ' '
         if i < cs.len() and ch == '\\'
             buf.push(ch)
+            if h := hex_escape(cs, i + 1)
+                ## `\2c ` is a comma: the space after it belongs to it
+                ## (kept as written; `compound` reads it).
+                for k in i + 1..i + 1 + h.1
+                    buf.push(cs[k])
+                i += 1 + h.1
+                continue
             if i + 1 < cs.len()
                 buf.push(cs[i + 1])
             i += 2
@@ -1254,10 +1333,58 @@ fn parse_selector(text str) Selector?
         sym := ch == '>' or ch == '+' or ch == '~'
         if depth == 0 and (i == cs.len() or gap or sym)
             if buf.len() > 0
-                c := compound(buf.join(""))?
-                if parts.len() > 0
-                    comb.push(if pending == "" then " " else pending)
-                parts.push(c)
+                word := buf.join("")
+                ## `S::slotted(X)` (CSS Scoping 1 §3.2.2): X, an element
+                ## assigned to a slot that is S (any slot when S is empty),
+                ## kept as S, a "slotted" link, then X.
+                at := word.to_lower().find("::slotted(")
+                if w := at
+                    if not word.ends_with(")")
+                        return none
+                    left := word.slice(0, w)
+                    inner := word.slice(w + 10, word.len() - 1).trim()
+                    if inner == ""
+                        return none
+                    slot := compound(if left == "" then "slot" else left)?
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    parts.push(slot)
+                    comb.push("slotted")
+                    parts.push(compound(inner)?)
+                elif p := word.to_lower().find("::part(")
+                    ## `H::part(a b)` (CSS Shadow Parts 1 §4.1): an element
+                    ## of H's shadow tree whose `part` names a and b, kept
+                    ## as H (any element when empty), a "part" link, then
+                    ## `[part~=a][part~=b]`.
+                    if not word.ends_with(")")
+                        return none
+                    left := word.slice(0, p)
+                    names := word.slice(p + 7, word.len() - 1).split(" ")
+                    mut tests := List[AttrTest]()
+                    for nm in names
+                        if nm.trim() != ""
+                            tests.push(AttrTest(name: "part", op: "~=", value: nm.trim()))
+                    if tests.len() == 0
+                        return none
+                    host := compound(if left == "" then "*" else left)?
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    parts.push(host)
+                    comb.push("part")
+                    parts.push(Compound(
+                        tag: "",
+                        ids: [],
+                        classes: [],
+                        attrs: tests,
+                        pseudos: [],
+                        nots: [],
+                        alts: [],
+                    ))
+                else
+                    c := compound(word)?
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    parts.push(c)
                 buf.clear()
                 pending = ""
             if i < cs.len() and sym
@@ -1274,13 +1401,19 @@ fn parse_selector(text str) Selector?
     if parts.len() == 0 or pending != ""
         return none
     mut spec := 0
+    mut has := false
     for p in parts
         spec += simple_weight(p.tag, p.ids, p.classes, p.attrs, p.pseudos)
         for ng in p.nots
             spec += simple_weight(ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
         for alt in p.alts
             spec += alt.weight
-    Selector(parts, comb, specificity: spec)
+            if alt.leads.len() > 0
+                has = true
+            for a in alt.sels
+                if a.has
+                    has = true
+    Selector(parts, comb, specificity: spec, has)
 
 ## The specificity a compound's simple selectors add (Selectors 4, 17).
 fn simple_weight(
@@ -1396,6 +1529,16 @@ fn add_pseudo(mut c Compound, name str, arg str) bool
     if name == "host"
         c.pseudos.push("host")
         return arg.trim() == "" or add_alts(mut c, false, false, arg)
+    ## `:host-context(sel)`: the host, when it or a shadow-including
+    ## ancestor matches `sel` (CSS Scoping 1 §3.2.1).
+    if name == "host-context"
+        c.pseudos.push("host")
+        n0 := c.alts.len()
+        if arg.trim() == "" or not add_alts(mut c, false, false, arg)
+            return false
+        if c.alts.len() > n0
+            c.alts[c.alts.len() - 1].context = true
+        return true
     if NTH_PSEUDOS.contains(name)
         if nth_ab(arg).len() == 0
             return false
@@ -1404,6 +1547,8 @@ fn add_pseudo(mut c Compound, name str, arg str) bool
         return true
     if IS_PSEUDOS.contains(name)
         return add_alts(mut c, name == "where", false, arg)
+    if name == "has"
+        return add_has(mut c, arg)
     if name == "not"
         inner := arg.trim()
         if inner == ""
@@ -1449,6 +1594,78 @@ fn add_alts(mut c Compound, zero bool, negate bool, arg str) bool
     c.alts.push(Alts(negate, sels, weight))
     true
 
+## Adds `:has(arg)`, a list of relative selectors: each may start with a
+## combinator (` ` when none). Like `:not()` it does not forgive: a
+## selector Garlic can't parse drops the rule. `:has()` inside `:has()`
+## is invalid (Selectors 4, 4.5).
+fn add_has(mut c Compound, arg str) bool
+    mut sels := List[Selector]()
+    mut leads := List[str]()
+    mut weight := 0
+    for text in split_top(arg)
+        mut t := text.trim()
+        mut lead := " "
+        if t.starts_with(">") or t.starts_with("+") or t.starts_with("~")
+            lead = t.slice(0, 1)
+            t = t.slice(1, t.len()).trim()
+        s := parse_selector(t) else return false
+        if s.has
+            return false
+        weight = weight.max(s.specificity)
+        if can_match(s)
+            sels.push(s)
+            leads.push(lead)
+    if sels.len() == 0
+        c.pseudos.push("never")
+        return true
+    c.alts.push(Alts(negate: false, sels, weight, leads))
+    true
+
+## Whether an element in relation `rel` (" ", ">", "+", "~") to `from`
+## matches `s` from its compound `k` rightwards: `:has()`, read left to
+## right from the anchor.
+fn rel_match(d html.Doc, m Matcher, from int, rel str, s Selector, k int) bool
+    if rel == "+" or rel == "~"
+        p := d.nodes[from].parent
+        if p < 0
+            return false
+        mut seen := false
+        for sb in d.nodes[p].children
+            if sb == from
+                seen = true
+            elif seen and d.nodes[sb].kind == html.Kind.Element
+                if rel_step(d, m, sb, s, k)
+                    return true
+                if rel == "+"
+                    return false
+        return false
+    mut stack := List[int]()
+    kids := d.nodes[from].children
+    mut j := kids.len() - 1
+    while j >= 0
+        stack.push(kids[j])
+        j -= 1
+    while stack.len() > 0
+        n := stack.pop() else break
+        if d.nodes[n].kind != html.Kind.Element
+            continue
+        if rel_step(d, m, n, s, k)
+            return true
+        if rel == " "
+            ch := d.nodes[n].children
+            mut i := ch.len() - 1
+            while i >= 0
+                stack.push(ch[i])
+                i -= 1
+    false
+
+## Whether element `n` matches compound `k` of `s` and, past it, the rest
+## of `s` holds to the right.
+fn rel_step(d html.Doc, m Matcher, n int, s Selector, k int) bool
+    if not matches_compound(d, m, n, s.parts[k])
+        return false
+    k == s.parts.len() - 1 or rel_match(d, m, n, s.comb[k], s, k + 1)
+
 ## `an+b` as [a, b] (`odd`, `even`, `n`, `2n`, `-n+3`, `4`), or [] when
 ## it isn't one.
 fn nth_ab(arg str) List[int]
@@ -1482,6 +1699,10 @@ fn compound(word str) Compound?
     while i <= cs.len()
         ch := if i < cs.len() then cs[i] else '.'
         if i < cs.len() and ch == '\\'
+            if h := hex_escape(cs, i + 1)
+                buf.push(h.0)
+                i += 1 + h.1
+                continue
             if i + 1 < cs.len()
                 buf.push(cs[i + 1])
             i += 2
@@ -1655,7 +1876,13 @@ fn key_hi(key str) int
 fn need_bits(s Selector) List[int]
     mut lo := 0
     mut hi := 0
-    for j in 0..s.parts.len() - 1
+    ## The compounds before a "slotted" link are in the shadow tree, not
+    ## among the element's ancestors.
+    mut from := 0
+    for j in 0..s.comb.len()
+        if s.comb[j] == "slotted"
+            from = j + 1
+    for j in from..s.parts.len() - 1
         if j >= s.comb.len() or (s.comb[j] != " " and s.comb[j] != ">")
             continue
         if s.parts[j].tag != ""
@@ -1826,8 +2053,21 @@ fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
             return false
     for alt in c.alts
         mut hit := false
-        for s in alt.sels
-            if matches_from(d, m, id, s, s.parts.len() - 1)
+        for k in 0..alt.sels.len()
+            s := alt.sels[k]
+            if alt.leads.len() > 0
+                if rel_match(d, m, id, alt.leads[k], s, 0)
+                    hit = true
+                    break
+            elif alt.context
+                mut n := id
+                while n > 0 and not hit
+                    if d.nodes[n].kind == html.Kind.Element and d.nodes[n].tag != "#shadow-root"
+                        hit = matches_from(d, m, n, s, s.parts.len() - 1)
+                    n = d.nodes[n].parent
+                if hit
+                    break
+            elif matches_from(d, m, id, s, s.parts.len() - 1)
                 hit = true
                 break
         if hit == alt.negate
@@ -1877,6 +2117,12 @@ fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
         return false
     if op == ">"
         return p > 0 and matches_from(d, m, p, s, k - 1)
+    if op == "slotted"
+        slot := d.assigned_slot(id)
+        return slot >= 0 and matches_from(d, m, slot, s, k - 1)
+    if op == "part"
+        host := part_host(d, id)
+        return host >= 0 and matches_from(d, m, host, s, k - 1)
     while p > 0
         if matches_from(d, m, p, s, k - 1)
             return true
@@ -1989,12 +2235,23 @@ pub fn cascade_rules(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
 fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, int]) Map[str, str]
     mut out := Map[str, str]()
     ## A rule applies in its own tree; a shadow tree's `:host` rules reach
-    ## the host too (CSS Scoping 1 §3).
+    ## the host, and only it: never an element of the tree itself, nor of
+    ## the document, though that be another tree's host (CSS Scoping 1 §3).
+    ## A shadow tree's `::slotted()` rules reach the elements assigned to
+    ## its slots, and only them.
     mine := scope_rules(sheet, d.tree_scope(id))
     hosted := scope_rules(sheet, if d.shadows > 0 then d.nodes[id].shadow else -1)
+    slot := if d.shadows > 0 then d.assigned_slot(id) else -1
+    slotted := if slot >= 0 then scope_rules(sheet, d.tree_scope(slot)) else -1
+    ## The `::part()` rules of the tree around this element's host reach it.
+    phost := if d.shadows > 0 then part_host(d, id) else -1
+    parted := if phost >= 0 then scope_rules(sheet, d.tree_scope(phost)) else -2
     for k in candidates(d, m, id, sheet)
-        if sheet.rules[k].scope != mine
-            and not (hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector))
+        if sheet.rules[k].scope == mine
+            if d.shadows > 0
+                and (host_rule(sheet.rules[k].selector) or slotted_rule(sheet.rules[k].selector) or part_rule(sheet.rules[k].selector))
+                continue
+        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector)) or (slotted >= 0 and sheet.rules[k].scope == slotted and slotted_rule(sheet.rules[k].selector)) or (sheet.rules[k].scope == parted and part_rule(sheet.rules[k].selector)))
             continue
         if not matches_from(
             d,
@@ -2010,11 +2267,16 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
         ## A `:host` rule comes from the shadow tree, a context inside the
         ## host's own: its normal declarations lose to the host's tree's and
         ## its important ones win (Cascade 5, 6.1 "Context").
-        inner := sheet.rules[k].scope != mine
+        ## A `::part()` rule comes from the context outside the element's
+        ## tree, so its normal declarations win and its important ones lose.
+        outer := sheet.rules[k].scope != mine and part_rule(sheet.rules[k].selector)
+        inner := sheet.rules[k].scope != mine and not outer
         for decl in sheet.rules[k].decls
             mut weight := rule_weight(decl.important, layer, spec, order)
             if inner
                 weight = if decl.important then weight + CONTEXT_SHIFT else weight - CONTEXT_SHIFT
+            elif outer
+                weight = if decl.important then weight - CONTEXT_SHIFT else weight + CONTEXT_SHIFT
             if weight >= (best.get(decl.name) else NO_WEIGHT)
                 best[decl.name] = weight
                 out[decl.name] = decl.value
@@ -2065,67 +2327,130 @@ fn scope_rules(sheet Sheet, scope int) int
         return scope
     sheet.shares.get(scope) else scope
 
+## The host of the shadow tree element `id` is in, or -1.
+fn part_host(d html.Doc, id int) int
+    root := d.tree_scope(id)
+    if root < 0 then -1 else d.nodes[root].parent
+
+## Whether selector `s` is about a shadow tree's part: its last link is
+## `::part()`.
+fn part_rule(s Selector) bool
+    s.comb.len() > 0 and s.comb[s.comb.len() - 1] == "part"
+
+## Whether selector `s` is about an element assigned to a slot: its last
+## link is `::slotted()`.
+fn slotted_rule(s Selector) bool
+    s.comb.len() > 0 and s.comb[s.comb.len() - 1] == "slotted"
+
 ## Whether selector `s` is about the shadow host: its last compound has
 ## `:host`.
 fn host_rule(s Selector) bool
     s.parts[s.parts.len() - 1].pseudos.contains("host")
 
+## The attribute of the document node (0) or a `#shadow-root` node that
+## holds the text of the sheets it adopted (`adoptedStyleSheets`, set from
+## js/vm/platform.ail); its rules follow those of its `<style>` elements.
+pub ADOPTED := "data-garlic-adopted"
+
+## The attribute beside ADOPTED that names the adopted sheets and their
+## versions: two roots with the same key have the same text.
+pub ADOPTED_KEY := "data-garlic-adopted-key"
+
+## What identifies the adopted text of node `n`: its key, else the text.
+fn adopted_key(d html.Doc, n int) str
+    if k := d.attr(n, ADOPTED_KEY)
+        return "key:{k}"
+    d.attr(n, ADOPTED) else ""
+
 ## A number that changes when anything `document_sheet` reads changes: each
-## `<style>` element's `media`, text and script-inserted rules. A caller
-## that keeps a built sheet rebuilds it only when this changes.
+## `<style>` element's `media`, text and script-inserted rules, and the
+## adopted sheets. A caller that keeps a built sheet rebuilds it only when
+## this changes.
 pub fn style_version(d html.Doc) int
     mut h := 0
-    for s in d.all("style")
-        h = mix(h, d.attr(s, "media") else "")
-        h = mix(h, d.text(s))
-        h = mix(h, d.attr(s, "data-garlic-rules") else "")
+    for s in sources(d)
+        if s.adopted
+            h = mix(h, adopted_key(d, s.node))
+        else
+            h = mix(h, d.attr(s.node, "media") else "")
+            h = mix(h, d.text(s.node))
+            h = mix(h, d.attr(s.node, "data-garlic-rules") else "")
     h
 
 ## `h` with text `t` folded in, order mattering.
 fn mix(h int, t str) int
     h.wrapping_mul(1099511628211) ^ hash.hash64(t)
 
-## Every `<style>` element's sheet, in document order, as one sheet. The
-## rules are collected into one list and indexed once.
+## Where author rules come from: a `<style>` element, or the adopted sheets
+## of the document or a shadow root (`node`).
+struct Source
+    node int
+    adopted bool
+
+## The sources of author rules in order: the `<style>` elements in
+## document order, then each shadow root's adopted sheets, then the
+## document's.
+fn sources(d html.Doc) List[Source]
+    mut out := [Source(node: s, adopted: false) for s in d.all("style")]
+    if d.shadows > 0
+        for r in d.all("#shadow-root")
+            if d.attr(r, ADOPTED) != none
+                out.push(Source(node: r, adopted: true))
+    if d.nodes.len() > 0 and d.attr(0, ADOPTED) != none
+        out.push(Source(node: 0, adopted: true))
+    out
+
+## Every `<style>` element's sheet and every adopted sheet, in order, as
+## one sheet. The rules are collected into one list and indexed once.
 pub fn document_sheet(d html.Doc) Sheet
     mut rules := List[Rule]()
     mut layers := List[str]()
     mut shares := Map[int, int]()
-    ## The `<style>` elements of each shadow root, in document order.
+    srcs := sources(d)
+    ## The sources of each shadow root, in order.
     mut per_root := Map[int, List[int]]()
-    styles := d.all("style")
     mut scopes := List[int]()
-    for s in styles
-        scope := d.tree_scope(s)
+    for n in 0..srcs.len()
+        scope := if srcs[n].adopted then (if srcs[n].node == 0 then -1 else srcs[n].node) else d.tree_scope(srcs[n].node)
         scopes.push(scope)
         if scope >= 0
             if not per_root.contains(scope)
                 per_root[scope] = []
-            per_root.push(scope, s)
-    ## A root whose `<style>` elements match an earlier root's (same media,
-    ## text and inserted rules, in order) uses that root's rules: a
-    ## component's thousand instances parse and index its sheet once. The
-    ## rules of the others go where their `<style>` elements are.
+            per_root.push(scope, n)
+    ## A root whose sources match an earlier root's (same media, text and
+    ## inserted rules, in order) uses that root's rules: a component's
+    ## thousand instances parse and index its sheet once. The rules of the
+    ## others go where their sources are.
     mut first := Map[str, int]()
-    for n in 0..styles.len()
+    for n in 0..srcs.len()
         root := scopes[n]
-        if root >= 0 and per_root[root][0] == styles[n]
+        if root >= 0 and per_root[root][0] == n
             mut key := List[str]()
-            for s in per_root[root]
-                key.push(d.attr(s, "media") else "")
-                key.push(d.text(s))
-                key.push(d.attr(s, "data-garlic-rules") else "")
+            for k in per_root[root]
+                s := srcs[k]
+                if s.adopted
+                    key.push("adopted")
+                    key.push(adopted_key(d, s.node))
+                else
+                    key.push(d.attr(s.node, "media") else "")
+                    key.push(d.text(s.node))
+                    key.push(d.attr(s.node, "data-garlic-rules") else "")
             joined := key.join("\u{0}")
             if had := first.get(joined)
                 shares[root] = had
             else
                 first[joined] = root
-    for n in 0..styles.len()
+    for n in 0..srcs.len()
         root := scopes[n]
         if root >= 0 and shares.contains(root)
             continue
         from := rules.len()
-        style_rules(d, styles[n], mut rules, mut layers)
+        if srcs[n].adopted
+            sc := Nest(media: "", layer: -1, layer_name: "", parent: "", start: 0)
+            text := d.attr(srcs[n].node, ADOPTED) else ""
+            rules_of(strip_comments(text).chars(), sc, mut rules, mut layers)
+        else
+            style_rules(d, srcs[n].node, mut rules, mut layers)
         if root >= 0
             for k in from..rules.len()
                 rules[k].scope = root
@@ -2223,11 +2548,38 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     assert_eq(cascade(d, d.first("p")?, sheet)["color"], "var(--fg)")
     assert_eq(cascade(d, d.first("html")?, sheet)["--fg"], "#fff")
 
+@test fn css_an_escaped_ampersand_in_a_class_name_is_no_nesting_selector()
+    ## Reddit's grid: `s:[&.fixed-sidebar]:grid-cols-[...]` sets the columns.
+    src := ".s\\:\\[\\&\\.fx\\]\\:g.fx \{ color: red }"
+    sheet := parse(src, 0)
+    d := html.parse("<p class=\"fx s:[&amp;.fx]:g\">t</p>")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "red")
+
+@test fn css_hex_escapes_in_a_class_name_take_their_space()
+    ## Reddit's live sheet writes the comma in `minmax(0,756px)` as `\2c `.
+    src := ".g-\\[a\\2c 1\\]\\2e x \{ color: red }"
+    sheet := parse(src, 0)
+    d := html.parse("<p class=\"g-[a,1].x\">t</p>")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "red")
+
 @test fn css_rules_a_script_inserted_follow_the_style_text()
     d := html.parse("<style data-garlic-rules=\".a \{ color: blue }\">.a \{ color: red; margin: 0 }</style><p class=a>t</p>")
     got := cascade(d, d.first("p")?, document_sheet(d))
     assert_eq(got["color"], "blue")
     assert_eq(got["margin-top"], "0")
+
+@test fn css_adopted_sheets_follow_the_style_elements_in_their_tree()
+    mut d := html.parse("<style>.a \{ color: red }</style><p class=a>t</p><div id=h><template shadowrootmode=open><i class=a>s</i></template></div>")
+    d.declarative_shadows()
+    d.set_attr(0, ADOPTED, ".a \{ color: blue; margin: 0 }")
+    h := d.first("div")?
+    d.set_attr(d.nodes[h].shadow, ADOPTED, ".a \{ color: green } :host \{ display: flex }")
+    sheet := document_sheet(d)
+    got := cascade(d, d.first("p")?, sheet)
+    assert_eq(got["color"], "blue")
+    assert_eq(got["margin-top"], "0")
+    assert_eq(cascade(d, d.first("i")?, sheet)["color"], "green")
+    assert_eq(cascade(d, h, sheet)["display"], "flex")
 
 @test fn css_is_where_and_not_lists_match_with_their_specificity()
     d := html.parse("<div class=x><h2><b>t</b></h2><p class=a>1</p><p class=c>2</p></div>")
@@ -2343,8 +2695,26 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     )
     assert_eq(
         [sheet.rules[k].selector.parts[0].tag for k in 0..sheet.rules.len()],
-        ["p", "b", "u", "q", "em"],
+        ["p", "b", "u", "s", "q", "em"],
     )
+
+@test fn css_has_matches_relative_selectors()
+    d := html.parse("<div class=c><a>1</a><b>2</b></div><div class=c><a>1</a></div><p><i><u>x</u></i></p><h1></h1><h2></h2>")
+    two := selector(".c:has(:nth-child(2))")?
+    child := selector("p:has(> u)")?
+    deep := selector("p:has(u)")?
+    next := selector("h1:has(+ h2)")?
+    later := selector("p:has(~ h2, + q)")?
+    divs := d.all("div")
+    assert(matches(d, divs[0], two))
+    assert(not matches(d, divs[1], two))
+    p := d.first("p")?
+    assert(not matches(d, p, child))
+    assert(matches(d, p, deep))
+    assert(matches(d, d.first("h1")?, next))
+    assert(matches(d, p, later))
+    assert(two.has and not selector(".c a")?.has)
+    assert(selector(":has(:has(a))") == none)
 
 @test fn css_cascade_reads_rules_through_the_index()
     sheet := parse(
@@ -2398,6 +2768,36 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     assert(cascade(d, hosts[2], sheet).get("color") == none)
     outside := d.all("p")
     assert(cascade(d, outside[outside.len() - 1], sheet).get("color") == none)
+
+@test fn css_host_rules_reach_only_their_own_trees_host()
+    mut d := html.parse("<style>:host \{ display: inline-block }</style><div id=a><template shadowrootmode=open><style>:host \{ display: flex }</style><b id=b><template shadowrootmode=open><i>x</i></template></b></template></div>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    assert_eq(cascade(d, d.first("div")?, sheet)["display"], "flex")
+    assert_eq(cascade(d, d.first("b")?, sheet).get("display"), none)
+
+@test fn css_slotted_rules_reach_the_elements_assigned_to_their_slots()
+    mut d := html.parse("<div id=h><template shadowrootmode=open><style>::slotted(span) \{ display: block } slot[name=b]::slotted(*) \{ color: red }</style><slot></slot><slot name=b></slot></template><span>a</span><i slot=b>b</i><em><span>c</span></em></div>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    spans := d.all("span")
+    assert_eq(cascade(d, spans[0], sheet)["display"], "block")
+    assert_eq(cascade(d, spans[1], sheet).get("display"), none)
+    assert_eq(cascade(d, d.first("i")?, sheet)["color"], "red")
+    assert_eq(cascade(d, d.first("em")?, sheet).get("color"), none)
+
+@test fn css_part_and_host_context_rules_match_across_the_shadow_boundary()
+    mut d := html.parse("<body class=dark><style>x-a::part(lbl) \{ color: red } ::part(lbl big) \{ display: block }</style><x-a><template shadowrootmode=open><style>b \{ color: blue } :host-context(.dark) \{ display: flex } :host-context(.light) \{ margin: 0 }</style><b part='lbl big'>t</b><i part=lbl>u</i></template></x-a></body>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    b := d.first("b")?
+    got := cascade(d, b, sheet)
+    assert_eq(got["color"], "red")
+    assert_eq(got["display"], "block")
+    assert_eq(cascade(d, d.first("i")?, sheet).get("display"), none)
+    host := cascade(d, d.first("x-a")?, sheet)
+    assert_eq(host["display"], "flex")
+    assert_eq(host.get("margin-top"), none)
 
 @test fn css_the_hosts_tree_wins_over_host_rules_unless_they_are_important()
     mut d := html.parse("<style>#h \{ color: blue; display: inline }</style><div id=h><template shadowrootmode=open><style>:host(#h) \{ color: green; margin: 0 } :host \{ display: flex !important }</style><p>in</p></template></div>")

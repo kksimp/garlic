@@ -67,7 +67,12 @@ process.on('uncaughtException', fail);
     const words = [], imgs = [], boxes = [];
     const pathOf = new Map();
     const up = (e) => e.parentElement || (e.parentNode && e.parentNode.host) || null;
+    // checkVisibility(): false under a content-visibility: hidden ancestor too (a closed
+    // <details>' content), which Chromium lays out and gives a rectangle but never paints;
+    // also false for display: contents, which has no box of its own and is not hidden.
+    const skipped = (el, s) => s.display !== 'contents' && el.checkVisibility && !el.checkVisibility();
     const vis = (el) => {
+      if (skipped(el, getComputedStyle(el))) return false;
       for (let e = el; e && e.nodeType === 1; e = up(e)) {
         const s = getComputedStyle(e);
         if (s.display === 'none' || s.visibility === 'hidden' || +s.opacity === 0) return false;
@@ -105,7 +110,7 @@ process.on('uncaughtException', fail);
     let k = 0;
     const walkBoxes = (el, path, hidden) => {
       const s = getComputedStyle(el);
-      if (s.display === 'none') return;
+      if (s.display === 'none' || skipped(el, s)) return;
       const hid = hidden || s.visibility === 'hidden' || +s.opacity === 0;
       const r = el.getBoundingClientRect();
       const y = r.top + scrollY;

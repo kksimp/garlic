@@ -55,6 +55,9 @@ pub struct Doc
     ## Nodes changed since parsing (by scripts or form input), in order,
     ## each once; the page model reports them.
     pub changed List[int]
+    ## The nodes in `changed`, to look up without a scan (a page's scripts
+    ## make a hundred thousand changes).
+    pub marked Set[int] = Set[int]()
     ## The doctype's public and system identifiers, when it has them.
     pub doctype_public str? = none
     pub doctype_system str? = none
@@ -3004,7 +3007,8 @@ pub fn Doc.remove_attr(mut self, id int, name str)
 
 ## Records that node `id` changed.
 pub fn Doc.mark(mut self, id int)
-    if not self.changed.contains(id)
+    if not self.marked.contains(id)
+        self.marked.add(id)
         self.changed.push(id)
 
 ## A new element named `tag`, not yet in the tree (parent -1).
@@ -3136,12 +3140,51 @@ pub fn Doc.kids(self, id int) List[int]
         self.flatten(c, mut out)
     out
 
+## The parent of node `id` in the flat tree (CSS Scoping 1 §2.1), which
+## inheritance follows: the slot it is assigned to, the host for a shadow
+## root's child, else its parent.
+pub fn Doc.flat_parent(self, id int) int
+    p := self.nodes[id].parent
+    if self.shadows == 0 or p < 0
+        return p
+    if self.nodes[p].tag == "#shadow-root"
+        return self.nodes[p].parent
+    slot := self.assigned_slot(id)
+    if slot >= 0 and self.attr(slot, "hidden") == none
+        return slot
+    p
+
+## The children of node `id` in the box tree: as `kids`, but a shadow
+## tree's `<slot>` stays, a box of its own whose `display` (by default
+## `contents`) the style decides (CSS Scoping 1 §3.1); a slot's children
+## are the nodes assigned to it, or its own when it has none, and a
+## `hidden` slot's none.
+pub fn Doc.layout_kids(self, id int) List[int]
+    if self.shadows == 0
+        return self.nodes[id].children
+    if self.nodes[id].kind == Element
+        and self.nodes[id].tag == "slot"
+        and self.nodes[id].ns == 0
+        and self.tree_scope(id) >= 0
+        if self.attr(id, "hidden") != none
+            return []
+        got := self.assigned(id)
+        return if got.len() > 0 then got else self.nodes[id].children
+    root := self.nodes[id].shadow
+    if root >= 0
+        return self.nodes[root].children
+    self.nodes[id].children
+
 fn Doc.flatten(self, c int, mut out List[int])
     if self.nodes[c].kind != Element
         or self.nodes[c].tag != "slot"
         or self.nodes[c].ns != 0
         or self.tree_scope(c) < 0
         out.push(c)
+        return
+    ## A `hidden` slot is `display: none` (HTML §15.3.1): what it would show
+    ## is not rendered (MDN's closed menu panels).
+    if self.attr(c, "hidden") != none
         return
     got := self.assigned(c)
     for k in (if got.len() > 0 then got else self.nodes[c].children)
@@ -3165,6 +3208,19 @@ pub fn Doc.assigned(self, slot int) List[int]
         if (k == Element and (self.attr(c, "slot") else "") == name) or (k == Text and name == "")
             out.push(c)
     out
+
+## The slot node `id` is assigned to (DOM §4.2.2.4 "find a slot"): the
+## first slot of its `slot` name in its parent's shadow tree, or -1.
+pub fn Doc.assigned_slot(self, id int) int
+    if self.shadows == 0
+        return -1
+    p := self.nodes[id].parent
+    if p < 0 or self.nodes[p].shadow < 0 or self.nodes[self.nodes[p].shadow].parent != p
+        return -1
+    if not self.nodes[p].children.contains(id)
+        return -1
+    name := if self.nodes[id].kind == Element then (self.attr(id, "slot") else "") else ""
+    self.first_slot(self.nodes[p].shadow, name)
 
 ## The first `<slot>` named `name` under node `id`, in tree order, or -1.
 fn Doc.first_slot(self, id int, name str) int
@@ -3521,3 +3577,10 @@ fn tags_of(d Doc, ids List[int]) List[str]
         assert(false)
         return
     assert_eq(e.visible_text(e.kids(s)[0]), "fb")
+    ## A hidden slot shows nothing (MDN's closed menus).
+    mut f := parse("<span><template shadowrootmode=open><slot name=m hidden></slot><b>x</b></template><i slot=m>menu</i></span>")
+    f.declarative_shadows()
+    fs := f.first("span") else
+        assert(false)
+        return
+    assert_eq(tags_of(f, f.kids(fs)), ["b"])
