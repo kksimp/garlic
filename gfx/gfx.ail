@@ -2277,6 +2277,9 @@ struct Ctx
     force_h float
     ## The outer width the next `block` call must take (a flex item's), or -1.
     force_w float
+    ## A table cell's content height before its set `height` grew it, as
+    ## `block` leaves it for `table` (-1 when none).
+    cell_inner float
     ## The height a percentage `height` of the box laid out next is of: its
     ## containing block's content height when definite, else -1 (CSS 2.1
     ## §10.5); the viewport's for the root.
@@ -4983,7 +4986,17 @@ fn Ctx.generated(mut self, id int, which int, st St)
         if text != ""
             self.flush(self.col_x, self.col_w, st.align)
             self.add_text(text, pst)
-            self.flush(self.col_x, self.col_w, st.align)
+            if hh := bx.height
+                ## A set height holds: the text overflows it and the next
+                ## line starts below the box (CSS 2.1 §10.5, §11.1.1).
+                ## Primer's `[data-content]::before { content:
+                ## attr(data-content); height: 0 }` reserves the bold width.
+                self.settle()
+                top := self.y
+                self.flush(self.col_x, self.col_w, st.align)
+                self.y = top + fmax(hh, 0.0)
+            else
+                self.flush(self.col_x, self.col_w, st.align)
         elif hh := bx.height
             self.generated_box(bx, pst, pcs, st, hh)
         return
@@ -6412,8 +6425,11 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ## width; at least its columns' minimum (CSS 2.1 §17.5.2.2).
         want := self.table_pref(id, st, cs)
         frame := bx.pl + bx.pr + bx.bl + bx.br
+        ## In fixed layout the set width holds whatever the cells hold
+        ## (CSS 2.1 §17.5.2.1).
+        fixed := (cs.get("table-layout") else "").trim() == "fixed"
         if sw := set_w
-            set_w = fmax(sw, want.0 + frame)
+            set_w = if fixed then sw else fmax(sw, want.0 + frame)
         else
             set_w = fmax(fmin(want.1 + frame, inner_w), want.0 + frame)
     if set_w == none and not measuring and forced_w < 0.0 and not out_of_flow
@@ -6552,6 +6568,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     cb_h0 := self.cb_h
     ## The document's is the viewport's (the initial containing block).
     self.cb_h = if tag == "#document" then cb_h0 else -1.0
+    mut definite_h := false
     if hh := bx.height
         ## A percentage of a definite height is definite: the parent's, an
         ## absolute box's containing block's, or the window's.
@@ -6561,6 +6578,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             or (bx.pos == "absolute" and abs_h >= 0.0)
             or bx.pos == "fixed"
             self.cb_h = fmax(hh - bx.pt - bx.pb - bx.bt - bx.bb, 0.0)
+            definite_h = true
     if tag == "img" or tag == "canvas" or tag == "video"
         ## A picture made a block (`display: block`, a flex or grid item).
         if a := self.image_atom(id, cs, st, content_w, false)
@@ -6576,8 +6594,11 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ## A single-line row's line is as tall as the container, and a
         ## column's items share its height; its `min-height` counts (CSS
         ## Flexbox 1 §9.4 step 8, 15; §9.7).
-        mut line_h := inner_h
-        if bx.height == none and not flex_wraps(cs)
+        ## A percentage height of an indefinite one is `auto` (CSS 2.1
+        ## §10.5): its `min-height` sizes the line (GitHub's header bar,
+        ## `height: 100%; min-height: 68px`).
+        mut line_h := if bx.height != none and not definite_h then 0.0 else inner_h
+        if (bx.height == none or not definite_h) and not flex_wraps(cs)
             if mh := bx.min_height
                 line_h = fmax(line_h, mh - bx.pt - bx.pb - bx.bt - bx.bb)
         if flex_dir(cs).starts_with("row")
@@ -6600,7 +6621,29 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.settle()
             self.y = y_field + a.h
     else
-        self.children(id, st, content_x, content_w)
+        trim := text_box_trim(cs)
+        if trim.0 == "" and trim.1 == "" or not self.inline_only(id)
+            self.children(id, st, content_x, content_w)
+        else
+            self.settle()
+            o0 := self.ops.len()
+            h0 := self.hits.len()
+            b0 := self.boxes.len()
+            y0 := self.y
+            self.children(id, st, content_x, content_w)
+            self.settle()
+            if self.y > y0
+                cut := trim_amounts(st, trim)
+                self.shift_ranges(
+                    o0,
+                    self.ops.len(),
+                    h0,
+                    self.hits.len(),
+                    b0,
+                    self.boxes.len(),
+                    0.0 - cut.0,
+                )
+                self.y = fmax(self.y - cut.0 - cut.1, y0)
     if clamps
         self.clamp = clamp0
     self.cb_h = cb_h0
@@ -6621,6 +6664,8 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if boxed
         self.settle()
         self.y += bx.pb + bx.bb
+        if tag == "td" or tag == "th" or display.trim() == "table-cell"
+            self.cell_inner = self.y - top
         if hh := bx.height
             ## A set length is the height; what overflows it spills out
             ## (CSS 2.1 §10.5, §11.1). A percentage, resolved or not, still
@@ -7676,6 +7721,12 @@ fn Ctx.item_content(mut self, it int, st St, ib Bx) float
 ## `flex-wrap` allows; free space goes to `flex-grow`, overflow is taken back
 ## by `flex-shrink` weighted by the base size; `justify-content` places the
 ## rest, `align-items` and `align-self` place items in the line.
+## A flex item's `min-width: auto` floor left to measure until the line
+## overflows, less its right padding, border and margin: far below any
+## real floor, so a negative margin (Primer's spacer, `margin-inline-end:
+## -8px`) cannot make it look like one.
+DEFERRED_FLOOR := -1000000000.0
+
 fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h float)
     mut items := self.flex_order(self.flex_items(id))
     if flex_dir(cs) == "row-reverse"
@@ -7780,7 +7831,9 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         else
             sizes.push(self.item_content(it, st, ib))
             content_sized = true
-        mut lo := 0.0
+        ## No floor below its margins: a negative margin may make the outer
+        ## size negative (Primer's spacer).
+        mut lo := fmin(0.0, ib.ml + ib.mr)
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
         elif not measuring and not ib.clips and fx.shrink > 0.0
@@ -7790,7 +7843,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
                 ## Its base size is its max-content width or its `width`,
                 ## at least this floor: it binds only when the line
                 ## shrinks, so it is measured only then (below).
-                lo = -1.0 - ib.pr - ib.br - ib.mr
+                lo = DEFERRED_FLOOR - ib.pr - ib.br - ib.mr
                 caps.push(if bw := ib.width then bw + ib.ml + ib.mr else 1.0e12)
             else
                 ## `min-width: auto`: no narrower than its content's
@@ -7801,7 +7854,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
                     lo = fmin(lo, bw + ib.ml + ib.mr)
                 if own_w >= 0.0
                     lo = fmin(lo, own_w + ib.ml + ib.mr)
-        if lo >= 0.0
+        if lo > DEFERRED_FLOOR / 2.0
             caps.push(1.0e12)
         mut hi := 1.0e12
         if m := ib.max_width
@@ -7809,17 +7862,17 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
                 hi = fmax(m + ib.ml + ib.mr, lo)
         los.push(lo)
         his.push(hi)
-    ## The deferred `min-width: auto` floors (negative: -1 less the right
-    ## padding, border and margin), measured when the items overflow.
+    ## The deferred `min-width: auto` floors (`DEFERRED_FLOOR` less the
+    ## right padding, border and margin), measured when the items overflow.
     mut total := gap * (sizes.len() - 1).max(0).to_float()
     for v in sizes
         total += v
     for j in 0..los.len()
-        if los[j] < 0.0
+        if los[j] <= DEFERRED_FLOOR / 2.0
             los[j] = if total > w + 0.01 then fmin(
-                self.min_content(items[j], st) - 1.0 - los[j],
+                self.min_content(items[j], st) + DEFERRED_FLOOR - los[j],
                 caps[j],
-            ) else 0.0
+            ) else fmin(0.0, sizes[j])
             his[j] = fmax(his[j], los[j])
     ## The hypothetical sizes: each base size within its least and most
     ## (CSS Flexbox 1 §9.2); lines break on them.
@@ -9221,6 +9274,139 @@ fn table_fit(c Cols, room float) List[float]
         out.push(maxs[k] + extra * share)
     out
 
+## The column widths of table `id` (grid `g`) in fixed layout (CSS 2.1
+## §17.5.2.1), `room` being the width the columns share; none when the
+## table has automatic layout (`table-layout: auto`, or a `width` of
+## `auto`). A column takes the width of its `col` element, else of the
+## first row's cell in it (a spanning cell's shared out evenly); the columns
+## left share what remains equally, and when none is left the extra room
+## goes to every column in proportion. The cells' content plays no part.
+fn Ctx.fixed_cols(mut self, id int, g Grid, st St, room float) List[float]?
+    tcs := self.element_style(id)
+    if (tcs.get("table-layout") else "").trim() != "fixed"
+        return none
+    tw := (tcs.get("width") else "auto").trim()
+    if tw == "auto" or tw == ""
+        return none
+    n := g.ncols
+    mut set := [-1.0 for _ in 0..n]
+    mut at := 0
+    for c in self.table_cols_of(id)
+        span := span_of(self.d.attr(c, "span"), 1000).max(1)
+        cs := self.element_style(c)
+        if (cs.get("width") else "auto").trim() != "auto"
+            bx := box_of("col", cs, text_style("col", cs, st), room)
+            if cw := bx.width
+                for k in at..(at + span).min(n)
+                    set[k] = fmax(cw, 0.0)
+        at += span
+    for cell in g.cells
+        if cell.row != 0
+            continue
+        tag := self.d.nodes[cell.node].tag
+        cs := self.element_style(cell.node)
+        if (cs.get("width") else "auto").trim() == "auto"
+            continue
+        bx := box_of(tag, cs, text_style(tag, cs, st), room)
+        cw := bx.width else continue
+        end := (cell.col + cell.cols).min(n)
+        for k in cell.col..end
+            if set[k] < 0.0
+                set[k] = fmax(cw, 0.0) / cell.cols.to_float()
+    mut used := 0.0
+    mut free := 0
+    for k in 0..n
+        if set[k] >= 0.0
+            used += set[k]
+        else
+            free += 1
+    left := fmax(room - used, 0.0)
+    mut out := List[float]()
+    for k in 0..n
+        if set[k] >= 0.0
+            out.push(if free == 0 and used > 0.0 then set[k] + left * set[k] / used else set[k])
+        else
+            out.push(left / free.to_float())
+    out
+
+## The `col` elements of table `id`, its own and its `colgroup`s', in order.
+fn Ctx.table_cols_of(mut self, id int) List[int]
+    mut out := List[int]()
+    for c in self.d.nodes[id].children
+        if self.d.nodes[c].kind != Element
+            continue
+        tag := self.d.nodes[c].tag
+        if tag == "col"
+            out.push(c)
+        elif tag == "colgroup"
+            for k in self.d.nodes[c].children
+                if self.d.nodes[k].kind == Element and self.d.nodes[k].tag == "col"
+                    out.push(k)
+    out
+
+## `text-box-trim` and `text-box-edge` of a block (CSS Inline 3 §5): the
+## over edge its first line is trimmed to (`text`, `cap`, `ex`; "" for no
+## trim) and the under edge its last line is trimmed to (`text`,
+## `alphabetic`; ""), from `text-box` or the longhands.
+fn text_box_trim(cs Map[str, str])(str, str)
+    mut trim := "none"
+    mut edge := List[str]()
+    if v := cs.get("text-box")
+        t := v.trim()
+        if t == "normal" or t == "none" or t == ""
+            return ("", "")
+        trim = "trim-both"
+        for tok in tokens(t)
+            if tok.starts_with("trim-") or tok == "none"
+                trim = tok
+            else
+                edge.push(tok)
+    if v := cs.get("text-box-trim")
+        trim = v.trim()
+    if v := cs.get("text-box-edge")
+        edge = tokens(v.trim())
+    if trim == "none" or trim == ""
+        return ("", "")
+    over := if edge.len() > 0 and edge[0] != "auto" then edge[0] else "text"
+    mut under := if edge.len() > 1 then edge[1] else "text"
+    if edge.len() == 1 and over == "alphabetic"
+        under = "alphabetic"
+    (if trim == "trim-both" or trim == "trim-start" then over else "", if trim == "trim-both" or trim == "trim-end" then under else "")
+
+## How much `text_box_trim`'s `trim` cuts off the top and the bottom of a
+## block of lines in text style `st`: the half leading, then down to the
+## cap height (`cap`) or the x-height (`ex`, half an em); at the bottom
+## the half leading, then the descent too for `alphabetic`.
+fn trim_amounts(st St, trim (str, str))(float, float)
+    lh := line_px(st)
+    hl := half_leading(lh, st)
+    asc := if st.face >= 0 then st.book.ascent(st.face, st.size) else (st.size * 0.905).round()
+    desc := if st.face >= 0 then st.book.descent(st.face, st.size) else (st.size * 0.212).round()
+    cap := if st.face >= 0 then st.book.cap(st.face, st.size) else st.size * 0.716
+    mut top := 0.0
+    if trim.0 == "text"
+        top = hl
+    elif trim.0 == "cap"
+        top = hl + asc - cap
+    elif trim.0 == "ex"
+        top = hl + asc - st.size / 2.0
+    mut bottom := 0.0
+    if trim.1 == "text"
+        bottom = hl
+    elif trim.1 == "alphabetic"
+        bottom = hl + desc
+    (fmax(top, 0.0), fmax(bottom, 0.0))
+
+## Whether element `id`'s in-flow content is all inline: its lines are
+## its own (`text_box_trim` trims them).
+fn Ctx.inline_only(mut self, id int) bool
+    for c in self.d.layout_kids(id)
+        if self.d.nodes[c].kind == Element and self.visible(c)
+            ccs := self.element_style(c)
+            if self.is_block(c, ccs)
+                return false
+    true
+
 ## The (minimum, maximum) width of table `id`'s columns and the spacing
 ## around them: the width the table's content box wants.
 fn Ctx.table_pref(mut self, id int, st St, cs Map[str, str])(float, float)
@@ -9273,6 +9459,9 @@ struct Laid
     x float
     w float
     h float
+    ## Its content's height, under a set `height` (`vertical-align` moves
+    ## the content within the row by it).
+    inner float
 
 ## Lays out table `id` (CSS 2.1 §17, automatic layout, separated borders;
 ## collapsed borders as cells that overlap by a border) in its content box
@@ -9308,8 +9497,11 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
     n := g.ncols
     mut widths := List[float]()
     if n > 0
-        cols := self.table_cols(g, st, gap_x)
-        widths = table_fit(cols, w - 2.0 * edge_x - gap_x * (n - 1).to_float())
+        room := w - 2.0 * edge_x - gap_x * (n - 1).to_float()
+        if fixed := self.fixed_cols(id, g, st, room)
+            widths = fixed
+        else
+            widths = table_fit(self.table_cols(g, st, gap_x), room)
     mut offsets := List[float]()
     mut at := edge_x
     for k in 0..n
@@ -9353,8 +9545,13 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
             self.y = y
             self.pend = 0.0
             self.bare = true
+            ## A cell is as wide as its columns, whatever its `width`
+            ## (CSS 2.1 §17.5.2: the width only sizes the column).
+            self.force_w = cw
+            self.cell_inner = -1.0
             self.block(cell.node, rst, cx, cw)
             ch := self.y + self.pend - y
+            inner := if self.cell_inner >= 0.0 then fmin(self.cell_inner, ch) else ch
             self.pend = 0.0
             open.push(Laid(
                 cell: next,
@@ -9369,6 +9566,7 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
                 x: cx,
                 w: cw,
                 h: ch,
+                inner,
             ))
             if cell.rows == 1
                 rh = fmax(rh, ch)
@@ -9406,7 +9604,7 @@ fn Ctx.finish_cell(mut self, l Laid, g Grid, st St, top float, tall float)
     mut va := (cs.get("vertical-align") else "").trim()
     if va == ""
         va = (rcs.get("vertical-align") else "middle").trim()
-    free := tall - l.h
+    free := tall - l.inner
     dy := if va == "middle"
         or va == "center" then free / 2.0 else (if va == "bottom" then free else 0.0)
     if dy > 0.5
@@ -9750,6 +9948,7 @@ fn new_ctx(
         var_none: {},
         force_h: -1.0,
         force_w: -1.0,
+        cell_inner: -1.0,
         cb_h: height,
         flex_row: false,
         contents: {},
@@ -10138,6 +10337,48 @@ fn rect_index(s Scene, want int) int
     )
     assert_eq(text_at(off, "menu"), [])
     assert(text_at(off, "page").len() == 2)
+
+@test fn a_fixed_table_takes_its_columns_from_the_first_row()
+    ## CSS 2.1 §17.5.2.1: 40%, 136px, and the rest for the middle column,
+    ## whatever the cells hold; a hidden cell makes no column.
+    src := "<body style='margin:0'><table style='table-layout:fixed;width:600px;border-spacing:0'><tr><th style='display:none' colspan=2>x</th><th style='width:40%;padding:0;background:#ff0000'>a</th><th style='padding:0;background:#00ff00'>b</th><th style='width:136px;padding:0;background:#0000ff'>c</th></tr><tr><td>1</td><td style='white-space:nowrap'>a very long line of text that would widen an automatic table well past its set width</td><td>3</td></tr></table></body>"
+    s := test_scene(src, 800.0)
+    assert_eq(rect_in(s, 0xff0000)[2], 240.0)
+    assert_eq(rect_in(s, 0x00ff00)[0..3], [240.0, 0.0, 224.0])
+    assert_eq(rect_in(s, 0x0000ff)[0..3], [464.0, 0.0, 136.0])
+
+@test fn generated_and_flex_boxes_keep_their_set_sizes()
+    ## A block `::before` of `height: 0` takes no room (Primer's bold-width
+    ## spacer); an empty flex item's negative margin pulls the next one in.
+    s := test_scene(
+        "<style>.t::before \{ content: 'Bold'; display: block; height: 0; visibility: hidden }</style><body style='margin:0;font:14px/30px sans-serif'><div class=t style='background:#ff0000'>Code</div><ul style='display:flex;gap:8px;list-style:none;margin:0;padding:0 16px'><li style='display:flex;overflow:hidden;margin-inline-end:-8px'></li><li style='width:50px;height:20px;background:#00ff00'></li></ul></body>",
+        400.0,
+    )
+    assert_eq(rect_in(s, 0xff0000)[3], 30.0)
+    assert_eq(rect_in(s, 0x00ff00)[0], 16.0)
+    ## A percentage height of an indefinite one is `auto`: `min-height`
+    ## sizes the line `align-items: center` centres in.
+    bar := test_scene(
+        "<body style='margin:0'><header><div style='display:flex;align-items:center;height:100%;min-height:68px'><div style='width:50px;height:32px;background:#ff0000'></div></div></header></body>",
+        400.0,
+    )
+    assert_eq(rect_in(bar, 0xff0000)[1], 18.0)
+
+@test fn text_box_trims_a_block_to_its_cap_height_and_baseline()
+    s := test_scene(
+        "<body style='margin:0;font:16px/24px sans-serif'><div style='text-box:cap alphabetic;background:#ff0000'>Docs</div><div style='background:#00ff00'>after</div></body>",
+        400.0,
+    )
+    r := rect_in(s, 0xff0000)
+    assert(r[3] > 9.0 and r[3] < 14.0)
+    assert_eq(rect_in(s, 0x00ff00)[1], r[3])
+    ## A cell's content sits in the middle of its set height.
+    cell := test_scene(
+        "<body style='margin:0;font:14px/21px sans-serif'><table style='border-spacing:0'><tr><td style='height:41px;padding:0'><div style='background:#ff0000'>x</div></td></tr></table></body>",
+        400.0,
+    )
+    c := rect_in(cell, 0xff0000)
+    assert_eq(c[1], (41.0 - c[3]) / 2.0)
 
 @test fn an_absolute_box_without_a_width_shrinks_to_fit()
     src := "<body style='margin:0'><div style='position:relative;height:100px'><div style='position:absolute;right:10px;padding:4px;background:#ff0000'>top right</div></div></body>"

@@ -77,7 +77,8 @@ def read_garlic(path):
         if line.startswith("word "):
             if m := WORD.match(line):
                 x, y = float(m.group(1)), float(m.group(2))
-                if y <= MAX_Y:
+                # as chromium.js, which skips a word under 1 x 1 px (text of `font-size: 0`)
+                if y <= MAX_Y and float(m.group(3)) >= 1 and float(m.group(4)) >= 1:
                     words.append({"t": m.group(5), "x": x, "y": y, "w": float(m.group(3))})
         elif line.startswith("str "):
             if m := STR.match(line):   # the font size of the run's words, which follow it
