@@ -930,6 +930,9 @@ struct St
     ## (`lh_px`) or `normal` (both 0: `line_px` gives the font's own).
     lh float
     lh_px float
+    ## `line-height: 0` (a number, length or percentage), which `lh` and
+    ## `lh_px` cannot tell from `normal`.
+    lh_zero bool = false
     ## The baseline shift above the parent's baseline in pixels (`sup`,
     ## `sub`, `vertical-align: super | sub | <length>`).
     raise float
@@ -1334,12 +1337,15 @@ fn line_height(v str, mut st St)
     if t == "normal"
         st.lh = 0.0
         st.lh_px = 0.0
+        st.lh_zero = false
     elif x := number(t)
         st.lh = x
         st.lh_px = 0.0
+        st.lh_zero = x <= 0.0
     elif p := length(t, st.size, st.size)
         st.lh = 0.0
         st.lh_px = p
+        st.lh_zero = p <= 0.0
 
 ## The `font` shorthand `v` into `st`: style and weight, the size, the
 ## line height after a `/` (`normal` when none) and the family (CSS Fonts 4
@@ -2667,12 +2673,27 @@ fn Ctx.word_atoms(mut self, cs List[char], plain bool, st St)
     if plain
         self.push_word(self.word_atom(text, st))
         return
-    pieces := slash_glued(page.line_pieces(text))
+    pieces := split_digit_hyphens(slash_glued(page.line_pieces(text)))
     for k in 0..pieces.len()
         if k == 0
             self.push_word(self.word_atom(pieces[k], st))
         else
             self.atoms.push(self.word_atom(pieces[k], st))
+
+## `pieces` with a break after each hyphen between two digits: Chromium's
+## line breaker (ICU) breaks `2299-` `0984`, where plain UAX #14 (LB25)
+## keeps a hyphen before a digit.
+fn split_digit_hyphens(pieces List[str]) List[str]
+    mut out := List[str]()
+    for p in pieces
+        cs := p.chars()
+        mut start := 0
+        for i in 1..cs.len()
+            if cs[i - 1] == '-' and cs[i].is_digit() and i >= 2 and cs[i - 2].is_digit()
+                out.push(cs[start..i].join(""))
+                start = i
+        out.push(cs[start..cs.len()].join(""))
+    out
 
 ## `pieces` with each piece that ends in `/` joined to the next when that
 ## starts with a letter or digit: Chromium's line breaker (ICU) keeps
@@ -2851,7 +2872,7 @@ fn Ctx.word_atom(mut self, text str, st St) Atom
         w += st.ls * text.chars().len().to_float()
     mut a := atom_of(WORD, text, w, line_px(st), st)
     a.run = self.runs
-    if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and beyond_latin(text)
+    if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and not st.lh_zero and beyond_latin(text)
         ## With `line-height: normal`, the faces that draw the characters
         ## the font lacks widen the word's box (CSS Inline 3 §4.3.1).
         fb := st.book.fallback_line(st.face, text, st.size)
@@ -2979,17 +3000,21 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
                     q := pending[j - 1]
                     held := (p.kind == SPACE and p.st.nowrap)
                         or (q.kind == SPACE and q.st.nowrap and p.kind != BREAK)
-                    if not p.glue and not held
+                    ## Inline box edges between a word and one glued to it
+                    ## (`[`, `18`, `]` of a citation's spans) are in the unit.
+                    if not p.glue and not held and not (p.kind == PAD and glued_after(pending, j))
                         break
                     unit += p.w
                     j += 1
-            ## A break at a space follows the space's `white-space` (CSS Text
-            ## 3 §4.1.3): a space outside a `nowrap` link before it breaks.
+            ## A break follows the `white-space` of what it comes after (CSS
+            ## Text 3 §4.1.3, as Chromium's line breaker): a space outside a
+            ## `nowrap` link before it breaks, and so does `.` before a
+            ## `nowrap` citation.
             mut kept := a.st.nowrap
             mut b := line.len() - 1
             while b >= 0 and line[b].kind == PAD
                 b -= 1
-            if b >= 0 and line[b].kind == SPACE
+            if b >= 0 and (line[b].kind == SPACE or line[b].kind == WORD)
                 kept = line[b].st.nowrap
             ## Chromium fits a line to 1/64 px (`LayoutUnit`): only float
             ## noise is let through.
@@ -3005,6 +3030,14 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
             lw += a.w
     if self.has_content(line)
         self.emit(line, lx, room, last_align(align), 0.0)
+
+## Whether the first atom after the inline box edges (`PAD`) from `j` on
+## is glued to the word before them.
+fn glued_after(atoms List[Atom], j int) bool
+    mut k := j
+    while k < atoms.len() and atoms[k].kind == PAD
+        k += 1
+    k < atoms.len() and atoms[k].glue
 
 ## The alignment of a block's last line, and of a line a forced break
 ## ends: `justify` lines it up at the start (CSS Text 3 §7.2.2).
@@ -3171,7 +3204,8 @@ fn atom_asc(a Atom) float
         return (if a.base >= 0.0 then a.base else a.h) + a.st.raise
     if a.kind == WORD and a.base >= 0.0
         return a.base + a.st.raise
-    if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK)
+    ## An inline box's edge (`PAD`) sits on the line as its text does.
+    if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK or a.kind == PAD)
         return half_leading(a.h, a.st) + a.st.book.ascent(a.st.face, a.size) + a.st.raise
     (a.h - a.size) / 2.0 + a.size * 0.9 + a.st.raise
 
@@ -3192,6 +3226,8 @@ fn atom_top(a Atom, y float, asc float, desc float) float
 ## pixels as Chromium does (Arial and Times metrics for sans and serif,
 ## DejaVu Sans Mono's for mono; CSS 2.1 §10.8.1).
 fn line_px(st St) float
+    if st.lh_zero
+        return 0.0
     if st.lh_px > 0.0
         return st.lh_px
     if st.lh > 0.0
@@ -3627,9 +3663,11 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
         ratio = ratio_of(ar)
     mut w := -1.0
     mut h := -1.0
+    ## Percentages are of the containing block's width (`avail0`), not of
+    ## the room left after the picture's own margins (CSS 2.1 §10.2).
     if v := cs.get("width")
         if not (measuring and v.contains("%"))
-            w = length(v, st.size, avail) else -1.0
+            w = length(v, st.size, avail0) else -1.0
     if v := cs.get("height")
         if not v.contains("%")
             h = length(v, st.size, 0.0) else -1.0
@@ -3660,13 +3698,13 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
         return none
     if v := cs.get("max-width")
         if not (measuring and v.contains("%"))
-            if mw := length(v, st.size, avail)
+            if mw := length(v, st.size, avail0)
                 if w > mw
                     h = if ratio > 0.0 then mw / ratio else h
                     w = mw
     if v := cs.get("min-width")
         if not v.contains("%")
-            if mn := length(v, st.size, avail)
+            if mn := length(v, st.size, avail0)
                 if w < mn
                     h = if ratio > 0.0 then mn / ratio else h
                     w = mn
@@ -4133,6 +4171,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
                 if line_px(ast) < ast.size * 1.2
                     ast.lh = 1.2
                     ast.lh_px = 0.0
+                    ast.lh_zero = false
                 self.add_text(alt, ast)
         return
     if ATOMIC.contains(display) or (tag == "button" and styled_control(cs))
@@ -4202,10 +4241,13 @@ fn Ctx.generated(mut self, id int, which int, st St)
     if (pcs.get("position") else "").trim() == "absolute"
         or (pcs.get("position") else "").trim() == "fixed"
         return
-    if (pcs.get("float") else "none").trim() != "none"
-        return
+    side := (pcs.get("float") else "none").trim()
     pst := text_style("", pcs, st)
     bx := box_of("", pcs, pst, self.col_w)
+    if side != "none"
+        if text == "" and (side == "left" or side == "right")
+            self.generated_float(bx, pst, side == "right")
+        return
     if display == "inline-block" or display == "inline-flex" or display == "inline-grid"
         if text == "" or bx.width != none
             ## A box of its own size, sitting on the baseline.
@@ -4241,6 +4283,32 @@ fn Ctx.generated(mut self, id int, which int, st St)
         mut end := atom_of(PAD, "", trail, line_px(pst), pst)
         end.glue = text != ""
         self.atoms.push(end)
+
+## An empty floated `::before` or `::after` of a set size (an icon's room,
+## as Wikipedia's caption corner): a float the lines go around (CSS 2.1
+## §9.5.1), its background drawn.
+fn Ctx.generated_float(mut self, bx Bx, pst St, right bool)
+    bw := bx.width else return
+    bh := bx.height else 0.0
+    wide := bw + bx.ml + bx.mr
+    tall := bh + bx.mt + bx.mb
+    if wide <= 0.0 or tall <= 0.0 or wide > self.col_w
+        return
+    mut top := self.y + self.pend
+    for f in self.floats
+        top = fmax(top, f.y)
+    spot := self.room_at(self.col_x, self.col_w, top, tall, wide)
+    fx := if right then spot.0 + spot.1 - wide else spot.0
+    if bg := bx.bg
+        if inked(pst)
+            self.ops.push(draw.Op.Rect(
+                x: fx + bx.ml,
+                y: spot.2 + bx.mt,
+                w: bw,
+                h: bh,
+                color: tint(bg, pst),
+            ))
+    self.floats.push(Float(x: fx, y: spot.2, w: wide, h: tall, right))
 
 ## The values element `id`'s `::before` (`which` 0) or `::after` (1) takes,
 ## custom properties substituted; empty when no rule gives it any.
@@ -4402,7 +4470,10 @@ fn content_text(v str, d html.Doc, id int) str?
             if name == "attr"
                 out.push(d.attr(id, arg) else "")
             elif name == "counter" or name == "counters"
-                out.push("{sibling_place(d, id)}")
+                ## `counter(name, style)`: the style's last argument.
+                parts := arg.split(",")
+                style := if parts.len() > 1 then parts[parts.len() - 1].trim() else "decimal"
+                out.push(counter_in(sibling_place(d, id), style))
             elif name == "open-quote"
                 out.push("\u{201c}")
             elif name == "close-quote"
@@ -4411,6 +4482,32 @@ fn content_text(v str, d html.Doc, id int) str?
             continue
         i += 1
     out.join("")
+
+## Counter value `n` in list style `style` (CSS Counter Styles 3 §6):
+## `lower-alpha`/`lower-latin`, `upper-alpha`/`upper-latin`,
+## `lower-roman`, `upper-roman`; else decimal, as out of range.
+fn counter_in(n int, style str) str
+    if n >= 1
+        and (style == "lower-alpha" or style == "lower-latin" or style == "upper-alpha" or style == "upper-latin")
+        mut k := n
+        mut cs := List[char]()
+        while k > 0
+            k -= 1
+            cs.insert(0, char.from_code(0x61 + k % 26) else 'a')
+            k = k / 26
+        t := cs.join("")
+        return if style.starts_with("upper") then t.to_upper() else t
+    if n >= 1 and n < 4000 and (style == "lower-roman" or style == "upper-roman")
+        vals := [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+        syms := ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+        mut k := n
+        mut t := ""
+        for i in 0..vals.len()
+            while k >= vals[i]
+                t = "{t}{syms[i]}"
+                k -= vals[i]
+        return if style == "upper-roman" then t.to_upper() else t
+    "{n}"
 
 ## Element `id`'s 1-based place among its parent's elements of its type.
 fn sibling_place(d html.Doc, id int) int
@@ -5199,6 +5296,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         from.align = "left"
         from.lh = 0.0
         from.lh_px = 0.0
+        from.lh_zero = false
         from.nowrap = false
         from.pre = false
         from.lines = false
