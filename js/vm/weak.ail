@@ -97,6 +97,15 @@ fn Vm.observer_stub_new(mut self, name str, args List[Value], new_target Value) 
     proto := get(new_target, "prototype")?
     o := object(name, if is_obj(proto) then proto else proto_of(name))
     o.props.set("{PRIVATE}cb", hidden(arg_at(args, 0)))
+    if name == "IntersectionObserver"
+        opts := arg_at(args, 1)
+        if is_obj(opts)
+            root := get(opts, "root")?
+            if node_id(root) != none
+                o.props.set("{PRIVATE}root", hidden(root))
+            margin := get(opts, "rootMargin")?
+            if not is_nullish(margin)
+                o.props.set("{PRIVATE}margin", hidden(Value.Str(to_string(margin)?)))
     Value.Obj(o)
 
 ## IntersectionObserver and ResizeObserver methods. Each reports every
@@ -116,10 +125,19 @@ fn Vm.observer_method(mut self, name str, m str, this_val Value, args List[Value
         "observe" =>
             if node_id(a0) == none
                 return type_error("Failed to execute 'observe' on '{name}': parameter 1 is not of type 'Element'.")
+            if name == "IntersectionObserver" and layout_driven
+                ## Answered from the browser's layout: the initial report
+                ## comes after the next one (`intersect_check`), as a
+                ## browser's after its next rendering update.
+                self.watch_set(o, a0, Value.Num(-1.0))
+                observed_new = true
+                self.register_observer("io", this_val)
+                return Undef
             if not o.elems.contains(a0)
                 o.elems.push(a0)
             if name == "ResizeObserver"
-                self.resize_register(this_val)
+                self.register_observer("resize", this_val)
+                observed_new = true
             self.observer_due(name, this_val)
             Undef
         "unobserve" =>
@@ -153,15 +171,157 @@ fn Vm.observer_due(mut self, name str, ov Value)
         level: timer_level + 1,
     ))
 
-## Keeps ResizeObserver `ov` in the page's list (`resize_check`).
-fn Vm.resize_register(mut self, ov Value)
-    key := "{PRIVATE}resize-observers"
+## Keeps observer `ov` in the page's list of `kind` ("resize" for
+## `resize_check`, "io" for `intersect_check`).
+fn Vm.register_observer(mut self, kind str, ov Value)
+    key := "{PRIVATE}{kind}-observers"
     if got := global_obj.props.get(key)
         if l := obj_of(got.value)
             if not l.elems.contains(ov)
                 l.elems.push(ov)
             return
     global_obj.props.set(key, hidden(array([ov])))
+
+## After a layout (`Vm.measure`) when the browser drives the layout
+## (`layout_driven`): each IntersectionObserver target never reported, or
+## whose intersecting state changed, is reported (Intersection Observer
+## §3.2.8: the initial notification, then each change).
+pub fn Vm.intersect_check(mut self)
+    if not layout_driven
+        return
+    got := global_obj.props.get("{PRIVATE}io-observers") else return
+    l := obj_of(got.value) else return
+    for ov in l.elems
+        o := obj_of(ov) else continue
+        w := obj_of((o.props.get("{PRIVATE}watch") else hidden(Undef)).value) else continue
+        mut due := false
+        for i in 0..w.elems.len() / 2
+            t := w.elems[2 * i]
+            id := node_id(t) else continue
+            was := num_of(w.elems[2 * i + 1]) else -1.0
+            now := if self.intersection(o, id).len() > 0 then 1.0 else 0.0
+            if was != now and not o.elems.contains(t)
+                o.elems.push(t)
+                io_queued += 1
+                due = true
+        if due
+            self.observer_due("IntersectionObserver", ov)
+
+## Target `id`'s box cut to the root of IntersectionObserver `o` (x, y, w,
+## h in page pixels), empty when they do not meet; an element the layout
+## gave no box (not shown, or past what was laid out) meets nothing.
+## Edge-adjacent boxes meet (§3.2.8 step 2.10).
+fn Vm.intersection(mut self, o ref JsObject, id int) List[float]
+    b := rects.get(id) else return []
+    if b[2] == 0.0 and b[3] == 0.0 and not self.shown(id)
+        return []
+    root := self.root_area(o)
+    if root.len() == 0
+        return []
+    x0 := b[0].max(root[0])
+    y0 := b[1].max(root[1])
+    x1 := (b[0] + b[2]).min(root[0] + root[2])
+    y1 := (b[1] + b[3]).min(root[1] + root[3])
+    if x1 < x0 or y1 < y0
+        return []
+    [x0, y0, x1 - x0, y1 - y0]
+
+## Whether element `id`, which the layout gave no size, is shown: neither
+## it nor an ancestor up to the nearest one with a size is `display: none`
+## or an element that is never drawn.
+fn Vm.shown(mut self, id int) bool
+    mut k := id
+    while k > 0 and k < dom.len()
+        if r := rects.get(k)
+            if r[2] > 0.0 or r[3] > 0.0
+                return true
+        if dom[k].kind == 1
+            if UNDRAWN_TAGS.contains(dom[k].tag) or self.display_of(k) == "none"
+                return false
+        k = dom[k].parent
+    true
+
+## The root intersection rectangle of IntersectionObserver `o` in page
+## pixels: its `root` element's box, else the viewport, grown by its
+## `rootMargin` (px, or % of the root's width or height); empty for a root
+## with no box.
+fn Vm.root_area(mut self, o ref JsObject) List[float]
+    mut r := [0.0, scroll_y, view_w, view_h]
+    if rv := o.props.get("{PRIVATE}root")
+        id := node_id(rv.value) else return []
+        r = rects.get(id) else return []
+    margin := if m := o.props.get("{PRIVATE}margin") then (str_of(m.value) else "") else ""
+    parts := [p for p in margin.trim().split(" ") if p != ""]
+    if parts.len() == 0
+        return r
+    mut m := List[float]()
+    for k in 0..4
+        p := match parts.len()
+            1 => parts[0]
+            2 => parts[k % 2]
+            3 => if k == 3 then parts[1] else parts[k]
+            _ => parts[k.min(parts.len() - 1)]
+        across := if k % 2 == 0 then r[3] else r[2]
+        m.push(margin_px(p, across))
+    [r[0] - m[3], r[1] - m[0], r[2] + m[1] + m[3], r[3] + m[0] + m[2]]
+
+## How far down the page, in page pixels, the layout must reach for the
+## IntersectionObserver targets watched now: the bottom of the lowest
+## viewport root grown by its `rootMargin`; -1 when an observer's root is
+## an element (its place is not known before the layout); 0 for none.
+pub fn Vm.io_reach(mut self) float
+    got := global_obj.props.get("{PRIVATE}io-observers") else return 0.0
+    l := obj_of(got.value) else return 0.0
+    mut reach := 0.0
+    for ov in l.elems
+        o := obj_of(ov) else continue
+        if o.props.contains("{PRIVATE}root")
+            if rv := o.props.get("{PRIVATE}root")
+                if node_id(rv.value) != none
+                    return -1.0
+        a := self.root_area(o)
+        if a.len() == 4
+            reach = reach.max(a[1] + a[3])
+    reach
+
+## One `rootMargin` value in px: `Npx`, `N%` of `across`, or 0.
+fn margin_px(p str, across float) float
+    if v := p.strip_suffix("%")
+        return (v.to_float() else 0.0) * across / 100.0
+    (p.strip_suffix("px") else p).to_float() else 0.0
+
+## A DOMRect-like value of page box `b`, relative to the viewport.
+fn Vm.view_rect(mut self, b List[float]) Value
+    r := plain()
+    if b.len() < 4
+        return Value.Obj(r)
+    top := b[1] - scroll_y
+    for pair in [
+        ("x", b[0]),
+        ("y", top),
+        ("top", top),
+        ("left", b[0]),
+        ("right", b[0] + b[2]),
+        ("bottom", top + b[3]),
+        ("width", b[2]),
+        ("height", b[3]),
+    ]
+        r.props.set(pair.0, data(Num(pair.1)))
+    Value.Obj(r)
+
+## Records `v` for target `t` in observer `o`'s watch list (its size for a
+## ResizeObserver, its intersecting state for an IntersectionObserver).
+fn Vm.watch_set(mut self, o ref JsObject, t Value, v Value)
+    if got := o.props.get("{PRIVATE}watch")
+        if l := obj_of(got.value)
+            for i in 0..l.elems.len() / 2
+                if l.elems[2 * i] == t
+                    l.elems[2 * i + 1] = v
+                    return
+            l.elems.push(t)
+            l.elems.push(v)
+            return
+    o.props.set("{PRIVATE}watch", hidden(array([t, v])))
 
 ## After a layout (`Vm.measure`): each target of a ResizeObserver whose
 ## border box now has another size than it last reported is reported again
@@ -219,12 +379,33 @@ fn Vm.observer_deliver(mut self, name str, ov Value) Value ! Thrown
                     if is_obj(ep.value)
                         e.proto = ep.value
             e.props.set("time", data(Value.Num(clock_ms - page_start_ms)))
-            e.props.set("rootBounds", data(Null))
             e.props.set("boundingClientRect", data(r))
-            e.props.set("intersectionRect", data(r))
-            e.props.set("isIntersecting", data(Value.Bool(true)))
-            e.props.set("intersectionRatio", data(Value.Num(1.0)))
             e.props.set("target", data(t))
+            if layout_driven
+                ## Intersection Observer §3.2.8 "update intersection
+                ## observations", from the browser's layout.
+                cut := self.intersection(o, id)
+                self.watch_set(o, t, Value.Num(if cut.len() > 0 then 1.0 else 0.0))
+                root := self.root_area(o)
+                e.props.set("rootBounds", data(self.view_rect(root)))
+                if cut.len() > 0
+                    box := rects.get(id) else [0.0, 0.0, 0.0, 0.0]
+                    area := box[2] * box[3]
+                    e.props.set("intersectionRect", data(self.view_rect(cut)))
+                    e.props.set("isIntersecting", data(Value.Bool(true)))
+                    e.props.set(
+                        "intersectionRatio",
+                        data(Value.Num(if area > 0.0 then (cut[2] * cut[3] / area).min(1.0) else 1.0)),
+                    )
+                else
+                    e.props.set("intersectionRect", data(self.view_rect([0.0, 0.0, 0.0, 0.0])))
+                    e.props.set("isIntersecting", data(Value.Bool(false)))
+                    e.props.set("intersectionRatio", data(Value.Num(0.0)))
+            else
+                e.props.set("rootBounds", data(Null))
+                e.props.set("intersectionRect", data(r))
+                e.props.set("isIntersecting", data(Value.Bool(true)))
+                e.props.set("intersectionRatio", data(Value.Num(1.0)))
         entries.push(Value.Obj(e))
     call(cb.value, ov, [array(entries), ov])?
     Undef
@@ -392,14 +573,4 @@ fn Vm.perf_observer_method(mut self, m str, this_val Value, args List[Value]) Va
 
 ## Records that ResizeObserver `o` reported target `t` at `w` x `h`.
 fn Vm.resize_seen(mut self, o ref JsObject, t Value, w float, h float)
-    size := array([Value.Num(w), Value.Num(h)])
-    if got := o.props.get("{PRIVATE}watch")
-        if l := obj_of(got.value)
-            for i in 0..l.elems.len() / 2
-                if l.elems[2 * i] == t
-                    l.elems[2 * i + 1] = size
-                    return
-            l.elems.push(t)
-            l.elems.push(size)
-            return
-    o.props.set("{PRIVATE}watch", hidden(array([t, size])))
+    self.watch_set(o, t, array([Value.Num(w), Value.Num(h)]))

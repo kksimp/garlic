@@ -76,6 +76,19 @@ pub fn Vm.measure(mut self, boxes List[List[float]], scroll float)
         rects[b[0].to_int()] = [b[1], b[2], b[3], b[4]]
     scroll_y = scroll
     self.resize_check()
+    self.intersect_check()
+    geometry_read = false
+    observed_new = false
+
+## Whether the page's scripts asked for a layout since the last `measure`
+## (`layout_driven`): one read a box (`geometry_read`), or an
+## IntersectionObserver or ResizeObserver took a new target, whose first
+## report waits for a layout (`observed_new`). A page that asks neither is
+## not laid out for its scripts; nor is one whose observers' targets have
+## all been reported, since a report is due only when a target's state
+## changes, and a page whose scripts ask nothing more has nothing to see.
+pub fn Vm.wants_layout(self) bool
+    geometry_read or observed_new
 
 ## The browser window's page area: `w` x `h` CSS pixels at `dpr` device
 ## pixels per CSS pixel, and `page_height`, the laid-out page's height.
@@ -143,11 +156,25 @@ fn Vm.rect_value(mut self, id int) Value
         r.props.set(pair.0, data(Num(pair.1)))
     Value.Obj(r)
 
+## `rect_of` for a script that reads the layout (`geometry_read`).
+fn Vm.read_rect(mut self, id int) List[float]
+    geometry_read = true
+    self.rect_of(id)
+
+## `id`, noting that a script read its box (`geometry_read`).
+fn Vm.read(mut self, id int) int
+    geometry_read = true
+    id
+
 ## The border box of `id`: the layout's, or, for an element the layout
 ## gave no box (inline ones), an estimate from its text at 16px so that
 ## measuring scripts see a size that grows with the text.
 fn Vm.rect_of(mut self, id int) List[float]
     if r := rects.get(id)
+        ## A place in the flow the browser gave an element it drew nothing
+        ## for (`layout_driven`): none when it is not shown at all.
+        if r[2] == 0.0 and r[3] == 0.0 and layout_driven and not self.shown(id)
+            return [0.0, 0.0, 0.0, 0.0]
         return r
     if view_set and id >= 0 and id < dom.len() and dom[id].kind == 1
         if dom[id].tag == "html"
@@ -326,6 +353,7 @@ fn Vm.dom_log(mut self, op str, node int, parent int, before int, name str, valu
             value: value,
         ))
         mo_note(op, node, parent, name)
+        slot_note(op, node, parent, name)
 
 pub fn Vm.dom_detach(mut self, id int)
     p := dom[id].parent
@@ -2049,14 +2077,14 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
         "clientHeight" if n.tag == "html" => Value.Num(view_h.round())
         "scrollWidth" if n.tag == "html" => Value.Num(view_w.round())
         "scrollHeight" if n.tag == "html" => Value.Num(view_h.max(page_h).round())
-        "offsetWidth" | "clientWidth" | "scrollWidth" => Value.Num(self.rect_of(id)[2].round())
-        "offsetHeight" | "clientHeight" | "scrollHeight" => Value.Num(self.rect_of(id)[3].round())
+        "offsetWidth" | "clientWidth" | "scrollWidth" => Value.Num(self.read_rect(id)[2].round())
+        "offsetHeight" | "clientHeight" | "scrollHeight" => Value.Num(self.read_rect(id)[3].round())
         # Offsets are from the body: positioned ancestors are not tracked.
         "offsetLeft" | "offsetTop" =>
             at := if p == "offsetLeft" then 0 else 1
             if n.tag == "body"
                 or n.tag == "html"
-                or n.parent < 0 then Value.Num(0.0) else Value.Num(self.rect_of(id)[at].round())
+                or n.parent < 0 then Value.Num(0.0) else Value.Num(self.read_rect(id)[at].round())
         "offsetParent" => if n.tag == "body"
             or n.tag == "html"
             or not self.connected(id) then Null else self.node_value(self.body_id())
@@ -2441,8 +2469,8 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             Undef
         "select" | "scrollIntoView" | "reset" => Undef
         "checkValidity" => Value.Bool(true)
-        "getBoundingClientRect" | "getBBox" => self.rect_value(id)
-        "getClientRects" => if self.rect_of(id)[2]
+        "getBoundingClientRect" | "getBBox" => self.rect_value(self.read(id))
+        "getClientRects" => if self.read_rect(id)[2]
             == 0.0 then array([]) else array([self.rect_value(id)])
         "insertAdjacentHTML" | "insertAdjacentText" | "insertAdjacentElement" =>
             pos := to_string(a0)?.to_lower()
@@ -3762,7 +3790,7 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
             for e in self.elements_under(id)
                 if UNDRAWN_TAGS.contains(dom[e].tag)
                     continue
-                b := self.rect_of(e)
+                b := self.read_rect(e)
                 left := b[0]
                 top := b[1] - scroll_y
                 if b[2] > 0.0
@@ -3952,6 +3980,11 @@ pub fn Vm.run_microtasks(mut self)
         if cb == Value.Str(MO_MARK)
             mo_marked = false
             mo_deliver()
+            n += 1
+            continue
+        if cb == Value.Str(SLOT_MARK)
+            slot_marked = false
+            self.slot_check()
             n += 1
             continue
         if v := call(cb, Undef, [])

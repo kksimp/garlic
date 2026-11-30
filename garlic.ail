@@ -163,6 +163,10 @@ struct Browser
     ## The lanes that answer the page's `fetch` and XMLHttpRequest asks
     ## (`Wire`); none until `main` starts them.
     wire Wire? = none
+    ## `--pixels-dump`'s page width: the page is laid out while its scripts
+    ## run, as in the window, and they measure that layout (0: no layouts
+    ## until the end, as `--print`).
+    dump_w float = 0.0
     pic_serial int
     pixel_ms int
     ## The web fonts on their way in the background (`web_fonts`): the
@@ -336,6 +340,7 @@ TIMING_PHASES := [
     "layout.cells",
     "fetch.images",
     "layout.pixels",
+    "layout.for.scripts",
     "fetch.favicon",
 ]
 
@@ -1947,6 +1952,18 @@ struct Loading
     pre_since int
     pre_got bool
     pre Map[str, Walked]
+    ## `--pixels-dump`: the page's linked sheets the layouts during the load
+    ## use (`Browser.lay_for_scripts`), how many there were, when the last
+    ## ended and what it cost (ms); the sheet sized for the dump and the
+    ## cascades the last one worked out, kept for the next while the
+    ## page's `<style>` elements are unchanged (`lay_key`).
+    run_sheet css.Sheet? = none
+    lay_key str = ""
+    lay_sheet css.Sheet
+    lay_casc gfx.Cascades
+    lays int = 0
+    last_lay int = 0
+    lay_ms int = 0
 
 ## `Loading.stage`: no load; fetch and parse a hop; fetch the parsed page's
 ## scripts and start its engine; run its load in slices; answer what its
@@ -2027,6 +2044,8 @@ fn idle_load() Loading
         pre_since: 0,
         pre_got: false,
         pre: {},
+        lay_sheet: css.parse("", 0),
+        lay_casc: gfx.no_cascades(),
     )
 
 ## The page's external scripts and the modules they import, by engine
@@ -2352,6 +2371,13 @@ fn Serving.turn(
     else
         self.done = true
         return
+    self.take(more)
+    if self.work >= MAX_REPLIES
+        self.done = true
+
+## Adds what the engine reported in `more` to the serving: its output, and
+## the requests, socket operations, modules and scripts it asks for next.
+fn Serving.take(mut self, more jsdom.Outcome)
     if self.out.url == ""
         self.out.url = more.url
         self.out.method = more.method
@@ -2373,8 +2399,6 @@ fn Serving.turn(
         or more.missing.len() > 0
         self.polled = false
         self.worked = false
-    if self.work >= MAX_REPLIES
-        self.done = true
 
 ## The asks' lanes (a browser's network stack for `fetch` and
 ## XMLHttpRequest): `WIRE_LANES` tasks, started by `main`, take requests
@@ -3288,9 +3312,13 @@ fn Browser.stop_load(mut self)
     self.message = "stopped"
 
 ## How long a slice of the page's scripts may run (ms): `SCRIPT_SLICE_MS`
-## in the window, else no limit (0), so a headless load runs at once.
+## in the window, else no limit (0), so a headless load runs at once;
+## `DUMP_SLICE_MS` for a `--pixels-dump` load whose scripts asked for a
+## layout (`Browser.lay_for_scripts`), so the next comes between slices.
 fn Browser.slice_ms(self) int
-    if self.ld.paint then SCRIPT_SLICE_MS else 0
+    if self.ld.paint
+        return SCRIPT_SLICE_MS
+    if self.dump_w > 0.0 and self.ld.lays > 0 then DUMP_SLICE_MS else 0
 
 ## How long a load waits for its scripts from the background before it
 ## fetches them itself (ms).
@@ -3485,6 +3513,13 @@ fn Browser.script_step(mut self)
     live.custom_styles(|id, name| styles.custom(id, name))
     if env.args().contains("--js-prof")
         live.profile()
+    if self.dump_w > 0.0
+        live.await_layout()
+        self.ld.run_sheet = linked
+        ## A new document: its own sheet, cascades and layouts.
+        self.ld.lay_key = ""
+        self.ld.lay_casc = gfx.no_cascades()
+        self.ld.lays = 0
     self.ld.live = live
     spent(self.perf, "script.run", t_run)
     limit := script_ms()
@@ -3523,16 +3558,11 @@ fn Browser.load_run_step(mut self)
         return
     ## Taken out while it runs, so the engine is not copied.
     self.ld.live = none
-    t0 := time.now_ms()
-    slice := self.slice_ms()
-    live.limit_time(self.ld.deadline)
-    more := live.load_some(mut self.ld.d, slice, 0)
-    live.limit_time(0)
-    spent(self.perf, "script.run", t0)
-    note_slice(self.perf, t0)
-    self.ld.out.absorb(more)
-    if more.changes > 0
-        self.ld.changed = true
+    ## `--pixels-dump` runs its slices here one after another (`serve_step`).
+    while true
+        self.load_slice(mut live)
+        if not live.loading() or self.ld.paint or self.dump_w <= 0.0
+            break
     if not live.loading()
         self.ld.serving = serving(self.ld.out)
         self.ld.serving.wire = self.wire
@@ -3547,6 +3577,45 @@ fn Browser.serve_step(mut self)
         self.scripts_done()
         return
     self.ld.live = none
+    ## `--pixels-dump` has no frames between steps: its slices, with the
+    ## layouts between them, run here one after another, so the engine is
+    ## taken out (copied) once, not once a slice.
+    while true
+        self.serve_slice(mut live)
+        if self.ld.serving.done or self.ld.paint or self.dump_w <= 0.0
+            break
+    self.ld.live = live
+    if self.ld.serving.done
+        self.scripts_done()
+    else
+        self.paint_progress()
+
+## A slice of `load_run_step`.
+fn Browser.load_slice(mut self, mut live jsdom.Session)
+    t0 := time.now_ms()
+    slice := self.slice_ms()
+    live.limit_time(self.ld.deadline)
+    mut more := quiet()
+    if self.dump_w > 0.0 and self.ld.lays == 0 and not live.scripts_ran()
+        ## `--pixels-dump`: the first layout comes once the page's scripts
+        ## and `load` ran, before its timers, as a browser renders then.
+        while live.loading() and not live.scripts_ran()
+            more.absorb(live.load_some(mut self.ld.d, 0, 1))
+    else
+        more = live.load_some(mut self.ld.d, slice, 0)
+    live.limit_time(0)
+    spent(self.perf, "script.run", t0)
+    note_slice(self.perf, t0)
+    self.ld.out.absorb(more)
+    if more.changes > 0
+        self.ld.changed = true
+    ## Its IntersectionObserver reports are timers: the load runs them, or,
+    ## when it has none left, `idle` does.
+    if self.lay_for_scripts(mut live, false) and not live.loading()
+        self.ld.out.absorb(live.idle(mut self.ld.d, 100.0))
+
+## A slice of `serve_step`.
+fn Browser.serve_slice(mut self, mut live jsdom.Session)
     t0 := time.now_ms()
     slice := self.slice_ms()
     at := self.ld.at
@@ -3569,11 +3638,121 @@ fn Browser.serve_step(mut self)
     note_slice(self.perf, t0)
     if self.ld.serving.out.changes > before
         self.ld.changed = true
-    self.ld.live = live
-    if self.ld.serving.done
-        self.scripts_done()
-    else
-        self.paint_progress()
+    ## The page as its scripts left it is laid out for them; when that
+    ## makes IntersectionObserver report (a feed's next page, a lazy
+    ## picture), the reports run and what they ask for is answered too.
+    if self.lay_for_scripts(mut live, self.ld.serving.done)
+        live.limit_time(self.ld.script_deadline())
+        more := live.idle(mut self.ld.d, 100.0)
+        live.limit_time(0)
+        self.ld.serving.take(more)
+        if more.changes > 0
+            self.ld.changed = true
+        if self.ld.serving.done and self.ld.serving.work < MAX_REPLIES
+            self.ld.serving.done = false
+
+## `--pixels-dump`: lays out the page as the scripts have left it so far
+## and hands them the boxes (`jsdom.Session.measure`), as the window does
+## between slices, so `getBoundingClientRect`, `elementFromPoint` and
+## IntersectionObserver answer from a real layout (a feed's last post far
+## below the viewport is not intersecting, so the next page is not
+## fetched). The first slice is laid out, then a changed page at most
+## `DUMP_LAYOUTS` times, spaced by twice the last layout's cost and at
+## least `REPAINT_MS`, and once more at the end (`last`) when the scripts
+## changed it since. Only the top `DUMP_LAY_DEPTH` viewports are laid out:
+## what lies below meets no root margin a page uses. The layout's time
+## moves the scripts' deadline on. Whether IntersectionObserver queued a
+## report (run it with `idle`).
+fn Browser.lay_for_scripts(mut self, mut live jsdom.Session, last bool) bool
+    if self.dump_w <= 0.0 or self.ld.run_sheet == none
+        return false
+    ## On demand (`jsdom.Session.wants_layout`): a page whose scripts read
+    ## no box and give their observers no new target pays for no layout.
+    ## At the end (`last`) a read box is asked no more, so only a new
+    ## target's first report is worth one; the dump's own layout follows.
+    if not (if last then live.observed_new() else live.wants_layout())
+        return false
+    now := time.now_ms()
+    if self.ld.lays > 0
+        if not (self.ld.changed or live.observed_new()) or self.ld.lays > DUMP_LAYOUTS
+            return false
+        gap := (2 * self.ld.lay_ms).max(REPAINT_MS)
+        if not last and now - self.ld.last_lay < gap
+            return false
+    ## Hidden in the load's own tree, which the page is finished from
+    ## with them hidden too: copying the tree for each layout cost more
+    ## than laying it out (Wikipedia).
+    hide_noscript(mut self.ld.d)
+    key := "{css.style_version(self.ld.d)}"
+    if key != self.ld.lay_key
+        sheet := self.ld.run_sheet else return false
+        mut all := sheet
+        css.append(mut all, css.document_sheet(self.ld.d))
+        self.ld.lay_sheet = css.for_size(
+            all,
+            self.dump_w.to_int().max(1),
+            DUMP_VIEW_H.to_int(),
+            self.dark,
+        )
+        self.ld.lay_key = key
+    mut casc := self.ld.lay_casc
+    self.ld.lay_casc = gfx.no_cascades()
+    ## As deep as the observers look (a viewport, grown by their
+    ## `rootMargin`), at least the viewport, which a read box mostly is in.
+    reach := live.io_reach()
+    depth := if reach < 0.0 then DUMP_LAY_DEPTH * DUMP_VIEW_H else reach
+        .max(DUMP_VIEW_H)
+        .min(DUMP_LAY_DEPTH * DUMP_VIEW_H)
+    scene := gfx.layout_cut(
+        self.ld.d,
+        self.ld.at,
+        self.dump_w,
+        DUMP_VIEW_H,
+        self.ld.lay_sheet,
+        key,
+        self.sizes,
+        {},
+        -1,
+        mut casc,
+        depth,
+    )
+    ## An element the layout drew nothing for (an empty inline element, as
+    ## Reddit's `faceplate-partial` that loads the feed's next page) is
+    ## where the flow is, with no size, as a browser places it; whether it
+    ## is shown at all the engine asks the page's styles
+    ## (`Vm.intersection`). Past what was laid out, there is no place.
+    mut boxes := [[b.node.to_float(), b.x, b.y, b.w, b.h] for b in scene.boxes]
+    mut placed := Map[int, gfx.Box]()
+    for b in scene.boxes
+        if not placed.contains(b.node)
+            placed[b.node] = b
+    tops := flow_tops(self.ld.d, placed)
+    for k in tops.keys()
+        if tops[k] < depth - 1.0
+            boxes.push([k.to_float(), 0.0, tops[k], 0.0, 0.0])
+    self.ld.lay_casc = casc
+    live.measure(boxes, 0.0)
+    took := time.now_ms() - now
+    spent(self.perf, "layout.for.scripts", now)
+    tally(self.perf, "layouts.for.scripts", 1)
+    self.ld.lays += 1
+    self.ld.lay_ms = took
+    self.ld.last_lay = time.now_ms()
+    self.ld.changed = false
+    if self.ld.deadline != 0
+        self.ld.deadline += took
+    live.take_io_queued() > 0
+
+## How long a slice of a `--pixels-dump` load's scripts runs between the
+## layouts it hands them (ms).
+DUMP_SLICE_MS := 100
+
+## The most layouts a `--pixels-dump` load hands its scripts after the first.
+DUMP_LAYOUTS := 4
+
+## The most viewports deep those layouts go (`Vm.io_reach` says how deep
+## the observers look).
+DUMP_LAY_DEPTH := 4.0
 
 ## While the scripts run in slices, lays out the page as they have left it
 ## so far when they changed it (`repaint_due`), with the style sheets of the
@@ -7508,6 +7687,8 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
     for f in HEADLESS
         if args.contains(f)
             eager = true
+    if args.contains("--pixels-dump") or args.contains("--boxes-dump")
+        b.dump_w = (flag(args, "--pixel-width") else "960").to_float() else 960.0
     if eager
         b.load(b.url, "GET", "")
     b.viewport_only = args.contains("--viewport")
@@ -7867,6 +8048,27 @@ fn testdata() str
     assert_eq(b.pg.title, "Second page")
     assert(b.url.ends_with("/second.html"))
     assert_eq(b.back.len(), 0)
+
+## `--pixels-dump` lays the page out for its scripts as it loads:
+## IntersectionObserver answers from the boxes (an empty element in the flow
+## within the root margin intersects, one 3000 px down does not, one in a
+## `display: none` subtree does not) and so does `getBoundingClientRect`.
+@test fn a_dump_load_lays_the_page_out_for_its_scripts()
+    mut b := Browser.empty("{testdata()}/intersect.html", 60, 12)
+    b.dump_w = 1280.0
+    b.load(b.url, "GET", "")
+    assert(b.pg.text().contains("seen near=true far=false inner=false top-height 100"))
+    assert((b.perf.counts.get("layouts.for.scripts") else 0) > 0)
+    ## A page whose scripts read no box and observe nothing is not laid out
+    ## for them.
+    mut quiet_page := Browser.empty("{testdata()}/noscript-text.html", 60, 12)
+    quiet_page.dump_w = 1280.0
+    quiet_page.load(quiet_page.url, "GET", "")
+    assert(quiet_page.pg.text().contains("Scripts ran"))
+    assert_eq(quiet_page.perf.counts.get("layouts.for.scripts") else 0, 0)
+    ## Without it (`--print`), every target intersects, as before.
+    plain := Browser.new("{testdata()}/intersect.html", 60, 12)
+    assert(plain.pg.text().contains("seen near=true far=true inner=true"))
 
 @test fn noscript_text_is_not_drawn_while_scripts_are_on()
     b := Browser.new("{testdata()}/noscript-text.html", 60, 12)

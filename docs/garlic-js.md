@@ -500,8 +500,13 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   stops at it unless `composed`, and composed events (the browser's mouse
   and key events, or `composed: true`) leave it through the host, with
   `target` retargeted to the host outside. Declarative roots the parser
-  attached are taken on at load (`Vm.adopt_shadow`). Not yet: manual slot
-  assignment, `slotchange`, `ShadowRoot.styleSheets`. `adoptedStyleSheets`
+  attached are taken on at load (`Vm.adopt_shadow`). `slotchange` (DOM
+  §4.2.2.5) fires, bubbling, at a slot whose assigned nodes changed: a
+  change to a host's children, a shadow tree, or a `slot` or `name`
+  attribute notes the root (`Vm.slot_note`), and a marker microtask
+  compares its slots' assignments with the last signalled (`slot_check`;
+  Reddit's feed observes the partial it slots into `load-after` this way).
+  Not yet: manual slot assignment, `ShadowRoot.styleSheets`. `adoptedStyleSheets`
   is an accessor on `Document.prototype` and `ShadowRoot.prototype`, as in
   Chrome (so lit adopts one sheet per component instead of writing a
   `<style>` into each instance); it takes constructed sheets only, and each
@@ -533,7 +538,15 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   `display` is as wide as its container (`Vm.rect_of`). `PerformanceObserver`
   delivers the `navigation` entry to a `buffered` observer (Wikipedia's
   Test Kitchen waits for it); `performance.getEntriesByType('navigation')`
-  has it too.
+  has it too. When the browser lays the page out as it loads
+  (`Session.await_layout`: `--pixels-dump`), IntersectionObserver answers
+  from those layouts instead (`Vm.intersect_check`, §3.2.8): a target's
+  first report comes after the next layout, and another whenever a layout
+  changes whether it meets the root (the viewport, or its `root`, grown by
+  `rootMargin` in px or %); a target with no box meets nothing, and one the
+  layout drew nothing for takes its place in the flow unless it or an
+  ancestor is `display: none` (`Vm.shown`). The window's loads still use
+  the report-everything rule above.
 - `URL`'s attributes have setters (`href`, `protocol`, `host`, `hostname`,
   `port`, `pathname`, `search`, `hash`), and `searchParams` changes write
   back to the URL. `getAttribute`, `setAttribute`, `hasAttribute`,

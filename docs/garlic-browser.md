@@ -304,6 +304,28 @@ way the editor's screen does (ADR 0181).
   keeps them: dropping one to pass, or copying Chromium's TLS fingerprint,
   would be bot-check evasion. Round 3 got results only because it sent no
   `Sec-Fetch-*` at all.
+- **Layouts for the scripts** (`--pixels-dump`, `Browser.lay_for_scripts`):
+  the page is laid out for its scripts on demand only: when one read a box
+  (`getBoundingClientRect`, `offset*`/`client*`/`scroll*` sizes,
+  `getClientRects`, `elementFromPoint`) or gave an IntersectionObserver or
+  ResizeObserver a new target since the last layout, and the page changed
+  or the target is new (`Session.wants_layout`). The first chance is once
+  the parser's scripts and `load` have run; after that the scripts run in
+  100 ms slices with at most 4 more layouts between them, spaced by twice
+  the last layout's cost and at least 250 ms. At the end only a new
+  target's first report is worth one. A layout goes as deep as the
+  observers look (the viewport grown by `rootMargin`, `Vm.io_reach`), at
+  most four viewports (`layout_cut`), and keeps its sized sheet and
+  cascades for the next while the `<style>` elements are unchanged.
+  A page that asks for none (Hacker News) runs as before, in one slice.
+  `getBoundingClientRect` and IntersectionObserver answer from those
+  boxes, so a feed loads the pages a browser would (Reddit: 1 more page,
+  as Chromium, not 3, and 18 telemetry posts, not 84) and its scripts
+  finish (8.5 M steps and the 10 s limit before, 3.8 M after, replayed).
+  The layouts' time moves the scripts' deadline on. Rejected: a layout
+  after every slice that changed the page (Wikipedia's Web_browser
+  1.7 s against 1.4 s replayed, 1.2 s with no layouts; X 4.8 s against
+  4.3 s), for answers no script asked for.
 - **Background fetches** (the window): two tasks (`fetcher`) take jobs from
   two queues, the page's scripts (with its module preloads) once its
   render-blocking sheets are in, and the pictures near the window once its first frame
