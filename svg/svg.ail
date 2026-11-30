@@ -22,6 +22,8 @@ struct Paint
     width float
     alpha float
     ink int
+    ## `fill-rule: evenodd` (else non-zero).
+    evenodd bool
 
 ## User units to pixels: `x * sc + ox`, and the viewport's size in user
 ## units (what `100%` means).
@@ -59,6 +61,19 @@ MAX_USE := 8
 ## bytes, with `ink` standing for `currentColor`; none when the element
 ## draws nothing or has no size.
 pub fn rgba(d html.Doc, id int, w int, h int, ink int) List[int]?
+    rgba_styled(d, id, w, h, ink, {})
+
+## `rgba` with the page's cascaded values of the drawing's elements, by
+## node (`fill`, `stroke`, `display`, ...: a class that hides a path or
+## paints it `currentColor`).
+pub fn rgba_styled(
+    d html.Doc,
+    id int,
+    w int,
+    h int,
+    ink int,
+    css Map[int, Map[str, str]],
+) List[int]?
     if w <= 0 or h <= 0 or w * h > 262144
         return none
     mut vw := w.to_float()
@@ -79,10 +94,17 @@ pub fn rgba(d html.Doc, id int, w int, h int, ink int) List[int]?
     mut canvas := List[float]()
     for k in 0..w * h * 4
         canvas.push(0.0)
-    top := paint_of(d, id, Paint(fill: 0, stroke: -1, width: 1.0, alpha: 1.0, ink: ink))
+    top := paint_of(d, css, id, Paint(
+        fill: 0,
+        stroke: -1,
+        width: 1.0,
+        alpha: 1.0,
+        ink: ink,
+        evenodd: false,
+    ))
     mut drew := false
     for c in d.nodes[id].children
-        if paint_node(d, c, top, f, w, h, mut canvas, 0)
+        if paint_node(d, css, c, top, f, w, h, mut canvas, 0)
             drew = true
     if not drew
         return none
@@ -256,10 +278,10 @@ fn parse_hex(h str) int
     v
 
 ## The paint `id` sets on top of `p`: attributes, then its `style`.
-fn paint_of(d html.Doc, id int, p Paint) Paint
+fn paint_of(d html.Doc, css Map[int, Map[str, str]], id int, p Paint) Paint
     mut out := p
     mut decl := Map[str, str]()
-    for name in ["fill", "stroke", "stroke-width", "opacity", "fill-opacity", "color"]
+    for name in ["fill", "stroke", "stroke-width", "opacity", "fill-opacity", "color", "fill-rule"]
         if v := d.attr(id, name)
             decl[name] = v
     if style := d.attr(id, "style")
@@ -267,12 +289,28 @@ fn paint_of(d html.Doc, id int, p Paint) Paint
             at := part.find(":") else -1
             if at > 0
                 decl[part.slice(0, at).trim()] = part.slice(at + 1, part.chars().len()).trim()
+    ## The page's style sheets win over presentation attributes (SVG 2
+    ## §6.8); `rgba_styled` takes the element's cascaded values.
+    if mine := css.get(id)
+        for name in [
+            "fill",
+            "stroke",
+            "stroke-width",
+            "opacity",
+            "fill-opacity",
+            "color",
+            "fill-rule",
+        ]
+            if v := mine.get(name)
+                decl[name] = v
     if v := decl.get("color")
         out.ink = paint_colour(v, p).max(0)
     if v := decl.get("fill")
         out.fill = paint_value(d, v, out)
     if v := decl.get("stroke")
         out.stroke = paint_value(d, v, out)
+    if v := decl.get("fill-rule")
+        out.evenodd = v.trim() == "evenodd"
     if v := decl.get("stroke-width")
         out.width = v.replace("px", "").to_float() else p.width
     if v := decl.get("opacity")
@@ -284,6 +322,7 @@ fn paint_of(d html.Doc, id int, p Paint) Paint
 ## Draws element `id` and what it holds; whether anything was drawn.
 fn paint_node(
     d html.Doc,
+    css Map[int, Map[str, str]],
     id int,
     parent Paint,
     f Frame,
@@ -298,9 +337,15 @@ fn paint_node(
     tag := n.tag.to_lower()
     if HIDDEN.contains(tag) or (d.attr(id, "display") else "") == "none"
         return false
-    p := paint_of(d, id, parent)
+    if (d.attr(id, "style") else "").replace(" ", "").contains("display:none")
+        return false
+    if mine := css.get(id)
+        if (mine.get("display") else "").trim() == "none"
+            or (mine.get("visibility") else "").trim() == "hidden"
+            return false
+    p := paint_of(d, css, id, parent)
     if tag == "use"
-        return paint_use(d, id, p, f, w, h, mut canvas, depth)
+        return paint_use(d, css, id, p, f, w, h, mut canvas, depth)
     if tag == "svg"
         x := length_attr(d, id, "x", f.vw) else 0.0
         y := length_attr(d, id, "y", f.vh) else 0.0
@@ -308,15 +353,25 @@ fn paint_node(
         vh := length_attr(d, id, "height", f.vh) else f.vh
         if vw <= 0.0 or vh <= 0.0
             return false
-        return paint_children(d, id, p, viewport(d, id, x, y, vw, vh, f), w, h, mut canvas, depth)
+        return paint_children(
+            d,
+            css,
+            id,
+            p,
+            viewport(d, id, x, y, vw, vh, f),
+            w,
+            h,
+            mut canvas,
+            depth,
+        )
     if tag == "g" or tag == "a" or tag == "switch"
-        return paint_children(d, id, p, f, w, h, mut canvas, depth)
+        return paint_children(d, css, id, p, f, w, h, mut canvas, depth)
     shape := shape_of(d, id, tag)
     if shape.subs.len() == 0
         return false
     mut drew := false
     if p.fill >= 0
-        fill_shape(shape, p.fill, p.alpha, f.sc, f.ox, f.oy, w, h, mut canvas)
+        fill_shape(shape, p.fill, p.alpha, p.evenodd, f.sc, f.ox, f.oy, w, h, mut canvas)
         drew = true
     if p.stroke >= 0 and p.width > 0.0
         stroke_shape(shape, p.stroke, p.alpha, p.width, f.sc, f.ox, f.oy, w, h, mut canvas)
@@ -326,6 +381,7 @@ fn paint_node(
 ## Draws the children of `id` with paint `p`; whether anything was drawn.
 fn paint_children(
     d html.Doc,
+    css Map[int, Map[str, str]],
     id int,
     p Paint,
     f Frame,
@@ -336,7 +392,7 @@ fn paint_children(
 ) bool
     mut drew := false
     for c in d.nodes[id].children
-        if paint_node(d, c, p, f, w, h, mut canvas, depth)
+        if paint_node(d, css, c, p, f, w, h, mut canvas, depth)
             drew = true
     drew
 
@@ -345,6 +401,7 @@ fn paint_children(
 ## viewport `width` by `height` (default 100%) through its `viewBox`.
 fn paint_use(
     d html.Doc,
+    css Map[int, Map[str, str]],
     id int,
     p Paint,
     f Frame,
@@ -372,9 +429,19 @@ fn paint_use(
         if uw <= 0.0 or uh <= 0.0
             return false
         inner := viewport(d, target, x, y, uw, uh, f)
-        return paint_children(d, target, paint_of(d, target, p), inner, w, h, mut canvas, depth + 1)
+        return paint_children(
+            d,
+            css,
+            target,
+            paint_of(d, css, target, p),
+            inner,
+            w,
+            h,
+            mut canvas,
+            depth + 1,
+        )
     moved := Frame(sc: f.sc, ox: f.ox + x * f.sc, oy: f.oy + y * f.sc, vw: f.vw, vh: f.vh)
-    paint_node(d, target, p, moved, w, h, mut canvas, depth + 1)
+    paint_node(d, css, target, p, moved, w, h, mut canvas, depth + 1)
 
 ## The frame inside a viewport at `x`, `y`, `vw` by `vh` user units of
 ## `f`, mapped through element `el`'s `viewBox` (centred, `meet`).
@@ -670,11 +737,12 @@ fn atan2(y float, x float) float
         return 0.0 - 1.570796327
     0.0
 
-## Fills the shape (non-zero winding) onto `canvas`.
+## Fills the shape onto `canvas`, non-zero or `evenodd` (SVG 2 §13.4.2).
 fn fill_shape(
     shape Shape,
     colour int,
     alpha float,
+    evenodd bool,
     sc float,
     ox float,
     oy float,
@@ -693,7 +761,7 @@ fn fill_shape(
             edges.push(sub[k * 2 + 1] * sc + oy)
             edges.push(sub[j * 2] * sc + ox)
             edges.push(sub[j * 2 + 1] * sc + oy)
-    cover_edges(edges, colour, alpha, w, h, mut canvas)
+    cover_edges(edges, colour, alpha, evenodd, w, h, mut canvas)
 
 ## Strokes each segment of the shape as a quad `width` wide (user units),
 ## with a square at each vertex so corners close.
@@ -727,7 +795,7 @@ fn stroke_shape(
             nx := (by - ay) / len * half
             ny := 0.0 - (bx - ax) / len * half
             quad(ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny, mut edges)
-    cover_edges(edges, colour, alpha, w, h, mut canvas)
+    cover_edges(edges, colour, alpha, false, w, h, mut canvas)
 
 fn quad(
     x1 float,
@@ -752,7 +820,15 @@ fn quad(
 ## sub-scanline tests only the edges whose rows it crosses: each edge is
 ## filed under the first row it reaches, and leaves the active list after
 ## its last.
-fn cover_edges(edges List[float], colour int, alpha float, w int, h int, mut canvas List[float])
+fn cover_edges(
+    edges List[float],
+    colour int,
+    alpha float,
+    evenodd bool,
+    w int,
+    h int,
+    mut canvas List[float],
+)
     if edges.len() == 0 or w <= 0 or h <= 0
         return
     r := ((colour / 65536) % 256).to_float() / 255.0
@@ -818,7 +894,8 @@ fn cover_edges(edges List[float], colour int, alpha float, w int, h int, mut can
                     k -= 1
             mut wind := 0
             for a in 0..xs.len()
-                if wind != 0 and a > 0
+                inside := if evenodd then wind % 2 != 0 else wind != 0
+                if inside and a > 0
                     span(xs[a - 1], xs[a], w, mut cov)
                 wind += dirs[a]
         for px in col_lo..=col_hi
@@ -857,6 +934,51 @@ fn span(x0 float, x1 float, w int, mut cov List[float])
 ## The alpha byte of pixel `x`, `y` of a `w`-wide `rgba` result.
 fn alpha_at(px List[int], w int, x int, y int) int
     px[(y * w + x) * 4 + 3]
+
+@test fn evenodd_leaves_the_inner_ring_empty()
+    ## Two squares wound the same way: non-zero fills the middle, evenodd
+    ## leaves it empty (ddg's logo drew its white ring over the duck).
+    two := "M0 0H20V20H0Z M5 5H15V15H5Z"
+    d := html.parse("<svg viewBox=\"0 0 20 20\" width=20 height=20><path d=\"{two}\" fill-rule=evenodd /><path d=\"{two}\" transform=\"\" style=\"display: none\" /></svg>")
+    root := d.first("svg") else
+        assert(false)
+        return
+    px := rgba(d, root, 20, 20, 0) else
+        assert(false)
+        return
+    assert_eq(alpha_at(px, 20, 10, 10), 0)
+    assert_eq(alpha_at(px, 20, 2, 2), 255)
+    nz := html.parse("<svg viewBox=\"0 0 20 20\" width=20 height=20><path d=\"{two}\" /></svg>")
+    nr := nz.first("svg") else
+        assert(false)
+        return
+    npx := rgba(nz, nr, 20, 20, 0) else
+        assert(false)
+        return
+    assert_eq(alpha_at(npx, 20, 10, 10), 255)
+
+@test fn the_page_css_of_a_path_wins_over_its_attributes()
+    d := html.parse("<svg viewBox=\"0 0 10 10\" width=10 height=10><path id=a d=\"M0 0H10V10H0Z\" fill=\"#0000ff\" /><path id=b d=\"M0 0H5V5H0Z\" fill=\"#00ff00\" /></svg>")
+    root := d.first("svg") else
+        assert(false)
+        return
+    a := find_id(d, "a") else
+        assert(false)
+        return
+    b := find_id(d, "b") else
+        assert(false)
+        return
+    mut css := Map[int, Map[str, str]]()
+    css[a] = {"fill": "#ff0000"}
+    css[b] = {"display": "none"}
+    px := rgba_styled(d, root, 10, 10, 0, css) else
+        assert(false)
+        return
+    ## Red everywhere: the blue attribute lost to the sheet, the hidden
+    ## green square is not drawn.
+    assert_eq(px[0], 255)
+    assert_eq(px[1], 0)
+    assert_eq(px[(7 * 10 + 7) * 4], 255)
 
 @test fn a_viewbox_scales_the_drawing_to_the_element()
     d := html.parse("<svg viewBox=\"0 0 24 24\" width=48 height=48><rect width=24 height=24 /></svg>")
