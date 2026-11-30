@@ -944,6 +944,20 @@ fn gradient_first(v str) int?
 ## The style of text inside element `tag` with the cascaded values `cs`,
 ## given its parent's.
 fn text_style(tag str, cs Map[str, str], parent St) St
+    if tag != "a"
+        return text_style_in(tag, cs, parent, none, -1, "")
+    text_style_in(
+        tag,
+        cs,
+        parent,
+        cs.get("href"),
+        (cs.get("node") else "-1").to_int() else -1,
+        cs.get("alt-label") else "",
+    )
+
+## `text_style` with a link's target `href`, node and label given apart
+## from `cs` (`Ctx.styled`), so a link's cascade is not copied to hold them.
+fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt str) St
     mut st := parent
     if m := HEADING_SIZE.get(tag)
         st.size = parent.size * m
@@ -977,16 +991,16 @@ fn text_style(tag str, cs Map[str, str], parent St) St
             st.raise = parent.raise - ((parent.size / 5.0).floor() + 1.0)
         "big" => st.size = parent.size * 1.17
         "a" =>
-            if h := cs.get("href")
+            if h := href
                 st.href = h
-                st.node = (cs.get("node") else "-1").to_int() else -1
-            st.alt = cs.get("alt-label") else ""
+                st.node = node
+            st.alt = alt
         "u" | "ins" => st.underline = true
         "s" | "del" | "strike" => st.underline = st.underline
         _ => st.bold = st.bold
     ## Only a link is drawn as one: an `a` with no `href` is plain text
     ## (HTML §15.3.4 styles `a:any-link`).
-    if tag == "a" and cs.get("href") != none
+    if tag == "a" and href != none
         st.underline = true
         st.color = if st.color == 0xe8e8e8 then 0x9e9eff else LINK
     if f := cs.get("font")
@@ -1199,6 +1213,17 @@ fn shorthand_weight(words List[str], parent int) int
     400
 
 ## The box of element `id`, from its tag defaults and cascaded values.
+## `box_of` for element `id` with its own style `cs` (`element_style`),
+## kept for this layout: the box depends only on those, the column width
+## and the text style's size and colours.
+fn Ctx.elem_box(mut self, id int, tag str, cs Map[str, str], st St, avail float) Bx
+    key := "{id}|{avail}|{st.size}|{st.color}|{st.under}"
+    if b := self.bxs.get(key)
+        return b
+    b := box_of(tag, cs, st, avail)
+    self.bxs[key] = b
+    b
+
 fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
     mut b := Bx(
         bg: none,
@@ -1721,6 +1746,10 @@ struct Ctx
     befores css.Sheet
     afters css.Sheet
     gens Map[int, Map[str, str]]
+    ## Element boxes worked out (`Ctx.elem_box`), by node, column width and
+    ## the text style's size and colours: a box is asked for again each
+    ## time its element is measured or laid out.
+    bxs Map[str, Bx]
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -2231,23 +2260,16 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
         _ => r = r
 
 ## The text style of element `id` (`tag`) with cascade `cs` under `parent`:
-## only a link's style reads its attributes, so only a link's cascade is
-## copied to add them (`with_attrs`).
+## a link's also takes its resolved target, node and label (`aria-label`,
+## else `title`) from its attributes, without copying `cs`.
 fn Ctx.styled(mut self, id int, tag str, cs Map[str, str], parent St) St
     if tag != "a"
-        return text_style(tag, cs, parent)
-    text_style(tag, self.with_attrs(id, tag, cs), parent)
-
-## `cs` plus what the attributes of `a` elements add: the resolved target
-## and the label.
-fn Ctx.with_attrs(mut self, id int, tag str, cs Map[str, str]) Map[str, str]
-    mut out := cs
-    if tag == "a"
-        if h := self.d.attr(id, "href")
-            out["href"] = page.resolve(self.url, h)
-        out["node"] = "{id}"
-        out["alt-label"] = self.d.attr(id, "aria-label") else (self.d.attr(id, "title") else "")
-    out
+        return text_style_in(tag, cs, parent, none, -1, "")
+    mut href := cs.get("href")
+    if h := self.d.attr(id, "href")
+        href = page.resolve(self.url, h)
+    alt := self.d.attr(id, "aria-label") else (self.d.attr(id, "title") else "")
+    text_style_in(tag, cs, parent, href, id, alt)
 
 fn Ctx.add_text(mut self, raw str, st St)
     mut text := raw
@@ -3522,7 +3544,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
         if a := self.control_atom(id, st)
             self.atoms.push(a)
         return
-    bx := box_of(tag, cs, st, avail)
+    bx := self.elem_box(id, tag, cs, st, avail)
     ## The box's start and end edges take room on the line (CSS 2.1
     ## §10.3.1); the end edge stays with the text before it.
     lead := sane(bx.ml + bx.bl + bx.pl)
@@ -3558,6 +3580,23 @@ fn Ctx.inline_kids(mut self, id int, st St, avail float)
                 continue
         self.inline(c, st, avail)
 
+## The values element `id`'s `::before` (`which` 0) or `::after` (1) takes
+## from its rules, with variables and viewport units resolved.
+fn Ctx.pseudo_values(mut self, id int, which int) Map[str, str]
+    owner := self.var_owner_of(id)
+    none_own := Map[str, str]()
+    r := if which == 0 then css.cascade_rules(
+        self.d,
+        id,
+        self.befores,
+        self.prep,
+    ) else css.cascade_rules(self.d, id, self.afters, self.prep)
+    mut pcs := Map[str, str]()
+    for k in r.keys()
+        if not k.starts_with("--")
+            pcs[k] = viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+    pcs
+
 ## Element `id`'s `::before` (`which` 0) or `::after` (1) onto the line,
 ## in text style `st` of the element: its `content` text with its own
 ## style, between its margin, border and padding, or as a box of its
@@ -3570,22 +3609,12 @@ fn Ctx.generated(mut self, id int, which int, st St)
         or self.d.nodes[id].kind != Element
         return
     key := 2 * id + which
-    mut pcs := Map[str, str]()
-    if c := self.gens.get(key)
-        pcs = c
-    else
-        owner := self.var_owner_of(id)
-        none_own := Map[str, str]()
-        r := if which == 0 then css.cascade_rules(
-            self.d,
-            id,
-            self.befores,
-            self.prep,
-        ) else css.cascade_rules(self.d, id, self.afters, self.prep)
-        for k in r.keys()
-            if not k.starts_with("--")
-                pcs[k] = viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
-        self.gens[key] = pcs
+    if not self.gens.contains(key)
+        self.gens[key] = self.pseudo_values(id, which)
+    ## Most elements generate nothing: their values are not copied out.
+    if not self.gens[key].contains("content")
+        return
+    pcs := self.gens[key]
     content := pcs.get("content") else return
     text := content_text(content, self.d, id) else return
     display := (pcs.get("display") else "inline").trim()
@@ -4395,7 +4424,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         from.lines = false
     mut st := self.styled(id, tag, cs, from)
     st.raise = 0.0
-    mut bx := box_of(tag, cs, st, w)
+    mut bx := self.elem_box(id, tag, cs, st, w)
     if forced >= 0.0
         bx.height = forced
     if forced_w >= 0.0
@@ -6922,6 +6951,7 @@ pub fn layout_kept(
         befores: css.pseudo_sheet(all, "::before"),
         afters: css.pseudo_sheet(all, "::after"),
         gens: {},
+        bxs: {},
     )
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
