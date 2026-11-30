@@ -22,6 +22,7 @@ use page
 use css
 use draw
 use gfx
+use fonts
 use jsdom
 use images
 # Not called here: `ail test garlic.ail` runs the @test functions of the
@@ -67,6 +68,9 @@ struct Browser
     ## `sheet_gen` counts its changes.
     sheet css.Sheet
     sheet_gen int
+    ## The faces text is measured with: the system's in the command-line
+    ## browser (`run_cli`), none in tests (estimated widths).
+    book ref fonts.Book
     ## `sheet` and the document's `<style>` rules, all indexed, built once
     ## per style version `whole_key` (`Browser.whole_sheet`); and the rules
     ## of it the text cells use, for the key `cell_key`.
@@ -1109,6 +1113,88 @@ fn style_nodes(d html.Doc, id int, mut out List[int])
             out.push(id)
     for c in d.nodes[id].children
         style_nodes(d, c, mut out)
+
+## Web fonts fetched for one page at most.
+MAX_WEB_FONTS := 24
+
+## The formats of `@font-face` sources Garlic reads (CSS Fonts 4 §4.3.1).
+FONT_FORMATS := [
+    "",
+    "woff2",
+    "woff",
+    "truetype",
+    "opentype",
+    "woff2-variations",
+    "woff-variations",
+    "truetype-variations",
+    "opentype-variations",
+]
+
+## The page's web fonts: the `@font-face` rules of its linked sheets and
+## `<style>` elements whose `unicode-range` holds Latin letters, fetched
+## side by side (once per address) and put in the book, so text set in them
+## is measured with their own advances (docs/garlic-browser.md, "Fonts").
+fn Browser.web_fonts(mut self)
+    if not self.book.on
+        return
+    self.book.clear_web()
+    mut faces := List[css.FontFace]()
+    mut bases := List[str]()
+    for u in self.ld.sheets.keys().sorted()
+        for f in css.font_faces(self.ld.sheets[u])
+            faces.push(f)
+            bases.push(u)
+    base := page.base_of(self.doc, self.url)
+    for s in self.doc.all("style")
+        for f in css.font_faces(self.doc.text(s))
+            faces.push(f)
+            bases.push(base)
+    mut urls := List[str]()
+    ## The rules that name each address (one file may serve several
+    ## families).
+    mut users := Map[str, List[int]]()
+    for i in 0..faces.len()
+        f := faces[i]
+        if not css.in_range(f.range, 0x61)
+            continue
+        mut src := ""
+        for k in 0..f.urls.len()
+            low := f.urls[k].to_lower()
+            if FONT_FORMATS.contains(f.formats[k])
+                and not low.ends_with(".eot")
+                and not low.contains(".svg")
+                src = page.resolve(bases[i], f.urls[k])
+                break
+        if src == ""
+            continue
+        if k := self.book.known(src)
+            self.book.reuse(k, f.family)
+            continue
+        if not users.contains(src)
+            if urls.len() >= MAX_WEB_FONTS
+                continue
+            urls.push(src)
+        users.push(src, i)
+    if urls.len() == 0
+        return
+    t0 := time.now_ms()
+    got := images.fetch_bytes(urls, self.url, self.cj, image_options())
+    spent(self.perf, "fetch.fonts", t0)
+    tally(self.perf, "fonts", urls.len())
+    for j in 0..urls.len()
+        rules := users.get(urls[j]) else continue
+        f := faces[rules[0]]
+        k := if got[j].ok then self.book.add_web(
+            got[j].data,
+            f.family,
+            "web:f{self.book.faces.len()}",
+            f.weight_lo,
+            f.weight_hi,
+            f.italic,
+        ) else -1
+        self.book.remember(urls[j], k)
+        for r in rules[1..rules.len()]
+            self.book.reuse(k, faces[r].family)
 
 ## Whether a sheet in media queries `media` (one query list per line, as
 ## `css.Rule.media`) can apply in some window; print-only sheets can't.
@@ -2242,6 +2328,7 @@ fn Browser.empty(url str, width int, height int) Browser
         doc: d,
         sheet,
         sheet_gen: 0,
+        book: ref fonts.off(),
         whole: sheet,
         whole_key: "",
         cell_sheet: sheet,
@@ -2935,6 +3022,8 @@ fn Browser.first_paint(mut self)
         self.perf,
         mut self.ld.sheets,
     )
+    self.sheet.book = self.book
+    self.web_fonts()
     ## The render-blocking sheets first, alone; the scripts come while the
     ## first frame is laid out and drawn.
     self.send_scripts()
@@ -2988,6 +3077,8 @@ fn Browser.finish(mut self, loaded Loaded)
         self.perf,
         mut self.ld.sheets,
     )
+    self.sheet.book = self.book
+    self.web_fonts()
     self.sheet_gen += 1
     t_cells := time.now_ms()
     self.lay_cells()
@@ -5209,6 +5300,7 @@ fn Garlic.new_tab(mut self)
     self.tabs[self.cur] = self.g
     mut fresh := Browser.empty("", self.g.b.width, self.g.b.height).with_workers(self.g.b.workers)
     fresh.zone = self.g.b.zone
+    fresh.book = self.g.b.book
     fresh.dark = self.g.b.dark
     fresh.lazy_pics = self.g.b.lazy_pics
     fresh.cells = self.g.b.cells
@@ -6239,7 +6331,7 @@ fn op_line(op draw.Op) str
             bold,
             _,
             _,
-        ) => "str {x.round()},{y.round()} {font} {size.round()} #{fg.to_hex().pad_left(6, '0')}{if bold then " bold" else ""} {t}"
+        ) => "str {x.round()},{y.round()} {font.replace(" ", "_")} {size.round()} #{fg.to_hex().pad_left(6, '0')}{if bold then " bold" else ""} {t}"
         Pic(x, y, w, h, src) => "pic {x.round()},{y.round()} {w.round()}x{h.round()} {src}"
 
 ## `--pixels-dump`: the pixel layout of the page, one operation per line,
@@ -6436,6 +6528,7 @@ HEADLESS := [
 ## What `garlic` does for its arguments once the pool of worker threads runs.
 fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inbox) !
     mut b := Browser.empty(cli_target(target_of(args)), width, height)
+    b.book = ref fonts.system()
     b.zone = tz.system()
     b.dark = args.contains("--dark") and not args.contains("--light")
     b.workers = pool
@@ -7784,7 +7877,9 @@ fn bench(args List[str])
         return
     rounds := if args.len() > 1 then (args[1].to_int() else 5) else 5
     d := html.parse(src)
-    none_linked := css.parse("", 0)
+    mut none_linked := css.parse("", 0)
+    if not args.contains("--estimate")
+        none_linked.book = ref fonts.system()
     cells := page.page_sheet(d, none_linked, 100)
     pixels := gfx.page_sheet(d, none_linked, 1000.0, 625.0, true)
     names := ["html.parse ", "css sheet  ", "page sheet ", "page.layout", "gfx.layout "]

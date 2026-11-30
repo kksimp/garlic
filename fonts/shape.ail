@@ -1,0 +1,161 @@
+## Arabic shaping for widths (Unicode chapter 9.2 joining, OpenType's
+## Arabic script features): each letter takes its isolated, initial, medial
+## or final form from GSUB `isol`, `init`, `medi` and `fina`, lam-alef pairs
+## take their `rlig` ligature, and marks (GDEF class 3) take no room, as
+## HarfBuzz does for Chromium.
+
+## Whether `c` is written in the Arabic script.
+pub fn arabic(c int) bool
+    (c >= 0x600 and c <= 0x6ff) or (c >= 0x750 and c <= 0x77f) or (c >= 0x8a0 and c <= 0x8ff)
+
+## How `c` joins (Unicode ArabicShaping.txt, for U+0600 to U+06FF): `D`
+## both sides, `R` to the previous letter only, `U` neither, `T` transparent
+## (a mark).
+fn joining(c int) char
+    if (c >= 0x64b and c <= 0x65f)
+        or c == 0x670
+        or (c >= 0x6d6 and c <= 0x6dc)
+        or (c >= 0x6df and c <= 0x6e4)
+        or c == 0x6e7
+        or c == 0x6e8
+        or (c >= 0x6ea and c <= 0x6ed)
+        or (c >= 0x610 and c <= 0x61a)
+        return 'T'
+    if c == 0x621
+        or c == 0x674
+        or c == 0x6dd
+        or (c >= 0x600 and c <= 0x61f)
+        or (c >= 0x660 and c <= 0x66d)
+        or (c >= 0x6f0 and c <= 0x6f9)
+        or c == 0x6d4
+        return 'U'
+    if (c >= 0x622 and c <= 0x625)
+        or c == 0x627
+        or c == 0x629
+        or (c >= 0x62f and c <= 0x632)
+        or c == 0x648
+        or (c >= 0x671 and c <= 0x673)
+        or (c >= 0x675 and c <= 0x677)
+        or (c >= 0x688 and c <= 0x699)
+        or c == 0x6c0
+        or (c >= 0x6c3 and c <= 0x6cb)
+        or c == 0x6cd
+        or c == 0x6cf
+        or c == 0x6d2
+        or c == 0x6d3
+        or c == 0x6d5
+        or c == 0x6ee
+        or c == 0x6ef
+        return 'R'
+    if arabic(c)
+        return 'D'
+    'U'
+
+## The lookups GSUB's features `tags` use, in lookup order.
+fn gsub_lookups(g bytes, tags List[str]) List[int]
+    mut want := List[int]()
+    if g.len() < 10
+        return want
+    feats := u16(g, 6)
+    for i in 0..u16(g, feats).min(2000)
+        r := feats + 2 + i * 6
+        if not tags.contains(tag_at(g, r))
+            continue
+        ft := feats + u16(g, r + 4)
+        for k in 0..u16(g, ft + 2).min(500)
+            li := u16(g, ft + 4 + k * 2)
+            if not want.contains(li)
+                want.push(li)
+    want.sorted()
+
+## The subtables of lookup `li` of type `kind` (extensions unwrapped).
+fn subtables(g bytes, li int, kind int) List[int]
+    mut out := List[int]()
+    lookups := u16(g, 8)
+    lk := lookups + u16(g, lookups + 2 + li * 2)
+    for s in 0..u16(g, lk + 4).min(500)
+        mut at := lk + u16(g, lk + 6 + s * 2)
+        mut k := u16(g, lk)
+        if k == 7
+            k = u16(g, at + 2)
+            at = at + u32(g, at + 4)
+        if k == kind
+            out.push(at)
+    out
+
+## Glyph `gid` after the single substitutions of the features `tags`.
+fn single_subst(g bytes, tags List[str], gid int) int
+    mut out := gid
+    for li in gsub_lookups(g, tags)
+        for at in subtables(g, li, 1)
+            ci := coverage(g, at + u16(g, at + 2), out)
+            if ci < 0
+                continue
+            if u16(g, at) == 1
+                out = (out + i16(g, at + 4) + 65536) % 65536
+            elif ci < u16(g, at + 4)
+                out = u16(g, at + 6 + ci * 2)
+            break
+    out
+
+## The ligature of the glyphs starting at `i` in `gids` that the `rlig`
+## and `liga` lookups give, as (ligature, glyphs it takes), or none.
+fn ligature_at(g bytes, gids List[int], i int)(int, int)?
+    for li in gsub_lookups(g, ["rlig", "liga"])
+        for at in subtables(g, li, 4)
+            ci := coverage(g, at + u16(g, at + 2), gids[i])
+            if ci < 0 or ci >= u16(g, at + 4)
+                continue
+            set := at + u16(g, at + 6 + ci * 2)
+            for l in 0..u16(g, set)
+                lig := set + u16(g, set + 2 + l * 2)
+                n := u16(g, lig + 2)
+                if n < 2 or i + n > gids.len()
+                    continue
+                mut ok := true
+                for c in 1..n
+                    if u16(g, lig + 4 + (c - 1) * 2) != gids[i + c]
+                        ok = false
+                if ok
+                    return (u16(g, lig), n)
+    none
+
+## Whether GDEF calls `gid` a mark.
+fn is_mark(gdef bytes, gid int) bool
+    if gdef.len() < 6
+        return false
+    at := u16(gdef, 4)
+    at != 0 and class_of(gdef, at, gid) == 3
+
+## The width in font units of Arabic run `cs` in face `k`.
+pub fn Book.arabic_units(mut self, k int, cs List[int]) int
+    n := cs.len()
+    mut gids := List[int]()
+    for i in 0..n
+        c := cs[i]
+        t := joining(c)
+        mut g := self.faces[k].glyph(c)
+        if t == 'D' or t == 'R'
+            mut p := i - 1
+            while p >= 0 and joining(cs[p]) == 'T'
+                p -= 1
+            mut q := i + 1
+            while q < n and joining(cs[q]) == 'T'
+                q += 1
+            joins_prev := p >= 0 and joining(cs[p]) == 'D'
+            joins_next := t == 'D' and q < n and (joining(cs[q]) == 'D' or joining(cs[q]) == 'R')
+            form := if joins_prev
+                and joins_next then "medi" elif joins_prev then "fina" elif joins_next then "init" else "isol"
+            g = single_subst(self.faces[k].gsub, [form], g)
+        gids.push(g)
+    mut units := 0
+    mut i := 0
+    while i < gids.len()
+        if lig := ligature_at(self.faces[k].gsub, gids, i)
+            units += self.faces[k].advance(lig.0)
+            i += lig.1
+            continue
+        if not is_mark(self.faces[k].gdef, gids[i])
+            units += self.faces[k].advance(gids[i])
+        i += 1
+    units
