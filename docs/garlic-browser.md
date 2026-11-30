@@ -51,7 +51,7 @@ url ─► fetch (std.net) ─► bytes ─► decode ─► HTML tokenizer ─�
 | Decode | `str` | gzip, deflate, br and zstd undone (`body_text`); charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
 | Tokenize | `html` | WHATWG tokenizer driven by the tree builder: data, RCDATA, RAWTEXT, script data (with its escaped states), PLAINTEXT, CDATA in foreign content, tags, attributes, comments, doctype with public and system ids, the full named-reference table (`html/entities.ail`, legacy names without `;`) | parse-error reporting; encoding sniffing is elsewhere |
 | Tree | `html` | WHATWG tree construction: every insertion mode, active formatting elements and the adoption agency algorithm, foster parenting, templates (contents are the template's children), foreign content (SVG, MathML namespaces in `TreeNode.ns`), quirks mode (`Doc.quirks`). html5lib-tests tree-construction (html5lib 1.1 data, no fragment or scripting-on cases): 1515/1516 through `html.parse(src).dump()`. Fragment parsing (13.4, `html.parse_fragment` with a context element) for `innerHTML`, `outerHTML` and `insertAdjacentHTML`, and `DOMParser` documents, through the JS engine's `HtmlParser` hook (`jsdom.PageParser`); tools/conformance h5 through DOMParser: 1583/1753. Shadow trees (DOM §4.8): a shadow root is an element named `#shadow-root` whose `parent` is its host (`TreeNode.shadow` links the host to it), declarative ones (`<template shadowrootmode>`) attached by `Doc.declarative_shadows` after a page parses; layout and `--print` walk the flat tree (`Doc.kids`: a host's shadow children, each `<slot>` replaced by its assigned nodes or its fallback) | `document.write` still uses the engine's small parser; the customizable `<select>` and processing-instruction rules; slot `display` other than `contents` |
-| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`; no `::slotted`, `::part` or `:host-context` yet); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements, `@supports`, colors and margins on cells, then the box model in pixels |
+| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`; no `::slotted`, `::part` or `:host-context` yet); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements other than `::before` and `::after`, `@supports`, colors and margins on cells, then the box model in pixels |
 | Layout | `page` | text cells: block flow, inline runs, whitespace collapsing, word wrap to the window's width, lists, block quotes, `pre`; data tables (one line of text and links per cell, no `colspan`, fits the width) as aligned columns, others as cells joined by ` | ` | CSS box model on the cell grid, then pixels (needs a pixel layer) |
 | Paint | `std.ui` | the text-cell window (`put_styled`), colors per run, link highlighting | pixels, images, fonts (see Dependencies) |
 | Script | none | no JavaScript (decision pending with the designer) | see below |
@@ -434,8 +434,36 @@ module lays the document out in CSS pixels, with no cells:
   16 px sans or serif, 19 px mono); a length or percentage is inherited as
   pixels; text sits half its leading below the line top. `sup`, `sub` and
   `vertical-align: super | sub | <length>` shift the baseline. An `a`
-  without `href` is plain text. The `font` shorthand sets size, line
-  height and family.
+  without `href` is plain text. `letter-spacing` and `word-spacing` widen
+  words and spaces (a spaced word is drawn at its own x); `text-indent`
+  moves the first line of a block (lengths and percentages).
+- **Inline formatting**: a line breaks only where the text allows it (UAX
+  #14 across inline box edges: a link followed by "." stays on its line);
+  an inline box's margin, border and padding take room at its start and
+  end; inline pictures keep their margin, border and padding; `<video>` is
+  a replaced box (its `poster`, 300 by 150 by default). Each line box starts
+  with the block's strut (standards mode only, as Chromium's quirks mode
+  lets a line of pictures be as tall as they are). `vertical-align`
+  `middle`, `top`, `bottom`, `text-top` and `text-bottom` place pictures and
+  inline boxes; an `inline-block` sits on its last line's baseline,
+  `inline-flex`/`-grid`/`-table` on their first. `::before` and `::after`
+  (and `:before`/`:after`) generate their `content` (strings with escapes,
+  `attr()`, quotes, `counter()` as the element's place among its siblings),
+  inline or as a sized `inline-block`; a block one with no text draws
+  nothing. `display: -webkit-box; -webkit-line-clamp: N` shows N lines.
+  `white-space: pre-wrap` (and `break-spaces`) keeps spaces and wraps,
+  `pre-line` collapses spaces and keeps line breaks.
+- **Cascade** (`css/shorthand.ail`): shorthands (`margin`, `padding`,
+  `inset`, `border*`, `font`, `background`, `flex`, `flex-flow`, `gap`,
+  `overflow`, `grid-template`, `grid-area`, `grid-row`/`-column`, `place-*`,
+  `columns`, `list-style`) and the logical `*-block`/`*-inline` properties
+  are split into physical longhands at parse, so the cascade picks a winner
+  per longhand (a later `margin: 0` beats an earlier `margin-top`). A
+  shorthand with `var()` is split after substitution. `inherit`,
+  `initial`, `unset` and `revert` work on every longhand (`initial` takes
+  the property's initial value; `revert` leaves the tag's default). Border
+  sides are cascaded per width, style and colour and joined again for the
+  layout.
 - **Blocks**: lists with markers, tables (CSS 2.1 §17.5.2.2 automatic
   layout: a cell grid with `colspan`/`rowspan`, column minimum and maximum
   widths measured by laying cells out at 1 px and unbounded, shrink-to-fit
@@ -445,8 +473,22 @@ module lays the document out in CSS pixels, with no cells:
   `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`, `border`,
   `nowrap`, `<center>` and `<font>` are hints below author CSS; quirks-mode
   tables reset the inherited font size and alignment),
-  flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`), grid
-  tracks (`repeat`, `fr`, `minmax`), images with `width`/`height` attributes (an unsized one takes the size its
+  flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
+  break on sizes within `min-width` (`auto`: the content's narrowest layout)
+  and `max-width`, and grow and shrink with the §9.7 freeze loop), grid
+  tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
+  `lo` and grows before `fr` tracks, which keep their own least width;
+  `min-content`/`max-content` tracks do not stretch), shrink-to-fit widths
+  (floats, inline-blocks, cells) that take `min-width` as a floor and stop
+  at `max-width`, a `display: table` element with a `table-caption` child
+  as wide as its other children, floats per block formatting context
+  (floats, flex and grid items, `overflow`, `flow-root`, inline-blocks and
+  tables keep their floats and see none from outside; such a box goes
+  beside the floats around it or below them, and holds its floats;
+  same-side floats stack, a line whose first word does not fit beside them
+  moves below, `clear` puts the border edge below the floats, and a float
+  met while its block's top margin is still open moves down with the
+  collapsed margin), images with `width`/`height` attributes (an unsized one takes the size its
   header gives: `images.prefetch` fetches them side by side, see
   "Side-by-side fetches"). Pictures stay `bytes` from the response to the host: `image.dims` reads the
   size from a PNG, JPEG, GIF or WebP header and `image.decode` (std.image, chosen by the first bytes, never
@@ -470,8 +512,9 @@ module lays the document out in CSS pixels, with no cells:
   height. Paint order: positioned and transformed boxes are layers, sorted
   stably by `z-index` within stacking contexts after the display list is
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
-  `auto` margins on flex items take the free space.
-- **Not yet**: floats (partly), relative offsets on inline boxes, web fonts,
+  `auto` margins on flex items take the free space. `position: relative`
+  and `sticky` do not stop margins collapsing.
+- **Not yet**: relative offsets on inline boxes, web fonts,
   interactive form controls in pixel mode, page-model boxes with pixel
   rectangles, a host text-measuring call. Unverified on a real window.
 

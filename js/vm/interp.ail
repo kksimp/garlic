@@ -154,6 +154,40 @@ pub struct Vm
     pub ucache ref UnitCache
     ## Compiled regular expressions (regexp.ail `regexp_parts`).
     pub rx ref RegexCache
+    ## The bytecode switch and counts (exec.ail).
+    pub bc ref BcState
+    ## Compiled code's instructions, constants, names, statements and inline
+    ## caches, for every function compiled so far (exec.ail `bc_install`).
+    pub bc_ops List[int]
+    pub bc_consts List[Value]
+    pub bc_names List[str]
+    pub bc_stmts List[syntax.Stmt]
+    pub bc_ic_kind List[int]
+    pub bc_ic_index List[int]
+    pub bc_ic_aux List[int]
+    pub bc_ic_shape List[ref Shape]
+    pub bc_ic_holder List[ref JsObject]
+    pub bc_ic_shape2 List[ref Shape]
+    ## `true` and `false`, made once.
+    pub v_true Value
+    pub v_false Value
+    ## The bytecode loop's state (exec.ail `bc_run`): the register stack,
+    ## the frames and handlers, and the running frame.
+    pub lv_regs List[Value]
+    pub lv_frames List[SavedFrame]
+    pub lv_hs List[BHandler]
+    pub lv_code ref BCode
+    pub lv_cs int
+    pub lv_ks int
+    pub lv_ns int
+    pub lv_ics int
+    pub lv_ss int
+    pub lv_env ref Env
+    pub lv_this Value
+    pub lv_fobj ref JsObject?
+    pub lv_args List[Value]
+    pub lv_pending Thrown
+    pub lv_ret Value
 
 ## How a statement ended (§6.2.4 Completion Records); a throw is the `Thrown` error.
 pub enum Flow
@@ -692,6 +726,15 @@ pub fn Vm.run_program(mut self, prog syntax.Program) Value ! Thrown
     self.global_env.strict = prog.strict
     self.hoist_vars(prog.body, self.global_env, true)
     self.declare_block(prog.body, self.global_env)?
+    if self.bc.on
+        if code := compile_program(prog)
+            self.bc_install(code)
+            self.bc.compiled += 1
+            return self.bc_program(code)
+        else err
+            self.bc.refused += 1
+            if self.bc.debug
+                io.eprint("bytecode: refused a script: {err.why}")
     mut last := Value.Undef
     for s in prog.body
         f := self.exec(s, self.global_env)?
@@ -1966,10 +2009,21 @@ fn is_computed(k syntax.Key) bool
 ## A function object (§10.2.3 OrdinaryFunctionCreate). `kind` is "normal"
 ## (has a `prototype` and can be `new`ed), "arrow" or "method".
 pub fn Vm.make_function(mut self, f syntax.Func, env ref Env, home Value, kind str) Value
+    self.make_function_slot(f, env, home, kind, self.bc_slot_of(f))
+
+## As `make_function`, with the slot that holds its compiled code.
+pub fn Vm.make_function_slot(
+    mut self,
+    f syntax.Func,
+    env ref Env,
+    home Value,
+    kind str,
+    slot ref FnSlot,
+) Value
     self.closures_made += 1
     o := object("Function", proto_of("Function"))
     is_ctor := kind == "normal" and not f.is_gen and not f.is_async
-    o.call = Closure(f: f, env: env, home: home, is_ctor: is_ctor, class_info: none)
+    o.call = Closure(f: f, env: env, home: home, is_ctor: is_ctor, class_info: none, slot: slot)
     if self.trace
         ## The script it was made in, for the stack of an error in it.
         o.prim = Str(self.cur_url)
@@ -2050,7 +2104,7 @@ pub fn Vm.is_constructor(self, v Value) bool
         Obj(o) =>
             if c := o.call
                 return match c
-                    Closure(_, _, _, is_ctor, _) => is_ctor
+                    Closure(_, _, _, is_ctor, _, _) => is_ctor
                     Native(name) => native_is_ctor(name)
                     Bound(target, _, _) => self.is_constructor(target)
             false
@@ -2068,10 +2122,12 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
             mut all := bound_args
             all.extend(args)
             self.call(target, bound_this, all)
-        Closure(fun, scope, home, _, info) =>
+        Closure(fun, scope, home, _, info, _) =>
             if info != none
                 name := fun.name else "anonymous"
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
+            if code := self.bc_code(o)
+                return self.bc_call(o, code, scope, home, this_val, args, Undef)
             env := self.function_env(o, fun, scope, home, this_val, Undef)
             if fun.is_gen or fun.is_async
                 # An async function runs to its first `await` now: count it.
@@ -2182,9 +2238,18 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
             all.extend(args)
             nt := if new_target == f then target else new_target
             self.construct(target, all, nt)
-        Closure(fun, scope, home, is_ctor, info) =>
+        Closure(fun, scope, home, is_ctor, info, _) =>
             if not is_ctor
                 return self.type_error("{fun.name else "anonymous"} is not a constructor")
+            if info == none
+                if code := self.bc_code(o)
+                    proto := get(new_target, "prototype")?
+                    obj := Value.Obj(object(
+                        "Object",
+                        if is_obj(proto) then proto else proto_of("Object"),
+                    ))
+                    result := self.bc_call(o, code, scope, home, obj, args, new_target)?
+                    return if is_obj(result) then result else obj
             derived := if i := info then i.derived else false
             mut this_obj := Value.Undef
             if not derived
@@ -2310,6 +2375,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         env: class_env,
         home: Obj(proto),
         is_ctor: true,
+        slot: ref FnSlot(state: SLOT_REFUSED, code: none, chain: none, why: "class"),
         class_info: ClassInfo(
             fields: fields,
             field_keys: field_keys,
@@ -2464,7 +2530,7 @@ fn bound_target(c Callable) Value?
 
 fn class_info_of(c Callable) ClassInfo?
     match c
-        Closure(_, _, _, _, info) => info
+        Closure(_, _, _, _, info, _) => info
         Native | Bound => none
 
 ## A property reference: the base value (in `f`) and the key.
