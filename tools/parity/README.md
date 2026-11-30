@@ -74,6 +74,9 @@ that puts one of them in place and lowers their summed distance. A pair in place
 frozen pages (2026-11-30) `words` went from 93.1 to 98.0 on reddit, 91.9 to 94.8 on ddg, 96.0 to 96.6 on
 bbc and 99.1 to 99.8 on stackoverflow; the other sites did not change.
 
+Words under 1 x 1 px (text of `font-size: 0`, as GitHub's table header) are skipped on both sides:
+chromium.js never lists them, and score.py drops them from Garlic's dump.
+
 Tolerances: vertical half the font size (at least 4 px), horizontal one font size, box edges 8 px. Garlic's
 word x and width come from its `word` dump lines (the layout's own measure), not an estimate.
 
