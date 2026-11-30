@@ -33,8 +33,9 @@ fn Vm.weak_setup(mut self)
                 == "ResizeObserver" then "observe:1 unobserve:1 disconnect:0" else "observe:1 unobserve:1 disconnect:0 takeRecords:0",
         )
         self.weak_tag(name)
-    # Garlic records no performance entries: an observer takes its callback
-    # and sees nothing, and it supports no entry types.
+    # The one performance entry Garlic keeps is the document's navigation
+    # entry (Navigation Timing 2 §3): an observer of "navigation" with
+    # `buffered` gets it; other types record nothing.
     constructor("PerformanceObserver", 1)
     methods(
         obj_of(proto_of("PerformanceObserver")) else weak_map,
@@ -43,7 +44,7 @@ fn Vm.weak_setup(mut self)
     )
     self.weak_tag("PerformanceObserver")
     if c := obj_of((global_obj.props.get("PerformanceObserver") else hidden(Undef)).value)
-        c.props.set("supportedEntryTypes", data(array([])))
+        c.props.set("supportedEntryTypes", data(array([Value.Str("navigation")])))
 
 fn Vm.weak_tag(mut self, name str)
     p := obj_of(proto_of(name)) else return
@@ -221,3 +222,123 @@ fn Vm.weak_method(mut self, name str, m str, this_val Value, args List[Value]) V
                     Value.Bool(false)
         "WeakRef" => o.prim
         _ => if m == "unregister" then Value.Bool(false) else Value.Undef
+
+## The document's PerformanceNavigationTiming (Navigation Timing 2 §3.1).
+## Garlic measures no phase of the fetch: every moment is 0, the page's
+## time origin, and `serverTiming` is empty.
+fn Vm.navigation_entry(mut self) Value
+    e := plain()
+    e.props.set("name", data(Value.Str(location_href)))
+    e.props.set("entryType", data(Value.Str("navigation")))
+    e.props.set("initiatorType", data(Value.Str("navigation")))
+    e.props.set("type", data(Value.Str("navigate")))
+    e.props.set("nextHopProtocol", data(Value.Str("")))
+    e.props.set("redirectCount", data(Value.Num(0.0)))
+    e.props.set("serverTiming", data(array([])))
+    for k in [
+        "startTime",
+        "duration",
+        "workerStart",
+        "redirectStart",
+        "redirectEnd",
+        "fetchStart",
+        "domainLookupStart",
+        "domainLookupEnd",
+        "connectStart",
+        "connectEnd",
+        "secureConnectionStart",
+        "requestStart",
+        "responseStart",
+        "responseEnd",
+        "transferSize",
+        "encodedBodySize",
+        "decodedBodySize",
+        "unloadEventStart",
+        "unloadEventEnd",
+        "domInteractive",
+        "domContentLoadedEventStart",
+        "domContentLoadedEventEnd",
+        "domComplete",
+        "loadEventStart",
+        "loadEventEnd",
+    ]
+        e.props.set(k, data(Value.Num(0.0)))
+    Value.Obj(e)
+
+## PerformanceObserver methods (Performance Timeline §5.3). `observe` with
+## `buffered` for "navigation" queues the navigation entry; the callback
+## gets a PerformanceObserverEntryList a task later, and not at all when
+## nothing was queued (§5.3.1 step "If entries is empty, return").
+fn Vm.perf_observer_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
+    if l := m.strip_prefix("list.")
+        o := obj_of(this_val) else return self.array([])
+        name := to_string(arg_at(args, 0))?
+        kind := to_string(arg_at(args, 1))?
+        mut out := List[Value]()
+        for e in o.elems
+            if l == "getEntriesByType" and to_string(get(e, "entryType")?)? != name
+                continue
+            if l == "getEntriesByName"
+                if to_string(get(e, "name")?)? != name
+                    continue
+                if arg_at(args, 1) != Undef and to_string(get(e, "entryType")?)? != kind
+                    continue
+            out.push(e)
+        return self.array(out)
+    if m == "deliver"
+        ov := arg_at(args, 0)
+        o := obj_of(ov) else return Undef
+        o.props.remove("{PRIVATE}due")
+        entries := o.elems
+        o.elems = []
+        if entries.len() == 0
+            return Undef
+        cb := o.props.get("{PRIVATE}cb") else return Undef
+        list := object("Object", proto_of("Object"))
+        list.elems = entries
+        methods(
+            list,
+            "PerformanceObserver.prototype.list",
+            "getEntries:0 getEntriesByType:1 getEntriesByName:1",
+        )
+        call(cb.value, ov, [Value.Obj(list), ov])?
+        return Undef
+    o := this_class(this_val, "PerformanceObserver", m)?
+    match m
+        "observe" =>
+            opts := arg_at(args, 0)
+            if not is_obj(opts)
+                return Undef
+            buffered := truthy(get(opts, "buffered")?)
+            mut kinds := List[str]()
+            et := get(opts, "entryTypes")?
+            if is_obj(et)
+                for k in self.iterate(et)?
+                    kinds.push(to_string(k)?)
+            else
+                t := get(opts, "type")?
+                if t != Undef
+                    kinds.push(to_string(t)?)
+            if buffered and kinds.contains("navigation") and not o.props.contains("{PRIVATE}nav")
+                o.props.set("{PRIVATE}nav", hidden(Value.Bool(true)))
+                o.elems.push(self.navigation_entry())
+                if not o.props.contains("{PRIVATE}due")
+                    o.props.set("{PRIVATE}due", hidden(Value.Bool(true)))
+                    timer_seq += 1
+                    timers.push(Timer(
+                        id: timer_seq,
+                        due: clock_ms,
+                        seq: timer_seq,
+                        callback: native_fn("PerformanceObserver.prototype.deliver", "deliver", 1),
+                        args: [this_val],
+                        every: 0.0,
+                        level: timer_level + 1,
+                    ))
+            Undef
+        "takeRecords" =>
+            out := o.elems
+            o.elems = []
+            self.array(out)
+        _ =>
+            o.elems = []
+            Undef

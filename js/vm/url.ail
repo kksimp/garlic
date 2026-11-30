@@ -97,6 +97,17 @@ pub fn Vm.url_setup(mut self)
         "searchParams",
     ]
         getter(url_proto, name, "dom.url.get.{name}")
+        if name != "origin" and name != "searchParams"
+            if g := url_proto.props.get(name)
+                url_proto.props.set(name, Prop(
+                    value: Undef,
+                    get: g.get,
+                    set: native_fn("dom.url.set.{name}", "set {name}", 1),
+                    accessor: true,
+                    enumerable: false,
+                    writable: true,
+                    configurable: true,
+                ))
     methods(url_proto, "dom.url", "toString:0 toJSON:0")
     params_proto := object("Object", object_proto)
     protos["URLSearchParams"] = Obj(params_proto)
@@ -129,15 +140,21 @@ fn Vm.make_url(mut self, args List[Value], new_target Value) Value ! Thrown
         return type_error("Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
     if args.len() == 0
         return type_error("Failed to construct 'URL': 1 argument required, but only 0 present.")
-    u := to_string(args[0])?
+    href := self.parse_url(to_string(args[0])?, arg_at(args, 1), "Failed to construct 'URL'")?
+    o := object("URL", proto_of("URL"))
+    o.prim = Str(href)
+    Value.Obj(o)
+
+## `u` parsed against `base` (`Undef` for none), as a normalized address;
+## a TypeError starting with `what` when it is not a URL.
+fn Vm.parse_url(mut self, u str, base Value, what str) str ! Thrown
     mut href := u.trim()
     if not has_scheme(href)
-        base := arg_at(args, 1)
         if base == Undef
-            return type_error("Failed to construct 'URL': Invalid URL")
+            return type_error("{what}: Invalid URL")
         b := to_string(base)?.trim()
         if not has_scheme(b)
-            return type_error("Failed to construct 'URL': Invalid base URL")
+            return type_error("{what}: Invalid base URL")
         if b.contains("://")
             href = resolve_against(normalize_url(b), href)
         else
@@ -150,17 +167,15 @@ fn Vm.make_url(mut self, args List[Value], new_target Value) Value ! Thrown
             if href.starts_with("#")
                 href = "{b.split("#")[0]}{href}"
             elif not rest.starts_with("/")
-                return type_error("Failed to construct 'URL': Invalid URL")
+                return type_error("{what}: Invalid URL")
             else
                 marker := "{scheme}//host.invalid"
                 whole := resolve_against("{marker}{rest}", href)
                 tail := whole.slice(marker.chars().len(), whole.chars().len())
                 href = if whole.starts_with(marker) then "{scheme}{tail}" else whole
-    o := object("URL", proto_of("URL"))
-    o.prim = Str(normalize_url(href))
-    Value.Obj(o)
+    normalize_url(href)
 
-fn Vm.url_method(mut self, m str, this_val Value) Value ! Thrown
+fn Vm.url_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     o := obj_of(this_val) else return type_error("Illegal invocation")
     href := str_of(o.prim) else return type_error("Illegal invocation")
     if p := m.strip_prefix("get.")
@@ -168,10 +183,142 @@ fn Vm.url_method(mut self, m str, this_val Value) Value ! Thrown
             if q := o.props.get("{PRIVATE}params")
                 return q.value
             sp := self.params_from(url_part(href, "search"))
+            if spo := obj_of(sp)
+                spo.props.set("{PRIVATE}url", hidden(this_val))
             o.props.set("{PRIVATE}params", hidden(sp))
             return sp
         return Value.Str(url_part(href, p))
+    if p := m.strip_prefix("set.")
+        v := to_string(arg_at(args, 0))?
+        next := if p == "href" then self.parse_url(
+            v,
+            Undef,
+            "Failed to set the 'href' property on 'URL'",
+        )? else url_with(href, p, v)
+        o.prim = Str(next)
+        ## The query object follows the address (URL §6.1 "search" setter,
+        ## "href" setter).
+        if p == "href" or p == "search"
+            if q := o.props.get("{PRIVATE}params")
+                if qo := obj_of(q.value)
+                    if fresh := obj_of(self.params_from(url_part(next, "search")))
+                        qo.elems = fresh.elems
+        return Undef
     Value.Str(href)
+
+## Writes a URL's query from its URLSearchParams after the list changed
+## (URL §6.2 "update steps"): an empty list leaves no query.
+fn Vm.params_update(mut self, o ref JsObject)
+    link := o.props.get("{PRIVATE}url") else return
+    u := obj_of(link.value) else return
+    href := str_of(u.prim) else return
+    text := params_text(o)
+    u.prim = Str(url_with_query(href, if text == "" then none else text))
+
+## `href` with its query (no "?") replaced, or removed for `none`.
+fn url_with_query(href str, query str?) str
+    hash_at := href.find("#") else href.chars().len()
+    head := href.slice(0, hash_at)
+    tail := href.slice(hash_at, href.chars().len())
+    base := head.slice(0, head.find("?") else head.chars().len())
+    if q := query
+        return "{base}?{q}{tail}"
+    "{base}{tail}"
+
+## `href` with the fragment (no "#") replaced, or removed for `none`.
+fn url_with_fragment(href str, fragment str?) str
+    base := href.slice(0, href.find("#") else href.chars().len())
+    if f := fragment
+        return "{base}#{f}"
+    base
+
+## Characters of `s` percent-encoded as UTF-8 when they are controls,
+## non-ASCII, or in `set` (URL §1.3 percent-encode sets).
+fn percent_encode(s str, set str) str
+    mut out := List[str]()
+    for c in s.chars()
+        if c.code() > 32 and c.code() < 127 and not set.contains(c)
+            out.push("{c}")
+        else
+            for b in "{c}".to_bytes()
+                out.push("%{b.to_int().to_hex().to_upper().pad_left(2, '0')}")
+    out.join("")
+
+SPECIAL_SCHEMES := "http: https: ws: wss: ftp: file:"
+
+fn default_port(protocol str) str
+    match protocol
+        "http:" | "ws:" => "80"
+        "https:" | "wss:" => "443"
+        "ftp:" => "21"
+        _ => ""
+
+## `href` after the URL setter `part` is given `v` (URL §6.1 setters,
+## the common cases): a value the setter's parser refuses leaves `href`
+## as it was.
+fn url_with(href str, part str, v str) str
+    special := SPECIAL_SCHEMES.split(" ").contains(url_part(href, "protocol"))
+    match part
+        "search" =>
+            q := if v.starts_with("?") then v.slice(1, v.chars().len()) else v
+            if v == ""
+                return url_with_query(href, none)
+            url_with_query(href, percent_encode(q, if special then " \"#<>'" else " \"#<>"))
+        "hash" =>
+            f := if v.starts_with("#") then v.slice(1, v.chars().len()) else v
+            if v == ""
+                return url_with_fragment(href, none)
+            url_with_fragment(href, percent_encode(f, " \"<>`"))
+        _ =>
+            if not href.contains("://")
+                return href
+            protocol := url_part(href, "protocol")
+            mut host := url_part(href, "hostname")
+            mut port := url_part(href, "port")
+            mut path := url_part(href, "pathname")
+            at := href.find("://") else 0
+            rest := href.slice(
+                at + first_of(href.slice(at, href.chars().len()), "?#"),
+                href.chars().len(),
+            )
+            mut scheme := protocol
+            match part
+                "protocol" =>
+                    s := v.split(":")[0].to_lower()
+                    if not has_scheme("{s}:") or not SPECIAL_SCHEMES.split(" ").contains("{s}:")
+                        return href
+                    if not special or s == "file"
+                        return href
+                    scheme = "{s}:"
+                "host" | "hostname" =>
+                    h := v.slice(0, first_of(v, "/?#\\"))
+                    colon := if part == "host" then h.find(":") else none
+                    name := h.slice(0, colon else h.chars().len())
+                    if name == ""
+                        return href
+                    host = name
+                    if c := colon
+                        port = h.slice(c + 1, h.chars().len())
+                "port" =>
+                    mut digits := 0
+                    for c in v.chars()
+                        if not c.is_digit()
+                            break
+                        digits += 1
+                    if digits == 0 and v != ""
+                        return href
+                    port = v.slice(0, digits)
+                "pathname" =>
+                    p := if special then v.replace("\\", "/") else v
+                    path = percent_encode(if p.starts_with("/") then p else "/{p}", " \"#<>?`\{}")
+                _ => return href
+            if (port.to_int() else -1) > 65535
+                return href
+            ## A default port is not kept (URL §4.4 port state).
+            if port == default_port(scheme)
+                port = ""
+            authority := if port == "" then host else "{host}:{port}"
+            without_dots("{scheme}//{authority}{path}{rest}")
 
 fn Vm.params_from(mut self, text str) Value
     o := object("URLSearchParams", proto_of("URLSearchParams"))
@@ -262,6 +409,7 @@ fn Vm.params_method(mut self, m str, this_val Value, args List[Value]) Value ! T
         "append" =>
             o.elems.push(Str(name))
             o.elems.push(Str(to_string(arg_at(args, 1))?))
+            self.params_update(o)
             Undef
         "set" | "delete" =>
             mut kept := List[Value]()
@@ -280,11 +428,13 @@ fn Vm.params_method(mut self, m str, this_val Value, args List[Value]) Value ! T
                 kept.push(Str(name))
                 kept.push(Str(value))
             o.elems = kept
+            self.params_update(o)
             Undef
         "sort" =>
             mut pairs := [i for i in 0..n]
             pairs.sort(by: |i| str_of(o.elems[2 * i]) else "")
             o.elems = [o.elems[2 * pairs[k / 2] + k % 2] for k in 0..2 * n]
+            self.params_update(o)
             Undef
         "forEach" =>
             ## The callback may delete entries: the list is read live.

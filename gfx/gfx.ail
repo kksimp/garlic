@@ -11885,7 +11885,8 @@ fn box_with_id(src str, width float, want str) List[float]
 ## its `var()`s substituted, and `font-size` in pixels. Built on the first
 ## question (`c`), so a page whose scripts never ask pays nothing.
 pub struct Styler
-    d html.Doc
+    ## The page as the scripts have changed it (`changed`).
+    pub d html.Doc
     url str
     sheet css.Sheet
     w float
@@ -11896,11 +11897,46 @@ pub struct Styler
     c ref Ctx?
     px Map[int, float]
     done Map[int, Map[str, str]]
+    ## The tree changed since `c` was built (`changed`): a new element is
+    ## not in `c`'s tree, and a changed `<style>` or `<link>` (`sheets`)
+    ## changes every answer.
+    stale bool
+    sheets bool
+    ## Elements in `c`'s tree, and the time spent building `c`, which
+    ## `REBUILD_MS` caps for a page that asks between many changes.
+    built int
+    spent_ms int
 
 ## A `Styler` for `d` at `url` with its linked sheets `sheet`, in a window
 ## `w` by `h` CSS pixels with a dark or light colour scheme.
 pub fn styler(d html.Doc, url str, sheet css.Sheet, w float, h float, dark bool) Styler
-    Styler(d, url, sheet, w, h, dark, c: none, px: {}, done: {})
+    Styler(
+        d,
+        url,
+        sheet,
+        w,
+        h,
+        dark,
+        c: none,
+        px: {},
+        done: {},
+        stale: false,
+        sheets: false,
+        built: 0,
+        spent_ms: 0,
+    )
+
+## The most time a page's questions may spend building styles again after
+## its scripts changed the tree; past it, answers come from the last build
+## (an element made later gets only its inline style).
+REBUILD_MS := 400
+
+## Records that the scripts changed `d` (already replayed into it); `sheets`
+## when a `<style>` or `<link>` changed.
+pub fn Styler.changed(mut self, sheets bool)
+    self.stale = true
+    if sheets
+        self.sheets = true
 
 ## The inherited properties a script reads that `Styler.computed` fills in
 ## from an ancestor when the element sets none.
@@ -11927,9 +11963,22 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
         or self.d.nodes[id].kind != Element
         or self.d.nodes[id].tag != tag
         return Map[str, str]()
+    ## Built again for an element the last build did not have, or after a
+    ## sheet changed; answers already given are kept until then.
+    if self.c != none
+        and self.stale
+        and (id >= self.built or self.sheets)
+        and self.spent_ms < REBUILD_MS
+        self.c = none
+        self.done = {}
+        self.px = {}
     if got := self.done.get(id)
         return got
     if self.c == none
+        t0 := time.now_ms()
+        self.stale = false
+        self.sheets = false
+        self.built = self.d.nodes.len()
         all := page_sheet(self.d, self.sheet, self.w, self.h, self.dark)
         mut made := new_ctx(
             self.d,
@@ -11948,32 +11997,45 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
         if root := self.d.first("html")
             made.root_px = made.root_font(root)
         self.c = ref made
+        self.spent_ms += time.now_ms() - t0
     cx := self.c else return Map[str, str]()
+    ## The build's own tree: the scripts' may have moved on since.
+    if id >= cx.d.nodes.len() or cx.d.nodes[id].tag != tag
+        return Map[str, str]()
+    ## An element out of the document has no computed style (CSSOM §9:
+    ## Chromium answers ""): the script's inline style alone.
+    mut up := id
+    mut hops := 0
+    while up > 0 and hops < 100000
+        up = cx.d.nodes[up].parent
+        hops += 1
+    if up != 0
+        return Map[str, str]()
     mut out := cx.element_style(id)
     ## Inherited values and custom properties, nearest ancestor first.
-    mut p := self.d.nodes[id].parent
+    mut p := cx.d.nodes[id].parent
     mut guard := 0
     while p > 0 and guard < 4096
         guard += 1
-        if self.d.nodes[p].kind == Element
+        if cx.d.nodes[p].kind == Element
             st := cx.element_style(p)
             for k in SHOWN_INHERITED
                 if not out.contains(k)
                     if v := st.get(k)
                         out[k] = v
-        p = self.d.nodes[p].parent
+        p = cx.d.nodes[p].parent
     mut q := id
     guard = 0
     owner := cx.var_owner_of(id)
     while q > 0 and guard < 4096
         guard += 1
-        if self.d.nodes[q].kind == Element
+        if cx.d.nodes[q].kind == Element
             for k in cx.cascaded(q).keys()
                 if k.starts_with("--") and not out.contains(k)
                     v := cx.var_value(owner, k) else ""
                     if v != INVALID_VAR
                         out[k] = v
-        q = self.d.nodes[q].parent
+        q = cx.d.nodes[q].parent
     size := self.font_px(cx, id)
     out["font-size"] = if size == size.floor() then "{size.to_int()}px" else "{size}px"
     self.done[id] = out
@@ -11982,14 +12044,14 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
 ## Element `id`'s font size in pixels, from its parent's (16 at the top):
 ## the heading and `small` defaults, keywords, lengths and `inherit`.
 fn Styler.font_px(mut self, cx ref Ctx, id int) float
-    if id <= 0 or id >= self.d.nodes.len()
+    if id <= 0 or id >= cx.d.nodes.len()
         return 16.0
     if got := self.px.get(id)
         return got
-    up := self.font_px(cx, self.d.nodes[id].parent)
-    if self.d.nodes[id].kind != Element
+    up := self.font_px(cx, cx.d.nodes[id].parent)
+    if cx.d.nodes[id].kind != Element
         return up
-    tag := self.d.nodes[id].tag
+    tag := cx.d.nodes[id].tag
     mut size := up
     if m := HEADING_SIZE.get(tag)
         size = up * m
@@ -12024,3 +12086,24 @@ fn Styler.font_px(mut self, cx ref Ctx, id int) float
     assert(gb.get("font-size") == "32px")
     assert(gb.get("color") == "red")
     assert(s.computed(b, "i").len() == 0)
+
+@test fn styler_sees_elements_and_sheets_a_script_added()
+    ## Wikipedia's fundraising banner: a script inserts a `<style>` that
+    ## hides `.frb` and the banner, then asks for its `display`.
+    mut d := html.parse("<!DOCTYPE html><html><body><p>x</p><div id=host></div></body></html>")
+    mut s := styler(d, "https://t.test/", css.parse("", 0), 1280.0, 800.0, false)
+    p := d.first("p") else
+        assert(false)
+        return
+    assert(s.computed(p, "p").get("display") == none)
+    host := d.first("div") else
+        assert(false)
+        return
+    st := s.d.create("style")
+    s.d.append(host, st)
+    s.d.append(st, s.d.create_text(".frb\{display:none}"))
+    banner := s.d.create("div")
+    s.d.set_attr(banner, "class", "frb")
+    s.d.append(host, banner)
+    s.changed(true)
+    assert(s.computed(banner, "div").get("display") == "none")
