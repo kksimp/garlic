@@ -161,6 +161,12 @@ struct Browser
     bg Background
     pic_serial int
     pixel_ms int
+    ## The web fonts on their way in the background (`web_fonts`): the
+    ## job's serial (0 for none) and the `@font-face` rules that name them.
+    font_serial int = 0
+    font_urls List[str] = []
+    font_faces List[css.FontFace] = []
+    font_users Map[str, List[int]] = {}
 
 ## A page as it was left: its tree, style sheets and place.
 struct Kept
@@ -566,8 +572,9 @@ fn text_lane(
 # `fetch_gots` does. Results are matched to their load by serial; those of
 # a load that was left are dropped.
 
-## A background fetch: the page's scripts (`kind` 0, `wants`) or a batch of
-## pictures (`kind` 1, `urls`) for the page `from`, with the jar as it was.
+## A background fetch: the page's scripts (`kind` 0, `wants`), a batch of
+## pictures (`kind` 1, `urls`) or its web fonts (`kind` 2, `urls`) for the
+## page `from`, with the jar as it was.
 struct BgJob
     serial int
     kind int
@@ -586,6 +593,8 @@ struct Fetched
     sizes Map[str, List[int]]
     bits Map[str, images.Bitmap]
     retries int
+    ## Web fonts (`kind` 2): the bytes at each of `urls`.
+    fonts List[images.Fetched] = []
 
 ## The window's background fetches: a queue of script jobs and one of
 ## picture jobs, each emptied by a `fetcher` task, what came back, and the
@@ -661,6 +670,18 @@ fn run_job(job BgJob) Fetched
     if job.kind == 0
         mut cj := job.cj
         walked = fetch_many(job.wants, mut cj, new_perf())
+    elif job.kind == 2
+        fonts := images.fetch_bytes(job.urls, job.from, job.cj, image_options())
+        return Fetched(
+            serial: job.serial,
+            kind: 2,
+            walked,
+            urls: job.urls,
+            sizes,
+            bits,
+            retries,
+            fonts,
+        )
     else
         nt := images.new_tally()
         images.prefetch_list(job.urls, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
@@ -1141,7 +1162,11 @@ fn Browser.web_fonts(mut self)
     mut faces := List[css.FontFace]()
     mut bases := List[str]()
     for u in self.ld.sheets.keys().sorted()
-        for f in css.font_faces(self.ld.sheets[u])
+        ## Each sheet's rules are read once per load (the first paint and the
+        ## end of the load both ask).
+        if not self.ld.faces.contains(u)
+            self.ld.faces[u] = css.font_faces(self.ld.sheets[u])
+        for f in self.ld.faces[u]
             faces.push(f)
             bases.push(u)
     base := page.base_of(self.doc, self.url)
@@ -1180,11 +1205,43 @@ fn Browser.web_fonts(mut self)
         users.push(src, i)
     if urls.len() == 0
         return
+    if self.bg.on
+        ## The window draws the page in its fallback faces meanwhile, and
+        ## lays it out again when they come (`got_fonts`), as a browser
+        ## swaps a web font in: the first frame does not wait for them.
+        ## Fonts already on their way are not asked for again.
+        if self.font_serial != 0 and self.font_urls == urls
+            return
+        self.font_serial = self.bg.next()
+        self.font_urls = urls
+        self.font_faces = faces
+        self.font_users = users
+        self.bg.pictures.send(BgJob(
+            serial: self.font_serial,
+            kind: 2,
+            wants: [],
+            urls,
+            from: self.url,
+            cj: self.cj,
+        ))
+        tally(self.perf, "fonts", urls.len())
+        return
     t0 := time.now_ms()
     got := images.fetch_bytes(urls, self.url, self.cj, image_options())
     spent(self.perf, "fetch.fonts", t0)
     tally(self.perf, "fonts", urls.len())
-    for j in 0..urls.len()
+    self.add_fonts(urls, got, faces, users)
+
+## Adds the web fonts `got` at `urls` to the book: the `@font-face` rules
+## `faces` that name each address (`users`) take the face it gives.
+fn Browser.add_fonts(
+    mut self,
+    urls List[str],
+    got List[images.Fetched],
+    faces List[css.FontFace],
+    users Map[str, List[int]],
+)
+    for j in 0..urls.len().min(got.len())
         rules := users.get(urls[j]) else continue
         f := faces[rules[0]]
         k := if got[j].ok then self.book.add_web(
@@ -1294,6 +1351,7 @@ fn linked_sheets(
     mut cache Map[str, Cached],
     perf ref Perf,
     mut memo Map[str, str],
+    mut parsed Map[str, css.Sheet],
 ) css.Sheet
     prefetch_sheets(d, url, mut cj, mut cache, perf, mut memo)
     mut nodes := List[int]()
@@ -1321,7 +1379,7 @@ fn linked_sheets(
             continue
         seen.add(u)
         text := memo.get(u) else fetch_sheet(u, url, mut cj, mut cache, perf)
-        all = css.concat(all, sheet_with_imports(
+        css.append(mut all, sheet_with_imports(
             text,
             u,
             media,
@@ -1332,6 +1390,7 @@ fn linked_sheets(
             mut cache,
             perf,
             memo,
+            mut parsed,
         ))
     if early >= 0
         for k in early..all.rules.len()
@@ -1421,6 +1480,7 @@ fn sheet_with_imports(
     mut cache Map[str, Cached],
     perf ref Perf,
     memo Map[str, str],
+    mut parsed Map[str, css.Sheet],
 ) css.Sheet
     mut all := css.parse("", 0)
     if depth < MAX_IMPORT_DEPTH
@@ -1431,7 +1491,7 @@ fn sheet_with_imports(
                 continue
             seen.add(u)
             got := memo.get(u) else fetch_sheet(u, from, mut cj, mut cache, perf)
-            all = css.concat(all, sheet_with_imports(
+            css.append(mut all, sheet_with_imports(
                 got,
                 u,
                 inner,
@@ -1442,11 +1502,17 @@ fn sheet_with_imports(
                 mut cache,
                 perf,
                 memo,
+                mut parsed,
             ))
-    t0 := time.now_ms()
-    own := css.parse_in(absolute_urls(text, at), 0, media)
-    spent(perf, "css.parse", t0)
-    css.concat(all, own)
+    ## A sheet is parsed once per load: the first paint and the end of the
+    ## load read the same texts (`memo`).
+    key := "{media}\n{at}"
+    if not parsed.contains(key)
+        t0 := time.now_ms()
+        parsed[key] = css.parse_in(absolute_urls(text, at), 0, media)
+        spent(perf, "css.parse", t0)
+    css.append(mut all, parsed[key])
+    all
 
 ## Sheet `text` fetched from `at` with every relative `url()` made
 ## absolute against `at`: a `url()` in a style sheet is relative to the
@@ -1752,8 +1818,14 @@ struct Loading
     status int
     ## The page as parsed, its scripts not yet run.
     d html.Doc
-    ## Style sheet texts this load fetched, by address (`linked_sheets`).
+    ## Style sheet texts this load fetched, by address (`linked_sheets`),
+    ## and their parses, by media and address.
     sheets Map[str, str]
+    parsed Map[str, css.Sheet]
+    ## Whether the window laid the page as it came out (its first frame).
+    laid bool = false
+    ## The `@font-face` rules of each of `sheets` (`Browser.web_fonts`).
+    faces Map[str, List[css.FontFace]]
     ## Whether a first frame is laid out before the scripts run (the
     ## window), and whether it was. With `paint` the scripts also run in
     ## slices (`slice_ms`).
@@ -1847,6 +1919,8 @@ fn idle_load() Loading
         status: 0,
         d: html.parse(""),
         sheets: {},
+        parsed: {},
+        faces: {},
         paint: false,
         painted: false,
         live: none,
@@ -2729,6 +2803,9 @@ fn Browser.load(mut self, target str, method str, body str)
     ## The old page's engine must not touch the new page between steps.
     self.js = none
     self.drop_load()
+    ## The fonts the last page waited for are not this one's.
+    self.font_serial = 0
+    self.font_urls = []
     self.ld.stage = LOAD_FETCH
     self.ld.at = target
     self.ld.method = method
@@ -2853,6 +2930,24 @@ fn Browser.collect(mut self)
         if not self.got_scripts(f)
             rest.push(f)
     self.bg.give(rest)
+
+## Takes the web fonts of `f` when they are the ones on their way, and
+## says whether they were: the page is laid out again in them (during a
+## load with the next repaint, `paint_progress`).
+fn Browser.got_fonts(mut self, f Fetched) bool
+    if f.kind != 2 or f.serial != self.font_serial
+        return false
+    self.font_serial = 0
+    self.font_urls = []
+    self.add_fonts(f.urls, f.fonts, self.font_faces, self.font_users)
+    self.font_faces = []
+    self.font_users = {}
+    note_late(self.perf, "fonts.ms")
+    if self.loading()
+        self.ld.changed = true
+    else
+        self.stamp += 1
+    true
 
 ## Keeps `f` when it is this load's scripts; says whether it was.
 fn Browser.got_scripts(mut self, f Fetched) bool
@@ -3145,6 +3240,7 @@ fn Browser.first_paint(mut self)
         mut self.cache,
         self.perf,
         mut self.ld.sheets,
+        mut self.ld.parsed,
     )
     self.sheet.book = self.book
     self.web_fonts()
@@ -3200,6 +3296,7 @@ fn Browser.finish(mut self, loaded Loaded)
         mut self.cache,
         self.perf,
         mut self.ld.sheets,
+        mut self.ld.parsed,
     )
     self.sheet.book = self.book
     self.web_fonts()
@@ -4159,6 +4256,9 @@ fn Browser.reading(self) bool
 ## `rows` rows; the status line is the host's own node, not a page row.
 struct Gui
     b Browser
+    ## Whether the scene is a first frame's top of the page (`gfx.layout_cut`),
+    ## so the next update starts by laying the whole page out.
+    partial bool = false
     cell_w float
     cell_h float
     cols int
@@ -4425,13 +4525,12 @@ fn Gui.pictures_near(self, limit int) Picked
         if not box_top.contains(bx.node)
             box_top[bx.node] = bx.y
             box_h[bx.node] = bx.h
-    d := self.b.doc
-    base := page.base_of(d, self.b.url)
+    base := page.base_of(self.b.doc, self.b.url)
     mut out := List[str]()
     mut far := false
     mut seen := Set[str]()
-    for id in d.all("img")
-        at := images.picture_key(d, id, base) else continue
+    for id in self.b.doc.all("img")
+        at := images.picture_key(self.b.doc, id, base) else continue
         if self.b.sizes.contains(at) or not seen.add(at)
             continue
         mut near := false
@@ -4445,7 +4544,7 @@ fn Gui.pictures_near(self, limit int) Picked
                     hit = true
                     near = near_view(by, box_h.get(n) else 0.0, self.top, self.area_h)
                 else
-                    n = d.nodes[n].parent
+                    n = self.b.doc.nodes[n].parent
             if not hit
                 near = true
         if not near
@@ -4495,7 +4594,13 @@ fn Gui.refresh(mut self)
                 self.b.dark,
             )
             self.sheet_key = key
-        self.scene = gfx.layout_kept(
+        ## A load's first frame lays out the page's top, two windows deep,
+        ## and the next refresh the whole page (`gfx.layout_cut`).
+        mut cut := -1.0
+        if self.b.loading() and self.b.ld.painted and not self.b.ld.laid
+            cut = self.top + 2.0 * high
+            self.b.ld.laid = true
+        self.scene = gfx.layout_cut(
             self.b.doc,
             self.b.url,
             self.area_w,
@@ -4506,7 +4611,11 @@ fn Gui.refresh(mut self)
             self.meas,
             self.b.editing(),
             mut self.casc,
+            cut,
         )
+        self.partial = self.scene.cut
+        if self.partial
+            tally(self.b.perf, "layouts.cut", 1)
         spent(self.b.perf, "layout.pixels", t_pixels)
         self.b.pixel_ms = time.now_ms() - t_pixels
         tally(self.b.perf, "layouts.pixels", 1)
@@ -5442,7 +5551,14 @@ fn Garlic.new_tab(mut self)
 
 ## The shown tab's page, or tab `k`'s, as the strip lists it.
 fn Garlic.item(self, k int) chrome.Item
-    t := if k == self.cur then self.g else self.tabs[k]
+    ## The tab is read in place: binding it to a name would copy the whole
+    ## tab (its page, scene and engine) for every frame.
+    if k == self.cur
+        return self.item_of(self.g, true)
+    self.item_of(self.tabs[k], false)
+
+## The strip's item for tab `t`, the shown one when `shown`.
+fn Garlic.item_of(self, t Gui, shown bool) chrome.Item
     mut it := chrome.Item(
         ## A page without a title (or still loading) goes by its address.
         title: if t.b.pg.title != "" then t.b.pg.title else chrome.pretty(t.b.url).0,
@@ -5451,7 +5567,7 @@ fn Garlic.item(self, k int) chrome.Item
         icon_w: 0,
         icon_h: 0,
         icon_data: "",
-        loading: k == self.cur and self.load_next != "",
+        loading: shown and self.load_next != "",
     )
     if bm := self.icons.get(t.icon)
         if bm.w > 0
@@ -5737,10 +5853,11 @@ fn Garlic.load_step(mut self)
 ## batch that was left goes.
 fn Garlic.take_fetched(mut self)
     for f in self.g.b.bg.take()
-        if self.g.b.got_scripts(f) or self.g.got_pictures(f)
+        if self.g.b.got_scripts(f) or self.g.got_pictures(f) or self.g.b.got_fonts(f)
             continue
         for k in 0..self.tabs.len()
-            if k != self.cur and (self.tabs[k].b.got_scripts(f) or self.tabs[k].got_pictures(f))
+            if k != self.cur
+                and (self.tabs[k].b.got_scripts(f) or self.tabs[k].got_pictures(f) or self.tabs[k].b.got_fonts(f))
                 break
 
 ## Starts the pictures' steps again when the page was scrolled about a
@@ -5862,12 +5979,14 @@ fn Garlic.theme(self) chrome.Theme
     if self.g.b.dark then chrome.dark() else chrome.light()
 
 ## Puts every tab and the chrome in the dark (`dark`) or light colour scheme.
+## The page is laid out again by the update's own `refresh`, which waits for
+## the page area's size: the host's appearance event comes before it, and
+## a layout here would be one at a guessed size.
 fn Garlic.set_dark(mut self, dark bool)
     self.g.b.set_dark(dark)
     for k in 0..self.tabs.len()
         if k != self.cur
             self.tabs[k].b.set_dark(dark)
-    self.g.refresh()
 
 ## The chrome: one canvas with the tabs, the toolbar and any infobar.
 fn Garlic.chrome_node(self) app.Node
@@ -5899,6 +6018,12 @@ impl app.App for Garlic
             self.start_load("first")
 
     fn update(mut self, ev app.Event)
+        ## The rest of a page whose first frame showed only its top is laid
+        ## out before anything else, so the page's scripts measure it whole.
+        if self.g.partial
+            self.g.partial = false
+            self.g.scene_stamp = -1
+            self.g.refresh()
         self.want = ""
         self.g.b.pump()
         self.g.sent = self.g.sent.union(self.g.fresh)
@@ -6236,7 +6361,12 @@ fn to_app(op draw.Op, g Gui) app.Op
             ## A picture still to come: a placeholder of the room it keeps.
             ## Once the steps are done, one that never came is drawn as before;
             ## one waiting for a scroll to bring it near keeps its placeholder.
-            if g.b.lazy_pics and (g.b.pics_due or g.b.pics_left) and not g.b.sizes.contains(src)
+            ## Pictures the layout drew itself (an inline `<svg>`, a mask) are
+            ## in `bits` already and never wait.
+            if not g.b.bits.contains(src)
+                and g.b.lazy_pics
+                and (g.b.pics_due or g.b.pics_left)
+                and not g.b.sizes.contains(src)
                 return app.draw_rect(x, y, w, h, PICTURE_PLACEHOLDER)
             bm := g.b.bits.get(src) else return app.Op.Pic(x: x, y: y, w: w, h: h, src: src)
             app.Op.Bitmap(
@@ -6459,6 +6589,9 @@ fn op_line(op draw.Op) str
         ) => "str {x.round()},{y.round()} {font.replace(" ", "_")} {size.round()} #{fg.to_hex().pad_left(6, '0')}{if bold then " bold" else ""} {t}"
         Pic(x, y, w, h, src) => "pic {x.round()},{y.round()} {w.round()}x{h.round()} {src}"
 
+## The most pictures `--pixels-dump` fetches for a page.
+DUMP_PICTURES := 240
+
 ## `--pixels-dump`: the pixel layout of the page, one operation per line,
 ## after the canvas colour and height. `--boxes-dump` prints the element boxes
 ## (`box_line`) instead, and both flags print both, ops first.
@@ -6473,6 +6606,23 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
         mut b.sizes,
         mut b.bits,
     )
+    ## The rest, as the window fetches them a batch per step after its
+    ## first frame (`Browser.picture_step`), up to `DUMP_PICTURES` in all.
+    mut taken := images.MAX_IMAGES
+    while taken < DUMP_PICTURES
+        n := images.prefetch_some(
+            b.doc,
+            page.base_of(b.doc, b.url),
+            b.url,
+            b.cj,
+            image_options(),
+            mut b.sizes,
+            mut b.bits,
+            images.MAX_IMAGES,
+        )
+        if n == 0
+            break
+        taken += n
     spent(b.perf, "fetch.images", t_images)
     t_pixels := time.now_ms()
     mut s := b.lay_pixels(width)

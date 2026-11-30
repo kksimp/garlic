@@ -292,6 +292,12 @@ USED := {
     "text-indent",
     "column-width",
     "-webkit-line-clamp",
+    "box-shadow",
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
     "scrollbar-gutter",
     "direction",
 }
@@ -649,37 +655,42 @@ fn file_rule(mut s Sheet, k int)
     if keys.len() == 0
         s.general.push(k)
     for key in keys
-        if rest := key.strip_prefix("#")
-            s.by_id.push(rest, k)
-        elif rest := key.strip_prefix(".")
-            s.by_class.push(rest, k)
+        if key.0 == KEY_ID
+            s.by_id.push(key.1, k)
+        elif key.0 == KEY_CLASS
+            s.by_class.push(key.1, k)
         else
-            s.by_tag.push(key, k)
+            s.by_tag.push(key.1, k)
 
-## The index keys of compound `c`: `#id`, `.class` or a type, one of them;
-## else those of its first `:is()`/`:where()` list (such as `:is(h1, .x)`
-## or a nested `&` rule's `:is(parent)`) when every alternative's
-## rightmost compound has one; else none. A rule filed twice is only
-## tried twice.
-fn index_keys(c Compound) List[str]
+KEY_TAG := 0
+KEY_ID := 1
+KEY_CLASS := 2
+
+## The index keys of compound `c`, as (`KEY_ID`, `KEY_CLASS` or `KEY_TAG`,
+## name): its id, class or type, one of them; else those of its first
+## `:is()`/`:where()` list (such as `:is(h1, .x)` or a nested `&` rule's
+## `:is(parent)`) when every alternative's rightmost compound has one; else
+## none. A rule filed twice is only tried twice. The kind is apart from the
+## name, so filing cuts no prefix off a string.
+fn index_keys(c Compound) List[(int, str)]
     if c.ids.len() > 0
-        return ["#{c.ids[0]}"]
+        return [(KEY_ID, c.ids[0])]
     if c.classes.len() > 0
-        return [".{c.classes[0]}"]
+        return [(KEY_CLASS, c.classes[0])]
     if c.tag != ""
-        return [c.tag]
+        return [(KEY_TAG, c.tag)]
     for alt in c.alts
         if alt.negate or alt.context
             continue
-        mut keys := List[str]()
+        mut keys := List[(int, str)]()
         for sel in alt.sels
             n := sel.parts.len() - 1
             if sel.parts[n].ids.len() > 0
-                keys.push("#{sel.parts[n].ids[0]}")
+                keys.push((KEY_ID, sel.parts[n].ids[0]))
             elif sel.parts[n].classes.len() > 0
-                keys.push(".{sel.parts[n].classes[0]}")
+                keys.push((KEY_CLASS, sel.parts[n].classes[0]))
             elif sel.parts[n].tag != ""
-                keys.push(sel.parts[n].tag)
+                keys.push((KEY_TAG, sel.parts[n].tag))
             else
                 return []
         return keys
@@ -1242,7 +1253,9 @@ pub fn declarations(body str) List[Decl]
                 value = value.slice(0, bang).trim()
         if name.starts_with("--")
             out.push(Decl(name, value: lower_outside(value), important))
-        else
+        elif value != ""
+            ## An empty value is invalid and dropped (CSS Syntax 3 §5.4.6;
+            ## a custom property's may be empty).
             out.extend(expand(name, lower_outside(value), important))
     out
 
@@ -1329,7 +1342,9 @@ fn parse_selector(text str) Selector?
                 ## `S::slotted(X)` (CSS Scoping 1 §3.2.2): X, an element
                 ## assigned to a slot that is S (any slot when S is empty),
                 ## kept as S, a "slotted" link, then X.
-                at := word.to_lower().find("::slotted(")
+                ## Lowered only when it has a pseudo-element: most words
+                ## have none.
+                at := if word.contains("::") then word.to_lower().find("::slotted(") else none
                 if w := at
                     if not word.ends_with(")")
                         return none
@@ -2482,6 +2497,13 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
         "left",
     ])
 
+@test fn css_drops_a_declaration_with_an_empty_value()
+    ## A frozen page's serialized `border-left-style: ;` (a shorthand that
+    ## held a `var()`) must not give the left border a style.
+    got := declarations("border-left-style: ; border-width: 0 0 0 1px; --e: ")
+    assert(not [x.name for x in got].contains("border-left-style"))
+    assert([x.name for x in got].contains("--e"))
+
 @test fn css_dynamic_pseudo_classes_parse_and_never_match()
     sheet := parse(
         ".j:not(:focus) \{ display: none } a:hover \{ color: red } a:focus-visible, p \{ color: blue } .k:not(.m:hover) \{ color: green }",
@@ -2811,14 +2833,15 @@ pub struct FontFace
 ## (inside `@media` and `@supports` too).
 pub fn font_faces(src str) List[FontFace]
     mut out := List[FontFace]()
-    if not src.to_lower().contains("@font-face")
+    ## A byte scan, not a lowered copy of the whole sheet: most sheets have
+    ## no `@font-face` rule.
+    if not has_font_face(src)
         return out
     cs := strip_comments(src).chars()
-    low := cs.join("").to_lower().chars()
     mut i := 0
     n := cs.len()
     while i + 10 < n
-        if low[i] == '@' and low[i + 1..i + 10].join("") == "font-face"
+        if cs[i] == '@' and font_face_at(cs, i + 1)
             mut j := i + 10
             while j < n and cs[j] != '{'
                 j += 1
@@ -2831,6 +2854,38 @@ pub fn font_faces(src str) List[FontFace]
         else
             i += 1
     out
+
+## Whether `cs` spells `font-face` from `at`, in any case.
+fn font_face_at(cs List[char], at int) bool
+    for k in 0..FONT_FACE_WORD.len()
+        c := cs[at + k]
+        if c != FONT_FACE_WORD[k] and c != FONT_FACE_WORD[k].to_upper()
+            return false
+    true
+
+FONT_FACE_WORD := ['f', 'o', 'n', 't', '-', 'f', 'a', 'c', 'e']
+
+## Whether sheet text `src` has `@font-face` in it, in any case (CSS Syntax
+## 3 §5.4.2: at-rule names are ASCII case-insensitive).
+fn has_font_face(src str) bool
+    b := src.to_bytes()
+    n := b.len()
+    mut i := 0
+    for x in b
+        if x == 64 and i + 10 <= n and font_face_bytes(b, i + 1)
+            return true
+        i += 1
+    false
+
+## Whether `b` spells `font-face` from `at`, in any ASCII case (`| 32`
+## lowers a letter and keeps `-`).
+fn font_face_bytes(b bytes, at int) bool
+    for k in 0..FONT_FACE_LOW.len()
+        if (b[at + k].to_int() | 32) != FONT_FACE_LOW[k]
+            return false
+    true
+
+FONT_FACE_LOW := [102, 111, 110, 116, 45, 102, 97, 99, 101]
 
 fn font_face(body str) FontFace?
     mut f := FontFace(
@@ -2917,6 +2972,12 @@ fn hex_val(s str) int
         d := ch.to_digit(16) else return v
         v = v * 16 + d
     v
+
+@test fn font_face_is_found_in_any_case_and_only_after_an_at()
+    assert(has_font_face("a \{} @font-face \{}"))
+    assert(has_font_face("é@FONT-Face\{"))
+    assert(not has_font_face("@media \{} font-face"))
+    assert(not has_font_face("@font-fac"))
 
 @test fn font_face_rules_give_family_sources_weights_and_ranges()
     fs := font_faces("@media screen \{ @font-face \{ font-family: 'Inter Var'; src: url(/f/inter.woff2) format('woff2'), url(\"/f/inter.woff\") format(\"woff\"); font-weight: 100 900; font-style: normal; unicode-range: U+0000-00FF, U+4?? } } p \{ color: red }")
