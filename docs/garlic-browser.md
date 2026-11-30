@@ -557,6 +557,13 @@ module lays the document out in CSS pixels, with no cells:
   `background-size`, `background-position` and `background-repeat` (whole tiles only; `cover` is stretched,
   since `draw.Op` has no clip); its picture is fetched after the first layout (`Scene.wants`) and the page is
   laid out again. A `mask-image` icon is its picture's alpha in the background colour (`images.mask_key`).
+  A `linear-gradient` first layer is drawn as at most 96 bands along its nearest axis (`gfx.gradient_bands`;
+  no rounding), `box-shadow` as four fading rings under the box, a transparent border keeps its width and
+  draws nothing. An inline `<svg>` takes the page CSS of its shapes (`fill`, `stroke`, `fill-rule`,
+  `display`; `images.svg_render_styled`), and `fill-rule: evenodd` is honoured. `rem` is the root element's
+  font size; `env(safe-area-inset-*)` is 0. A custom property declared `initial`, or a missing one with no
+  fallback, is invalid and drops the declaration; custom properties may name each other in any order.
+  Row flex items with `height: auto` stretch to their line (`Ctx.stretch_paint`).
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Output**: `draw.Op.Str`/`Pic`/`Rect` in page pixels plus a rectangle for
