@@ -455,7 +455,14 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   and key events, or `composed: true`) leave it through the host, with
   `target` retargeted to the host outside. Declarative roots the parser
   attached are taken on at load (`Vm.adopt_shadow`). Not yet: manual slot
-  assignment, `slotchange`, `ShadowRoot.styleSheets`, `adoptedStyleSheets`.
+  assignment, `slotchange`, `ShadowRoot.styleSheets`. `adoptedStyleSheets`
+  is an accessor on `Document.prototype` and `ShadowRoot.prototype`, as in
+  Chrome (so lit adopts one sheet per component instead of writing a
+  `<style>` into each instance); it takes constructed sheets only, and each
+  change to the list, or to a sheet in it, sends the sheets' text and a key
+  naming them (sheet and version) to Garlic once per microtask
+  (`__adoptSheets`, logged as an `adopt_sheets` change no MutationObserver
+  sees).
 - The window's named properties (HTML §7.2.2.3): a name no script declared
   finds the element with that id. Text and comments have
   `next/previousElementSibling` and `remove`/`before`/`after`/
@@ -665,8 +672,11 @@ it comes later for speed, and these frames will move onto it).
   root element's are the window's. `offsetTop`/`offsetLeft` are from the
   page, as if `body` were every element's `offsetParent`. The virtual
   clock stands still in a script, so an idle deadline's `timeRemaining()`
-  drops 0.1 ms per call from 50 ms. A constructed `CSSStyleSheet` holds
-  rules but applies nowhere (`adoptedStyleSheets` is not applied).
+  drops 0.1 ms per call from 50 ms. A constructed `CSSStyleSheet` keeps
+  the text `replace`/`replaceSync` gave it (without `@import` rules) and
+  splits it into rules only when a script reads `cssRules` or inserts or
+  deletes one. A tagged template site gives the same strings object every
+  time it runs (§13.2.8.4), which lit's template cache needs.
   Namespaces are not stored per node: an element is SVG inside `<svg>`
   (up to `foreignObject`), MathML inside `<math>`, or what
   `createElementNS` gave it; SVG elements get `SVGElement` prototypes and
@@ -921,6 +931,12 @@ What a 12,700-line AIL program ran into, for the language's designers:
 - A program rooted at `tools/garlic` can't load `tools/garlic/js/vm`, whose
   files `use syntax` relative to their own root; `tools/garlic/js` is a
   package (`ail.pkg`) that Garlic declares as a dependency instead.
+- Two copies of one `Value.Num(NaN)` compare equal with `==` (the enum's
+  equality takes the shared box for equal values; a fresh `Num(nan)` is
+  unequal, as `trait.auto.1` says). Strict equality (`===`, `!==`, `switch`
+  cases, `indexOf`) goes through `interp.strict_eq`, which compares the
+  numbers. Cloudflare's challenge VM leaves its loop on `x !== x` and threw
+  "Uncaught Error" on every stackoverflow load until 2026-11-30.
 - The rest was direct: `T ! E` with `?` makes "first error stops the parse"
   a one-character cost per call.
 
