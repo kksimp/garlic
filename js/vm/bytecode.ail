@@ -260,8 +260,17 @@ pub struct FnSlot
 ## A scope the compiler saw around a function: its `Env` holds `names` in order.
 pub struct SChain
     pub names List[str]
+    ## Each name's position in `names` (the first, for a repeated name).
+    pub at Map[str, int]
     pub kinds List[int]
     pub parent ref SChain?
+
+fn index_names(names List[str]) Map[str, int]
+    mut at := Map[str, int]()
+    for j in 0..names.len()
+        if not at.contains(names[j])
+            at[names[j]] = j
+    at
 
 pub fn new_slot() ref FnSlot
     ref FnSlot(state: SLOT_NEW, code: none, chain: none, why: "")
@@ -539,10 +548,14 @@ fn Scan.func(mut self, f syntax.Func, self_named bool)
     self.fn_depth -= 1
     self.depth -= 1
     own := top_names(f, self_named)
+    # Each name once: the levels above filter what is kept again.
     mut kept := List[str]()
+    mut seen := Set[str]()
     for i in mark..self.refs.len()
-        if not own.contains(self.refs[i])
-            kept.push(self.refs[i])
+        n := self.refs[i]
+        if not own.contains(n) and not seen.contains(n)
+            seen.add(n)
+            kept.push(n)
     while self.refs.len() > mark
         self.refs.pop()
     self.refs.extend(kept)
@@ -590,22 +603,27 @@ fn top_names(f syntax.Func, self_named bool) Set[str]
 ## The `var` names of a body (§8.2.6 VarDeclaredNames, without nested
 ## functions), with sloppy block functions (Annex B.3.2) when `annex`.
 fn collect_vars(body List[syntax.Stmt], annex bool, mut out List[str])
+    mut all := List[str]()
     for s in body
-        collect_vars_stmt(s, true, annex, mut out)
+        collect_vars_stmt(s, true, annex, mut all)
+    mut seen := Set[str]()
+    for n in out
+        seen.add(n)
+    for n in all
+        if not seen.contains(n)
+            seen.add(n)
+            out.push(n)
 
 fn collect_vars_stmt(s syntax.Stmt, top bool, annex bool, mut out List[str])
     match s
         Var(d) =>
             if d.kind == "var"
                 for x in d.decls
-                    for n in pattern_names(x.target)
-                        if not out.contains(n)
-                            out.push(n)
+                    out.extend(pattern_names(x.target))
         FuncDecl(f) =>
             if not top and annex
                 if n := f.name
-                    if not out.contains(n)
-                        out.push(n)
+                    out.push(n)
         If(_, yes, no, _) =>
             collect_vars_stmt(yes, false, annex, mut out)
             if n := no
@@ -835,6 +853,8 @@ fn ident_of(e syntax.Expr) str?
 ## A scope while compiling: its bindings and where each lives.
 struct CScope
     names List[str]
+    ## Each name's position in `names`.
+    at Map[str, int]
     kinds List[int]
     ## The register of each binding, or -1 when it is in the scope's `Env`.
     regs List[int]
@@ -846,6 +866,10 @@ struct CScope
     materialized bool
     layout int
     reg_mark int
+    ## `chain_here`'s link for this scope, kept while its names and its
+    ## parent link stay the same (a big function makes thousands of closures).
+    memo ref SChain?
+    memo_n int
 
 ## Where a `break` or `continue` goes.
 struct Jumps
@@ -886,6 +910,8 @@ struct Gen
     top int
     nregs int
     captured Set[str]
+    ## How many bindings of the open scopes live in each register.
+    bound List[int]
     chain ref SChain?
     strict bool
     is_arrow bool
@@ -912,6 +938,7 @@ fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured
         top: 0,
         nregs: 0,
         captured: captured,
+        bound: [],
         chain: chain,
         strict: strict,
         is_arrow: is_arrow,
@@ -987,6 +1014,7 @@ fn Gen.ic(mut self) int
 fn new_cscope(mark int) CScope
     CScope(
         names: [],
+        at: Map[str, int](),
         kinds: [],
         regs: [],
         slots: [],
@@ -994,6 +1022,8 @@ fn new_cscope(mark int) CScope
         materialized: false,
         layout: -1,
         reg_mark: mark,
+        memo: none,
+        memo_n: -1,
     )
 
 ## Flags of a binding's `Env` slot when its scope is entered (props.ail READY, MUTABLE).
@@ -1008,16 +1038,20 @@ fn entry_flags(kind int) int
 ## `Env` when something the tree walker runs can see it. Returns its index.
 fn Gen.declare(mut self, name str, kind int, reg int) int
     k := self.scopes.len() - 1
-    for i in 0..self.scopes[k].names.len()
-        if self.scopes[k].names[i] == name
-            return i
+    if i := self.scopes[k].at.get(name)
+        return i
+    self.scopes[k].at[name] = self.scopes[k].names.len()
     self.scopes[k].names.push(name)
     self.scopes[k].kinds.push(kind)
     if self.captured.contains(name)
         self.scopes[k].regs.push(-1)
         self.scopes[k].slots.push(self.scopes[k].slots.len())
     else
-        self.scopes[k].regs.push(if reg >= 0 then reg else self.temp())
+        r := if reg >= 0 then reg else self.temp()
+        self.scopes[k].regs.push(r)
+        while self.bound.len() <= r
+            self.bound.push(0)
+        self.bound[r] += 1
         self.scopes[k].slots.push(-1)
     self.scopes[k].inited.push(kind != K_LET and kind != K_CONST and kind != K_CLASS)
     self.scopes[k].names.len() - 1
@@ -1048,6 +1082,9 @@ fn Gen.pop_scope(mut self)
     if self.scopes[k].materialized
         self.menv -= 1
     self.top = self.scopes[k].reg_mark
+    for r in self.scopes[k].regs
+        if r >= 0
+            self.bound[r] -= 1
     self.scopes.pop()
 
 fn Gen.resolve(self, name str) Res
@@ -1061,44 +1098,41 @@ fn Gen.resolve_from(self, name str, start int) Res
             depth += 1
     mut i := start
     while i >= 0
-        n := self.scopes[i].names.len()
-        for j in 0..n
-            if self.scopes[i].names[j] == name
-                kind := self.scopes[i].kinds[j]
-                if self.scopes[i].regs[j] >= 0
-                    return Res(
-                        kind: 0,
-                        reg: self.scopes[i].regs[j],
-                        depth: 0,
-                        idx: 0,
-                        bkind: kind,
-                        checked: not self.scopes[i].inited[j],
-                    )
+        if j := self.scopes[i].at.get(name)
+            kind := self.scopes[i].kinds[j]
+            if self.scopes[i].regs[j] >= 0
                 return Res(
-                    kind: 1,
-                    reg: -1,
-                    depth: depth,
-                    idx: self.scopes[i].slots[j],
+                    kind: 0,
+                    reg: self.scopes[i].regs[j],
+                    depth: 0,
+                    idx: 0,
                     bkind: kind,
-                    checked: kind == K_LET or kind == K_CONST or kind == K_CLASS,
+                    checked: not self.scopes[i].inited[j],
                 )
+            return Res(
+                kind: 1,
+                reg: -1,
+                depth: depth,
+                idx: self.scopes[i].slots[j],
+                bkind: kind,
+                checked: kind == K_LET or kind == K_CONST or kind == K_CLASS,
+            )
         if self.scopes[i].materialized
             depth += 1
         i -= 1
     mut c := self.chain
     while true
         node := c else break
-        for j in 0..node.names.len()
-            if node.names[j] == name
-                kind := node.kinds[j]
-                return Res(
-                    kind: 1,
-                    reg: -1,
-                    depth: depth,
-                    idx: j,
-                    bkind: kind,
-                    checked: kind == K_LET or kind == K_CONST or kind == K_CLASS,
-                )
+        if j := node.at.get(name)
+            kind := node.kinds[j]
+            return Res(
+                kind: 1,
+                reg: -1,
+                depth: depth,
+                idx: j,
+                bkind: kind,
+                checked: kind == K_LET or kind == K_CONST or kind == K_CLASS,
+            )
         depth += 1
         c = node.parent
     Res(kind: 2, reg: -1, depth: depth, idx: 0, bkind: K_VAR, checked: false)
@@ -1107,24 +1141,34 @@ fn Gen.resolve_from(self, name str, start int) Res
 fn Gen.mark_inited(mut self, name str)
     mut i := self.scopes.len() - 1
     while i >= 0
-        for j in 0..self.scopes[i].names.len()
-            if self.scopes[i].names[j] == name
-                self.scopes[i].inited[j] = true
-                return
+        if j := self.scopes[i].at.get(name)
+            self.scopes[i].inited[j] = true
+            return
         i -= 1
 
 ## The compiled scopes around a function made here, innermost first.
-fn Gen.chain_here(self) ref SChain?
+fn Gen.chain_here(mut self) ref SChain?
     mut out := self.chain
     for k in 0..self.scopes.len()
         if self.scopes[k].materialized
-            mut names := List[str]()
-            mut kinds := List[int]()
-            for j in 0..self.scopes[k].names.len()
-                if self.scopes[k].regs[j] < 0
-                    names.push(self.scopes[k].names[j])
-                    kinds.push(self.scopes[k].kinds[j])
-            out = ref SChain(names: names, kinds: kinds, parent: out)
+            n := self.scopes[k].names.len()
+            mut hit := false
+            if self.scopes[k].memo_n == n
+                if m := self.scopes[k].memo
+                    if m.parent == out
+                        out = m
+                        hit = true
+            if not hit
+                mut names := List[str]()
+                mut kinds := List[int]()
+                for j in 0..n
+                    if self.scopes[k].regs[j] < 0
+                        names.push(self.scopes[k].names[j])
+                        kinds.push(self.scopes[k].kinds[j])
+                c := ref SChain(names: names, at: index_names(names), kinds: kinds, parent: out)
+                self.scopes[k].memo = c
+                self.scopes[k].memo_n = n
+                out = c
     out
 
 # ---------------------------------------------------------- names
@@ -1371,11 +1415,7 @@ fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
 
 ## Whether register `r` belongs to a variable (not a temporary).
 fn Gen.is_binding_reg(self, r int) bool
-    for k in 0..self.scopes.len()
-        for j in 0..self.scopes[k].regs.len()
-            if self.scopes[k].regs[j] == r
-                return true
-    false
+    r >= 0 and r < self.bound.len() and self.bound[r] > 0
 
 ## An expression whose value is not used.
 fn Gen.effect(mut self, e syntax.Expr) ! Refused
@@ -1783,7 +1823,8 @@ fn Gen.closure(mut self, f syntax.Func, kind str, d int, home int)
 fn Gen.make_closure(mut self, f syntax.Func, kind str, d int, home int, named bool)
     mut chain := self.chain_here()
     if named
-        chain = ref SChain(names: [f.name else ""], kinds: [K_CONST], parent: chain)
+        own := f.name else ""
+        chain = ref SChain(names: [own], at: index_names([own]), kinds: [K_CONST], parent: chain)
     slot := ref FnSlot(state: SLOT_NEW, code: none, chain: chain, why: "")
     self.sites.push(ref FnSite(func: f, kind: kind, slot: slot, named: named))
     if home >= 0
