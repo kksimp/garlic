@@ -5516,7 +5516,10 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         ## between them (CSS 2.1 §10.6.4): an absolute one waits for the
         ## late pass, which knows its containing block's height.
         hv := (cs.get("height") else "auto").trim()
-        spans_v := bx.top != none and bx.bottom != none and (hv == "auto" or hv == "") and not top_pc
+        spans_v := bx.top != none
+            and bx.bottom != none
+            and (hv == "auto" or hv == "")
+            and not top_pc
         anchored := not fixed and ((bx.bottom != none and bx.top == none) or top_pc or spans_v)
         if anchored != late
             return
@@ -6360,6 +6363,10 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.ay = saved_ay
             self.aw = saved_aw
     self.rtl = outer_rtl
+    if cuts and set_w != none
+        ## What a box that cuts its overflow holds reaches no further in a
+        ## measure than its own margin edge (CSS Overflow 3 §3).
+        self.reach = fmax(outer_reach, fmin(self.reach, left + border_w + bx.mr))
     if framed
         inner := fmax(self.reach, self.ops_right(o_start))
         self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
@@ -6411,16 +6418,21 @@ fn Ctx.str_w(
 
 fn Ctx.ops_right(mut self, o0 int) float
     mut r := 0.0
+    ## What a box that cuts its overflow holds counts up to its right edge
+    ## only, as in `Ctx.extent`.
+    mut edges := List[float]()
     for k in o0..self.ops.len()
+        cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
         match self.ops[k]
             Rect(_, _, _, _, _) => r = r
-            Str(x, _, t, font, size, _, bold, italic, _) => r = if x < SHRINK_W then fmax(
-                r,
+            Str(x, _, t, font, size, _, bold, italic, _) => r = if x < SHRINK_W then fmax(r, fmin(
                 x + self.str_w(k, x, t, font, size, bold, italic, false),
-            ) else r
-            Pic(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, x + w) else r
-            Clip(_, _, _, _) => r = r
-            Unclip => r = r
+                cut,
+            )) else r
+            Pic(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, fmin(x + w, cut)) else r
+            Clip(x, _, w, _) => edges.push(fmin(x + w, cut))
+            Unclip => if edges.len() > 0
+                edges.pop()
             Text(_, _, _, _, _, _, _) => r = r
     r
 
@@ -10452,3 +10464,47 @@ fn box_with_id(src str, width float, want str) List[float]
     assert_near(l1[0], 100.0, 0.5)
     assert_near(l2[0], 200.0, 0.5)
     assert_near(l1[1], i[1], 0.5)
+
+@test fn a_hidden_fixed_modal_spans_the_window_and_scales_its_dialog()
+    ## Stack Overflow's closed modals: `inset: 0`, a centred dialog moved
+    ## by `translate3d(0, 30%, 0)` and shrunk by `scale3d(0.6, ...)`.
+    src := "<body style='margin:0'><aside id=a style='display:flex;position:fixed;inset:0;align-items:center;justify-content:center;visibility:hidden'><div id=d style='width:400px;height:200px;transform:translate3d(0px, 30%, 0px) scale3d(0.6, 0.6, 0.6)'>x</div></aside></body>"
+    a := box_with_id(src, 1280.0, "a")
+    assert_eq(a[3], 800.0)
+    d := box_with_id(src, 1280.0, "d")
+    assert_eq(d[2], 240.0)
+    assert_eq(d[3], 120.0)
+    assert_eq(d[1], 400.0)
+
+@test fn a_transformed_box_holds_its_absolute_children()
+    src := "<body style='margin:0'><div style='width:300px;margin-left:100px;transform:scale(1)'><span id=c style='position:absolute;right:8px;top:0;width:20px;height:20px'></span></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "c")[0], 372.0)
+
+@test fn a_negative_margin_collapses_through_a_boxs_top()
+    src := "<body style='margin:0'><div style='height:50px'></div><div id=z><div></div><div style='margin-top:-26px;height:24px'>r</div></div></body>"
+    z := box_with_id(src, 1280.0, "z")
+    assert_eq(z[1], 24.0)
+    assert_eq(z[3], 24.0)
+
+@test fn a_hidden_input_is_no_flex_item()
+    src := "<body style='margin:0'><div style='display:flex;flex-direction:column'><div style='height:10px'></div><input type=hidden style='margin:5px'><div id=n style='height:10px'></div></div></body>"
+    assert_eq(box_with_id(src, 1280.0, "n")[1], 10.0)
+
+@test fn a_fixed_boxs_width_limits_are_of_the_window()
+    ## Stack Overflow's cookie banner: `width: 410px; max-width: calc(100% - 32px)`.
+    src := "<body style='margin:0'><div id=b style='position:fixed;bottom:16px;left:16px;width:410px;max-width:calc(100% - 32px);box-sizing:border-box;padding:24px'>text</div></body>"
+    assert_eq(box_with_id(src, 1280.0, "b")[2], 410.0)
+
+@test fn an_svg_keeps_its_width_in_a_shrinking_flex_line()
+    src := "<body style='margin:0'><div style='width:266px;display:flex'><div style='flex:1 1 auto;min-width:0'>Help me join Stack Overflow for Agents here. Read https://agents.stackoverflow.com/skill.md, then start onboarding.</div><button id=b style='padding:4px;border:0'><svg width='17' height='18' viewBox='0 0 17 18'><path d='M1 1h15v16H1z'></path></svg></button></div></body>"
+    assert(box_with_id(src, 1280.0, "b")[2] >= 25.0)
+
+@test fn a_flex_containers_bare_text_takes_its_line_height()
+    src := "<body style='margin:0'><div id=a style='display:flex;font-size:15px;line-height:1'>The Overflow Blog</div></body>"
+    assert_eq(box_with_id(src, 1280.0, "a")[3], 15.0)
+
+@test fn what_a_clipping_box_holds_does_not_widen_a_measure()
+    ## GitHub's repository sidebar: a 320 px pane with `overflow: auto`
+    ## holding a wider line, in a flex item sized by its content.
+    src := "<body style='margin:0'><div style='display:flex;width:1280px'><div style='flex:1 1 0px;min-width:1px'>main</div><div id=w style='display:flex'><div style='width:320px;overflow:auto'><div style='white-space:nowrap'>a very long line of text that runs past the pane's own right edge by far, far, far, far, far, far</div></div></div></div></body>"
+    assert(box_with_id(src, 1280.0, "w")[2] < 322.0)
