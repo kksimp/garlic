@@ -134,6 +134,9 @@ pub struct Parser
     depth int
     ## Parsing the Module goal (§16.2): strict, with `import` and `export`.
     module bool
+    ## Function bodies are skipped, to be parsed on their first call
+    ## (`parse_lazy`, `skip_body`).
+    lazy bool
     ## A module's top level has used `await` (top-level await).
     tla bool
     ## The names a module exports, to catch a repeat.
@@ -163,18 +166,40 @@ struct Body
 
 ## Parse a script (§16.1 Script).
 pub fn parse(source str) Program ! JsError
-    parse_goal(source, false)
+    parse_goal(source, false, false)
 
 ## Parse a module (§16.2 Module): strict code where `import` and `export`
 ## declarations stand and `await` is an operator at the top level.
 pub fn parse_module(source str) Program ! JsError
-    parse_goal(source, true)
+    parse_goal(source, true, false)
 
-fn parse_goal(source str, module bool) Program ! JsError
+## `parse` or `parse_module` with function bodies skipped (when `lazy`), each parsed on
+## the function's first call (`ready_body`), as a browser's pre-parser
+## does. A syntax error in a body is thrown by that call. If skipping
+## fails, the source is parsed in full, for the error it reports.
+pub fn parse_lazy(source str, module bool, lazy bool) Program ! JsError
+    if not lazy
+        return parse_goal(source, module, false)
+    if p := parse_goal(source, module, true)
+        return p
+    else _
+        return parse_goal(source, module, false)
+
+fn parse_goal(source str, module bool, lazy bool) Program ! JsError
+    mut p := new_parser(new_lexer(source), module, lazy)?
+    p.enter_scope(true)
+    p.next()?
+    body := p.statements_until_end("")?
+    for r in p.export_refs
+        if not p.scopes[0].names.contains(r.name)
+            return p.fail_at("Export '{r.name}' is not defined in module", r.pos)
+    Program(body: body.stmts, strict: body.strict, module: module, has_tla: p.tla)
+
+fn new_parser(lx Lexer, module bool, lazy bool) Parser ! JsError
     mut empty := new_lexer("")
     first := empty.next(false)?
-    mut p := Parser(
-        lx: new_lexer(source),
+    Parser(
+        lx: lx,
         tok: first,
         last_end: 0,
         ahead: [],
@@ -195,17 +220,11 @@ fn parse_goal(source str, module bool) Program ! JsError
         scopes: [],
         depth: 0,
         module: module,
+        lazy: lazy,
         tla: false,
         exported: Set[str](),
         export_refs: [],
     )
-    p.enter_scope(true)
-    p.next()?
-    body := p.statements_until_end("")?
-    for r in p.export_refs
-        if not p.scopes[0].names.contains(r.name)
-            return p.fail_at("Export '{r.name}' is not defined in module", r.pos)
-    Program(body: body.stmts, strict: body.strict, module: module, has_tla: p.tla)
 
 # ---- Tokens ----
 
@@ -1486,11 +1505,19 @@ fn Parser.arrow(
         self.declare_pat(r, "var")?
     mut body := List[Stmt]()
     mut value := none
-    if self.is_p("\{")
+    mut skipped := none
+    mut strict := self.strict
+    if self.lazy and self.is_p("\{")
+        skipped = self.skip_body(p, self.lazy_ctx(false, is_async))?
+    if s := skipped
+        self.next()?
+        strict = strict or s.use_strict
+    elif self.is_p("\{")
         self.next()?
         b := self.statements_until_end("}")?
         self.next()?
         body = b.stmts
+        strict = b.strict
     else
         value = self.assign(no_in)?
     f := Func(
@@ -1502,10 +1529,10 @@ fn Parser.arrow(
         is_arrow: true,
         is_async: is_async,
         is_gen: false,
-        strict: self.strict,
+        strict: strict,
         pos: p,
         text: self.source_since(p),
-        scope: func_scope(params, body, self.strict),
+        scope: skipped else func_scope(params, body, strict),
     )
     self.check_params(f, true)?
     self.leave_scope()
@@ -1541,6 +1568,8 @@ fn Parser.check_params(self, f Func, distinct bool) ! JsError
 
 ## The function's own body starts with a "use strict" directive.
 fn has_use_strict(f Func) bool
+    if f.scope.lazy
+        return f.scope.use_strict
     for s in f.body
         if not is_string_statement(s)
             return false
@@ -2220,24 +2249,35 @@ fn Parser.function_rest(mut self, name str?, p Pos) Func ! JsError
         self.declare_pat(prm, "var")?
     if r := rest
         self.declare_pat(r, "var")?
-    self.expect("\{")?
-    b := self.statements_until_end("}")?
-    self.next()?
+    mut skipped := none
+    if self.lazy and self.is_p("\{")
+        skipped = self.skip_body(p, self.lazy_ctx(self.in_gen, self.in_async))?
+    mut body := List[Stmt]()
+    mut strict := self.strict
+    if s := skipped
+        self.next()?
+        strict = strict or s.use_strict
+    else
+        self.expect("\{")?
+        b := self.statements_until_end("}")?
+        self.next()?
+        body = b.stmts
+        strict = b.strict
     f := Func(
         name: name,
         params: params,
         rest: rest,
-        body: b.stmts,
+        body: body,
         expr: none,
         is_arrow: false,
         is_async: false,
         is_gen: false,
-        strict: b.strict,
+        strict: strict,
         pos: p,
         text: self.source_since(p),
-        scope: func_scope(params, b.stmts, b.strict),
+        scope: skipped else func_scope(params, body, strict),
     )
-    if b.strict
+    if strict
         if n := name
             if n == "eval" or n == "arguments"
                 return self.fail_at("Unexpected eval or arguments in strict mode", p)

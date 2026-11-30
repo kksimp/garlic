@@ -109,8 +109,15 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                     slot.state = SLOT_REFUSED
                     return none
                 derived = i.derived
+            mut ready := fun
+            if fun.scope.lazy
+                # A syntax error in a lazy body is thrown by the tree walker's call.
+                if g := syntax.ready_body(fun)
+                    ready = g
+                else err
+                    return none
             t0 := if self.bc.debug then time.now_ms() else 0
-            if code := compile_function(fun, slot.chain, derived)
+            if code := compile_function(ready, slot.chain, derived)
                 if self.bc.debug and time.now_ms() - t0 > 20
                     io.eprint("bytecode: compiled {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col} in {time.now_ms() - t0} ms, {code.ops.len()} ops")
                 self.bc_install(code)
@@ -503,10 +510,13 @@ fn Vm.bc_assign_name(mut self, name str, v Value, env ref Env, strict bool) ! Th
     put_obj(self.global_obj, name, v, Obj(global_obj))?
 
 ## The list of a call's arguments, from `n` registers at `at`.
-fn arg_list(regs List[Value], at int, n int) List[Value]
+## Registers `at` to `at + n`, a call's arguments, read without copying
+## the registers.
+fn Vm.reg_args(self, at int, n int) List[Value]
+    # Element by element: a slice of the field copies the whole list first.
     mut out := List[Value]()
     for i in 0..n
-        out.push(regs[at + i])
+        out.push(self.lv_regs[at + i])
     out
 
 ## `a + b` past the number fast path.
@@ -656,7 +666,7 @@ fn Vm.bc_enter(
     for i in np..nregs
         self.lv_regs[nb + i] = Undef
     if flags.bit_and(MF_ARGS) != 0
-        self.lv_args = arg_list(self.lv_regs, f + 2, argc)
+        self.lv_args = self.reg_args(f + 2, argc)
     mut new_this := this_arg
     if not construct and flags.bit_and(MF_STRICT) == 0
         match this_arg
@@ -1218,6 +1228,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     if fast := array_fast_get(bv, kv)
                         self.lv_regs[base + self.bc_ops[pc + 1]] = fast
                         hit = true
+                elif tv := typed_of(bv)
+                    if i := num_index(kv)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = self.view_index_get(tv, i)
+                        hit = true
                 if hit
                     pc += 4
                 else
@@ -1236,7 +1250,18 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 bv := self.lv_regs[base + self.bc_ops[pc + 1]]
                 kv := self.lv_regs[base + self.bc_ops[pc + 2]]
                 v := self.lv_regs[base + self.bc_ops[pc + 3]]
-                if is_array_value(bv) and array_fast_set(bv, kv, v)
+                mut typed := false
+                if tv := typed_of(bv)
+                    if i := num_index(kv)
+                        typed = true
+                        if _ok := self.view_index_set(tv, i, v)
+                            pc += 4
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                if typed
+                    _ := 0
+                elif is_array_value(bv) and array_fast_set(bv, kv, v)
                     pc += 4
                 else
                     if key := self.to_key(kv)
@@ -1469,7 +1494,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a function")
                     throwing = true
                 else
-                    if v := self.call(fv, self.lv_regs[f + 1], arg_list(self.lv_regs, f + 2, argc))
+                    if v := self.call(fv, self.lv_regs[f + 1], self.reg_args(f + 2, argc))
                         self.lv_regs[base + self.bc_ops[pc + 1]] = v
                         pc += 5
                     else err
@@ -1537,11 +1562,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a constructor")
                     throwing = true
                 else
-                    if v := self.construct(
-                        fv,
-                        arg_list(self.lv_regs, f + 2, self.bc_ops[pc + 3]),
-                        fv,
-                    )
+                    if v := self.construct(fv, self.reg_args(f + 2, self.bc_ops[pc + 3]), fv)
                         self.lv_regs[base + self.bc_ops[pc + 1]] = v
                         pc += 5
                     else err
@@ -2037,8 +2058,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             # SUPERCALL d f argc n, SUPERCALLSPREAD d f n
             107 | 108 =>
                 f := base + self.bc_ops[pc + 2]
-                args := if op == 107 then arg_list(
-                    self.lv_regs,
+                args := if op == 107 then self.reg_args(
                     f + 2,
                     self.bc_ops[pc + 3],
                 ) else spread_list(self.lv_regs[f + 2])
