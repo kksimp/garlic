@@ -23,10 +23,12 @@ top PARITY_MAX_Y px, 6000 by default):
   blocks   % of Chromium's block-level boxes Garlic has with the same width and height, the same x offset
            in the parent, and the same gap to the previous sibling (or offset in the parent): one wrong
            height is charged to that block once, not to everything below it
-  look     first-viewport pictures at 32 x 20 RGB (40 px cells):
-           100 * max(0, 1 - D(garlic, chromium) / D(blank, chromium)); 0 is no better than an empty page
-           in Chromium's background colour. "-" without pictures (PARITY_SHOTS=0); `parity` is then the
-           mean of the other three.
+  look     first-viewport pictures at 32 x 20 RGB (40 px cells), the best over shifts of Garlic's
+           picture (LOOK_SHIFTS, 0.1 point per px): 100 * max(0, 1 - D(shift(garlic), chromium) /
+           max(D(blank, chromium), D(blank, garlic))); 0 is no better than an empty page in Chromium's
+           background colour. "-" without pictures (PARITY_SHOTS=0); `parity` is then the mean of the
+           other three. `look0`, printed beside it and not in `parity`, is the round-3 score: no shift,
+           D(blank, chromium) alone below. `--selftest` checks both on synthetic pages.
 Strict secondaries, always printed: `fold` and `placed` (% of Chromium's words at the same absolute place,
 in the first 800 px and on the whole page: the round-1 score), `p24` (`placed` at 24 px both ways, the
 round-1 tolerance) and `flow` (neighbouring words keep their offset).
@@ -372,22 +374,46 @@ def blocks_score(c_boxes, cb, gb, match):
 
 # ---- Pictures ------------------------------------------------------------------------------
 
+# Picture shifts `look` tries (dx, dy in px): a fine ring for a pixel or two of rounding, and the
+# proposal's coarse grid (look-metric.md) for rows a little out. Each px of shift costs 0.1 point.
+LOOK_SHIFTS = sorted({(dx, dy) for dx in (-4, -2, -1, 0, 1, 2, 4) for dy in (-4, -2, -1, 0, 1, 2, 4)}
+                     | {(dx, dy) for dx in (-20, 0, 20) for dy in range(-40, 41, 10)})
+
+
+def look_scores(ia, ib):
+    """(look0, look) of picture `ib` against Chromium's `ia`, both RGB at the same size."""
+    from PIL import Image
+    small = lambda im: im.resize((32, 20), Image.BOX)
+    dist = lambda x, y: sum(abs(p - q) for p, q in zip(x.tobytes(), y.tobytes()))
+    ta, tb = small(ia), small(ib)
+    bgc = max(ia.resize((320, 200)).getcolors(64000), key=lambda c: c[0])[1]
+    blank = Image.new("RGB", (32, 20), bgc)
+    dg, d0, dG = dist(tb, ta), dist(blank, ta), dist(blank, tb)
+    look0 = (100.0 if dg == 0 else 0.0) if d0 == 0 else 100.0 * max(0.0, 1.0 - dg / d0)
+    den = max(d0, dG)
+    if den == 0:
+        return round(look0, 1), 100.0
+    best = 100.0 * max(0.0, 1.0 - dg / den)
+    for dx, dy in LOOK_SHIFTS:
+        if dx == 0 and dy == 0:
+            continue
+        moved = Image.new("RGB", ib.size, bgc)
+        moved.paste(ib, (dx, dy))
+        best = max(best, 100.0 * max(0.0, 1.0 - dist(small(moved), ta) / den) - (abs(dx) + abs(dy)) / 10.0)
+    return round(look0, 1), round(max(best, 0.0), 1)
+
+
 def look(name, out, subject):
     a, b = f"{out}/{name}.chromium.png", f"{out}/{name}.{subject}.png"
     if not (os.path.exists(a) and os.path.exists(b) and os.path.getsize(b) > 0):
-        return None
+        return None, None
     try:
         from PIL import Image, ImageDraw
     except ImportError:
-        return None
+        return None, None
     ia, ib = Image.open(a).convert("RGB"), Image.open(b).convert("RGB")
     if ib.size != ia.size:
         ib = ib.resize(ia.size)
-    ta, tb = ia.resize((32, 20), Image.BOX), ib.resize((32, 20), Image.BOX)
-    bgc = max(ia.resize((320, 200)).getcolors(64000), key=lambda c: c[0])[1]
-    blank = Image.new("RGB", (32, 20), bgc)
-    dist = lambda x, y: sum(abs(p - q) for p, q in zip(x.tobytes(), y.tobytes()))
-    dg, d0 = dist(tb, ta), dist(blank, ta)
     if subject == "garlic":
         w, h = ia.size
         side = Image.new("RGB", (w * 2 + 12, h + 22), (255, 255, 255))
@@ -397,9 +423,38 @@ def look(name, out, subject):
         side.paste(ia, (0, 22))
         side.paste(ib, (w + 12, 22))
         side.save(f"{out}/{name}.side.jpg", quality=72)
-    if d0 == 0:
-        return 100.0 if dg == 0 else 0.0
-    return round(100.0 * max(0.0, 1.0 - dg / d0), 1)
+    return look_scores(ia, ib)
+
+
+def selftest():
+    """`look` forgives a shift of a pixel or two and `look0` does not; both stay low for a missing box,
+    a wrong colour or a blank page."""
+    from PIL import Image, ImageDraw
+    def page(bar=(20, 20, 20), box=True, ink=(200, 40, 40), dx=0, dy=0):
+        im = Image.new("RGB", (1280, 800), (255, 255, 255))
+        d = ImageDraw.Draw(im)
+        d.rectangle([0 + dx, 0 + dy, 1279 + dx, 59 + dy], fill=bar)
+        for k in range(14):   # lines of text: thin dark strokes
+            y = 120 + 22 * k + dy
+            d.rectangle([60 + dx, y, 60 + dx + 300 + 23 * (k % 5), y + 2], fill=(30, 30, 30))
+            d.rectangle([60 + dx, y + 6, 60 + dx + 240 + 31 * (k % 4), y + 7], fill=(30, 30, 30))
+        if box:
+            d.rectangle([700 + dx, 120 + dy, 1180 + dx, 460 + dy], fill=ink)
+        return im
+    ref = page()
+    got = {k: look_scores(ref, im) for k, im in {
+        "same": ref, "1px": page(dx=1, dy=1), "2px": page(dx=2, dy=2), "2px down": page(dy=2),
+        "no box": page(box=False), "wrong colour": page(ink=(40, 90, 200)),
+        "blank": Image.new("RGB", (1280, 800), (255, 255, 255))}.items()}
+    for k, v in got.items():
+        print(f"{k:<13} look0 {v[0]:>5.1f}  look {v[1]:>5.1f}")
+    ok = (got["same"] == (100.0, 100.0)
+          and all(got[k][1] >= 98.0 and got[k][0] < got[k][1] for k in ("1px", "2px", "2px down"))
+          and got["2px"][0] <= got["2px"][1] - 3.0
+          and all(max(got[k]) <= 70.0 for k in ("no box", "wrong colour"))
+          and got["blank"] == (0.0, 0.0))
+    print("look selftest " + ("ok" if ok else "FAILED"))
+    return ok
 
 
 def iou(a, b):
@@ -487,7 +542,7 @@ def score(name, out, subject="garlic"):
     cb = chromium_boxes(c)
     match = match_boxes(cb, g["boxes"]) if g["boxes"] else {}
     blocks, bparts = blocks_score(c.get("boxes", []), cb, g["boxes"], match) if g["boxes"] else (0.0 if any(b["d"] in BLOCKISH for b in c.get("boxes", [])) else None, {})
-    lk = look(name, out, subject)
+    lk0, lk = look(name, out, subject)
     parts = [f1, 100.0 * local / n if n else 0.0] + ([blocks] if blocks is not None else []) + ([lk] if lk is not None else [])
     cimgs = [(m["x"], m["y"], m["w"], m["h"]) for m in c.get("imgs", [])]
     err = ""
@@ -502,7 +557,7 @@ def score(name, out, subject="garlic"):
         "engine": c.get("engine", ""), "captured_at": c.get("captured_at", ""),
         "chromium_words": n, "garlic_words": len(gw),
         "parity": r1(sum(parts) / len(parts)), "parity3": r1(sum(parts[:3 if blocks is not None else 2]) / (3 if blocks is not None else 2)), "content": r1(f1), "recall": r1(rec), "precision": r1(prec),
-        "words": r1(100.0 * local / n) if n else 0.0, "blocks": blocks, "look": lk,
+        "words": r1(100.0 * local / n) if n else 0.0, "blocks": blocks, "look": lk, "look0": lk0,
         "fold": r1(100.0 * fold / foldn) if foldn else None, "placed": r1(100.0 * placed / n) if n else 0.0,
         "p24": r1(100.0 * p24 / n) if n else 0.0, "flow": r1(100.0 * flow / max(n - 1, 1)),
         "img": r1(100.0 * sum(1 for a in cimgs if any(iou(a, b) >= 0.5 for b in g["pics"])) / len(cimgs)) if cimgs else None,
@@ -587,7 +642,7 @@ def first_diff(name, out, limit=10, T=3.0):
 
 # ---- Rows ----------------------------------------------------------------------------------
 
-COLS = ["parity", "content", "words", "blocks", "look", "fold", "placed", "p24", "flow"]
+COLS = ["parity", "content", "words", "blocks", "look", "look0", "fold", "placed", "p24", "flow"]
 HEAD = f"{'site':<16}" + "".join(f"{k:>8}" for k in COLS) + "  words(c/g)  reference"
 
 
@@ -655,7 +710,9 @@ def runs(dirs):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[0] == "--head":
+    if a[0] == "--selftest":
+        sys.exit(0 if selftest() else 1)
+    elif a[0] == "--head":
         print(HEAD)
     elif a[0] == "--mean":
         suffix = ""

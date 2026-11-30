@@ -57,7 +57,33 @@ DuckSans), while Garlic loaded them; that cost mdn about 30 parity points. Pages
 | `content` | Is everything there, and nothing that should be hidden? | F1 of recall (Chromium's words Garlic draws) and precision (Garlic's words Chromium shows) |
 | `words` | Does each paragraph, cell and menu read and wrap the same? | % of Chromium's words at the same offset from the first word of their block (nearest non-inline ancestor); a one-word block is measured from the nearest enclosing block with more words. Blind to a shift from above, by design |
 | `blocks` | Are columns, cards and sections the same size and arrangement? | % of Chromium's block-level boxes Garlic has with the same width and height, x offset in the parent, and gap to the previous sibling (or offset in the parent): a wrong height is charged once |
-| `look` | Does it look like the page? | first viewport at 32 x 20 RGB: `100 * max(0, 1 - D(garlic, chromium) / D(blank, chromium))`, 0 = no better than an empty page in Chromium's background colour |
+| `look` | Does it look like the page? | first viewport at 32 x 20 RGB (40 px cells), the best over shifts of Garlic's picture: `100 * max(0, 1 - D(shift(garlic), chromium) / max(D(blank, chromium), D(blank, garlic))) - (\|dx\| + \|dy\|) / 10`. 0 = no better than an empty page in Chromium's background colour |
+
+`look` details (decided 2026-11-30, designer: keep the old score beside it):
+- **Shifts** (`LOOK_SHIFTS`): a fine ring (dx, dy in -4, -2, -1, 0, 1, 2, 4 px) for a pixel or two of
+  rounding, and a coarse grid (dx -20, 0, 20; dy -40 to 40 in 10 px steps) for rows a little out.
+  The gaps are filled with Chromium's background colour, and each px of shift costs 0.1 point.
+  Where things sit is scored by `fold`, `placed` and `p24`, so `look` scores paint (colours,
+  pictures, backgrounds, text ink), not layout a second time.
+- **Denominator** `max(D(blank, chromium), D(blank, garlic))`. Ink in the wrong place is no longer
+  charged twice past an empty page, and a page full of the wrong ink still scores about 0.
+- **`look0`** is the old score: `100 * max(0, 1 - D(garlic, chromium) / D(blank, chromium))`, with no
+  shift. It is printed for comparison and does not feed `parity`. A page whose paint is right but
+  40 px out scores 0 there.
+- **Check:** `python3 score.py --selftest` scores synthetic pages:
+
+| case | look0 | look |
+|---|---|---|
+| identical | 100 | 100 |
+| shifted 1 px both ways | 97.9 | 99.8 |
+| shifted 2 px both ways | 95.7 | 99.5 |
+| missing box | 46.5 | 46.5 |
+| box in the wrong colour | 59.2 | 59.2 |
+| blank page | 0 | 0 |
+
+Rejected: SSIM (ignores colour, adds a dependency), a coarser 16 x 10 grid (hides small paint
+errors too), and the sum `d0 + dG` as the denominator (it gives a wrong page 20-41 points). See
+`/mnt/project-files/garlic/parity/look-metric.md` for the measurements.
 
 Strict secondaries, always printed: `fold` and `placed` (% of words at the same absolute place, first
 800 px and whole page; `placed` is the round-1 score with tight tolerances), `p24` (`placed` at 24 px both
