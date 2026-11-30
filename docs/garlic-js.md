@@ -31,7 +31,7 @@ did.
    iterators, `Promise` with a microtask queue, generators (`yield`,
    `yield*`, `return`, `throw`), `async` functions and arrows, `await`,
    async generators, `for await`, and `for-of` that steps its iterator and
-   closes it on `break`. Still to come: a bytecode compiler for speed.
+   closes it on `break`. A bytecode compiler runs hot code (see The interpreter).
 5. **ES modules** (done): `import`/`export`, `import.meta`, `import()`,
    top-level `await`, JSON modules (`with {type: "json"}`), and
    `<script type="module">` with defer order, `nomodule`, and a module map
@@ -202,9 +202,64 @@ printing. The interpreter will use it too.
 
 ## The interpreter
 
-**It walks the tree.** Slice 4 adds a bytecode compiler; walking the tree
-first gave a correct reference to test that compiler against, the way the
+**It walks the tree, and compiles hot code to bytecode.** Walking the tree
+first gave a correct reference to test the compiler against, the way the
 Rust interpreter is AIL's oracle (ADR 0032).
+
+**The bytecode** (`vm/bytecode.ail` compiles, `vm/exec.ail` runs; on by
+default, `--no-bytecode` turns it off). A function is compiled on its first
+call, a script before it runs; what the compiler refuses runs on the tree
+walker as before, so correctness never depends on it.
+- *Instructions* are a flat `List[int]` (opcode, then operands) in a
+  `ref BCode`, with constants, property names and inline caches beside it.
+  Operands are registers of a frame: one shared `List[Value]` per run, a
+  frame owning `[base, base + nregs)`.
+- *Scopes are resolved when compiling.* A binding no nested function and no
+  fallback reads lives in a register. A captured one lives in a slot of a
+  scope `Env` made with a fixed layout, so it is read by (depth, index) with
+  no name search, while the tree walker still finds it by name (the `Vars`
+  keep names). A function made by compiled code keeps the compile-time chain
+  of the scopes around it (`SChain`), so its free names resolve to slots
+  too; what is beyond the chain (the global scope, a tree-walked parent) is
+  looked up by name, globals through a cache. A leaf function makes no
+  `Env` at all.
+- *Calls between compiled functions*, and `new` of a compiled constructor,
+  push a frame in the same loop: no native recursion, no argument list.
+  The loop's state (registers, frames, the running frame) lives in the
+  `Vm`'s `lv_` fields, read through `self`, so the dispatch loop carries
+  only `pc` and `base`; a run inside a run (a built-in calling back)
+  stacks its frame on the same registers and restores the state after.
+  Natives and tree-walked functions are called through `Vm.call`.
+- *Property reads and writes* cache the object's shared `Shape` (props.ail)
+  and the slot: an own data property, one on the prototype, and an added
+  key (shape to shape) on a plain object whose prototype chain has no such
+  key. An object literal of plain keys gets its final shape from its site.
+  Globals read and write through a cache on the global object.
+- *Numbers*: `& | ^ << >> >>>` on two numbers take an int32 path; whole
+  numbers print without digit work.
+- *Compiled natively*: optional chains, destructuring declarations and
+  `for`-`of` heads (the pattern's names live in `Env` slots and the tree
+  walker's `bind_pattern` binds them), `try`-`finally` (a `return`,
+  `break` or `continue` inside sets a completion register and goes through
+  the `finally`).
+- *Fallbacks.* An expression or statement the compiler does not handle yet
+  (classes, pattern assignment, tagged templates, ...) is one instruction
+  that the tree walker runs in the current scope; the names in it are then
+  kept in `Env` slots. Whole functions stay on the tree walker for
+  generators, async functions, class constructors, `with`, direct `eval`,
+  `break` or `continue` out of a fallback statement, and a fallback
+  statement inside `try`-`finally`.
+- *Compiling is linear*: scopes and chains index their names, a big
+  function's chain links are shared by its closures, and closures the tree
+  walker makes share one code per source (`bc_slot_of`). base.js's main
+  function (1.6M instructions) compiles in about 0.6 s.
+- *Steps* count one per statement, as the tree walker does, so the step
+  limit and the deadline mean the same.
+- `GARLIC_BC_DEBUG=1` prints refused functions and compiles over 20 ms.
+Rejected: a stack machine (more instructions per statement, each a
+dispatch); keeping names in compiled scopes and looking them up (the cost
+being removed); compiling every function eagerly (most of a bundle never
+runs).
 
 **Objects are `ref` cells.** A `Value` is `Undef`, `Null`, `Bool`, `Num`
 (a `float`), `Str` or `Obj(ref JsObject)`, so copies of a value share the

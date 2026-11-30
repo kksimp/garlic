@@ -1,0 +1,1803 @@
+## The bytecode loop (docs/garlic-js.md, "The bytecode"): runs what
+## `bytecode.ail` compiled. Calls between compiled functions push a frame in
+## the same loop; everything else goes through the tree walker's functions,
+## so both agree on every value and error.
+use syntax
+
+## The engine's bytecode switch and counts, shared by copies of the Vm.
+pub struct BcState
+    pub on bool
+    pub compiled int
+    pub refused int
+    ## Print why each function was refused (GARLIC_BC_DEBUG).
+    pub debug bool
+    ## The slots of functions the tree walker makes, by source position,
+    ## length and strictness (`bc_slot_of`): its closures share one code.
+    slot_at Map[str, int]
+    slot_text List[str]
+    slots List[ref FnSlot]
+
+pub fn new_bc_state() ref BcState
+    ref BcState(
+        on: env.get("GARLIC_NO_BYTECODE") == none and not env.args().contains("--no-bytecode"),
+        compiled: 0,
+        refused: 0,
+        debug: env.get("GARLIC_BC_DEBUG") != none,
+        slot_at: Map[str, int](),
+        slot_text: [],
+        slots: [],
+    )
+
+## The slot for a function the tree walker makes: compiled code depends
+## only on the function's source (its outer names are looked up at run
+## time), so every closure of the same source shares one.
+pub fn Vm.bc_slot_of(mut self, f syntax.Func) ref FnSlot
+    if not self.bc.on
+        return new_slot()
+    key := "{f.pos.line}:{f.pos.col}:{f.text.len()}:{f.strict}:{f.is_arrow}"
+    if i := self.bc.slot_at.get(key)
+        if self.bc.slot_text[i] == f.text
+            return self.bc.slots[i]
+        return new_slot()
+    s := new_slot()
+    self.bc.slot_at[key] = self.bc.slots.len()
+    self.bc.slot_text.push(f.text)
+    self.bc.slots.push(s)
+    s
+
+## A frame waiting for the call it made to return.
+struct SavedFrame
+    code ref BCode
+    pc int
+    base int
+    env ref Env
+    this_v Value
+    fobj ref JsObject?
+    ## The caller's register for the result.
+    dst int
+    ## `new`: the result is `this` unless the function returns an object.
+    construct bool
+    depth int
+    url str
+    stmt syntax.Stmt
+
+## A `catch` in force: where it goes, the register for the exception, and
+## the scope to go back to.
+struct BHandler
+    frame int
+    pc int
+    reg int
+    env ref Env
+
+## The code of a closure, compiling it on its first call; none when it runs
+## on the tree walker.
+pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
+    if not self.bc.on
+        return none
+    c := fo.call else return none
+    match c
+        Closure(fun, _, _, _, info, slot) =>
+            if slot.state == SLOT_READY
+                return slot.code
+            if slot.state == SLOT_REFUSED
+                return none
+            if info != none
+                slot.state = SLOT_REFUSED
+                return none
+            t0 := if self.bc.debug then time.now_ms() else 0
+            if code := compile_function(fun, slot.chain)
+                if self.bc.debug and time.now_ms() - t0 > 20
+                    io.eprint("bytecode: compiled {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col} in {time.now_ms() - t0} ms, {code.ops.len()} ops")
+                self.bc_install(code)
+                slot.code = code
+                slot.state = SLOT_READY
+                self.bc.compiled += 1
+                return code
+            else err
+                slot.state = SLOT_REFUSED
+                slot.why = err.why
+                self.bc.refused += 1
+                if self.bc.debug
+                    io.eprint("bytecode: refused {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col}: {err.why}")
+                return none
+        Native | Bound => none
+
+## Move compiled code's instructions, constants, names, caches and
+## statements into the Vm's stores, which the loop reads through `self`
+## (a read through a `ref` is checked; one through `self` is not).
+pub fn Vm.bc_install(mut self, code ref BCode)
+    code.start = self.bc_ops.len()
+    code.kstart = self.bc_consts.len()
+    code.nstart = self.bc_names.len()
+    code.icstart = self.bc_ic_kind.len()
+    code.sstart = self.bc_stmts.len()
+    self.bc_ops.extend(code.ops)
+    self.bc_consts.extend(code.consts)
+    self.bc_names.extend(code.names)
+    self.bc_stmts.extend(code.stmts)
+    for _ in 0..code.ics
+        self.bc_ic_kind.push(0)
+        self.bc_ic_index.push(0)
+        self.bc_ic_aux.push(0)
+        self.bc_ic_shape.push(self.root_shape)
+        self.bc_ic_holder.push(self.global_obj)
+        self.bc_ic_shape2.push(self.root_shape)
+    code.ops = []
+    code.consts = []
+    code.names = []
+    code.stmts = []
+
+## A function's scope for one call of compiled code (as `function_env`),
+## with the bindings its layout keeps in slots.
+fn Vm.bc_env(
+    mut self,
+    code ref BCode,
+    scope ref Env,
+    fobj ref JsObject?,
+    this_v Value,
+    home Value,
+    new_target Value,
+) ref Env
+    env := new_env(scope, true)
+    env.strict = code.strict
+    env.func = fobj
+    if not code.is_arrow
+        env.has_this = true
+        set_env_home(env, home)
+        set_env_new_target(env, new_target)
+        env.this_val = this_v
+    if code.env_layout >= 0
+        env.vars = layout_vars(code, code.env_layout)
+    env
+
+## The bindings of a scope made by compiled code: its layout's names, all
+## undefined, with their initial flags.
+fn layout_vars(code ref BCode, l int) Vars
+    n := code.layouts[l].names.len()
+    if n == 0
+        return no_vars()
+    mut vals := List[Value]()
+    for _ in 0..n
+        vals.push(Undef)
+    Vars(t: ref VarTable(
+        names: code.layouts[l].names,
+        vals: vals,
+        flags: code.layouts[l].flags,
+        index: none,
+    ))
+
+## `this` as a function of `code` sees it (§10.2.1.2 OrdinaryCallBindThis).
+fn Vm.bc_this(self, code ref BCode, this_val Value) Value
+    if code.strict
+        return this_val
+    match this_val
+        Undef | Null => Obj(global_obj)
+        Bool | Num | Str | Big | Sym | Obj => this_val
+
+## Call compiled code from outside the loop ([[Call]], or [[Construct]]
+## when `new_target` is set: then `this_val` is the new object).
+pub fn Vm.bc_call(
+    mut self,
+    fobj ref JsObject,
+    code ref BCode,
+    scope ref Env,
+    home Value,
+    this_val Value,
+    args List[Value],
+    new_target Value,
+) Value ! Thrown
+    saved := self.call_depth
+    if saved >= self.max_depth
+        return self.range_error("Maximum call stack size exceeded")
+    self.call_depth += 1
+    this_v := if new_target != Undef then this_val else self.bc_this(code, this_val)
+    env := if code.needs_env then self.bc_env(
+        code,
+        scope,
+        fobj,
+        this_v,
+        home,
+        new_target,
+    ) else scope
+    if not self.trace
+        r := self.bc_run(code, env, this_v, fobj, args) else err
+            self.call_depth = saved
+            return err
+        self.call_depth = saved
+        return r
+    outer_url := self.cur_url
+    outer_stmt := self.cur_stmt
+    self.calls.push(CallSite(
+        name: if code.name == "" then "<anonymous>" else code.name,
+        url: outer_url,
+        stmt: outer_stmt,
+    ))
+    if u := str_of(fobj.prim)
+        self.cur_url = u
+    r := self.bc_run(code, env, this_v, fobj, args) else err
+        self.end_traced(outer_url, outer_stmt, saved)
+        return err
+    self.end_traced(outer_url, outer_stmt, saved)
+    r
+
+## Run a script's compiled statements (its declarations are made already).
+pub fn Vm.bc_program(mut self, code ref BCode) Value ! Thrown
+    self.bc_run(code, self.global_env, Undef, none, [])
+
+## Walk `n` scopes out.
+fn env_up(env ref Env, n int) ref Env
+    mut e := env
+    for _ in 0..n
+        e = e.parent else return e
+    e
+
+## The global object's data property `name` through cache `ic`, or none.
+fn Vm.global_hit(self, ic int, name str) Value?
+    if self.bc_ic_kind[ic] != 1
+        return none
+    if self.bc_ic_aux[ic] != self.global_env.vars.len()
+        return none
+    t := self.global_obj.props.t else return none
+    i := self.bc_ic_index[ic]
+    if i >= t.vals.len() or t.shape.keys[i] != name or t.shape.flags[i].bit_and(ACCESSOR) != 0
+        return none
+    t.vals[i]
+
+## Write the global object's writable data property `name` through cache
+## `ic`; false when the cache misses.
+fn Vm.global_set(mut self, ic int, name str, v Value) bool
+    if self.bc_ic_kind[ic] != 1
+        return false
+    if self.bc_ic_aux[ic] != self.global_env.vars.len()
+        return false
+    t := self.global_obj.props.t else return false
+    i := self.bc_ic_index[ic]
+    if i >= t.vals.len() or t.shape.keys[i] != name
+        return false
+    if t.shape.flags[i].bit_and(ACCESSOR + WRITABLE) != WRITABLE
+        return false
+    t.vals[i] = v
+    true
+
+fn Vm.global_fill(mut self, ic int, name str)
+    if self.global_env.vars.find(name) >= 0
+        return
+    t := self.global_obj.props.t else return
+    i := shape_find(t.shape, name)
+    if i < 0 or t.shape.flags[i].bit_and(ACCESSOR) != 0
+        return
+    self.bc_ic_kind[ic] = 1
+    self.bc_ic_index[ic] = i
+    self.bc_ic_aux[ic] = self.global_env.vars.len()
+
+## A property read through cache `ic`: an own data property of a shared
+## shape (kind 1), or one on the prototype (kind 2; kind 3 when the object
+## has no properties of its own).
+fn Vm.ic_get(self, ic int, o ref JsObject, key str) Value?
+    kind := self.bc_ic_kind[ic]
+    if kind == 0
+        return none
+    if kind == 1
+        t := o.props.t else return none
+        if t.shape != self.bc_ic_shape[ic]
+            return none
+        return t.vals[self.bc_ic_index[ic]]
+    if kind == 2
+        t := o.props.t else return none
+        if t.shape != self.bc_ic_shape[ic]
+            return none
+    elif o.props.t != none
+        return none
+    h := self.bc_ic_holder[ic]
+    match o.proto
+        Obj(p) =>
+            if p != h
+                return none
+        Undef | Null | Bool | Num | Str | Big | Sym => return none
+    ht := h.props.t else return none
+    i := self.bc_ic_index[ic]
+    if i >= ht.vals.len() or ht.shape.keys[i] != key or ht.shape.flags[i].bit_and(ACCESSOR) != 0
+        return none
+    ht.vals[i]
+
+fn ic_cacheable(o ref JsObject, key str) bool
+    o.class != "Proxy" and o.class != "Module" and key != "length" and not starts_with_digit(key)
+
+fn Vm.ic_fill(mut self, ic int, o ref JsObject, key str)
+    if not ic_cacheable(o, key)
+        return
+    if t := o.props.t
+        i := shape_find(t.shape, key)
+        if i >= 0
+            if t.shape.shared and t.shape.flags[i].bit_and(ACCESSOR) == 0
+                self.bc_ic_kind[ic] = 1
+                self.bc_ic_shape[ic] = t.shape
+                self.bc_ic_index[ic] = i
+            return
+        if not t.shape.shared
+            return
+    p := obj_of(o.proto) else return
+    if not ic_cacheable(p, key)
+        return
+    pt := p.props.t else return
+    j := shape_find(pt.shape, key)
+    if j < 0 or pt.shape.flags[j].bit_and(ACCESSOR) != 0
+        return
+    if t := o.props.t
+        self.bc_ic_kind[ic] = 2
+        self.bc_ic_shape[ic] = t.shape
+    else
+        self.bc_ic_kind[ic] = 3
+    self.bc_ic_holder[ic] = p
+    self.bc_ic_index[ic] = j
+
+## A property write through cache `ic`: an own writable data property of a
+## shared shape (kind 1), or a new key that takes a plain object from no
+## properties (kind 2) or from shape `shape` (kind 3) to shape `shape2`.
+## True when it was done.
+fn Vm.ic_set(self, ic int, o ref JsObject, key str, v Value) bool
+    kind := self.bc_ic_kind[ic]
+    if kind == 1
+        t := o.props.t else return false
+        if t.shape != self.bc_ic_shape[ic] or is_frozen(o)
+            return false
+        if o.class == "CSSStyle" or o.class == "DataSet"
+            return false
+        t.vals[self.bc_ic_index[ic]] = v
+        return true
+    if kind != 2 and kind != 3
+        return false
+    if o.class != "Object" or not is_extensible(o) or not chain_clear(o, key)
+        return false
+    if kind == 2
+        if o.props.t != none
+            return false
+        o.props.t = ref PropTable(shape: self.bc_ic_shape2[ic], vals: [v], sets: none)
+        return true
+    t := o.props.t else return false
+    if t.shape != self.bc_ic_shape[ic]
+        return false
+    t.shape = self.bc_ic_shape2[ic]
+    t.vals.push(v)
+    true
+
+## No object on `o`'s prototype chain has `key` or is exotic: a new own
+## data property can be added without a setter or read-only check.
+fn chain_clear(o ref JsObject, key str) bool
+    mut p := o.proto
+    while true
+        match p
+            Obj(x) =>
+                if x.class != "Object" and x.class != "Function"
+                    return false
+                if t := x.props.t
+                    if shape_find(t.shape, key) >= 0
+                        return false
+                p = x.proto
+            Undef | Null | Bool | Num | Str | Big | Sym => return true
+    true
+
+## Fill cache `ic` after `o.key = v` took the slow path; `before` is the
+## shape `o` had (none when it had no properties).
+fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str, before ref Shape?)
+    if not ic_cacheable(o, key) or key.starts_with("on")
+        return
+    t := o.props.t else return
+    i := shape_find(t.shape, key)
+    if i < 0 or not t.shape.shared
+        return
+    f := t.shape.flags[i]
+    if f.bit_and(ACCESSOR) != 0 or f.bit_and(WRITABLE) == 0
+        return
+    if b := before
+        if b == t.shape
+            self.bc_ic_kind[ic] = 1
+            self.bc_ic_shape[ic] = t.shape
+            self.bc_ic_index[ic] = i
+            return
+        if not b.shared or b.keys.len() != i or i != t.shape.keys.len() - 1
+            return
+        self.bc_ic_kind[ic] = 3
+        self.bc_ic_shape[ic] = b
+    else
+        if i != 0 or t.shape.keys.len() != 1
+            return
+        self.bc_ic_kind[ic] = 2
+    if f != ENUMERABLE + WRITABLE + CONFIGURABLE or o.class != "Object"
+        self.bc_ic_kind[ic] = 0
+        return
+    self.bc_ic_shape2[ic] = t.shape
+
+## `name = v` beyond the compiled scopes (§9.1.1.1.5), with the strictness
+## of the code assigning.
+fn Vm.bc_assign_name(mut self, name str, v Value, env ref Env, strict bool) ! Thrown
+    mut e := env
+    while true
+        i := e.vars.find(name)
+        if i >= 0
+            if not e.vars.ready_at(i)
+                return self.reference_error("Cannot access '{name}' before initialization")
+            if not e.vars.mutable_at(i)
+                return self.type_error("Assignment to constant variable.")
+            e.vars.set_value_at(i, v)
+            return
+        if o := obj_of(env_object(e))
+            if has_property(o, name) or e.parent == none
+                if e.parent == none and not has_property(o, name) and strict
+                    return self.reference_error("{name} is not defined")
+                put_obj(o, name, v, env_object(e))?
+                return
+        e = e.parent else break
+    put_obj(self.global_obj, name, v, Obj(global_obj))?
+
+## The list of a call's arguments, from `n` registers at `at`.
+fn arg_list(regs List[Value], at int, n int) List[Value]
+    mut out := List[Value]()
+    for i in 0..n
+        out.push(regs[at + i])
+    out
+
+## `a + b` past the number fast path.
+fn Vm.bc_add(mut self, a Value, b Value) Value ! Thrown
+    match a
+        Str(x) =>
+            match b
+                Str(y) => return self.concat(x, y)
+                Undef | Null | Bool | Num | Big | Sym | Obj => return self.binary("+", a, b)
+        Undef | Null | Bool | Num | Big | Sym | Obj => return self.binary("+", a, b)
+
+## ToNumeric then one more or less (`++`, `--`).
+fn Vm.bc_step(mut self, v Value, up bool) Value ! Thrown
+    match v
+        Num(x) => if up then Value.Num(x + 1.0) else Value.Num(x - 1.0)
+        Big => big_step(v, if up then "++" else "--")
+        Undef | Null | Bool | Str | Sym | Obj =>
+            n := self.to_number(v)?
+            if up then Value.Num(n + 1.0) else Value.Num(n - 1.0)
+
+## ToPropertyKey's conversion of an object, done once (`o[k] += v`): the
+## result converts to the same key with no code run.
+fn Vm.bc_tokey(mut self, v Value) Value ! Thrown
+    match v
+        Obj => self.to_primitive(v, "string")
+        Undef | Null | Bool | Num | Str | Big | Sym => v
+
+## `for-of`'s start: the items of an array-like, Set or Map at once (as the
+## tree walker does), else an iterator stepped as the loop goes.
+fn Vm.bc_iter_init(mut self, subject Value) Value ! Thrown
+    if o := obj_of(subject)
+        eager := is_array_like(o)
+            or o.class == "Set"
+            or o.class == "Map"
+            or o.class == "Iterator" and o.props.get(ITERATOR) == none
+        if not eager
+            return self.open_iterator(subject)
+    self.array(self.iterate(subject)?)
+
+fn Vm.bc_iter_start(mut self, subject Value, keys bool) Value ! Thrown
+    if keys
+        return self.bc_forin_keys(subject)
+    self.bc_iter_init(subject)
+
+## `for-in`'s keys, as an array.
+fn Vm.bc_forin_keys(mut self, subject Value) Value ! Thrown
+    if is_nullish(subject)
+        return self.array([])
+    mut items := List[Value]()
+    for k in for_in_keys(self.to_object(subject)?)
+        items.push(Str(k))
+    self.array(items)
+
+## A literal's `...spread` (§13.2.5.4).
+fn Vm.bc_obj_spread(mut self, o ref JsObject, v Value) ! Thrown
+    if is_nullish(v)
+        return
+    src := self.to_object(v)?
+    for k in enum_keys(src)
+        define(o, k, data(get(v, k)?))?
+
+## `delete o[key]` (§13.5.1.2).
+fn Vm.bc_delete(mut self, base Value, key str, strict bool) Value ! Thrown
+    o := self.to_object(base)?
+    ok := if o.class == "Proxy" then proxy_delete(o, key)? else delete(o, key)
+    if not ok and strict
+        return self.type_error("Cannot delete property '{key}' of {describe(base)}")
+    Value.Bool(ok)
+
+## A closure made by compiled code, for site `x`.
+fn Vm.bc_closure(mut self, code ref BCode, x int, env ref Env, home Value) Value
+    site := code.sites[x]
+    if site.named
+        inner := new_env(env, false)
+        fv := self.make_function_slot(site.func, inner, home, site.kind, site.slot)
+        init_binding(inner, site.func.name else "", fv, false)
+        return fv
+    self.make_function_slot(site.func, env, home, site.kind, site.slot)
+
+## Run `code` as a new frame on top of the register stack, `args` its
+## arguments. The loop's state lives in the Vm's `lv_` fields, so a run
+## inside a run (a callback from a built-in) saves and restores them.
+fn Vm.bc_run(
+    mut self,
+    code ref BCode,
+    env ref Env,
+    this_v Value,
+    fobj ref JsObject?,
+    args List[Value],
+) Value ! Thrown
+    s_code := self.lv_code
+    s_env := self.lv_env
+    s_this := self.lv_this
+    s_fobj := self.lv_fobj
+    base := self.lv_regs.len()
+    np := code.nparams
+    for i in 0..code.nregs
+        self.lv_regs.push(if i < np and i < args.len() then args[i] else Value.Undef)
+    self.lv_code = code
+    self.lv_cs = code.start
+    self.lv_ks = code.kstart
+    self.lv_ns = code.nstart
+    self.lv_ics = code.icstart
+    self.lv_ss = code.sstart
+    self.lv_env = env
+    self.lv_this = this_v
+    self.lv_fobj = fobj
+    if code.needs_args
+        self.lv_args = args
+    r := self.bc_loop(base, self.lv_frames.len(), self.lv_hs.len()) else err
+        self.bc_leave(base, s_code, s_env, s_this, s_fobj)
+        return err
+    self.bc_leave(base, s_code, s_env, s_this, s_fobj)
+    r
+
+## Pop a run's registers and give the loop back its caller's state.
+fn Vm.bc_leave(mut self, base int, code ref BCode, env ref Env, this_v Value, fobj ref JsObject?)
+    while self.lv_regs.len() > base
+        self.lv_regs.pop()
+    self.lv_code = code
+    self.lv_cs = code.start
+    self.lv_ks = code.kstart
+    self.lv_ns = code.nstart
+    self.lv_ics = code.icstart
+    self.lv_ss = code.sstart
+    self.lv_env = env
+    self.lv_this = this_v
+    self.lv_fobj = fobj
+
+## Push a frame for compiled `nc`, called from the loop with its callee in
+## register `f` and `argc` arguments after it; the caller goes on at
+## `ret_pc` with the result in its register `dst`. The new frame's base.
+fn Vm.bc_enter(
+    mut self,
+    nc ref BCode,
+    cobj ref JsObject?,
+    cscope ref Env,
+    chome Value,
+    this_arg Value,
+    f int,
+    argc int,
+    base int,
+    ret_pc int,
+    dst int,
+    construct bool,
+) int
+    nb := base + self.lv_code.nregs
+    nregs := nc.nregs
+    need := nb + nregs
+    while self.lv_regs.len() < need
+        self.lv_regs.push(Undef)
+    np := nc.nparams
+    for i in 0..np
+        self.lv_regs[nb + i] = if i < argc then self.lv_regs[f + 2 + i] else Value.Undef
+    for i in np..nregs
+        self.lv_regs[nb + i] = Undef
+    if nc.needs_args
+        self.lv_args = arg_list(self.lv_regs, f + 2, argc)
+    new_this := if construct then this_arg else self.bc_this(nc, this_arg)
+    self.lv_frames.push(SavedFrame(
+        code: self.lv_code,
+        pc: ret_pc,
+        base: base,
+        env: self.lv_env,
+        this_v: self.lv_this,
+        fobj: self.lv_fobj,
+        dst: dst,
+        construct: construct,
+        depth: self.call_depth,
+        url: self.cur_url,
+        stmt: self.cur_stmt,
+    ))
+    self.call_depth += 1
+    if self.trace
+        self.bc_trace_enter(nc, cobj)
+    self.lv_this = new_this
+    self.lv_fobj = cobj
+    self.lv_env = if nc.needs_env then self.bc_env(
+        nc,
+        cscope,
+        cobj,
+        new_this,
+        chome,
+        if construct then self.lv_regs[f] else Value.Undef,
+    ) else cscope
+    self.lv_code = nc
+    self.lv_cs = nc.start
+    self.lv_ks = nc.kstart
+    self.lv_ns = nc.nstart
+    self.lv_ics = nc.icstart
+    self.lv_ss = nc.sstart
+    nb
+
+## `this` for `new f()`: an object whose prototype is `f.prototype`.
+fn Vm.bc_new_this(mut self, fv Value) Value ! Thrown
+    proto := get(fv, "prototype")?
+    Value.Obj(object("Object", if is_obj(proto) then proto else proto_of("Object")))
+
+## The loop over the frames in the Vm's `lv_` fields. `ffloor` and
+## `hfloor` are the frame and handler counts below this run.
+fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
+    mut base := base0
+    mut pc := self.lv_cs
+    mut throwing := false
+    mut returning := false
+    while true
+        op := self.bc_ops[pc]
+        match op
+            0 => pc += 1
+            # MOVE d s
+            1 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.lv_regs[base + self.bc_ops[pc + 2]]
+                pc += 3
+            # LOADK d k
+            2 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.bc_consts[self.lv_ks + self.bc_ops[pc + 2]]
+                pc += 3
+            # LOADUNDEF d
+            3 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = Undef
+                pc += 2
+            # GETREGC d r n
+            4 =>
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                if is_tdz(v)
+                    self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 3]]}' before initialization")
+                    throwing = true
+                else
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 4
+            # GETENV d depth idx
+            5 =>
+                e := env_up(self.lv_env, self.bc_ops[pc + 2])
+                self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(self.bc_ops[pc + 3])
+                pc += 4
+            # GETENVC d depth idx n
+            6 =>
+                e := env_up(self.lv_env, self.bc_ops[pc + 2])
+                i := self.bc_ops[pc + 3]
+                if not e.vars.ready_at(i)
+                    self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]}' before initialization")
+                    throwing = true
+                else
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(i)
+                    pc += 5
+            # SETENV depth idx s
+            7 =>
+                e := env_up(self.lv_env, self.bc_ops[pc + 1])
+                e.vars.set_value_at(self.bc_ops[pc + 2], self.lv_regs[base + self.bc_ops[pc + 3]])
+                pc += 4
+            # SETENVC depth idx s n
+            8 =>
+                e := env_up(self.lv_env, self.bc_ops[pc + 1])
+                i := self.bc_ops[pc + 2]
+                if not e.vars.ready_at(i)
+                    self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]}' before initialization")
+                    throwing = true
+                elif not e.vars.mutable_at(i)
+                    self.lv_pending = self.type_error("Assignment to constant variable.")
+                    throwing = true
+                else
+                    e.vars.set_value_at(i, self.lv_regs[base + self.bc_ops[pc + 3]])
+                    pc += 5
+            # INITENV depth idx s
+            9 =>
+                e := env_up(self.lv_env, self.bc_ops[pc + 1])
+                if t := e.vars.t
+                    i := self.bc_ops[pc + 2]
+                    t.vals[i] = self.lv_regs[base + self.bc_ops[pc + 3]]
+                    t.flags[i] = t.flags[i].bit_or(READY)
+                pc += 4
+            # GETNAME d n skip ic
+            10 =>
+                name := self.bc_names[self.lv_ns + self.bc_ops[pc + 2]]
+                e := env_up(self.lv_env, self.bc_ops[pc + 3])
+                ic := self.lv_ics + self.bc_ops[pc + 4]
+                mut hit := false
+                if e == self.global_env
+                    if v := self.global_hit(ic, name)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        hit = true
+                if hit
+                    pc += 5
+                else
+                    if v := self.lookup(name, e)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        if e == self.global_env
+                            self.global_fill(ic, name)
+                        pc += 5
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # SETNAME n s skip ic
+            11 =>
+                name := self.bc_names[self.lv_ns + self.bc_ops[pc + 1]]
+                e := env_up(self.lv_env, self.bc_ops[pc + 3])
+                ic := self.lv_ics + self.bc_ops[pc + 4]
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                if e == self.global_env and self.global_set(ic, name, v)
+                    pc += 5
+                else
+                    if _ok := self.bc_assign_name_ok(name, v, e, self.lv_code.strict)
+                        if e == self.global_env
+                            self.global_fill(ic, name)
+                        pc += 5
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # TYPEOFNAME d n skip
+            12 =>
+                name := self.bc_names[self.lv_ns + self.bc_ops[pc + 2]]
+                e := env_up(self.lv_env, self.bc_ops[pc + 3])
+                if not self.is_declared(name, e)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = Str("undefined")
+                    pc += 4
+                else
+                    if v := self.lookup(name, e)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = Str(type_of(v))
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # INITNAME n s skip
+            13 =>
+                name := self.bc_names[self.lv_ns + self.bc_ops[pc + 1]]
+                e := env_up(self.lv_env, self.bc_ops[pc + 3])
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                i := e.vars.find(name)
+                if i >= 0
+                    if t := e.vars.t
+                        t.vals[i] = v
+                        t.flags[i] = t.flags[i].bit_or(READY)
+                else
+                    init_binding(e, name, v, true)
+                pc += 4
+            # THIS d
+            14 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.lv_this
+                pc += 2
+            # THISARROW d
+            15 =>
+                if v := self.this_value(self.lv_env)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 2
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # GETPROP d o n ic
+            16 =>
+                bv := self.lv_regs[base + self.bc_ops[pc + 2]]
+                key := self.bc_names[self.lv_ns + self.bc_ops[pc + 3]]
+                ic := self.lv_ics + self.bc_ops[pc + 4]
+                mut hit := false
+                match bv
+                    Obj(o) =>
+                        if v := self.ic_get(ic, o, key)
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                            hit = true
+                        else
+                            if v := self.get_from(o, key, bv)
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                                self.ic_fill(ic, o, key)
+                                hit = true
+                            else err
+                                self.lv_pending = err
+                                throwing = true
+                    Undef | Null | Bool | Num | Str | Big | Sym =>
+                        if v := self.get(bv, key)
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                            hit = true
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                if hit
+                    pc += 5
+            # SETPROP o n s ic
+            17 =>
+                bv := self.lv_regs[base + self.bc_ops[pc + 1]]
+                v := self.lv_regs[base + self.bc_ops[pc + 3]]
+                ic := self.lv_ics + self.bc_ops[pc + 4]
+                key := self.bc_names[self.lv_ns + self.bc_ops[pc + 2]]
+                mut done := false
+                mut before := none
+                if o := obj_of(bv)
+                    done = self.ic_set(ic, o, key, v)
+                    if not done
+                        if t := o.props.t
+                            before = t.shape
+                if done
+                    pc += 5
+                else
+                    if _ok := self.put_ok(bv, key, v)
+                        if o := obj_of(bv)
+                            self.ic_fill_set(ic, o, key, before)
+                        pc += 5
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # GETELEM d o key
+            18 =>
+                bv := self.lv_regs[base + self.bc_ops[pc + 2]]
+                kv := self.lv_regs[base + self.bc_ops[pc + 3]]
+                mut hit := false
+                if is_indexed_value(bv)
+                    if fast := array_fast_get(bv, kv)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = fast
+                        hit = true
+                if hit
+                    pc += 4
+                else
+                    if key := self.to_key(kv)
+                        if v := self.get(bv, key)
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                            pc += 4
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # SETELEM o key s
+            19 =>
+                bv := self.lv_regs[base + self.bc_ops[pc + 1]]
+                kv := self.lv_regs[base + self.bc_ops[pc + 2]]
+                v := self.lv_regs[base + self.bc_ops[pc + 3]]
+                if is_array_value(bv) and array_fast_set(bv, kv, v)
+                    pc += 4
+                else
+                    if key := self.to_key(kv)
+                        if _ok := self.put_ok(bv, key, v)
+                            pc += 4
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # ADD d a b
+            20 =>
+                a := self.lv_regs[base + self.bc_ops[pc + 2]]
+                b := self.lv_regs[base + self.bc_ops[pc + 3]]
+                mut done := false
+                match a
+                    Num(x) =>
+                        match b
+                            Num(y) =>
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(x + y)
+                                done = true
+                            Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                    Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                if done
+                    pc += 4
+                else
+                    if v := self.bc_add(a, b)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # SUB, MUL, DIV, MOD, LT, GT, LE, GE, EQ, NE d a b: numbers here, the rest in `binary`
+            21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 =>
+                a := self.lv_regs[base + self.bc_ops[pc + 2]]
+                b := self.lv_regs[base + self.bc_ops[pc + 3]]
+                mut done := false
+                match a
+                    Num(x) =>
+                        match b
+                            Num(y) =>
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = match op
+                                    21 => Value.Num(x - y)
+                                    22 => Value.Num(x * y)
+                                    23 => Value.Num(x / y)
+                                    24 => num_mod(x, y)
+                                    25 => if x < y then self.v_true else self.v_false
+                                    26 => if x > y then self.v_true else self.v_false
+                                    27 => if x <= y then self.v_true else self.v_false
+                                    28 => if x >= y then self.v_true else self.v_false
+                                    31 => if x == y then self.v_true else self.v_false
+                                    _ => if x != y then self.v_true else self.v_false
+                                done = true
+                            Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                    Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                if done
+                    pc += 4
+                else
+                    if v := self.binary(op_text(op), a, b)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # BITAND, BITOR, BITXOR, SHL, SHR, USHR d a b
+            93 | 94 | 95 | 96 | 97 | 98 =>
+                a := self.lv_regs[base + self.bc_ops[pc + 2]]
+                b := self.lv_regs[base + self.bc_ops[pc + 3]]
+                mut done := false
+                match a
+                    Num(x) =>
+                        match b
+                            Num(y) =>
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(bit_op(
+                                    op,
+                                    x,
+                                    y,
+                                ))
+                                done = true
+                            Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                    Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                if done
+                    pc += 4
+                else
+                    if v := self.binary(bit_text(op), a, b)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # SEQ, SNE d a b
+            29 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = if self.lv_regs[base + self.bc_ops[pc + 2]]
+                    == self.lv_regs[base + self.bc_ops[pc + 3]] then self.v_true else self.v_false
+                pc += 4
+            30 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = if self.lv_regs[base + self.bc_ops[pc + 2]]
+                    != self.lv_regs[base + self.bc_ops[pc + 3]] then self.v_true else self.v_false
+                pc += 4
+            # BINOP d a b n
+            33 =>
+                if v := self.binary(
+                    self.bc_names[self.lv_ns + self.bc_ops[pc + 4]],
+                    self.lv_regs[base + self.bc_ops[pc + 2]],
+                    self.lv_regs[base + self.bc_ops[pc + 3]],
+                )
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 5
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # NOT d s
+            34 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = if not truthy(self.lv_regs[base + self.bc_ops[pc + 2]]) then self.v_true else self.v_false
+                pc += 3
+            # NEG, TONUM d s
+            35 | 36 =>
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                mut done := false
+                match v
+                    Num(x) =>
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = if op
+                            == 35 then Value.Num(-x) else v
+                        done = true
+                    Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                if done
+                    pc += 3
+                else
+                    if r := self.bc_unary(if op == 35 then "-" else "+", v)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = r
+                        pc += 3
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # TYPEOF d s
+            37 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = Str(type_of(self.lv_regs[base + self.bc_ops[pc + 2]]))
+                pc += 3
+            # UNOP d s n
+            38 =>
+                if r := self.bc_unary(
+                    self.bc_names[self.lv_ns + self.bc_ops[pc + 3]],
+                    self.lv_regs[base + self.bc_ops[pc + 2]],
+                )
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = r
+                    pc += 4
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # INC, DEC d s
+            39 | 40 =>
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                mut done := false
+                match v
+                    Num(x) =>
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(if op == 39 then x + 1.0 else x - 1.0)
+                        done = true
+                    Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                if done
+                    pc += 3
+                else
+                    if r := self.bc_step(v, op == 39)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = r
+                        pc += 3
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # JMP to
+            41 => pc = self.lv_cs + self.bc_ops[pc + 1]
+            # JT s to
+            42 => pc = if truthy(self.lv_regs[base + self.bc_ops[pc + 1]]) then self.lv_cs
+                + self.bc_ops[pc + 2] else pc
+                + 3
+            # JF s to
+            43 => pc = if truthy(self.lv_regs[base + self.bc_ops[pc + 1]]) then pc
+                + 3 else self.lv_cs
+                + self.bc_ops[pc + 2]
+            # JNOTNULLISH s to
+            44 => pc = if is_nullish(self.lv_regs[base + self.bc_ops[pc + 1]]) then pc
+                + 3 else self.lv_cs
+                + self.bc_ops[pc + 2]
+            # JNOTUNDEF s to
+            45 => pc = if self.lv_regs[base + self.bc_ops[pc + 1]]
+                == Undef then pc + 3 else self.lv_cs + self.bc_ops[pc + 2]
+            # CALL d f argc n
+            46 =>
+                f := base + self.bc_ops[pc + 2]
+                argc := self.bc_ops[pc + 3]
+                fv := self.lv_regs[f]
+                mut callee := none
+                mut cscope := self.lv_env
+                mut chome := Value.Undef
+                mut cobj := none
+                if fo := obj_of(fv)
+                    if c := fo.call
+                        match c
+                            Closure(_, scope, home, _, _, slot) =>
+                                if slot.state == SLOT_READY
+                                    callee = slot.code
+                                elif slot.state == SLOT_NEW
+                                    callee = self.bc_code(fo)
+                                cscope = scope
+                                chome = home
+                                cobj = fo
+                            Native | Bound => callee = none
+                if nc := callee
+                    if self.call_depth >= self.max_depth
+                        self.lv_pending = self.range_error("Maximum call stack size exceeded")
+                        throwing = true
+                    else
+                        base = self.bc_enter(
+                            nc,
+                            cobj,
+                            cscope,
+                            chome,
+                            self.lv_regs[f + 1],
+                            f,
+                            argc,
+                            base,
+                            pc + 5,
+                            self.bc_ops[pc + 1],
+                            false,
+                        )
+                        pc = self.lv_cs
+                elif not is_callable(fv)
+                    self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a function")
+                    throwing = true
+                else
+                    if v := self.call(fv, self.lv_regs[f + 1], arg_list(self.lv_regs, f + 2, argc))
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 5
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # CALLSPREAD d f n
+            47 =>
+                f := base + self.bc_ops[pc + 2]
+                fv := self.lv_regs[f]
+                if not is_callable(fv)
+                    self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 3]]} is not a function")
+                    throwing = true
+                else
+                    if v := self.call(fv, self.lv_regs[f + 1], spread_list(self.lv_regs[f + 2]))
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # NEW d f argc n
+            48 =>
+                f := base + self.bc_ops[pc + 2]
+                fv := self.lv_regs[f]
+                mut callee := none
+                mut cscope := self.lv_env
+                mut chome := Value.Undef
+                mut cobj := none
+                if fo := obj_of(fv)
+                    if c := fo.call
+                        match c
+                            Closure(_, scope, home, is_ctor, info, slot) =>
+                                if is_ctor and info == none
+                                    if slot.state == SLOT_READY
+                                        callee = slot.code
+                                    elif slot.state == SLOT_NEW
+                                        callee = self.bc_code(fo)
+                                cscope = scope
+                                chome = home
+                                cobj = fo
+                            Native | Bound => callee = none
+                if nc := callee
+                    if self.call_depth >= self.max_depth
+                        self.lv_pending = self.range_error("Maximum call stack size exceeded")
+                        throwing = true
+                    else
+                        if this_new := self.bc_new_this(fv)
+                            base = self.bc_enter(
+                                nc,
+                                cobj,
+                                cscope,
+                                chome,
+                                this_new,
+                                f,
+                                self.bc_ops[pc + 3],
+                                base,
+                                pc + 5,
+                                self.bc_ops[pc + 1],
+                                true,
+                            )
+                            pc = self.lv_cs
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                elif not self.is_constructor(fv)
+                    self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a constructor")
+                    throwing = true
+                else
+                    if v := self.construct(
+                        fv,
+                        arg_list(self.lv_regs, f + 2, self.bc_ops[pc + 3]),
+                        fv,
+                    )
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 5
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # NEWSPREAD d f n
+            49 =>
+                f := base + self.bc_ops[pc + 2]
+                fv := self.lv_regs[f]
+                if not self.is_constructor(fv)
+                    self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 3]]} is not a constructor")
+                    throwing = true
+                else
+                    if v := self.construct(fv, spread_list(self.lv_regs[f + 2]), fv)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # RET s
+            50 =>
+                self.lv_ret = self.lv_regs[base + self.bc_ops[pc + 1]]
+                returning = true
+            # CLOSURE d site
+            51 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.bc_closure(
+                    self.lv_code,
+                    self.bc_ops[pc + 2],
+                    self.lv_env,
+                    Undef,
+                )
+                pc += 3
+            # NEWOBJ d
+            52 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(self.plain())
+                pc += 2
+            # NEWOBJS d first n ic k1..kn
+            92 =>
+                o := self.plain()
+                first := base + self.bc_ops[pc + 2]
+                n := self.bc_ops[pc + 3]
+                ic := self.lv_ics + self.bc_ops[pc + 4]
+                if self.bc_ic_kind[ic] == 4
+                    mut vals := List[Value]()
+                    for i in 0..n
+                        vals.push(self.lv_regs[first + i])
+                    o.props.t = ref PropTable(shape: self.bc_ic_shape[ic], vals: vals, sets: none)
+                else
+                    for i in 0..n
+                        o.props.put(
+                            self.bc_names[self.lv_ns + self.bc_ops[pc + 5 + i]],
+                            data(self.lv_regs[first + i]),
+                            self.root_shape,
+                        )
+                    if t := o.props.t
+                        if t.shape.shared and t.vals.len() == n
+                            self.bc_ic_kind[ic] = 4
+                            self.bc_ic_shape[ic] = t.shape
+                self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(o)
+                pc += 5 + n
+            # INITPROP o n s
+            53 =>
+                if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
+                    o.props.put(
+                        self.bc_names[self.lv_ns + self.bc_ops[pc + 2]],
+                        data(self.lv_regs[base + self.bc_ops[pc + 3]]),
+                        self.root_shape,
+                    )
+                pc += 4
+            # INITPROPC o key s
+            54 =>
+                if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
+                    if key := self.to_key(self.lv_regs[base + self.bc_ops[pc + 2]])
+                        if _ok := self.define_ok(
+                            o,
+                            key,
+                            data(self.lv_regs[base + self.bc_ops[pc + 3]]),
+                        )
+                            pc += 4
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+                else
+                    pc += 4
+            # OBJSPREAD o s
+            55 =>
+                if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
+                    if _ok := self.bc_obj_spread_ok(o, self.lv_regs[base + self.bc_ops[pc + 2]])
+                        pc += 3
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+                else
+                    pc += 3
+            # NEWARR d
+            56 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.array([])
+                pc += 2
+            # ARRPUSH a s
+            57 =>
+                if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
+                    o.elems.push(self.lv_regs[base + self.bc_ops[pc + 2]])
+                pc += 3
+            # ARRSPREAD a s
+            58 =>
+                if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
+                    if items := self.iterate(self.lv_regs[base + self.bc_ops[pc + 2]])
+                        o.elems.extend(items)
+                        pc += 3
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+                else
+                    pc += 3
+            # ARRHOLE a
+            59 =>
+                if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
+                    o.elems.push(hole())
+                    set_holey(o, true)
+                pc += 2
+            # SETFNNAME s n
+            60 =>
+                set_fn_name(
+                    self.lv_regs[base + self.bc_ops[pc + 1]],
+                    self.bc_names[self.lv_ns + self.bc_ops[pc + 2]],
+                )
+                pc += 3
+            # EVALEXPR d x
+            61 =>
+                if v := self.eval(self.lv_code.exprs[self.bc_ops[pc + 2]], self.lv_env)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # EXECSTMT x
+            62 =>
+                if flow := self.exec(self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]], self.lv_env)
+                    match flow
+                        Ret(v) =>
+                            self.lv_ret = v
+                            returning = true
+                        Normal | Brk | Cont => pc += 2
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # TICK x
+            63 =>
+                self.step_count += 1
+                if self.step_limit > 0 and self.step_count > self.step_limit
+                    self.lv_pending = Thrown(
+                        value: Undef,
+                        text: "step limit of {self.step_limit} reached",
+                        limit: true,
+                    )
+                    throwing = true
+                elif self.deadline > 0
+                    and self.step_count % DEADLINE_STEPS == 0
+                    and self.past_deadline()
+                    self.lv_pending = self.time_limit()
+                    throwing = true
+                else
+                    if self.trace
+                        self.cur_stmt = self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]]
+                    pc += 2
+            # THROW s
+            64 =>
+                self.lv_pending = self.thrown(self.lv_regs[base + self.bc_ops[pc + 1]])
+                throwing = true
+            # TRYPUSH catch exc
+            65 =>
+                self.lv_hs.push(BHandler(
+                    frame: self.lv_frames.len(),
+                    pc: self.lv_cs + self.bc_ops[pc + 1],
+                    reg: base + self.bc_ops[pc + 2],
+                    env: self.lv_env,
+                ))
+                pc += 3
+            # TRYPOP
+            66 =>
+                self.lv_hs.pop()
+                pc += 1
+            # PUSHSCOPE layout
+            67 =>
+                e := new_env(self.lv_env, false)
+                e.vars = layout_vars(self.lv_code, self.bc_ops[pc + 1])
+                self.lv_env = e
+                pc += 2
+            # POPSCOPE
+            68 =>
+                self.lv_env = self.lv_env.parent else self.lv_env
+                pc += 1
+            # COPYSCOPE
+            69 =>
+                self.lv_env = copy_env(self.lv_env)
+                pc += 1
+            # FORIN it s, ITERINIT it s
+            70 | 71 =>
+                it := base + self.bc_ops[pc + 1]
+                subject := self.lv_regs[base + self.bc_ops[pc + 2]]
+                if v := self.bc_iter_start(subject, op == 70)
+                    self.lv_regs[it] = v
+                    if is_array_value(v) and op == 71 or op == 70
+                        self.lv_regs[it + 1] = Num(0.0)
+                        pc += 3
+                    else
+                        if next := self.get(v, "next")
+                            self.lv_regs[it + 1] = next
+                            pc += 3
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # ITERNEXT d it to
+            72 =>
+                it := base + self.bc_ops[pc + 2]
+                st := self.lv_regs[it + 1]
+                match st
+                    Num(p) =>
+                        i := p.to_int()
+                        if a := obj_of(self.lv_regs[it])
+                            if i < a.elems.len()
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = a.elems[i]
+                                self.lv_regs[it + 1] = Num(p + 1.0)
+                                pc += 4
+                            else
+                                pc = self.lv_cs + self.bc_ops[pc + 3]
+                        else
+                            pc = self.lv_cs + self.bc_ops[pc + 3]
+                    Undef | Null | Bool | Str | Big | Sym | Obj =>
+                        if v := self.bc_iter_step(self.lv_regs[it], st)
+                            if is_tdz(v)
+                                pc = self.lv_cs + self.bc_ops[pc + 3]
+                            else
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                                pc += 4
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+            # ITERCLOSE it, ITERCLOSEQ it
+            73 | 74 =>
+                it := base + self.bc_ops[pc + 1]
+                if is_obj(self.lv_regs[it + 1])
+                    self.lv_regs[it + 1] = Num(0.0)
+                    if _ok := self.close_iterator_ok(self.lv_regs[it])
+                        pc += 2
+                    else err
+                        if op == 74
+                            pc += 2
+                        else
+                            self.lv_pending = err
+                            throwing = true
+                else
+                    pc += 2
+            # STRCAT d a b
+            75 =>
+                a := self.lv_regs[base + self.bc_ops[pc + 2]]
+                b := self.lv_regs[base + self.bc_ops[pc + 3]]
+                if s := self.to_string(b)
+                    if v := self.concat(str_of(a) else "", s)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # DELPROP d o n
+            76 =>
+                if v := self.bc_delete(
+                    self.lv_regs[base + self.bc_ops[pc + 2]],
+                    self.bc_names[self.lv_ns + self.bc_ops[pc + 3]],
+                    self.lv_code.strict,
+                )
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 4
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # DELELEM d o key
+            77 =>
+                if key := self.to_key(self.lv_regs[base + self.bc_ops[pc + 3]])
+                    if v := self.bc_delete(
+                        self.lv_regs[base + self.bc_ops[pc + 2]],
+                        key,
+                        self.lv_code.strict,
+                    )
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 4
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # ARGUMENTS d
+            78 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.make_arguments(self.lv_args)
+                pc += 2
+            # REST d n
+            79 =>
+                n := self.bc_ops[pc + 2]
+                tail := if n < self.lv_args.len() then self.lv_args[n..] else List[Value]()
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.array(tail)
+                pc += 3
+            # BINDPAT s p mode
+            80 =>
+                mode := match self.bc_ops[pc + 3]
+                    0 => "var"
+                    1 => "let"
+                    2 => "const"
+                    3 => "param"
+                    _ => "assign"
+                if _ok := self.bind_pattern_ok(
+                    self.lv_code.pats[self.bc_ops[pc + 2]],
+                    self.lv_regs[base + self.bc_ops[pc + 1]],
+                    self.lv_env,
+                    mode,
+                )
+                    pc += 4
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # LOADTDZ d
+            81 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = tdz()
+                pc += 2
+            # THROWCONST n
+            82 =>
+                self.lv_pending = self.type_error("Assignment to constant variable.")
+                throwing = true
+            # GETLEN d o
+            83 =>
+                bv := self.lv_regs[base + self.bc_ops[pc + 2]]
+                mut done := false
+                match bv
+                    Obj(o) =>
+                        if is_array_like(o)
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(o.elems.len().to_float())
+                            done = true
+                    Str(s) =>
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(self.unit_count(s).to_float())
+                        done = true
+                    Undef | Null | Bool | Num | Big | Sym => done = false
+                if done
+                    pc += 3
+                else
+                    if v := self.get(bv, "length")
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 3
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+            # TONUMERIC d s
+            84 =>
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                match v
+                    Num | Big =>
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                        pc += 3
+                    Undef | Null | Bool | Str | Sym | Obj =>
+                        if n := self.to_number(v)
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(n)
+                            pc += 3
+                        else err
+                            self.lv_pending = err
+                            throwing = true
+            # CASEJ v t to
+            85 => pc = if self.lv_regs[base + self.bc_ops[pc + 1]]
+                == self.lv_regs[base + self.bc_ops[pc + 2]] then self.lv_cs + self.bc_ops[pc + 3] else pc + 4
+            # TOKEY d s
+            86 =>
+                if v := self.bc_tokey(self.lv_regs[base + self.bc_ops[pc + 2]])
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # REGEXP d n_pattern n_flags
+            88 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.make_regexp(
+                    self.bc_names[self.lv_ns + self.bc_ops[pc + 2]],
+                    self.bc_names[self.lv_ns + self.bc_ops[pc + 3]],
+                )
+                pc += 4
+            # METHOD d site home
+            89 =>
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.bc_closure(
+                    self.lv_code,
+                    self.bc_ops[pc + 2],
+                    self.lv_env,
+                    self.lv_regs[base + self.bc_ops[pc + 3]],
+                )
+                pc += 4
+            # SETFNNAME_R s k
+            90 =>
+                if key := self.to_key(self.lv_regs[base + self.bc_ops[pc + 2]])
+                    set_fn_name(self.lv_regs[base + self.bc_ops[pc + 1]], key)
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # JCMP kind a b to: jump unless `a OP b`
+            91 =>
+                kind := self.bc_ops[pc + 1]
+                a := self.lv_regs[base + self.bc_ops[pc + 2]]
+                b := self.lv_regs[base + self.bc_ops[pc + 3]]
+                mut res := 0
+                if kind == 4
+                    res = if a == b then 1 else 2
+                elif kind == 5
+                    res = if a != b then 1 else 2
+                else
+                    match a
+                        Num(x) =>
+                            match b
+                                Num(y) =>
+                                    yes := match kind
+                                        0 => x < y
+                                        1 => x > y
+                                        2 => x <= y
+                                        3 => x >= y
+                                        6 => x == y
+                                        _ => x != y
+                                    res = if yes then 1 else 2
+                                Undef | Null | Bool | Str | Big | Sym | Obj => res = 0
+                        Undef | Null | Bool | Str | Big | Sym | Obj => res = 0
+                if res == 0
+                    if v := self.binary(jcmp_text(kind), a, b)
+                        res = if truthy(v) then 1 else 2
+                    else err
+                        self.lv_pending = err
+                        throwing = true
+                if res == 1
+                    pc += 5
+                elif res == 2
+                    pc = self.lv_cs + self.bc_ops[pc + 4]
+            _ =>
+                self.lv_pending = self.syntax_error("bad bytecode {op}")
+                throwing = true
+        if returning
+            returning = false
+            while self.lv_hs.len() > hfloor
+                and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_frames.len()
+                self.lv_hs.pop()
+            if self.lv_frames.len() == ffloor
+                return self.lv_ret
+            fr := self.lv_frames.pop() else return self.lv_ret
+            result := if fr.construct and not is_obj(self.lv_ret) then self.lv_this else self.lv_ret
+            if self.trace
+                self.calls.pop()
+                self.cur_url = fr.url
+                self.cur_stmt = fr.stmt
+            self.call_depth = fr.depth
+            self.lv_code = fr.code
+            self.lv_cs = self.lv_code.start
+            self.lv_ks = self.lv_code.kstart
+            self.lv_ns = self.lv_code.nstart
+            self.lv_ics = self.lv_code.icstart
+            self.lv_ss = self.lv_code.sstart
+            pc = fr.pc
+            base = fr.base
+            self.lv_env = fr.env
+            self.lv_this = fr.this_v
+            self.lv_fobj = fr.fobj
+            self.lv_regs[base + fr.dst] = result
+        elif throwing
+            throwing = false
+            # Find the innermost `catch` of this run; a run limit passes them all.
+            while true
+                if not self.lv_pending.limit
+                    and self.lv_hs.len() > hfloor
+                    and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_frames.len()
+                    h := self.lv_hs.pop() else break
+                    self.lv_env = h.env
+                    self.lv_regs[h.reg] = self.lv_pending.value
+                    pc = h.pc
+                    break
+                while self.lv_hs.len() > hfloor
+                    and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_frames.len()
+                    self.lv_hs.pop()
+                if self.lv_frames.len() == ffloor
+                    e := self.lv_pending
+                    return e
+                fr := self.lv_frames.pop() else break
+                if self.trace
+                    self.calls.pop()
+                    self.cur_url = fr.url
+                    self.cur_stmt = fr.stmt
+                self.call_depth = fr.depth
+                self.lv_code = fr.code
+                self.lv_cs = self.lv_code.start
+                self.lv_ks = self.lv_code.kstart
+                self.lv_ns = self.lv_code.nstart
+                self.lv_ics = self.lv_code.icstart
+                self.lv_ss = self.lv_code.sstart
+                pc = fr.pc
+                base = fr.base
+                self.lv_env = fr.env
+                self.lv_this = fr.this_v
+                self.lv_fobj = fr.fobj
+    Undef
+
+## Trace a compiled call that the loop makes itself (as `run_traced`).
+fn Vm.bc_trace_enter(mut self, code ref BCode, fobj ref JsObject?)
+    self.calls.push(CallSite(
+        name: if code.name == "" then "<anonymous>" else code.name,
+        url: self.cur_url,
+        stmt: self.cur_stmt,
+    ))
+    if fo := fobj
+        if u := str_of(fo.prim)
+            self.cur_url = u
+
+## The next item of an iterator stepped by `next`, or the TDZ marker when
+## it is done.
+fn Vm.bc_iter_step(mut self, it Value, next Value) Value ! Thrown
+    r := self.call(next, it, [])?
+    if not is_obj(r)
+        return self.type_error("Iterator result {describe(r)} is not an object")
+    if truthy(get(r, "done")?)
+        return tdz()
+    get(r, "value")
+
+## The arguments of a spread call: the array built for them.
+fn spread_list(v Value) List[Value]
+    if o := obj_of(v)
+        return dense_elems(o)
+    []
+
+## `x % y` (§6.1.6.1.6), integers without the float remainder.
+fn num_mod(x float, y float) Value
+    if x >= 0.0
+        and y > 0.0
+        and x < 9007199254740992.0
+        and y < 9007199254740992.0
+        and x.floor() == x
+        and y.floor() == y
+        return Value.Num((x.to_int() % y.to_int()).to_float())
+    Value.Num(fmod(x, y))
+
+fn jcmp_text(kind int) str
+    match kind
+        0 => "<"
+        1 => ">"
+        2 => "<="
+        3 => ">="
+        4 => "==="
+        5 => "!=="
+        6 => "=="
+        _ => "!="
+
+fn op_text(op int) str
+    match op
+        21 => "-"
+        22 => "*"
+        23 => "/"
+        24 => "%"
+        25 => "<"
+        26 => ">"
+        27 => "<="
+        28 => ">="
+        31 => "=="
+        _ => "!="
+
+fn bit_text(op int) str
+    match op
+        93 => "&"
+        94 => "|"
+        95 => "^"
+        96 => "<<"
+        97 => ">>"
+        _ => ">>>"
+
+## ToInt32 (§7.1.6), with no float work for numbers in range.
+fn fast_i32(x float) int
+    if x > -2147483649.0 and x < 4294967296.0
+        n := x.to_int()
+        return if n >= 2147483648 then n - 4294967296 else n
+    to_int32(x)
+
+## A bitwise operator on two numbers (§13.9, §13.12).
+fn bit_op(op int, x float, y float) float
+    a := fast_i32(x)
+    b := fast_i32(y)
+    r := match op
+        93 => a.bit_and(b)
+        94 => a.bit_or(b)
+        95 => a.bit_xor(b)
+        96 =>
+            w := a.shl(b.bit_and(31)).bit_and(0xFFFFFFFF)
+            if w >= 2147483648 then w - 4294967296 else w
+        97 => a.shr(b.bit_and(31))
+        _ => a.bit_and(0xFFFFFFFF).shr(b.bit_and(31))
+    r.to_float()
+
+## `-`, `+`, `~` and `void` past the number fast path.
+fn Vm.bc_unary(mut self, op str, v Value) Value ! Thrown
+    if is_big_val(v) and (op == "-" or op == "~" or op == "+")
+        return big_unary(op, v)
+    match op
+        "-" => Value.Num(-self.to_number(v)?)
+        "+" => Value.Num(self.to_number(v)?)
+        "~" => Value.Num(to_int32(self.to_number(v)?).bit_not().to_float())
+        "void" => Undef
+        _ => return self.syntax_error("Unknown operator {op}")
+
+# Fallible steps with no result, as `bool` so the loop can bind them.
+
+fn Vm.bc_assign_name_ok(mut self, name str, v Value, env ref Env, strict bool) bool ! Thrown
+    self.bc_assign_name(name, v, env, strict)?
+    true
+
+fn Vm.put_ok(mut self, base Value, key str, v Value) bool ! Thrown
+    self.put(base, key, v)?
+    true
+
+fn Vm.define_ok(mut self, o ref JsObject, key str, p Prop) bool ! Thrown
+    self.define(o, key, p)?
+    true
+
+fn Vm.bc_obj_spread_ok(mut self, o ref JsObject, v Value) bool ! Thrown
+    self.bc_obj_spread(o, v)?
+    true
+
+fn Vm.close_iterator_ok(mut self, it Value) bool ! Thrown
+    self.close_iterator(it)?
+    true
+
+fn Vm.bind_pattern_ok(mut self, p syntax.Pat, v Value, env ref Env, mode str) bool ! Thrown
+    self.bind_pattern(p, v, env, mode)?
+    true
