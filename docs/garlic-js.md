@@ -798,6 +798,28 @@ carry their binary precedence. A scope keeps one map of name kinds, and a
 block that declares nothing reuses an empty scope. A `@test` in
 `jsdom/jsdom.ail` parses a function of 20,000 `var`s in under 300 ms.
 
+**Tree-walker quick wins** (2026-11-30, garlic parity plan-scripts item 4;
+measured with `tools/jsbench.sh cg`, table in the round-2 report). A
+function's `var` names, and its parameters then `var`s when every parameter
+is a plain distinct name, are found once when it is parsed
+(`syntax.FuncScope`, `js/syntax/hoist.ail`), so a call neither walks its
+body for `var`s nor adds bindings one by one: its table starts on the
+function's shared name list (`slot_vars`; a table copies the list before it
+adds a name, and a binding past the flag list's end is ready and mutable).
+The bytecode VM's scope layouts share their names the same way. A
+constructor-capable closure makes its `prototype` object on first use
+(`JsObject.lazy_proto`, `Vm.made_prototype`: on a read, write, define or
+delete of the key, on any key added, on `own_keys`, and in every `Object.*`
+function), with the id kept for it, so key order and ids are those of an
+eager one; function objects are built on shared shapes in one step
+(`props_of`). An integer below 10^15 prints without taking float text apart
+(`number_to_string`, so `o[i]` keys too); `/` and the bit operators have
+int32 paths; BigInt shifts, `& | ^`, `asIntN`/`asUintN`, radix text and the
+64-bit typed-array forms work on base-2^32 limbs instead of std.bigint
+division (std.bigint has no bit operations); `typeof name` looks the name up
+once. Under the VM (call2 2,180, unchanged): mkclos 9,868 to 6,055
+instructions per closure.
+
 `js/testdata/bench/run.sh` times six pure-JS scripts (properties, calls,
 strings, arrays, Map and Set, loops) against Node's output.
 

@@ -14,6 +14,7 @@ pub fn Vm.object(mut self, class str, proto Value) ref JsObject
         prim: Undef,
         id: next_id,
         extra: none,
+        lazy_proto: false,
     )
 
 ## A plain object: `{}`.
@@ -49,8 +50,45 @@ pub fn Vm.proto_of(self, name str) Value
 fn is_array_like(o ref JsObject) bool
     o.class == "Array" or o.class == "Arguments"
 
+## Makes the `prototype` of a function that put it off (`lazy_proto`): a
+## plain object whose `constructor` is the function, writable only
+## (§10.2.5 MakeConstructor), after `length` and `name`, as if it had been
+## made with the function.
+pub fn Vm.made_prototype(self, o ref JsObject)
+    if not o.lazy_proto
+        return
+    o.lazy_proto = false
+    if o.props.find("prototype") >= 0
+        return
+    proto := ref JsObject(
+        class: "Object",
+        proto: self.proto_of("Object"),
+        props: props_of(root_shape, ["constructor"], [WRITABLE + CONFIGURABLE], [Obj(o)]),
+        elems: [],
+        call: none,
+        prim: Undef,
+        id: o.id + 1,
+        extra: none,
+        lazy_proto: false,
+    )
+    o.props.put(
+        "prototype",
+        Prop(
+            value: Obj(proto),
+            get: Undef,
+            set: Undef,
+            accessor: false,
+            enumerable: false,
+            writable: true,
+            configurable: false,
+        ),
+        root_shape,
+    )
+
 ## The property `key` of `o` itself, as a Prop, if it has one.
 pub fn Vm.own(self, o ref JsObject, key str) Prop?
+    if o.lazy_proto
+        self.made_prototype(o)
     if o.class == "Proxy"
         return self.own(obj_of(o.prim) else o, key)
     if o.class == "Module"
@@ -147,6 +185,8 @@ pub fn proto_cycle(o ref JsObject, proto Value) bool
 pub fn Vm.get_from(mut self, start ref JsObject, key str, receiver Value) Value ! Thrown
     mut o := start
     while true
+        if o.lazy_proto and key == "prototype"
+            self.made_prototype(o)
         if o.class == "Proxy"
             return proxy_get(o, key, receiver)
         if props_only(o, key)
@@ -211,6 +251,8 @@ pub fn Vm.put_obj(mut self, target ref JsObject, key str, v Value, receiver Valu
     # A setter or a read-only property on the prototype chain wins.
     mut o := target
     while true
+        if o.lazy_proto and key == "prototype"
+            self.made_prototype(o)
         if o.class == "Proxy"
             return proxy_set(o, key, v, receiver)
         if props_only(o, key)
@@ -239,6 +281,9 @@ pub fn Vm.put_obj(mut self, target ref JsObject, key str, v Value, receiver Valu
 
 ## Write an own data property, keeping its attributes if it exists.
 pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
+    # Keys added after `prototype`, in the order an eager one gives.
+    if o.lazy_proto
+        self.made_prototype(o)
     if is_frozen(o)
         return
     if o.class == "CSSStyle"
@@ -290,6 +335,8 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
 
 ## Define a property outright (§10.1.6, simplified: no validation).
 pub fn Vm.define(mut self, o ref JsObject, key str, p Prop) ! Thrown
+    if o.lazy_proto
+        self.made_prototype(o)
     if is_array_like(o) and not p.accessor
         if index_of_key(key) != none or key == "length"
             self.set_own(o, key, p.value)?
@@ -300,6 +347,8 @@ pub fn Vm.define(mut self, o ref JsObject, key str, p Prop) ! Thrown
 pub fn Vm.has_property(self, start ref JsObject, key str) bool
     mut o := start
     while true
+        if o.lazy_proto and key == "prototype"
+            self.made_prototype(o)
         if props_only(o, key)
             if o.props.contains(key)
                 return true
@@ -312,6 +361,8 @@ pub fn Vm.has_property(self, start ref JsObject, key str) bool
 
 ## `delete o[key]` (§10.1.10).
 pub fn Vm.delete(mut self, o ref JsObject, key str) bool
+    if o.lazy_proto
+        self.made_prototype(o)
     if is_frozen(o)
         return false
     if is_array_like(o)
@@ -331,6 +382,8 @@ pub fn Vm.delete(mut self, o ref JsObject, key str) bool
 ## Own property keys in the order §10.1.11.1 gives: array indexes ascending,
 ## then the other keys in creation order.
 pub fn Vm.own_keys(self, o ref JsObject) List[str]
+    if o.lazy_proto
+        self.made_prototype(o)
     if o.class == "Proxy"
         return self.own_keys(obj_of(o.prim) else o)
     mut out := view_keys(o)
