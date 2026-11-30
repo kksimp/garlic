@@ -19,8 +19,8 @@
 # Environment: PARITY_SCHEME=dark runs both browsers in the dark system colour scheme (light by
 # default), AIL_DIR (../ail), PARITY_OUT (/tmp/parity), PARITY_SHOTS=0 skips Garlic's window pictures
 # (no GTK needed then; `look` prints "-"), PARITY_REUSE=1 keeps captures already in PARITY_OUT,
-# GARLIC=path uses a built binary, PARITY_HEADLESS=1 captures headless, PARITY_SO_WAIT=1 lets a
-# capture wait for a page's own redirect after a JS check (chromium.js). Needs node with playwright,
+# GARLIC=path uses a built binary, PARITY_HEADLESS=1 captures headless, PARITY_SO_WAIT=0 stops a
+# capture at a first answer that is not 200 instead of waiting for the page's own redirect (chromium.js). Needs node with playwright,
 # python3 (Pillow for pictures), xvfb-run.
 # Garlic runs with --noisy (nothing hidden by hush), since Chromium hides nothing.
 set -u

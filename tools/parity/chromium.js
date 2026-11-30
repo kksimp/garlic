@@ -6,9 +6,10 @@
 //                           NAME.firefox.{json,png}; PARITY_FF_PROFILE is a profile that trusts the proxy CA
 //   PARITY_HEADLESS=1       headless (by default the browser runs headful: run.sh starts it under xvfb-run;
 //                           headless Chromium says "HeadlessChrome" and gets bot walls on several sites)
-//   PARITY_SO_WAIT=1        when the first answer is not 200 and the page navigates by itself (a JS check
+//   PARITY_SO_WAIT          when the first answer is not 200 and the page navigates by itself (a JS check
 //                           such as stackoverflow's), wait up to 20 s for the page's own redirect to a 200.
-//                           Off by default (pending the designer's call): no interaction, no UA change either way.
+//                           On by default (approved by the designer, 2026-11-30); PARITY_SO_WAIT=0 records
+//                           the first answer and stops. No interaction and no UA change either way.
 //   PARITY_SCHEME           light (default) or dark; PARITY_MAX_Y (6000) the deepest word or box kept.
 // No user-agent change and no flag that hides automation (navigator.webdriver stays true).
 const pw = require('playwright');
@@ -42,13 +43,13 @@ process.on('uncaughtException', fail);
     if (statuses.length) status = statuses[statuses.length - 1];
   }
   const wall = status !== 200 && status !== 304 && !/^file:/.test(url);
-  if (wall && process.env.PARITY_SO_WAIT !== '1') {
+  if (wall && process.env.PARITY_SO_WAIT === '0') {
     // Not the page (a bot check or an error): record the answer and stop here, before the page's
     // own script can pass the check; the row prints "status N" and is left out of the mean.
     fs.writeFileSync(`${out}/${name}.${eng === 'firefox' ? 'firefox' : 'chromium'}.json`, JSON.stringify({
       words: [], imgs: [], boxes: [], height: 0, status, statuses: statuses.slice(), final_status: status, url,
       final_url: page.url(), engine: eng + (headful ? '-headful' : '-headless'), captured_at: new Date().toISOString(),
-      note: 'first answer not 200; PARITY_SO_WAIT=1 waits for the page\'s own redirect' }));
+      note: 'first answer not 200; PARITY_SO_WAIT=0 stopped before for the page\'s own redirect' }));
     if (browser) await browser.close(); else await ctx.close();
     return;
   }

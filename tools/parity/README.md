@@ -16,7 +16,7 @@ python3 tools/parity/score.py --runs DIR...  median and half range over runs (PA
 
 Environment: `GARLIC` (a built binary), `PARITY_OUT` (`/tmp/parity`), `PARITY_SHOTS=0` (no window
 pictures: `look` is "-" and `parity` the mean of the other three), `PARITY_REUSE=1`, `PARITY_SCHEME=dark`,
-`PARITY_HEADLESS=1`, `PARITY_SO_WAIT=1` (below), `PARITY_MAX_Y` (6000).
+`PARITY_HEADLESS=1`, `PARITY_SO_WAIT=0` (below), `PARITY_MAX_Y` (6000).
 
 ## The reference
 
@@ -24,11 +24,11 @@ pictures: `look` is "-" and `parity` the mean of the other three), `PARITY_REUSE
   Headless Chromium says `HeadlessChrome` in its user agent and gets bot walls on ddg-html, stackoverflow,
   x and reddit. The user agent is not changed and nothing hides automation (`navigator.webdriver` is true).
 - Settle: `load`, then network idle (at most 8 s), `document.fonts.ready`, 1 s.
-- A first answer that is not 200 (a JS check, an error) is recorded as it is and the capture stops: the
-  row prints `status N` and is left out of the mean. stackoverflow answers 307, 403, then its own script
-  passes Cloudflare's check and navigates (301, 200, about 12 s). `PARITY_SO_WAIT=1` lets the capture wait
-  up to 20 s for that redirect, with no interaction; it is off until the designer decides whether a real
-  browser sitting through the check is acceptable. Garlic gets 0 words there either way.
+- A first answer that is not 200 (a JS check) gets up to 20 s for the page's own redirect to a 200:
+  stackoverflow answers 307, 403, then its own script passes Cloudflare's check and navigates (301, 200,
+  about 12 s). No interaction and no user-agent change: a real browser sitting through the check (the
+  designer approved this on 2026-11-30). `PARITY_SO_WAIT=0` records the first answer and stops instead.
+  A row whose final status is still not 200 prints `status N` and is left out of the mean.
 - A final status of 429 or 503 is retried once (hn answers 503 after many fetches in a short time).
 - A row is `ref-invalid` (left out of the mean, reason printed) when the final status is not 200, the
   page has under 20 words, or the site is in `exclude.txt`: amazon (an interstitial that needs a click, in
@@ -63,8 +63,9 @@ element shifts nothing when its siblings carry an id or class (bbc: 95% of Chrom
 by tag path). `--first-diff` walks Chromium's in-flow boxes in document order and prints those whose gap to
 the previous sibling, height (unexplained by the children), x in the parent or width differs by over 3 px.
 
-A site passes at `parity` >= 95 with no part under 90. The MEAN row covers the sites with a valid
-reference and says how many; `placed` is what the 95% target meant in round 1.
+`parity` is the official metric for the 95-97% target (the designer's decision, 2026-11-30). A site
+passes at `parity` >= 95 with no part under 90. The MEAN row covers the sites with a valid reference and
+says how many; `placed` was the round-1 number and stays as a strict secondary.
 
 ## Baseline
 
@@ -93,8 +94,8 @@ window pictures for `look`; median, and half the range when the runs differ
 | amazon | 0.0 | 0.0 | 0.0 | - | - | - | 0.0 | 0.0 | interstitial (out) |
 
 References: 13 valid sites in each run, plus github (Chromium gets the page; left out for Garlic's
-proxy). With `PARITY_SO_WAIT=1` stackoverflow is valid too (2463 words, status 200; Garlic 0 words,
-parity 0.1): 15 of 16, all but amazon. Run to run, parity moved by 0.2 or less on example, hn, cnn-lite,
+proxy). stackoverflow was captured with the wait off in these runs; with it (now the default) stackoverflow
+is valid too (2463 words, status 200; Garlic 0 words, parity 0.1): 15 of 16, all but amazon. Run to run, parity moved by 0.2 or less on example, hn, cnn-lite,
 wiki-main, wiki-browser, ddg, apple and x; the rest move with the page (ddg-html results, bbc adverts),
 Garlic's wall-clock script limit (reddit, youtube) or the window picture (mdn `look` 0 or 28). Mean range
 over sites: parity 1.8, content 0.8, words 1.0, blocks 1.7, look 4.4, placed 0.3.
