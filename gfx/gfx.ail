@@ -1866,6 +1866,11 @@ struct Ctx
     ax float
     ay float
     aw float
+    ## The positioned ancestor's height when its first pass knows it (a set
+    ## length, the viewport's for the root), else -1; and the one the next
+    ## `block` call, an absolute box, resolves percentages against.
+    ah float
+    abs_cb_h float
     page_w float
     col_x float
     col_w float
@@ -4807,7 +4812,10 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         ## start: it is laid out in the first pass, a `bottom` against the
         ## window's height (CSS 2.1 §10.1).
         fixed_bottom := fixed and bx.bottom != none and bx.top == none
-        anchored := not fixed and ((bx.bottom != none and bx.top == none) or top_pc)
+        ## `top` and `bottom` with no `height` stretch the box between them
+        ## (CSS 2.1 §10.6.4): it waits for its containing block's height.
+        stretch := bx.top != none and bx.bottom != none and bx.height == none
+        anchored := not fixed and ((bx.bottom != none and bx.top == none) or top_pc or stretch)
         if anchored != late
             return
         ox := if fixed then 0.0 else self.ax
@@ -4848,12 +4856,18 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         h0 := self.hits.len()
         self.pend = 0.0
         reach0 := self.reach
+        if stretch
+            tall := if fixed then self.view_h else boxh
+            self.force_h = fmax(oy + tall - (bx.bottom else 0.0) - bx.mb - (start + bx.mt), 0.0)
+        self.abs_cb_h = if late then boxh else self.ah
         self.block(c, st, at, wide)
+        self.abs_cb_h = -1.0
+        self.force_h = -1.0
         if self.measuring > 0
             self.reach = reach0
             self.out_of_flow.push(o0)
             self.out_of_flow.push(self.ops.len())
-        if late and not top_pc
+        if late and not top_pc and not stretch
             bb := bx.bottom else 0.0
             delta := oy + boxh - bb - (self.y + self.pend - start) - start
             self.lower(o0, h0, delta)
@@ -5056,6 +5070,8 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     self.force_h = -1.0
     forced_w := self.force_w
     self.force_w = -1.0
+    abs_h := self.abs_cb_h
+    self.abs_cb_h = -1.0
     mut clear_to := self.clear_y
     self.clear_y = -1.0
     mut x := x0
@@ -5123,10 +5139,17 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     else
         ## A percentage `height` is of the containing block's height when
         ## that is definite (CSS 2.1 §10.5), else it is `auto`.
+        ## An absolute box's is its positioned ancestor's (`abs_cb_h`).
         hv := (cs.get("height") else "").trim()
-        if hv.ends_with("%") and self.cb_h >= 0.0 and bx.pos != "absolute"
-            if pc := length(hv, st.size, if bx.pos == "fixed" then self.view_h else self.cb_h)
-                bx.height = pc + (if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb)
+        cbh := if bx.pos == "absolute" then abs_h else (if self.cb_h < 0.0 then -1.0 else (if bx.pos == "fixed" then self.view_h else self.cb_h))
+        frame := if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb
+        if hv.ends_with("%") and cbh >= 0.0
+            if pc := length(hv, st.size, cbh)
+                bx.height = pc + frame
+        mv := (cs.get("min-height") else "").trim()
+        if mv.ends_with("%") and cbh >= 0.0
+            if pc := length(mv, st.size, cbh)
+                bx.min_height = pc + frame
     if forced_w >= 0.0
         ## A flex item's used width is the one its line gave it.
         bx.width = fmax(forced_w - bx.ml - bx.mr, 0.0)
@@ -5324,10 +5347,12 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     saved_ax := self.ax
     saved_ay := self.ay
     saved_aw := self.aw
+    saved_ah := self.ah
     if positioned
         self.ax = left
         self.ay = top
         self.aw = border_w
+        self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
     self.absolutes(id, st, false, 0.0)
     outer_floats := self.floats
     outer_deferred := self.deferred
@@ -5389,6 +5414,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     self.ax = saved_ax
     self.ay = saved_ay
     self.aw = saved_aw
+    self.ah = saved_ah
     if bfc
         ## Its height holds its floats (CSS 2.1 §10.6.7).
         for f in self.floats
@@ -5435,6 +5461,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.ax = saved_ax
             self.ay = saved_ay
             self.aw = saved_aw
+            self.ah = saved_ah
         if cuts
             cw := if border_w >= SHRINK_W then 4.0 * SHRINK_W else border_w - bx.bl - bx.br
             self.clip_from(
@@ -5568,6 +5595,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.ax = saved_ax
             self.ay = saved_ay
             self.aw = saved_aw
+            self.ah = saved_ah
     self.rtl = outer_rtl
     if framed
         inner := fmax(self.reach, self.ops_right(o_start))
@@ -7932,6 +7960,8 @@ pub fn layout_kept(
         ax: 0.0,
         ay: 0.0,
         aw: width,
+        ah: height,
+        abs_cb_h: -1.0,
         page_w: width,
         col_x: 0.0,
         col_w: width,
@@ -9069,6 +9099,14 @@ fn box_with_id(src str, width float, want str) List[float]
 @test fn a_table_cell_height_is_a_least_height()
     src := "<body style='margin:0'><table style='border-spacing:0'><tr><td id=c style='box-sizing:border-box;height:36px;padding:0 0 8px'><div style='height:36px;width:10px'></div></td></tr></table></body>"
     assert_eq(box_with_id(src, 400.0, "c")[3], 44.0)
+
+@test fn an_absolute_box_with_top_and_bottom_stretches_between_them()
+    src := "<body style='margin:0'><div style='position:relative;height:40px'><span id=i style='display:inline-block;position:absolute;inset:0'></span></div><div id=m style='position:absolute;left:0;right:0;top:0;min-height:100%'></div></body>"
+    i := box_with_id(src, 400.0, "i")
+    assert_eq(i[3], 40.0)
+    assert_eq(i[2], 400.0)
+    ## `min-height: 100%` of the initial containing block (the viewport).
+    assert(box_with_id(src, 400.0, "m")[3] > 200.0)
 
 @test fn a_css_table_is_as_wide_as_its_content_beside_its_caption()
     src := "<body style='margin:0'><div id=fig style='float:right;display:table'><div style='width:200px;height:10px'></div><div style='display:table-caption'>a long caption that would make the figure much wider than its picture</div></div></body>"
