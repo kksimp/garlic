@@ -412,7 +412,13 @@ fn stmt_is_func(s syntax.Stmt) bool
 
 fn Scan.decl(mut self, d syntax.VarDecl)
     for x in d.decls
-        self.pat(x.target)
+        if pat_is_id(x.target)
+            self.pat(x.target)
+        else
+            # Bound by the tree walker (BINDPAT): its names live in the Env.
+            self.enter_fallback()
+            self.pat(x.target)
+            self.leave_fallback()
         if i := x.init
             self.expr(i)
 
@@ -741,7 +747,11 @@ fn stmt_native(s syntax.Stmt) bool
     match s
         Exp | FuncDecl | Return | If | Block | Empty | Debugger | Break | Continue | Throw | While | DoWhile | Switch | Labeled =>
             true
-        Var(d) => decl_simple(d)
+        Var(d) =>
+            for x in d.decls
+                if not pat_is_id(x.target) and x.init == none
+                    return false
+            true
         ClassDecl | With | Module => false
         For(init, _, _, _, _) =>
             if i := init
@@ -753,7 +763,7 @@ fn stmt_native(s syntax.Stmt) bool
             if is_await
                 return false
             match left
-                LeftDecl(d) => d.decls.len() == 1 and decl_simple(d) and d.decls[0].init == none
+                LeftDecl(d) => d.decls.len() == 1 and d.decls[0].init == none
                 LeftPat(p) => pat_is_id(p)
         Try(_, param, _, finalizer, _) =>
             if finalizer != none
@@ -2147,10 +2157,17 @@ fn early_reads(body List[syntax.Stmt]) Set[str]
 
 fn Gen.var_decl(mut self, d syntax.VarDecl) ! Refused
     for x in d.decls
+        mark := self.top
+        if not pat_is_id(x.target)
+            init := x.init else return refuse("declaration pattern")
+            t := self.temp()
+            self.expr(init, t)?
+            self.bind_pat(x.target, t, d.kind)
+            self.top = mark
+            continue
         name := match x.target
             PatId(n, _) => n
             PatTarget | PatObj | PatArr | PatDefault => return refuse("declaration pattern")
-        mark := self.top
         if init := x.init
             r := self.resolve(name)
             if r.kind == 0 and writes_last(init) and not r.checked
@@ -2169,6 +2186,19 @@ fn Gen.var_decl(mut self, d syntax.VarDecl) ! Refused
             self.emit1(BC_LOADUNDEF, t)
             self.init_name(name, t)
         self.top = mark
+
+## Bind the names of pattern `p` (in the `Env`, see `Scan.decl`) to
+## register `t`, as a `kind` ("var", "let", "const") declaration.
+fn Gen.bind_pat(mut self, p syntax.Pat, t int, kind str)
+    self.pats.push(p)
+    mode := match kind
+        "var" => 0
+        "let" => 1
+        _ => 2
+    self.emit3(BC_BINDPAT, t, self.pats.len() - 1, mode)
+    if kind != "var"
+        for n in pattern_names(p)
+            self.mark_inited(n)
 
 fn Gen.for_loop(
     mut self,
@@ -2251,10 +2281,22 @@ fn Gen.for_in(mut self, left syntax.ForLeft, right syntax.Expr, body syntax.Stmt
     mut pushed := false
     match left
         LeftDecl(d) =>
-            name := match d.decls[0].target
+            target := d.decls[0].target
+            if not pat_is_id(target)
+                if d.kind != "var"
+                    pushed = true
+                    self.scopes.push(new_cscope(self.top))
+                    for n in pattern_names(target)
+                        self.declare(n, if d.kind == "const" then K_CONST else K_LET, -1)
+                    if self.seal(false)
+                        self.emit1(BC_PUSHSCOPE, self.scopes[self.scopes.len() - 1].layout)
+                self.bind_pat(target, x, d.kind)
+            name := match target
                 PatId(n, _) => n
-                PatTarget | PatObj | PatArr | PatDefault => return refuse("for-in head")
-            if d.kind == "var"
+                PatTarget | PatObj | PatArr | PatDefault => ""
+            if name == ""
+                _ := 0
+            elif d.kind == "var"
                 self.store_name(name, x)
             else
                 pushed = true
