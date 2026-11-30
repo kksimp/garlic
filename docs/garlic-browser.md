@@ -500,7 +500,12 @@ module lays the document out in CSS pixels, with no cells:
   lacks come from the faces fontconfig gives Chromium on Linux, in its
   order (DejaVu Sans, the CJK faces, Loma, FreeSans, FreeSerif, Unifont),
   else 0.6 em (1 em for CJK); emoji from Noto Color Emoji first, a skin
-  tone or a joined emoji taking no room. TrueType and CFF (`.otf`) faces and collections are read; widths are
+  tone or a joined emoji taking no room. With `line-height: normal` a word
+  drawn partly from fallback faces is as tall as the most room above and
+  below the baseline any of them takes (rounded ascent and descent, the
+  line gap's lower half above: `Book.line_room`, `Book.fallback_line`), as
+  Chromium unites a line's used fonts. Right-to-left words in a
+  left-to-right line are drawn in reverse order (`ltr_visual_order`). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
   side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF

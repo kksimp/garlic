@@ -2671,6 +2671,43 @@ fn visual_order(line List[Atom]) List[Atom]
             k -= 1
     out
 
+## Whether a word of `line` is right-to-left (`bidi_class`).
+fn has_rtl(line List[Atom]) bool
+    for a in line
+        if a.kind == WORD and bidi_class(a.text) < 0
+            return true
+    false
+
+## The atoms of a line in a left-to-right paragraph in the order they are
+## drawn (UAX #9 at paragraph level 0, simplified): each run of
+## right-to-left words, with the neutrals between them, is reversed.
+fn ltr_visual_order(line List[Atom]) List[Atom]
+    n := line.len()
+    mut strong := List[int]()
+    for a in line
+        strong.push(if a.kind == WORD then bidi_class(a.text) else 0)
+    mut out := List[Atom]()
+    mut k := 0
+    while k < n
+        if strong[k] < 0
+            ## The run ends at its last right-to-left word before a
+            ## left-to-right one.
+            mut e := k
+            mut f := k + 1
+            while f < n and strong[f] <= 0
+                if strong[f] < 0
+                    e = f
+                f += 1
+            mut j := e
+            while j >= k
+                out.push(line[j])
+                j -= 1
+            k = e + 1
+        else
+            out.push(line[k])
+            k += 1
+    out
+
 ## 1 for text whose first strong letter is left-to-right (or a digit), -1
 ## for a right-to-left one (Hebrew, Arabic and their blocks), 0 for none.
 fn bidi_class(t str) int
@@ -2759,6 +2796,16 @@ fn Ctx.word_atom(mut self, text str, st St) Atom
         w += st.ls * text.chars().len().to_float()
     mut a := atom_of(WORD, text, w, line_px(st), st)
     a.run = self.runs
+    if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and beyond_latin(text)
+        ## With `line-height: normal`, the faces that draw the characters
+        ## the font lacks widen the word's box (CSS Inline 3 §4.3.1).
+        fb := st.book.fallback_line(st.face, text, st.size)
+        own := st.book.line_room(st.face, st.size)
+        above := own.0
+        below := own.1
+        if fb.0 > above or fb.1 > below
+            a.base = fmax(above, fb.0)
+            a.h = a.base + fmax(below, fb.1)
     a
 
 fn Ctx.space_atom(mut self, st St) Atom
@@ -3067,6 +3114,8 @@ fn atom_asc(a Atom) float
         if a.va == "text-bottom"
             return a.h - a.size * 0.2
         return (if a.base >= 0.0 then a.base else a.h) + a.st.raise
+    if a.kind == WORD and a.base >= 0.0
+        return a.base + a.st.raise
     if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK)
         return half_leading(a.h, a.st) + a.st.book.ascent(a.st.face, a.size) + a.st.raise
     (a.h - a.size) / 2.0 + a.size * 0.9 + a.st.raise
@@ -3107,6 +3156,22 @@ fn normal_line(size float, font str) float
 ## leading (the line height less the font's ascent and descent), as the
 ## text's box sits in Chromium (CSS 2.1 §10.8.1); negative under a tight
 ## `line-height`.
+## Whether `t` has a character past the Latin blocks (U+0300 on), which
+## a fallback face may draw.
+fn beyond_latin(t str) bool
+    for c in t.chars()
+        if c.code() >= 0x300
+            return true
+    false
+
+## How far below atom `a`'s top its text's ascent starts: the half
+## leading, or for a word widened by fallback faces (`Atom.base`) the room
+## above the font's own ascent.
+fn text_drop(a Atom) float
+    if a.kind == WORD and a.base >= 0.0 and a.st.face >= 0
+        return a.base - a.st.book.ascent(a.st.face, a.size)
+    half_leading(a.h, a.st)
+
 fn half_leading(h float, st St) float
     if st.face >= 0
         return (h - st.book.ascent(st.face, st.size) - st.book.descent(st.face, st.size)) / 2.0
@@ -3119,9 +3184,13 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     while line.len() > 0 and line[line.len() - 1].kind == SPACE
         line.pop()
     ## A right-to-left line is drawn in visual order, word by word.
-    turned := self.rtl and line.len() > 1
+    mut turned := self.rtl and line.len() > 1
     if turned
         line = visual_order(line)
+    elif line.len() > 1 and has_rtl(line)
+        ## Right-to-left words in a left-to-right line run right to left.
+        line = ltr_visual_order(line)
+        turned = true
     if line.len() == 0
         self.settle()
         if self.clamp == 0
@@ -3181,7 +3250,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 y: self.y
                     + asc -
                     atom_asc(first)
-                    + (if first.kind == WORD then half_leading(first.h, first.st) else 0.0),
+                    + (if first.kind == WORD then text_drop(first) else 0.0),
                 text: self.marker,
                 font: "sans",
                 size: first.size,
@@ -3226,7 +3295,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 if not a.st.clear
                     self.ops.push(draw.Op.Str(
                         x: cx,
-                        y: top + half_leading(a.h, a.st),
+                        y: top + text_drop(a),
                         text: text.trim_end(),
                         font: font_of(a.st),
                         size: a.size,
