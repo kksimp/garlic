@@ -825,6 +825,9 @@ struct St
     book ref fonts.Book
     ## `letter-spacing` and `word-spacing` in pixels (CSS Text 3 §8.1,
     ## §8.2): added after each character and to each space.
+    ## `direction: rtl` (or `dir="rtl"`): lines run right to left (CSS
+    ## Writing Modes 3 §2.1).
+    rtl bool = false
     ls float = 0.0
     wsp float = 0.0
     ## `text-indent` (CSS Text 3 §8.3) in pixels plus a percentage of the
@@ -1031,8 +1034,21 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.fade = st.fade * fmin(fmax(o, 0.0), 1.0)
     if td := cs.get("text-decoration")
         st.underline = td.contains("underline")
+    if dv := cs.get("direction")
+        dir := dv.trim()
+        if dir == "rtl" or dir == "ltr"
+            st.rtl = dir == "rtl"
+            ## The inherited start side flips with the direction.
+            if st.rtl != parent.rtl
+                and cs.get("text-align") == none
+                and st.align == (if st.rtl then "left" else "right")
+                st.align = if st.rtl then "right" else "left"
     if a := cs.get("text-align")
         st.align = a.trim()
+        if st.align == "start"
+            st.align = if st.rtl then "right" else "left"
+        elif st.align == "end"
+            st.align = if st.rtl then "left" else "right"
     if l := cs.get("line-height")
         line_height(l, mut st)
     if va := cs.get("vertical-align")
@@ -1729,6 +1745,8 @@ struct Ctx
     ## out of the flow and widens no shrink-to-fit measure (CSS 2.1
     ## §10.3.5), so a measure lays none out.
     measures int = 0
+    ## Whether the block whose lines are being laid out runs right to left.
+    rtl bool = false
     ## The node `extent` measures: its callers add its own right frame.
     measured int = -1
 
@@ -2159,6 +2177,10 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
             if v := self.d.attr(id, "bgcolor")
                 hint(mut r, "background-color", attr_color(v))
         _ => r = r
+    if v := self.d.attr(id, "dir")
+        dv := v.trim().to_lower()
+        if dv == "rtl" or dv == "ltr"
+            hint(mut r, "direction", dv)
     match tag
         "table" | "td" | "th" | "col" | "img" | "hr" | "iframe" =>
             if v := self.d.attr(id, "width")
@@ -2347,6 +2369,56 @@ fn slash_glued(pieces List[str]) List[str]
                 continue
         out.push(p)
     out
+
+## The atoms of a line in a right-to-left paragraph in the order they are
+## drawn, left to right (UAX #9 at paragraph level 1, simplified): words
+## with a right-to-left letter and the neutrals between them are reversed;
+## a run of left-to-right words (Latin, digits) keeps its own order.
+fn visual_order(line List[Atom]) List[Atom]
+    n := line.len()
+    mut strong := List[int]()
+    for a in line
+        strong.push(if a.kind == WORD then bidi_class(a.text) else 0)
+    ## A neutral between two left-to-right atoms is left-to-right.
+    mut ltr := List[bool]()
+    for k in 0..n
+        if strong[k] != 0
+            ltr.push(strong[k] > 0)
+        else
+            mut b := k - 1
+            while b >= 0 and strong[b] == 0
+                b -= 1
+            mut f := k + 1
+            while f < n and strong[f] == 0
+                f += 1
+            ltr.push(b >= 0 and f < n and strong[b] > 0 and strong[f] > 0)
+    mut out := List[Atom]()
+    mut k := n - 1
+    while k >= 0
+        if ltr[k]
+            mut s := k
+            while s > 0 and ltr[s - 1]
+                s -= 1
+            for j in s..k + 1
+                out.push(line[j])
+            k = s - 1
+        else
+            out.push(line[k])
+            k -= 1
+    out
+
+## 1 for text whose first strong letter is left-to-right (or a digit), -1
+## for a right-to-left one (Hebrew, Arabic and their blocks), 0 for none.
+fn bidi_class(t str) int
+    for c in t.chars()
+        k := c.code()
+        if (k >= 0x0590 and k <= 0x08ff)
+            or (k >= 0xfb1d and k <= 0xfdff)
+            or (k >= 0xfe70 and k <= 0xfeff)
+            return -1
+        if c.is_alnum() or (k >= 0x00c0 and k < 0x0590)
+            return 1
+    0
 
 ## Pushes word atom `w`, glued to the word before it when nothing but inline
 ## box edges (`PAD`) come between and UAX #14 allows no break between the
@@ -2706,6 +2778,10 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     mut line := atoms_in
     while line.len() > 0 and line[line.len() - 1].kind == SPACE
         line.pop()
+    ## A right-to-left line is drawn in visual order, word by word.
+    turned := self.rtl and line.len() > 1
+    if turned
+        line = visual_order(line)
     if line.len() == 0
         self.settle()
         if self.clamp == 0
@@ -2781,7 +2857,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             mut j := k + 1
             ## With letter or word spacing the host's spacing would be wrong:
             ## each word is drawn at its own place.
-            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
+            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0 or turned
             while not spaced
                 and j < line.len()
                 and (line[j].kind == WORD or line[j].kind == SPACE)
@@ -4439,8 +4515,22 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             ## A block picture is no line: no strut.
             strut0 := self.strut
             self.strut = no_strut(st0)
+            o0 := self.ops.len()
             self.flush(x, w, if bx0.ml_auto and bx0.mr_auto then "center" else parent.align)
             self.strut = strut0
+            ## Its element box is the picture's.
+            mut seen := false
+            for k in o0..self.ops.len()
+                match self.ops[k]
+                    Pic(px, py, pw, ph, _) => self.boxes.push(Box(
+                        node: id,
+                        x: px,
+                        y: py,
+                        w: pw,
+                        h: ph,
+                        at: self.ops.len(),
+                    ))
+                    _ => seen = seen
             self.pend = collapse(self.pend, bx0.mb)
         elif parent.alt != ""
             self.add_text(parent.alt, parent)
@@ -4511,6 +4601,8 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         x = spot.0
         w = spot.1
     measuring := w >= SHRINK_W
+    outer_rtl := self.rtl
+    self.rtl = st.rtl
     ## In a measure, a box of no set width ends its content's right edge
     ## past its own right padding and border.
     framed := self.measures > 0
@@ -4524,7 +4616,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     mut inner_w := w - bx.ml - bx.mr
     mut left := x + bx.ml
     mut set_w := bx.width
-    if set_w == none and not measuring and forced_w < 0.0
+    ## Not while this very box is being measured (`min_content` lays it out
+    ## in a one-pixel column): its keyword width is what is measured.
+    if set_w == none and not measuring and forced_w < 0.0 and id != self.measured
         kw := content_keyword(cs.get("width") else "")
         if kw != ""
             set_w = self.keyword_width(id, parent, bx, kw, inner_w)
@@ -4863,6 +4957,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.ax = saved_ax
             self.ay = saved_ay
             self.aw = saved_aw
+    self.rtl = outer_rtl
     if framed
         inner := fmax(self.reach, self.ops_right(o_start))
         self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
