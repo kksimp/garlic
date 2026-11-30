@@ -383,7 +383,16 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   members are read-only getters, as in Chrome. Bodies of bytes (buffers,
   Blobs) cross to the browser in base64: std.net sends text only, so bytes
   that are not UTF-8 go decompressed when `Content-Encoding` is gzip,
-  deflate or br, and otherwise fail as a network error.
+  deflate or br, and otherwise fail as a network error. A response body
+  its decoded text does not give back (binary, or another charset) also
+  comes in base64 (`b64` in the reply), so `arrayBuffer()` and XHR
+  `responseType` `arraybuffer`/`blob` see its exact bytes (x.com's binary
+  sign-in flow).
+- **`matchMedia`** asks the browser's own media query evaluator
+  (`css.media_matches_env`, set by jsdom as `Vm.media`) for the window
+  (`innerWidth` x `innerHeight`) and colour scheme, so `(width >= 768px)`
+  answers as the page's `@media` rules do. Without a browser (gjs) only
+  `prefers-color-scheme` is known. `change` listeners never fire.
 - **Blob and Response are binary-safe** (webapi.ail, netapi.ail). A `Blob`
   keeps its bytes (`_bytes`, a Uint8Array; `_text` decodes them as UTF-8), so
   `arrayBuffer`, `slice`, `FileReader` and `Response.blob/arrayBuffer/bytes`
