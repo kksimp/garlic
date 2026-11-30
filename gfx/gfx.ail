@@ -3998,14 +3998,19 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         elif a.kind == CONTROL and inks
             cy := self.y + asc - a.h * 0.8
             self.hits.push(Hit(x: cx, y: cy, w: a.w, h: a.h, href: "", node: a.node, anchor: -1))
-            self.ops.push(draw.Op.Rect(x: cx, y: cy, w: a.w, h: a.h, color: tint(a.edge, a.st)))
-            self.ops.push(draw.Op.Rect(
-                x: cx + 1.0,
-                y: cy + 1.0,
-                w: a.w - 2.0,
-                h: a.h - 2.0,
-                color: tint(a.fill, a.st),
-            ))
+            ## A field the page styled may have no frame or fill of its own
+            ## (`styled_field`): -1.
+            if a.edge >= 0
+                self.ops.push(draw.Op.Rect(x: cx, y: cy, w: a.w, h: a.h, color: tint(a.edge, a.st)))
+            inset := if a.edge >= 0 then 1.0 else 0.0
+            if a.fill >= 0
+                self.ops.push(draw.Op.Rect(
+                    x: cx + inset,
+                    y: cy + inset,
+                    w: a.w - 2.0 * inset,
+                    h: a.h - 2.0 * inset,
+                    color: tint(a.fill, a.st),
+                ))
             self.ops.push(draw.Op.Str(
                 x: cx + 6.0,
                 y: cy + (a.h - a.size) / 2.0 - 1.0,
@@ -4593,6 +4598,41 @@ fn Ctx.control_atom(mut self, id int, st St) Atom?
     a.node = id
     a
 
+## Text field `a` (`control_atom`) as the page styles it: its `width`
+## (inline; a block-level field fills its box, `block`), no frame of its
+## own when the page gives it a border (a block's box draws that one; an
+## inline field draws its colour, none when 0 wide or clear) and the
+## page's background (a block's box draws it). YouTube's search field and
+## X's sign-in field have `border: none` and a clear background, and were
+## drawn as 160 px grey-framed boxes inside their own.
+fn Ctx.styled_field(self, a0 Atom, id int, cs Map[str, str], st St, avail float, block bool) Atom
+    mut a := a0
+    tag := self.d.nodes[id].tag
+    kind := (self.d.attr(id, "type") else "text").trim().to_lower()
+    text := tag == "textarea"
+        or (tag == "input" and not {"checkbox", "radio", "button", "submit", "reset", "image", "file", "range", "color", "hidden"}.contains(kind))
+    if not text or id == self.editing
+        return a
+    bx := box_of(tag, cs, st, avail)
+    if block
+        a.w = avail
+    elif w := bx.width
+        a.w = fmax(w, 0.0)
+    if any_side(cs, "border-", "")
+        or any_side(cs, "border-", "-width")
+        or any_side(cs, "border-", "-style")
+        or cs.contains("border")
+        or cs.contains("border-width")
+        or cs.contains("border-style")
+        style := (cs.get("border-top-style") else (cs.get("border-style") else "")).trim()
+        if block or bx.bt <= 0.0 or bx.bclear != 0 or style == "none" or style == "hidden"
+            a.edge = -1
+        else
+            a.edge = bx.bcolor
+    if cs.contains("background-color") or cs.contains("background-image")
+        a.fill = if block then -1 else (bx.bg else -1)
+    a
+
 ## The paint the page's style sheets give the elements inside `<svg>`
 ## `id`, by node: only those with one of `SVG_PAINT` set.
 fn Ctx.svg_styles(mut self, id int) Map[int, Map[str, str]]
@@ -4881,7 +4921,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
         return
     if CONTROLS.contains(tag)
         if a := self.control_atom(id, st)
-            self.atoms.push(a)
+            self.atoms.push(self.styled_field(a, id, cs, st, avail, false))
         return
     bx := self.elem_box(id, tag, cs, st, avail)
     ## The box's start and end edges take room on the line (CSS 2.1
@@ -6613,7 +6653,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ## A block-level field is still its control: one line of its height
         ## (ddg's `select { display: block }`, x's sign-in field had none).
         if a0 := self.control_atom(id, st)
-            mut a := a0
+            mut a := self.styled_field(a0, id, cs, st, content_w, true)
             ## A text field with a set `line-height` is that line, with the
             ## padding and border Chromium's own sheet gives it (1 px, 2 px)
             ## unless the page sets them, which the box adds
@@ -6622,7 +6662,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             boxy := ty == "checkbox" or ty == "radio" or ty == "image"
             if tag == "input"
                 and not boxy
-                and a.fill == 0xffffff
+                and a0.fill == 0xffffff
                 and (st.lh > 0.0 or st.lh_px > 0.0)
                 pads := cs.contains("padding-top") or cs.contains("padding")
                 edges := cs.contains("border-top-style")
@@ -11474,6 +11514,21 @@ fn box_with_id(src str, width float, want str) List[float]
 @test fn a_block_level_field_is_as_tall_as_the_field()
     src := "<body style='margin:0;font:16px sans-serif'><div style='display:flex;flex-direction:column'><input id=i type=text style='display:block'></div></body>"
     assert(box_with_id(src, 400.0, "i")[3] < 26.0)
+
+@test fn a_text_field_the_page_styles_has_no_frame_of_its_own()
+    ## The default field: a grey frame (#767676) and a white fill, 160 wide.
+    plain := rect_colors(test_scene("<body style='margin:0'><input>", 400.0))
+    assert(plain.contains(0x767676))
+    ## `border: none` and a clear background: no frame, no fill, its width.
+    src := "<body style='margin:0'><input style='border:none;background:transparent;width:300px'>"
+    assert(not rect_colors(test_scene(src, 400.0)).contains(0x767676))
+    assert(not rect_colors(test_scene(src, 400.0)).contains(0xffffff))
+    wide := "<body style='margin:0'><div id=w style='display:inline-block'><input style='border:0;width:300px'></div>"
+    assert_eq(box_with_id(wide, 400.0, "w")[2], 300.0)
+    ## A block-level field fills its box, whose own border is the frame.
+    blk := "<body style='margin:0'><input style='display:block;border:2px solid #00ff00'>"
+    cs := rect_colors(test_scene(blk, 400.0))
+    assert(cs.contains(0x00ff00) and not cs.contains(0x767676))
 
 @test fn min_width_counts_once_in_a_shrink_to_fit_width()
     src := "<body style='margin:0;font:14px sans-serif'><a id=a style='display:inline-block;min-width:28px;padding:0 15px;border:1px solid'>Buy</a></body>"

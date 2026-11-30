@@ -956,6 +956,7 @@ pub fn Vm.dom_setup(mut self)
         "domain",
         "implementation",
         "doctype",
+        "all",
     ]
         getter(document_proto, name, "dom.get.{name}")
     # GlobalEventHandlers are on Document too (HTML §8.1.8.2); React tests
@@ -1097,7 +1098,7 @@ pub fn Vm.dom_setup(mut self)
     methods(
         global_obj,
         "dom.window",
-        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1 __adoptSheets:3 __hitsUnder:3",
+        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1 __adoptSheets:3 __hitsUnder:3 __partsBytes:1",
     )
     global_obj.props.set("location", Prop(
         value: Undef,
@@ -1775,6 +1776,8 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             == "classList.length" then Value.Num(cls.len().to_float()) else Value.Str(cls.join(" "))
     if lp := p.strip_prefix("location.")
         return Value.Str(url_part(location_href, lp))
+    if p == "all.length"
+        return Value.Num(self.elements_under(0).len().to_float())
     id := node_id(this_val) else return type_error("Illegal invocation")
     n := dom[id]
     if n.kind == 9 and p == "title"
@@ -1957,6 +1960,7 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
                     return self.node_value(e)
             Null
         "domain" => Value.Str(url_part(location_href, "hostname"))
+        "all" => self.all_collection()
         "implementation" => proto_of("{PRIVATE}implementation")
         "doctype" =>
             for c in n.children
@@ -3710,6 +3714,27 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 text: to_string(arg_at(args, 2))?,
             ))
             Undef
+        "__partsBytes" =>
+            # A Blob's parts (File API §3.1, "process blob parts") as one
+            # Uint8Array when each is a string, an ArrayBuffer or a view;
+            # null for anything else (a Blob), which the prelude handles.
+            # Pages make Blobs of tens of thousands of one-character
+            # strings (YouTube), which cost a step per part in script.
+            src := obj_of(a0) else return Null
+            if src.class != "Array"
+                return Null
+            mut out := List[int]()
+            for p in src.elems
+                match p
+                    Str(t) =>
+                        for b in t.to_bytes()
+                            out.push(b.to_int())
+                    Undef | Null | Bool | Num | Big | Sym => return Null
+                    Obj(po) =>
+                        if po.class != "ArrayBuffer" and po.class != "DataView" and not is_view(po)
+                            return Null
+                        out.extend(self.bytes_of(p)?)
+            return self.new_bytes_array(out)
         "atob" | "btoa" =>
             # Both work on "binary strings": one character per byte (HTML §8.3).
             s := to_string(a0)?
@@ -3913,7 +3938,7 @@ pub fn Vm.resolve_url(self, url str) str
 
 ## Resolve `url` against `base` (URL §4.4, the common cases).
 pub fn resolve_against(base_href str, url str) str
-    u := url.trim()
+    u := special_slashes(url.trim(), base_href)
     if has_scheme(u)
         return if u.contains("://") then without_dots(u) else u
     origin := url_part(base_href, "origin")
