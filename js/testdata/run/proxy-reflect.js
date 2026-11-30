@@ -28,3 +28,11 @@ console.log(Reflect.set({}, "m", 1), Reflect.isExtensible(frozen), Reflect.getOw
 try { new Proxy(1, {}); } catch (e) { console.log(e.name); }
 try { Proxy({}, {}); } catch (e) { console.log(e.name); }
 console.log(Object.prototype.toString.call(Reflect));
+// Reflect.set writes to the receiver, never the target (§10.1.9.2): core-js's test.
+const ro = Object.defineProperty({}, "a", { configurable: true });
+console.log(Reflect.set(Object.getPrototypeOf(ro), "a", 1, ro), Object.prototype.hasOwnProperty("a"), ({}).a);
+const into = {};
+console.log(Reflect.set({}, "y", 5, into), into.y, Reflect.set(Object.freeze({ f: 1 }), "f", 2), Reflect.set({}, "z", 1, 3));
+const seen = [];
+const withSetter = { set s(v) { seen.push(this === into, v); } };
+console.log(Reflect.set(withSetter, "s", 7, into), seen.join(" "), Reflect.set({ get g() { return 1; } }, "g", 2));

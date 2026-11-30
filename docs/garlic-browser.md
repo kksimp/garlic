@@ -225,8 +225,9 @@ way the editor's screen does (ADR 0181).
   prints `js.steps`, `script.run` and CPU seconds per run, and
   `tools/jsbench.sh cg` instructions under callgrind. The recordings of
   2026-11-30 (7 MB) are in `/mnt/project-files/garlic/jsbench`
-  (`JSBENCH_DIR`). `--js-prof` prints where the statements went, one sample
-  per 4,096 by script and function (`jsprof: STEPS URL FUNCTION`), and
+  (`JSBENCH_DIR`). `--js-prof` prints where the statements went, tree
+  walker and bytecode alike, one sample per 4,096 by script and function
+  (`jsprof: STEPS URL FUNCTION`), and
   `--dom-dump` prints the document after the scripts in the html5lib tree
   format.
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at
