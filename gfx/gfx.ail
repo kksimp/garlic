@@ -1681,6 +1681,12 @@ struct Ctx
     ## the nodes being measured that way.
     naturals Map[int, float]
     capping Set[int]
+    ## While a width is measured (`measuring` > 0, `Ctx.extent`): the
+    ## operation ranges, start and end pairs, of the absolutely positioned
+    ## and fixed boxes laid out meanwhile, which add nothing to the measure
+    ## (CSS Sizing 3 §5: out-of-flow boxes do not contribute).
+    measuring int
+    out_of_flow List[int]
     ## Where the next block's border edge must start at the earliest: the
     ## bottom of the floats it clears (`clear`), or -1.
     clear_y float
@@ -4173,7 +4179,12 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             o0 := self.ops.len()
             h0 := self.hits.len()
             self.pend = 0.0
+            reach0 := self.reach
             self.block(c, st, at, wide)
+            if self.measuring > 0
+                self.reach = reach0
+                self.out_of_flow.push(o0)
+                self.out_of_flow.push(self.ops.len())
             if late and not top_pc
                 bb := bx.bottom else 0.0
                 delta := oy + boxh - bb - (self.y + self.pend - start) - start
@@ -4234,7 +4245,10 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     first := self.first_y
     self.floats = []
     self.deferred = []
+    oof0 := self.out_of_flow.len()
+    self.measuring += 1
     self.block(id, st, 0.0, col)
+    self.measuring -= 1
     self.first_base = fb0
     self.last_base = lb0
     self.clamp = c0
@@ -4248,8 +4262,19 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     ## lies past `SHRINK_W` was put against the far edge of the measuring
     ## column (an absolute box's `right`), so it widens nothing.
     mut edges := List[float]()
+    mut skip := Set[int]()
+    mut r := oof0
+    while r + 1 < self.out_of_flow.len()
+        for k in self.out_of_flow[r]..self.out_of_flow[r + 1]
+            skip.add(k)
+        r += 2
+    while self.out_of_flow.len() > oof0
+        self.out_of_flow.pop()
     for k in o0..self.ops.len()
         cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
+        ## An out-of-flow box's clips open and close inside its range.
+        if skip.contains(k)
+            continue
         match self.ops[k]
             Rect(x, _, w, _, _) => extent = if x + w < SHRINK_W then fmax(
                 extent,
@@ -5275,6 +5300,14 @@ fn Ctx.item_width(mut self, it int, st St, w float) float
         return bw + ib.ml + ib.mr
     self.max_content(it, st) + ib.pr + ib.br + ib.mr
 
+## A flex item's max-content width with its right padding, border and
+## margin, plus 4 px of slack against a text measure that rounds short; an
+## item with no content in flow (empty, or only out-of-flow boxes) is none
+## wide (CSS Flexbox 1 §9.2).
+fn Ctx.item_content(mut self, it int, st St, ib Bx) float
+    mc := self.max_content(it, st)
+    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 then 4.0 else 0.0)
+
 ## A row flex container (CSS Flexbox 1 §9, one pass): each item's base size
 ## is its `flex-basis`, else its width, else its content; lines break when
 ## `flex-wrap` allows; free space goes to `flex-grow`, overflow is taken back
@@ -5332,13 +5365,13 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
             b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
             if measuring
-                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0))
+                sizes.push(fmax(b + extra, self.item_content(it, st, ib)))
             else
                 sizes.push(b + extra)
         elif bw := ib.width
             sizes.push(bw + ib.ml + ib.mr)
         else
-            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0)
+            sizes.push(self.item_content(it, st, ib))
         mut lo := 0.0
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
@@ -6893,6 +6926,8 @@ pub fn layout_kept(
         mins: {},
         naturals: {},
         capping: {},
+        measuring: 0,
+        out_of_flow: [],
         clear_y: -1.0,
         adjoining: false,
         deferred: [],
@@ -7918,6 +7953,21 @@ fn box_with_id(src str, width float, want str) List[float]
     ## Its text on one line, not wrapped to the 100 px floor.
     assert(b[2] > 300.0)
     assert(b[3] < 30.0)
+
+@test fn out_of_flow_boxes_add_nothing_to_a_flex_items_width()
+    ## Stack Overflow's homepage-wizard container holds only a fixed,
+    ## viewport-wide modal: in Chromium it is 0 px wide, and the sidebar and
+    ## the question start at the left (CSS Sizing 3 §5).
+    src := "<body style='margin:0'><div style='display:flex;width:1000px'><div id=w><div><aside style='position:fixed;top:0;left:0;width:100%'>modal text</aside><span style='position:absolute;left:0;width:600px'>x</span></div></div><div id=s style='width:164px;flex-shrink:0'>side</div></div></body>"
+    w := box_with_id(src, 1280.0, "w")
+    assert_eq(w[2], 0.0)
+    side := box_with_id(src, 1280.0, "s")
+    assert_eq(side[0], 0.0)
+
+@test fn an_empty_flex_item_is_none_wide()
+    src := "<body style='margin:0'><div style='display:flex'><div id=e></div><div id=s>side</div></div></body>"
+    assert_eq(box_with_id(src, 800.0, "e")[2], 0.0)
+    assert_eq(box_with_id(src, 800.0, "s")[0], 0.0)
 
 @test fn max_width_caps_a_shrink_to_fit_width()
     src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
