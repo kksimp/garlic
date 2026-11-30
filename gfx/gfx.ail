@@ -11619,8 +11619,8 @@ fn box_with_id(src str, width float, want str) List[float]
 
 ## A page's styles as its scripts read them (CSSOM §9, `getComputedStyle`):
 ## each element's resolved values (`element_style`), the inherited ones it
-## does not set from its ancestors, every custom property in scope with
-## its `var()`s substituted, and `font-size` in pixels. Built on the first
+## does not set from its ancestors, and `font-size` in pixels; custom
+## properties one by one (`custom`). Built on the first
 ## question (`c`), so a page whose scripts never ask pays nothing.
 pub struct Styler
     d html.Doc
@@ -11634,17 +11634,14 @@ pub struct Styler
     c ref Ctx?
     px Map[int, float]
     done Map[int, Map[str, str]]
-    ## What each element passes down of `SHOWN_INHERITED`, and every custom
-    ## property in scope at each declaring element (`Ctx.var_owner_of`):
-    ## a question walks no ancestors (Stack Overflow's hundreds of root
-    ## variables, asked about for thousands of elements).
+    ## What each element passes down of `SHOWN_INHERITED`: a question
+    ## walks no ancestors.
     passed Map[int, Map[str, str]]
-    scopes Map[int, Map[str, str]]
 
 ## A `Styler` for `d` at `url` with its linked sheets `sheet`, in a window
 ## `w` by `h` CSS pixels with a dark or light colour scheme.
 pub fn styler(d html.Doc, url str, sheet css.Sheet, w float, h float, dark bool) Styler
-    Styler(d, url, sheet, w, h, dark, c: none, px: {}, done: {}, passed: {}, scopes: {})
+    Styler(d, url, sheet, w, h, dark, c: none, px: {}, done: {}, passed: {})
 
 ## The inherited properties a script reads that `Styler.computed` fills in
 ## from an ancestor when the element sets none.
@@ -11673,6 +11670,19 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
         return Map[str, str]()
     if got := self.done.get(id)
         return got
+    cx := self.ctx() else return Map[str, str]()
+    mut out := cx.element_style(id)
+    ## Inherited values, nearest ancestor first.
+    for k, v in self.passed_by(cx, self.d.nodes[id].parent)
+        if not out.contains(k)
+            out[k] = v
+    size := self.font_px(cx, id)
+    out["font-size"] = if size == size.floor() then "{size.to_int()}px" else "{size}px"
+    self.done[id] = out
+    out
+
+## The styles' context, built on the first question.
+fn Styler.ctx(mut self) ref Ctx?
     if self.c == none
         all := page_sheet(self.d, self.sheet, self.w, self.h, self.dark)
         mut made := new_ctx(
@@ -11692,19 +11702,16 @@ pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
         if root := self.d.first("html")
             made.root_px = made.root_font(root)
         self.c = ref made
-    cx := self.c else return Map[str, str]()
-    mut out := cx.element_style(id)
-    ## Inherited values and custom properties, nearest ancestor first.
-    for k, v in self.passed_by(cx, self.d.nodes[id].parent)
-        if not out.contains(k)
-            out[k] = v
-    for k, v in self.scope(cx, cx.var_owner_of(id))
-        if not out.contains(k)
-            out[k] = v
-    size := self.font_px(cx, id)
-    out["font-size"] = if size == size.floor() then "{size.to_int()}px" else "{size}px"
-    self.done[id] = out
-    out
+    self.c
+
+## Custom property `name` (`--x`) of element `id` with its `var()`s
+## substituted, "" when none is in scope or it is invalid.
+pub fn Styler.custom(mut self, id int, name str) str
+    if id <= 0 or id >= self.d.nodes.len() or self.d.nodes[id].kind != Element
+        return ""
+    cx := self.ctx() else return ""
+    v := cx.var_value(cx.var_owner_of(id), name) else return ""
+    if v == INVALID_VAR then "" else v
 
 ## The `SHOWN_INHERITED` values node `id` passes to its children: its own,
 ## else its nearest element ancestor's.
@@ -11720,25 +11727,6 @@ fn Styler.passed_by(mut self, cx ref Ctx, id int) Map[str, str]
             if v := st.get(k)
                 out[k] = v
     self.passed[id] = out
-    out
-
-## Every custom property in scope at declaring element `o` with its value,
-## the invalid ones left out: its own over its declaring ancestors'.
-fn Styler.scope(mut self, cx ref Ctx, o int) Map[str, str]
-    if o < 0 or o >= self.d.nodes.len()
-        return Map[str, str]()
-    if got := self.scopes.get(o)
-        return got
-    up := if o == 0 then -1 else cx.var_owner_of(self.d.nodes[o].parent)
-    mut out := self.scope(cx, up)
-    for k in cx.cascaded(o).keys()
-        if k.starts_with("--")
-            v := cx.var_value(o, k) else ""
-            if v == INVALID_VAR
-                out.remove(k)
-            else
-                out[k] = v
-    self.scopes[o] = out
     out
 
 ## Element `id`'s font size in pixels, from its parent's (16 at the top):
@@ -11778,7 +11766,7 @@ fn Styler.font_px(mut self, cx ref Ctx, id int) float
         return
     got := s.computed(a, "a")
     assert(got.get("font-size") == "17px")
-    assert(got.get("--nav") == "17px")
+    assert(s.custom(a, "--nav") == "17px")
     b := d.first("b") else
         assert(false)
         return
