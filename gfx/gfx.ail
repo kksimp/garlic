@@ -4633,7 +4633,7 @@ fn position_part(t str, size float, free float) float
         return free
     if t == "center"
         return free / 2.0
-    length(t, size, free) else free / 2.0
+    length(t, size, free) else (free / 2.0)
 
 fn Ctx.control_atom(mut self, id int, st St) Atom?
     tag := self.d.nodes[id].tag
@@ -5848,28 +5848,56 @@ MASK_UNDER := -2
 
 ## Gives the `n` corner pieces `round_corners` left last (found from the
 ## end back) the colour drawn under them before their box's `Clip` (the
-## box's shadow, its parent's background), else `under`.
+## box's shadow, its parent's background), else `under`. What was drawn
+## before the `Clip` is read once for all the pieces (`under_rects`), not
+## once a piece: on Reddit, with a thousand rounded boxes, a walk per piece
+## cost 10 s a load.
 fn Ctx.resolve_masks(mut self, n int, under int)
-    mut left := n
+    mut at := List[int]()
     mut k := self.ops.len() - 1
-    while k >= 0 and left > 0
+    while k >= 0 and at.len() < n
         match self.ops[k]
-            Rect(x, y, w, h, c) =>
+            Rect(_, _, _, _, c) =>
                 if c == MASK_UNDER
-                    left -= 1
-                    self.ops[k] = draw.Op.Rect(
-                        x,
-                        y,
-                        w,
-                        h,
-                        color: self.under_clip(k, x + w / 2.0, y + h / 2.0, under),
-                    )
-            Text | Str | Pic | Clip | Unclip => left = left
+                    at.push(k)
+            Text | Str | Pic | Clip | Unclip => k = k
         k -= 1
+    if at.len() == 0
+        return
+    mut bx0 := 1.0e18
+    mut by0 := 1.0e18
+    mut bx1 := -1.0e18
+    mut by1 := -1.0e18
+    for j in at
+        match self.ops[j]
+            Rect(x, y, w, h, _) =>
+                bx0 = fmin(bx0, x + w / 2.0)
+                by0 = fmin(by0, y + h / 2.0)
+                bx1 = fmax(bx1, x + w / 2.0)
+                by1 = fmax(by1, y + h / 2.0)
+            Text | Str | Pic | Clip | Unclip => continue
+    under_at := self.under_rects(at[at.len() - 1], bx0, by0, bx1, by1)
+    for j in at
+        match self.ops[j]
+            Rect(x, y, w, h, _) =>
+                px := x + w / 2.0
+                py := y + h / 2.0
+                mut color := under
+                for u in under_at
+                    match self.ops[u]
+                        Rect(ux, uy, uw, uh, uc) =>
+                            if px >= ux and px < ux + uw and py >= uy and py < uy + uh
+                                color = uc
+                                break
+                        Text | Str | Pic | Clip | Unclip => continue
+                self.ops[j] = draw.Op.Rect(x, y, w, h, color: color)
+            Text | Str | Pic | Clip | Unclip => continue
 
-## The colour of the last rectangle over (`px`, `py`) drawn before the
-## `Clip` that operation `k` lies in, else `under`.
-fn Ctx.under_clip(self, k int, px float, py float, under int) int
+## The rectangles drawn before the `Clip` that operation `k` lies in that
+## may lie under a point of (`x0`, `y0`)-(`x1`, `y1`), the last drawn
+## first, down to the first that covers it all (nothing under that shows).
+fn Ctx.under_rects(self, k int, x0 float, y0 float, x1 float, y1 float) List[int]
+    mut out := List[int]()
     mut depth := 0
     mut j := k - 1
     while j >= 0
@@ -5877,14 +5905,16 @@ fn Ctx.under_clip(self, k int, px float, py float, under int) int
             Unclip => depth += 1
             Clip => depth -= 1
             Rect(x, y, w, h, c) =>
-                if depth < 0 and c >= 0 and px >= x and px < x + w and py >= y and py < y + h
-                    return c
+                if depth < 0 and c >= 0 and x <= x1 and x + w > x0 and y <= y1 and y + h > y0
+                    out.push(j)
+                    if x <= x0 and x + w > x1 and y <= y0 and y + h > y1
+                        return out
             Text | Str | Pic => depth = depth
         ## Past the box's own `Clip`, everything drawn counts.
         if depth < 0
             depth = -1000000
         j -= 1
-    under
+    out
 
 ## Cuts the operations from `o0` and the hit boxes from `h0` on to the
 ## rectangle (`cx`, `cy`, `cw`, `ch`), the padding box of an element whose
@@ -7459,12 +7489,12 @@ fn origin_of(v str, w float, h float, size float)(float, float)
         "left" => 0.0
         "center" => w / 2.0
         "right" => w
-        _ => length(xs, size, w) else w / 2.0
+        _ => length(xs, size, w) else (w / 2.0)
     y := match ys
         "top" => 0.0
         "center" => h / 2.0
         "bottom" => h
-        _ => length(ys, size, h) else h / 2.0
+        _ => length(ys, size, h) else (h / 2.0)
     (x, y)
 
 fn scale_of(v str)(float, float)
@@ -10985,6 +11015,17 @@ fn color_at(s Scene, x float, y float) int
     assert_eq(color_at(s, 26.0, 26.0), 0x00ff00)
     assert_eq(color_at(s, 70.0, 20.5), 0x00ff00)
     assert_eq(color_at(s, 20.5, 40.0), 0x00ff00)
+
+## Each corner piece takes the colour drawn under its own place: here blue
+## under the left corners, the page's white under the right ones.
+@test fn a_rounded_clips_corners_take_what_is_under_each()
+    src := "<style>body \{ margin: 0; background: #ffffff } #u \{ position: absolute; left: 0; top: 0; width: 60px; height: 100px; background: #0000ff } #c \{ position: relative; margin: 20px; width: 100px; border-radius: 12px; overflow: hidden } #i \{ height: 40px; background: #00ff00 }</style><div id=u></div><div id=c><div id=i>b</div></div>"
+    s := test_scene(src, 200.0)
+    assert_eq(color_at(s, 20.5, 20.5), 0x0000ff)
+    assert_eq(color_at(s, 20.5, 59.5), 0x0000ff)
+    assert_eq(color_at(s, 119.5, 20.5), 0xffffff)
+    assert_eq(color_at(s, 119.5, 59.5), 0xffffff)
+    assert_eq(color_at(s, 70.0, 40.0), 0x00ff00)
 
 @test fn a_styled_button_in_a_flex_row_stretches_and_centres_its_content()
     ## YouTube's search button: as tall as the field beside it, its icon in
