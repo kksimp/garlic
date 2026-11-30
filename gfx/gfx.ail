@@ -2126,6 +2126,48 @@ fn Ctx.cascaded(mut self, id int) Map[str, str]
     self.cascades[id] = r
     r
 
+## The value a custom property in a reference cycle computes to: `subst_at`
+## takes a `var()`'s fallback for it (CSS Variables 1 §2.3).
+INVALID_VAR := "<invalid custom property>"
+
+## Resolves the element's own custom property `k` from its declared values
+## `raw` into `own`, the ones it names first; one met again while being
+## resolved is in a cycle and becomes `INVALID_VAR`.
+fn Ctx.own_var(mut self, k str, raw Map[str, str], mut own Map[str, str], mut busy Set[str], up int)
+    if own.contains(k)
+        return
+    if busy.contains(k)
+        own[k] = INVALID_VAR
+        return
+    busy.add(k)
+    v := raw.get(k) else ""
+    for name in var_names(v)
+        if raw.contains(name)
+            self.own_var(name, raw, mut own, mut busy, up)
+    busy.remove(k)
+    if (own.get(k) else "") == INVALID_VAR
+        return
+    own[k] = self.subst_at(v, own, up)
+
+## The custom property names `v`'s `var()`s name, in order.
+fn var_names(v str) List[str]
+    mut out := List[str]()
+    cs := v.chars()
+    mut k := 0
+    while k + 4 <= cs.len()
+        if cs[k] == 'v' and cs[k + 1] == 'a' and cs[k + 2] == 'r' and cs[k + 3] == '('
+            mut j := k + 4
+            while j < cs.len() and cs[j] == ' '
+                j += 1
+            mut e := j
+            while e < cs.len() and cs[e] != ',' and cs[e] != ')' and cs[e] != ' '
+                e += 1
+            out.push(cs[j..e].join(""))
+            k = e
+        else
+            k += 1
+    out
+
 ## The key of custom property `name` declared on element `owner` in `var_vals`.
 fn var_key(owner int, name str) str
     "{owner}|{name}"
@@ -2141,10 +2183,18 @@ fn Ctx.var_owner_of(mut self, id int) int
     mut owner := up
     if self.d.nodes[id].kind == Element
         r := self.cascaded(id)
-        mut own := Map[str, str]()
+        ## Each value sees all of the element's own declarations, whatever
+        ## their order: substitution is at computed-value time, and a
+        ## property in a reference cycle is invalid (CSS Variables 1 §2.3,
+        ## §3), so a `var()` naming it takes its fallback.
+        mut raw := Map[str, str]()
         for k in r.keys()
             if k.starts_with("--")
-                own[k] = self.subst_at(r[k], own, up)
+                raw[k] = r[k]
+        mut own := Map[str, str]()
+        mut busy := Set[str]()
+        for k in raw.keys()
+            self.own_var(k, raw, mut own, mut busy, up)
         if own.len() > 0
             for k in own.keys()
                 self.var_vals[var_key(id, k)] = own[k]
@@ -2198,6 +2248,8 @@ fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
             val = mine
         elif found := self.var_value(owner, name)
             val = found
+        if val == INVALID_VAR
+            val = fallback
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
     out
 
@@ -4986,6 +5038,12 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.grid(id, st, cs, content_x, content_w)
     elif column_count(cs) > 1 and content_w < SHRINK_W
         self.columns(id, st, cs, content_x, content_w, column_count(cs))
+    elif tag == "select" and bx.height == none
+        ## A block-level `select` is still its control: one line of its
+        ## height (ddg's `select { display: block }` had none).
+        if a := self.control_atom(id, st)
+            self.atoms.push(a)
+            self.flush(content_x, content_w, st.align)
     else
         self.children(id, st, content_x, content_w)
     if clamps
@@ -5007,7 +5065,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.settle()
         self.y += bx.pb + bx.bb
         if hh := bx.height
-            self.y = fmax(self.y, top + hh)
+            ## A set length is the height; what overflows it spills out
+            ## (CSS 2.1 §10.5, §11.1). A percentage, resolved or not, still
+            ## grows to its content.
+            if (cs.get("height") else "").contains("%")
+                self.y = fmax(self.y, top + hh)
+            else
+                self.y = top + hh
         if mh := bx.min_height
             self.y = fmax(self.y, top + mh)
         ## A box that cuts its overflow ends at its set height, and at most
@@ -5871,8 +5935,10 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             and not (measuring and fx.basis.ends_with("%"))
             basis = length(fx.basis, ist.size, w)
         if b0 := basis
-            ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
-            b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
+            ## `flex-basis` sizes the box `box-sizing` names, as `width` does;
+            ## a border box is never under its padding and border (`flex: 1`
+            ## is a 0% basis).
+            b := if ib.border_box then fmax(b0 - ib.bl - ib.br - ib.pl - ib.pr, 0.0) else b0
             if measuring
                 sizes.push(fmax(b + extra, self.item_content(it, st, ib)))
             else
@@ -8794,3 +8860,21 @@ fn box_with_id(src str, width float, want str) List[float]
         "t",
     )
     assert_near(f[2], t[2], 1.0)
+
+@test fn custom_properties_resolve_in_any_order_and_a_cycle_takes_the_fallback()
+    src := "<html><head><style>@layer base \{ :root \{ --page: calc(100dvh - var(--bottom)) } } :root \{ --bottom: 0px } .i \{ --size: var(--size, 20px) }</style></head><body style='margin:0'><div id=p style='min-height:var(--page)'>x</div><div id=v style='height:100dvh'></div><div id=i class=i style='width:var(--size, 30px);height:4px'></div></body></html>"
+    assert_near(box_with_id(src, 1000.0, "p")[3], box_with_id(src, 1000.0, "v")[3], 0.5)
+    assert_near(box_with_id(src, 1000.0, "i")[2], 30.0, 0.5)
+
+@test fn a_border_box_flex_basis_keeps_its_padding_and_a_set_height_is_exact()
+    src := "<body style='margin:0'><div style='display:flex'><div id=a style='box-sizing:border-box;flex:1;padding-left:52px'>x</div><div id=b style='flex:1'>y</div></div><div id=h style='height:24px'><div style='height:56px'>z</div></div><div id=n>n</div></body>"
+    a := box_with_id(src, 1000.0, "a")
+    b := box_with_id(src, 1000.0, "b")
+    assert_near(a[2] - b[2], 52.0, 0.5)
+    h := box_with_id(src, 1000.0, "h")
+    assert_near(h[3], 24.0, 0.5)
+    assert_near(box_with_id(src, 1000.0, "n")[1] - h[1], 24.0, 0.5)
+
+@test fn a_block_level_select_is_one_control_line_tall()
+    src := "<body style='margin:0'><div id=d><select style='display:block'><option>All Regions</option></select></div></body>"
+    assert(box_with_id(src, 1000.0, "d")[3] > 10.0)
