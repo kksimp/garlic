@@ -154,7 +154,9 @@ way the editor's screen does (ADR 0181).
   its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
   XMLHttpRequest replies, inserted scripts, modules, sockets, workers) is
-  answered, in slices too; a refresh or a script navigation is another (1)
+  answered, in slices too (the inserted scripts, modules and GET requests
+  waiting together are fetched side by side, then used in turn,
+  `Serving.fetch_ahead`); a refresh or a script navigation is another (1)
   to (4); (5) the page as the scripts left it is laid out with its sheets
   (the ones (1) fetched are not fetched again); then the favicon. From the
   first frame on, the pictures near the window go to the background a
