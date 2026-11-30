@@ -271,6 +271,11 @@ USED := {
     "background-size",
     "background-position",
     "background-repeat",
+    "letter-spacing",
+    "word-spacing",
+    "text-indent",
+    "column-width",
+    "-webkit-line-clamp",
 }
 
 ## Removes `/* ... */` comments.
@@ -1060,7 +1065,7 @@ fn supports_decl(text str) bool
     name := text.slice(0, colon).trim().to_lower()
     if text.slice(colon + 1, text.len()).trim() == ""
         return false
-    USED.contains(name) or name.starts_with("--")
+    USED.contains(name) or name.starts_with("--") or is_shorthand(name)
 
 ## The index just past the matching `}` of the block opening at `open`
 ## (or the end of input), skipping strings.
@@ -1167,14 +1172,15 @@ fn lower_outside(v str) str
     out.push(word.join("").to_lower())
     out.join("")
 
-## The declarations of a block body that Garlic uses.
+## The declarations of a block body that Garlic uses, shorthands split
+## into their longhands (`expand`).
 pub fn declarations(body str) List[Decl]
     mut out := List[Decl]()
     for part in split_decls(body)
         colon := part.find(":") else continue
         name := part.slice(0, colon).trim().to_lower()
         ## Custom properties (`--x`) are kept for `var()` in the layout.
-        if not USED.contains(name) and not name.starts_with("--")
+        if not USED.contains(name) and not name.starts_with("--") and not is_shorthand(name)
             continue
         mut value := part.slice(colon + 1, part.len()).trim()
         mut important := false
@@ -1182,21 +1188,11 @@ pub fn declarations(body str) List[Decl]
             if value.slice(bang + 1, value.len()).trim().to_lower() == "important"
                 important = true
                 value = value.slice(0, bang).trim()
-        if name == "list-style"
-            ## The shorthand resets the type, so it competes with `list-style-type`.
-            out.push(Decl("list-style-type", value: list_style_type(value.to_lower()), important))
-        else
+        if name.starts_with("--")
             out.push(Decl(name, value: lower_outside(value), important))
+        else
+            out.extend(expand(name, lower_outside(value), important))
     out
-
-## The type a `list-style` shorthand sets: `none`, a keyword, or `disc`.
-fn list_style_type(v str) str
-    for t in v.split(" ")
-        if t == "none"
-            return "none"
-        if t != "" and t != "inside" and t != "outside" and not t.starts_with("url(")
-            return t
-    "disc"
 
 ## Parses one complex selector, or none when Garlic doesn't support it
 ## (pseudo-elements such as `::before`, `:has()`) or when it can never
@@ -1375,6 +1371,10 @@ IS_PSEUDOS := {"is", "where", "matches", "-webkit-any", "-moz-any"}
 ## Adds the pseudo-class `name(arg)` to `c`; false when Garlic doesn't
 ## support it (the rule is then dropped).
 fn add_pseudo(mut c Compound, name str, arg str) bool
+    if name == "before" or name == "after"
+        ## The CSS 2 spelling of the pseudo-elements.
+        c.pseudos.push("::{name}")
+        return true
     if NEVER_PSEUDOS.contains(name)
         c.pseudos.push("never")
         return true
@@ -1489,9 +1489,23 @@ fn compound(word str) Compound?
                 kind = 'x'
                 continue
             if ch == ':'
-                if i + 1 < cs.len() and cs[i + 1] == ':'
-                    return none
                 mut j := i + 1
+                if i + 1 < cs.len() and cs[i + 1] == ':'
+                    ## `::before` and `::after` are kept for the layout's
+                    ## generated content (`pseudo_sheet`); other
+                    ## pseudo-elements drop the selector.
+                    j = i + 2
+                    mut ename := List[char]()
+                    while j < cs.len() and (cs[j].is_alnum() or cs[j] == '-')
+                        ename.push(cs[j])
+                        j += 1
+                    pe := ename.join("").to_lower()
+                    if pe != "before" and pe != "after"
+                        return none
+                    c.pseudos.push("::{pe}")
+                    i = j
+                    kind = 'x'
+                    continue
                 mut pname := List[char]()
                 while j < cs.len()
                     and cs[j] != '('
@@ -1696,7 +1710,7 @@ fn sib_pos(d html.Doc, m Matcher, id int, from_end bool, of_type bool) int
 
 ## Whether pseudo-class `p` (as `add_pseudo` stored it) holds on `id`.
 fn pseudo_ok(d html.Doc, m Matcher, id int, p str) bool
-    if p == "never"
+    if p == "never" or p == "::before" or p == "::after"
         return false
     if p == "host"
         return d.nodes[id].shadow >= 0
@@ -1937,6 +1951,24 @@ pub fn cascade(d html.Doc, id int, sheet Sheet) Map[str, str]
 ## through `sheet.rules[k]`, never bound, so no rule is copied.
 pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
     mut best := Map[str, int]()
+    mut out := cascade_into(d, id, sheet, m, mut best)
+    if inline := d.attr(id, "style")
+        for decl in declarations(inline)
+            own := if decl.important then INLINE_IMPORTANT else INLINE_NORMAL
+            if own >= (best.get(decl.name) else -1)
+                best[decl.name] = own
+                out[decl.name] = decl.value
+    out
+
+## The cascaded values of the rules of `sheet` that match element `id`,
+## without its `style` attribute: with a `pseudo_sheet`, the values of the
+## element's `::before` or `::after`. `best` gets each value's weight.
+pub fn cascade_rules(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
+    mut best := Map[str, int]()
+    cascade_into(d, id, sheet, m, mut best)
+
+## The sheet rules of `cascade_with`, weights into `best`.
+fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, int]) Map[str, str]
     mut out := Map[str, str]()
     ## A rule applies in its own tree; a shadow tree's `:host` rules reach
     ## the host too (CSS Scoping 1 §3).
@@ -1962,13 +1994,44 @@ pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
             if weight >= (best.get(decl.name) else -1)
                 best[decl.name] = weight
                 out[decl.name] = decl.value
-    if inline := d.attr(id, "style")
-        for decl in declarations(inline)
-            own := if decl.important then INLINE_IMPORTANT else INLINE_NORMAL
-            if own >= (best.get(decl.name) else -1)
-                best[decl.name] = own
-                out[decl.name] = decl.value
     out
+
+## The rules of `s` for pseudo-element `which` (`::before` or `::after`)
+## of the elements their selectors match, with the pseudo-element taken
+## off the selector, so `cascade_rules` on an element gives the
+## pseudo-element's own values (CSS Pseudo 4 §2, generated content).
+pub fn pseudo_sheet(s Sheet, which str) Sheet
+    ## Only the rules `s` files (whose media queries match, `select_size`).
+    mut filed := [false for _ in 0..s.rules.len()]
+    for k in s.general
+        filed[k] = true
+    for key in s.by_id.keys()
+        for k in s.by_id[key]
+            filed[k] = true
+    for key in s.by_class.keys()
+        for k in s.by_class[key]
+            filed[k] = true
+    for key in s.by_tag.keys()
+        for k in s.by_tag[key]
+            filed[k] = true
+    mut rules := List[Rule]()
+    for k in 0..s.rules.len()
+        r := s.rules[k]
+        last := r.selector.parts.len() - 1
+        if filed[k] and last >= 0 and r.selector.parts[last].pseudos.contains(which)
+            mut sel := r.selector
+            mut part := sel.parts[last]
+            part.pseudos = [p for p in part.pseudos if p != which]
+            sel.parts[last] = part
+            rules.push(Rule(
+                selector: sel,
+                decls: r.decls,
+                order: r.order,
+                media: r.media,
+                layer: r.layer,
+                scope: r.scope,
+            ))
+    build(rules, s.layers)
 
 ## Whether selector `s` is about the shadow host: its last compound has
 ## `:host`.
@@ -2019,7 +2082,18 @@ pub fn document_sheet(d html.Doc) Sheet
 
 @test fn css_keeps_the_layout_and_paint_properties()
     got := declarations("overflow: hidden; opacity: 0; grid-column: 1 / span 12; z-index: 2; inset: 0; transition: all 1s")
-    assert_eq([x.name for x in got], ["overflow", "opacity", "grid-column", "z-index", "inset"])
+    assert_eq([x.name for x in got], [
+        "overflow-x",
+        "overflow-y",
+        "opacity",
+        "grid-column-start",
+        "grid-column-end",
+        "z-index",
+        "top",
+        "right",
+        "bottom",
+        "left",
+    ])
 
 @test fn css_dynamic_pseudo_classes_parse_and_never_match()
     sheet := parse(
@@ -2039,9 +2113,29 @@ pub fn document_sheet(d html.Doc) Sheet
 
 @test fn css_pseudo_elements_drop_only_their_own_selector()
     sheet := parse("li::before, li.x, li:after \{ display: none } p::marker \{ color: red }", 0)
-    assert_eq(sheet.rules.len(), 1)
-    d := html.parse("<ul><li class=x>1</li></ul>")
+    assert_eq(sheet.rules.len(), 3)
+    d := html.parse("<ul><li class=x>1</li><li>2</li></ul>")
     assert_eq(cascade(d, d.first("li")?, sheet)["display"], "none")
+    two := d.nodes[d.first("ul")?].children[1]
+    assert(cascade(d, two, sheet).get("display") == none)
+
+@test fn css_before_and_after_rules_cascade_on_their_own()
+    sheet := parse(
+        "li::before \{ content: 'a' } li.x::before \{ content: 'b' } li:after \{ content: 'c' } li \{ color: red }",
+        0,
+    )
+    d := html.parse("<ul><li class=x style='color: blue'>1</li></ul>")
+    li := d.first("li")?
+    m := prepare(d)
+    before := cascade_rules(d, li, pseudo_sheet(sheet, "::before"), m)
+    assert_eq(before["content"], "'b'")
+    assert(before.get("color") == none)
+    assert_eq(cascade_rules(d, li, pseudo_sheet(sheet, "::after"), m)["content"], "'c'")
+    assert(cascade(d, li, sheet).get("content") == none)
+    ## A rule in a media query that does not hold is left out.
+    mut printed := parse("@media print \{ li::after \{ content: 'p' } }", 0)
+    select_size(mut printed, 800, 600, false)
+    assert_eq(pseudo_sheet(printed, "::after").rules.len(), 0)
 
 @test fn css_an_escaped_quote_in_a_class_name_opens_no_string()
     ## A Tailwind class from x.com: the escaped quotes are part of its name,
@@ -2056,7 +2150,7 @@ pub fn document_sheet(d html.Doc) Sheet
     d := html.parse("<style data-garlic-rules=\".a \{ color: blue }\">.a \{ color: red; margin: 0 }</style><p class=a>t</p>")
     got := cascade(d, d.first("p")?, document_sheet(d))
     assert_eq(got["color"], "blue")
-    assert_eq(got["margin"], "0")
+    assert_eq(got["margin-top"], "0")
 
 @test fn css_is_where_and_not_lists_match_with_their_specificity()
     d := html.parse("<div class=x><h2><b>t</b></h2><p class=a>1</p><p class=c>2</p></div>")
@@ -2136,13 +2230,14 @@ pub fn document_sheet(d html.Doc) Sheet
 
 @test fn css_declarations_split_outside_strings_and_parentheses()
     got := declarations("background: url(data:image/svg+xml;base64,AAA;BBB); content: \"Hi;There\"; COLOR: RED; font-family: \"Helvetica Neue\", Arial !important")
-    assert_eq(got.len(), 4)
+    assert_eq(got.len(), 9)
+    assert_eq(got[0].name, "background-image")
     assert_eq(got[0].value, "url(data:image/svg+xml;base64,AAA;BBB)")
-    assert_eq(got[1].value, "\"Hi;There\"")
-    assert_eq(got[2].name, "color")
-    assert_eq(got[2].value, "red")
-    assert_eq(got[3].value, "\"Helvetica Neue\", arial")
-    assert(got[3].important)
+    assert_eq(got[6].value, "\"Hi;There\"")
+    assert_eq(got[7].name, "color")
+    assert_eq(got[7].value, "red")
+    assert_eq(got[8].value, "\"Helvetica Neue\", arial")
+    assert(got[8].important)
     sheet := parse("p \{ background-image: URL(A.PNG); color: Blue }", 0)
     assert_eq(sheet.rules[0].decls[0].value, "url(A.PNG)")
 
