@@ -230,33 +230,59 @@ walker as before, so correctness never depends on it.
   `Vm`'s `lv_` fields, read through `self`, so the dispatch loop carries
   only `pc` and `base`; a run inside a run (a built-in calling back)
   stacks its frame on the same registers and restores the state after.
+  A waiting frame is a row of ints (`lv_fi`) and an entry in four lists,
+  reused by the next call at that depth, so a call allocates nothing; a
+  code's places and sizes are a row of `bc_meta`, read through `self`.
   Natives and tree-walked functions are called through `Vm.call`.
+- *Generators and async functions* compile like any function, with
+  `YIELD`, `AWAIT` and (after a generator's parameters) `GENSTART`, which
+  stop the loop. The frame's registers, place and `catch`es are kept in a
+  `BcGen` inside gen.ail's `Frame`, so `next`, `return`, `throw`, `await`
+  and the async generator queue treat both kinds alike. `return(v)`
+  resumes on a return path compiled after each `YIELD` (through the
+  `finally`s); `throw(v)` starts at the code's `RETHROW`. `yield*` is a
+  `DELEGATE` loop. A `yield` or `await` inside a fallback node, `for
+  await` and `yield*` in an async generator keep the function on the tree
+  walker.
+- *Class constructors* compile; a derived one reads `this` from its scope,
+  which `super(...)` (`SUPERCALL`) binds; `super.x` and `super.m()` are
+  `SUPERGET`. While a default value runs, the later parameters are in
+  their dead zone (the arguments wait in temporaries). They are called through
+  `Vm.construct` (`slow_call`), which runs the field initialisers.
+- *Strings built with `+=`*: a `+=` on a register binding whose string
+  passes 2 KB makes a rope (`APPEND`: the pieces in an internal object no
+  script can reach); every read of that binding is compiled as `FLATTEN`
+  first. A character-by-character loop is linear, not quadratic.
 - *Property reads and writes* cache the object's shared `Shape` (props.ail)
   and the slot: an own data property, one on the prototype, and an added
   key (shape to shape) on a plain object whose prototype chain has no such
   key. An object literal of plain keys gets its final shape from its site.
   Globals read and write through a cache on the global object.
 - *Numbers*: `& | ^ << >> >>>` on two numbers take an int32 path; whole
-  numbers print without digit work.
+  numbers print without digit work. A `Num` is a heap object in AIL, so
+  arithmetic results 0 to 1023 (not -0) share boxes made once (`bc_nums`).
 - *Compiled natively*: optional chains, destructuring declarations and
   `for`-`of` heads (the pattern's names live in `Env` slots and the tree
   walker's `bind_pattern` binds them), `try`-`finally` (a `return`,
   `break` or `continue` inside sets a completion register and goes through
   the `finally`).
 - *Fallbacks.* An expression or statement the compiler does not handle yet
-  (classes, pattern assignment, tagged templates, ...) is one instruction
-  that the tree walker runs in the current scope; the names in it are then
-  kept in `Env` slots. Whole functions stay on the tree walker for
-  generators, async functions, class constructors, `with`, direct `eval`,
-  `break` or `continue` out of a fallback statement, and a fallback
-  statement inside `try`-`finally`.
+  (class expressions, pattern assignment, tagged templates, ...) is one
+  instruction that the tree walker runs in the current scope; the names in
+  it are then kept in `Env` slots. Whole functions stay on the tree walker
+  for `with`, direct `eval`, `break` or `continue` out of a fallback
+  statement, a fallback statement inside `try`-`finally`, and the
+  generator cases above.
 - *Compiling is linear*: scopes and chains index their names, a big
   function's chain links are shared by its closures, and closures the tree
   walker makes share one code per source (`bc_slot_of`). base.js's main
   function (1.6M instructions) compiles in about 0.6 s.
 - *Steps* count one per statement, as the tree walker does, so the step
-  limit and the deadline mean the same.
-- `GARLIC_BC_DEBUG=1` prints refused functions and compiles over 20 ms.
+  limit and the deadline mean the same. (The tree walker's generator
+  machine also counts its own instructions, so a compiled generator counts
+  a little fewer.)
+- `GARLIC_BC_DEBUG=1` prints refused functions, compiles over 20 ms and
+  each fallback node as it runs (`bcfallback KIND LINE:COL FUNCTION`).
 Rejected: a stack machine (more instructions per statement, each a
 dispatch); keeping names in compiled scopes and looking them up (the cost
 being removed); compiling every function eagerly (most of a bundle never
@@ -429,7 +455,14 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   and key events, or `composed: true`) leave it through the host, with
   `target` retargeted to the host outside. Declarative roots the parser
   attached are taken on at load (`Vm.adopt_shadow`). Not yet: manual slot
-  assignment, `slotchange`, `ShadowRoot.styleSheets`, `adoptedStyleSheets`.
+  assignment, `slotchange`, `ShadowRoot.styleSheets`. `adoptedStyleSheets`
+  is an accessor on `Document.prototype` and `ShadowRoot.prototype`, as in
+  Chrome (so lit adopts one sheet per component instead of writing a
+  `<style>` into each instance); it takes constructed sheets only, and each
+  change to the list, or to a sheet in it, sends the sheets' text and a key
+  naming them (sheet and version) to Garlic once per microtask
+  (`__adoptSheets`, logged as an `adopt_sheets` change no MutationObserver
+  sees).
 - The window's named properties (HTML §7.2.2.3): a name no script declared
   finds the element with that id. Text and comments have
   `next/previousElementSibling` and `remove`/`before`/`after`/
@@ -639,8 +672,11 @@ it comes later for speed, and these frames will move onto it).
   root element's are the window's. `offsetTop`/`offsetLeft` are from the
   page, as if `body` were every element's `offsetParent`. The virtual
   clock stands still in a script, so an idle deadline's `timeRemaining()`
-  drops 0.1 ms per call from 50 ms. A constructed `CSSStyleSheet` holds
-  rules but applies nowhere (`adoptedStyleSheets` is not applied).
+  drops 0.1 ms per call from 50 ms. A constructed `CSSStyleSheet` keeps
+  the text `replace`/`replaceSync` gave it (without `@import` rules) and
+  splits it into rules only when a script reads `cssRules` or inserts or
+  deletes one. A tagged template site gives the same strings object every
+  time it runs (§13.2.8.4), which lit's template cache needs.
   Namespaces are not stored per node: an element is SVG inside `<svg>`
   (up to `foreignObject`), MathML inside `<math>`, or what
   `createElementNS` gave it; SVG elements get `SVGElement` prototypes and
@@ -865,6 +901,12 @@ What a 12,700-line AIL program ran into, for the language's designers:
 - A program rooted at `tools/garlic` can't load `tools/garlic/js/vm`, whose
   files `use syntax` relative to their own root; `tools/garlic/js` is a
   package (`ail.pkg`) that Garlic declares as a dependency instead.
+- Two copies of one `Value.Num(NaN)` compare equal with `==` (the enum's
+  equality takes the shared box for equal values; a fresh `Num(nan)` is
+  unequal, as `trait.auto.1` says). Strict equality (`===`, `!==`, `switch`
+  cases, `indexOf`) goes through `interp.strict_eq`, which compares the
+  numbers. Cloudflare's challenge VM leaves its loop on `x !== x` and threw
+  "Uncaught Error" on every stackoverflow load until 2026-11-30.
 - The rest was direct: `T ! E` with `?` makes "first error stops the parse"
   a one-character cost per call.
 
