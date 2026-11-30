@@ -2,7 +2,7 @@
 """The tools/loadbench.sh table: table.py CHROMIUM_JSONL GARLIC_TXT SITES_TXT.
 
 GARLIC_TXT lines are `NAME ROUND KEY VALUE` (first.frame.ms, nav.total, first.picture.ms,
-load.complete.ms, fault, timeout). Medians per site; ratio = Garlic / Chromium."""
+load.complete.ms, peak.rss.mb, fault, timeout). Medians per site; ratio = Garlic / Chromium."""
 import json, math, sys
 from collections import defaultdict
 
@@ -31,7 +31,7 @@ def main(cpath, gpath, spath):
             notes[f[0]].add(f"{f[2]} {f[3]}")
         else:
             g[f[0]][f[2]].append(float(f[3]))
-    head = f"{'site':<14}{'C paint':>8}{'G paint':>8}{'ratio':>7}{'C load':>8}{'G load':>8}{'ratio':>7}{'G pic1':>8}  note"
+    head = f"{'site':<14}{'C paint':>8}{'G paint':>8}{'ratio':>7}{'C load':>8}{'G load':>8}{'ratio':>7}{'G pic1':>8}{'G RSS':>7}  note"
     print(head)
     rp, rl = [], []
     fmt = lambda v: "-" if v is None else f"{v:.0f}"
@@ -42,6 +42,7 @@ def main(cpath, gpath, spath):
         gp = med(g[n]["first.frame.ms"])
         gl = med(g[n]["load.complete.ms"]) if g[n]["load.complete.ms"] else med(g[n]["nav.total"])
         pic = med(g[n]["first.picture.ms"])
+        rss = med(g[n]["peak.rss.mb"])
         ok = status is not None and status < 400
         note = sorted(notes[n])
         if not rows:
@@ -58,7 +59,7 @@ def main(cpath, gpath, spath):
             if l:
                 rl.append(l)
         fr = lambda v: "-" if v is None else f"{v:.1f}x"
-        print(f"{n:<14}{fmt(cfcp):>8}{fmt(gp):>8}{fr(p):>7}{fmt(cload):>8}{fmt(gl):>8}{fr(l):>7}{fmt(pic):>8}  {', '.join(note)}")
+        print(f"{n:<14}{fmt(cfcp):>8}{fmt(gp):>8}{fr(p):>7}{fmt(cload):>8}{fmt(gl):>8}{fr(l):>7}{fmt(pic):>8}{fmt(rss):>7}  {', '.join(note)}")
     gm = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else None
     fr = lambda v: "-" if v is None else f"{v:.2f}x"
     print(f"{'GEOMEAN':<14}{'':>16}{fr(gm(rp)):>7}{'':>16}{fr(gm(rl)):>7}  ({len(rp)} / {len(rl)} sites with a valid reference)")

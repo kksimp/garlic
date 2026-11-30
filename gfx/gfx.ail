@@ -59,6 +59,9 @@ pub struct Scene
     ## Background pictures the layout would draw once their size is known
     ## (not in `sizes` yet), by address: fetch them and lay out again.
     pub wants List[str]
+    ## Whether the layout stopped below `layout_cut`'s line: the page as far
+    ## as the window and a little more, for a first frame.
+    pub cut bool = false
 
 ## A text run whose width the host can measure (docs/spec/std-app.md,
 ## std.app.13).
@@ -931,6 +934,9 @@ struct St
     ## (`lh_px`) or `normal` (both 0: `line_px` gives the font's own).
     lh float
     lh_px float
+    ## `line-height: 0` (a number, length or percentage), which `lh` and
+    ## `lh_px` cannot tell from `normal`.
+    lh_zero bool = false
     ## The baseline shift above the parent's baseline in pixels (`sup`,
     ## `sub`, `vertical-align: super | sub | <length>`).
     raise float
@@ -981,6 +987,14 @@ struct St
     ## block's width.
     indent float = 0.0
     indent_pc float = 0.0
+    ## The last `font-family` value read on the way down and what it gives
+    ## (`text_style_in`): its lowered, trimmed text, whether it names a
+    ## monospace face, and whether its first known family is a serif. An
+    ## element that sets the value its ancestor set reads it no more.
+    ff_key str = ""
+    ff_low str = ""
+    ff_mono bool = false
+    ff_serif bool = false
 
 ## A block's own box: margins, borders, padding, background and width.
 struct Bx
@@ -1123,6 +1137,20 @@ fn gradient_first(v str) int?
 LIST_TAGS := {"ul", "ol", "menu", "dir", "dl"}
 
 fn text_style(tag str, cs Map[str, str], parent St) St
+    if tag != "a"
+        return text_style_in(tag, cs, parent, none, -1, "")
+    text_style_in(
+        tag,
+        cs,
+        parent,
+        cs.get("href"),
+        (cs.get("node") else "-1").to_int() else -1,
+        cs.get("alt-label") else "",
+    )
+
+## `text_style` with a link's target `href`, node and label given apart
+## from `cs` (`Ctx.styled`), so a link's cascade is not copied to hold them.
+fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt str) St
     mut st := parent
     if LIST_TAGS.contains(tag)
         st.lists += 1
@@ -1156,16 +1184,16 @@ fn text_style(tag str, cs Map[str, str], parent St) St
             st.raise = parent.raise - ((parent.size / 5.0).floor() + 1.0)
         "big" => st.size = parent.size * 1.17
         "a" =>
-            if h := cs.get("href")
+            if h := href
                 st.href = h
-                st.node = (cs.get("node") else "-1").to_int() else -1
-            st.alt = cs.get("alt-label") else ""
+                st.node = node
+            st.alt = alt
         "u" | "ins" => st.underline = true
         "s" | "del" | "strike" => st.underline = st.underline
         _ => st.bold = st.bold
     ## Only a link is drawn as one: an `a` with no `href` is plain text
     ## (HTML §15.3.4 styles `a:any-link`).
-    if tag == "a" and cs.get("href") != none
+    if tag == "a" and href != none
         st.underline = true
         st.color = if st.color == 0xe8e8e8 then 0x9e9eff else LINK
     if f := cs.get("font")
@@ -1250,16 +1278,21 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         elif x := length(t, st.size, line_px(st))
             st.raise = parent.raise + x
     if ff := cs.get("font-family")
-        low := ff.to_lower()
-        ft := low.trim()
+        if ff != st.ff_key
+            low := ff.to_lower()
+            st.ff_key = ff
+            st.ff_low = low.trim()
+            st.ff_mono = low.contains("mono") or low.contains("courier") or low.contains("consolas")
+            st.ff_serif = not st.ff_mono and first_family_is_serif(low)
+        ft := st.ff_low
         if ft == "initial"
             st.family = ""
         elif ft != "inherit" and ft != "unset"
             st.family = ft
-        if low.contains("mono") or low.contains("courier") or low.contains("consolas")
+        if st.ff_mono
             st.mono = true
         else
-            st.serif = first_family_is_serif(low)
+            st.serif = st.ff_serif
     if tt := cs.get("text-transform")
         st.upper = tt == "uppercase"
     if ws := cs.get("white-space")
@@ -1355,12 +1388,15 @@ fn line_height(v str, mut st St)
     if t == "normal"
         st.lh = 0.0
         st.lh_px = 0.0
+        st.lh_zero = false
     elif x := number(t)
         st.lh = x
         st.lh_px = 0.0
+        st.lh_zero = x <= 0.0
     elif p := length(t, st.size, st.size)
         st.lh = 0.0
         st.lh_px = p
+        st.lh_zero = p <= 0.0
 
 ## The `font` shorthand `v` into `st`: style and weight, the size, the
 ## line height after a `/` (`normal` when none) and the family (CSS Fonts 4
@@ -1416,6 +1452,17 @@ fn shorthand_weight(words List[str], parent int) int
     400
 
 ## The box of element `id`, from its tag defaults and cascaded values.
+## `box_of` for element `id` with its own style `cs` (`element_style`),
+## kept for this layout: the box depends only on those, the column width
+## and the text style's size and colours.
+fn Ctx.elem_box(mut self, id int, tag str, cs Map[str, str], st St, avail float) Bx
+    key := "{id}|{avail}|{st.size}|{line_px(st)}|{st.color}|{st.under}"
+    if b := self.bxs.get(key)
+        return b
+    b := box_of(tag, cs, st, avail)
+    self.bxs[key] = b
+    b
+
 fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
     cs := with_lh(cs0, st)
     mut b := Bx(
@@ -2232,6 +2279,15 @@ struct Ctx
     befores css.Sheet
     afters css.Sheet
     gens Map[int, Map[str, str]]
+    ## Element boxes worked out (`Ctx.elem_box`), by node, column width and
+    ## the text style's size and colours: a box is asked for again each
+    ## time its element is measured or laid out.
+    bxs Map[str, Bx]
+    ## Where a first frame's layout stops (`layout_cut`): no more block flow
+    ## children once the flow is below it; -1 for the whole page. And
+    ## whether it stopped.
+    cut float = -1.0
+    stopped bool = false
     ## `add_text` calls so far (`Atom.run`).
     runs int = 0
     ## The place, text and width with its spacing of each letter- or
@@ -2787,10 +2843,9 @@ fn Ctx.table_of(mut self, id int) int
 ## `width`, `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`,
 ## `border`, `nowrap`, `<center>`, `<font>`), added to its cascade `r`.
 fn Ctx.hints(mut self, id int, mut r Map[str, str])
-    n := self.d.nodes[id]
-    if n.attrs.len() == 0 and n.tag != "center" and n.tag != "td" and n.tag != "th"
+    tag := self.d.nodes[id].tag
+    if self.d.nodes[id].attrs.len() == 0 and tag != "center" and tag != "td" and tag != "th"
         return
-    tag := n.tag
     match tag
         "table" | "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "body" | "col" =>
             if v := self.d.attr(id, "bgcolor")
@@ -2882,16 +2937,17 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
                 hint(mut r, "font-size", FONT_SIZES[(k.max(1).min(7)) - 1])
         _ => r = r
 
-## `cs` plus what the attributes of `a` elements add: the resolved target
-## and the label.
-fn Ctx.with_attrs(mut self, id int, tag str, cs Map[str, str]) Map[str, str]
-    mut out := cs
-    if tag == "a"
-        if h := self.d.attr(id, "href")
-            out["href"] = page.resolve(self.url, h)
-        out["node"] = "{id}"
-        out["alt-label"] = self.d.attr(id, "aria-label") else (self.d.attr(id, "title") else "")
-    out
+## The text style of element `id` (`tag`) with cascade `cs` under `parent`:
+## a link's also takes its resolved target, node and label (`aria-label`,
+## else `title`) from its attributes, without copying `cs`.
+fn Ctx.styled(mut self, id int, tag str, cs Map[str, str], parent St) St
+    if tag != "a"
+        return text_style_in(tag, cs, parent, none, -1, "")
+    mut href := cs.get("href")
+    if h := self.d.attr(id, "href")
+        href = page.resolve(self.url, h)
+    alt := self.d.attr(id, "aria-label") else (self.d.attr(id, "title") else "")
+    text_style_in(tag, cs, parent, href, id, alt)
 
 fn Ctx.add_text(mut self, raw str, st St)
     self.runs += 1
@@ -2968,12 +3024,27 @@ fn Ctx.word_atoms(mut self, cs List[char], plain bool, st St)
     if plain
         self.push_word(self.word_atom(text, st))
         return
-    pieces := slash_glued(page.line_pieces(text))
+    pieces := split_digit_hyphens(slash_glued(page.line_pieces(text)))
     for k in 0..pieces.len()
         if k == 0
             self.push_word(self.word_atom(pieces[k], st))
         else
             self.atoms.push(self.word_atom(pieces[k], st))
+
+## `pieces` with a break after each hyphen between two digits: Chromium's
+## line breaker (ICU) breaks `2299-` `0984`, where plain UAX #14 (LB25)
+## keeps a hyphen before a digit.
+fn split_digit_hyphens(pieces List[str]) List[str]
+    mut out := List[str]()
+    for p in pieces
+        cs := p.chars()
+        mut start := 0
+        for i in 1..cs.len()
+            if cs[i - 1] == '-' and cs[i].is_digit() and i >= 2 and cs[i - 2].is_digit()
+                out.push(cs[start..i].join(""))
+                start = i
+        out.push(cs[start..cs.len()].join(""))
+    out
 
 ## `pieces` with each piece that ends in `/` joined to the next when that
 ## starts with a letter or digit: Chromium's line breaker (ICU) keeps
@@ -3152,7 +3223,7 @@ fn Ctx.word_atom(mut self, text str, st St) Atom
         w += st.ls * text.chars().len().to_float()
     mut a := atom_of(WORD, text, w, line_px(st), st)
     a.run = self.runs
-    if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and beyond_latin(text)
+    if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and not st.lh_zero and beyond_latin(text)
         ## With `line-height: normal`, the faces that draw the characters
         ## the font lacks widen the word's box (CSS Inline 3 §4.3.1).
         fb := st.book.fallback_line(st.face, text, st.size)
@@ -3280,17 +3351,21 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
                     q := pending[j - 1]
                     held := (p.kind == SPACE and p.st.nowrap)
                         or (q.kind == SPACE and q.st.nowrap and p.kind != BREAK)
-                    if not p.glue and not held
+                    ## Inline box edges between a word and one glued to it
+                    ## (`[`, `18`, `]` of a citation's spans) are in the unit.
+                    if not p.glue and not held and not (p.kind == PAD and glued_after(pending, j))
                         break
                     unit += p.w
                     j += 1
-            ## A break at a space follows the space's `white-space` (CSS Text
-            ## 3 §4.1.3): a space outside a `nowrap` link before it breaks.
+            ## A break follows the `white-space` of what it comes after (CSS
+            ## Text 3 §4.1.3, as Chromium's line breaker): a space outside a
+            ## `nowrap` link before it breaks, and so does `.` before a
+            ## `nowrap` citation.
             mut kept := a.st.nowrap
             mut b := line.len() - 1
             while b >= 0 and line[b].kind == PAD
                 b -= 1
-            if b >= 0 and line[b].kind == SPACE
+            if b >= 0 and (line[b].kind == SPACE or line[b].kind == WORD)
                 kept = line[b].st.nowrap
             ## Chromium fits a line to 1/64 px (`LayoutUnit`): only float
             ## noise is let through.
@@ -3306,6 +3381,14 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
             lw += a.w
     if self.has_content(line)
         self.emit(line, lx, room, last_align(align), 0.0)
+
+## Whether the first atom after the inline box edges (`PAD`) from `j` on
+## is glued to the word before them.
+fn glued_after(atoms List[Atom], j int) bool
+    mut k := j
+    while k < atoms.len() and atoms[k].kind == PAD
+        k += 1
+    k < atoms.len() and atoms[k].glue
 
 ## The alignment of a block's last line, and of a line a forced break
 ## ends: `justify` lines it up at the start (CSS Text 3 §7.2.2).
@@ -3472,7 +3555,8 @@ fn atom_asc(a Atom) float
         return (if a.base >= 0.0 then a.base else a.h) + a.st.raise
     if a.kind == WORD and a.base >= 0.0
         return a.base + a.st.raise
-    if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK)
+    ## An inline box's edge (`PAD`) sits on the line as its text does.
+    if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK or a.kind == PAD)
         return half_leading(a.h, a.st) + a.st.book.ascent(a.st.face, a.size) + a.st.raise
     (a.h - a.size) / 2.0 + a.size * 0.9 + a.st.raise
 
@@ -3493,6 +3577,8 @@ fn atom_top(a Atom, y float, asc float, desc float) float
 ## pixels as Chromium does (Arial and Times metrics for sans and serif,
 ## DejaVu Sans Mono's for mono; CSS 2.1 §10.8.1).
 fn line_px(st St) float
+    if st.lh_zero
+        return 0.0
     if st.lh_px > 0.0
         return st.lh_px
     if st.lh > 0.0
@@ -3928,9 +4014,11 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
         ratio = ratio_of(ar)
     mut w := -1.0
     mut h := -1.0
+    ## Percentages are of the containing block's width (`avail0`), not of
+    ## the room left after the picture's own margins (CSS 2.1 §10.2).
     if v := cs.get("width")
         if not (measuring and v.contains("%"))
-            w = length(v, st.size, avail) else -1.0
+            w = length(v, st.size, avail0) else -1.0
     if v := cs.get("height")
         if not v.contains("%")
             h = length(v, st.size, 0.0) else -1.0
@@ -3961,13 +4049,13 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
         return none
     if v := cs.get("max-width")
         if not (measuring and v.contains("%"))
-            if mw := length(v, st.size, avail)
+            if mw := length(v, st.size, avail0)
                 if w > mw
                     h = if ratio > 0.0 then mw / ratio else h
                     w = mw
     if v := cs.get("min-width")
         if not v.contains("%")
-            if mn := length(v, st.size, avail)
+            if mn := length(v, st.size, avail0)
                 if w < mn
                     h = if ratio > 0.0 then mn / ratio else h
                     w = mn
@@ -4419,8 +4507,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
     if display == "none"
         return
     tag := self.d.nodes[id].tag
-    ecs := self.with_attrs(id, tag, cs)
-    st := text_style(tag, ecs, parent)
+    st := self.styled(id, tag, cs, parent)
     if tag == "svg"
         if a := self.svg_atom(id, cs, st, avail)
             self.atoms.push(a)
@@ -4473,6 +4560,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
                 if line_px(ast) < ast.size * 1.2
                     ast.lh = 1.2
                     ast.lh_px = 0.0
+                    ast.lh_zero = false
                 self.add_text(alt, ast)
         return
     if ATOMIC.contains(display) or (tag == "button" and styled_control(cs))
@@ -4486,7 +4574,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
         if a := self.control_atom(id, st)
             self.atoms.push(a)
         return
-    bx := box_of(tag, cs, st, avail)
+    bx := self.elem_box(id, tag, cs, st, avail)
     ## The box's start and end edges take room on the line (CSS 2.1
     ## §10.3.1); the end edge stays with the text before it.
     lead := sane(bx.ml + bx.bl + bx.pl)
@@ -4533,7 +4621,11 @@ fn Ctx.inline_kids(mut self, id int, st St, avail float)
 ## Pseudo 4 §2). A block one with no text (the clearfix idiom) draws
 ## nothing; one with text takes its own line.
 fn Ctx.generated(mut self, id int, which int, st St)
-    pcs := self.gen_style(id, which)
+    ## Most elements generate nothing: their values are not copied out.
+    key := self.gen_fill(id, which)
+    if key < 0 or not self.gens[key].contains("content")
+        return
+    pcs := self.gens[key]
     content := pcs.get("content") else return
     text := content_text(content, self.d, id) else return
     display := (pcs.get("display") else "inline").trim()
@@ -4542,10 +4634,13 @@ fn Ctx.generated(mut self, id int, which int, st St)
     if (pcs.get("position") else "").trim() == "absolute"
         or (pcs.get("position") else "").trim() == "fixed"
         return
-    if (pcs.get("float") else "none").trim() != "none"
-        return
+    side := (pcs.get("float") else "none").trim()
     pst := text_style("", pcs, st)
     bx := box_of("", pcs, pst, self.col_w)
+    if side != "none"
+        if text == "" and (side == "left" or side == "right")
+            self.generated_float(bx, pst, side == "right")
+        return
     if display == "inline-block" or display == "inline-flex" or display == "inline-grid"
         if text == "" or bx.width != none
             ## A box of its own size, sitting on the baseline.
@@ -4582,18 +4677,52 @@ fn Ctx.generated(mut self, id int, which int, st St)
         end.glue = text != ""
         self.atoms.push(end)
 
+## An empty floated `::before` or `::after` of a set size (an icon's room,
+## as Wikipedia's caption corner): a float the lines go around (CSS 2.1
+## §9.5.1), its background drawn.
+fn Ctx.generated_float(mut self, bx Bx, pst St, right bool)
+    bw := bx.width else return
+    bh := bx.height else 0.0
+    wide := bw + bx.ml + bx.mr
+    tall := bh + bx.mt + bx.mb
+    if wide <= 0.0 or tall <= 0.0 or wide > self.col_w
+        return
+    mut top := self.y + self.pend
+    for f in self.floats
+        top = fmax(top, f.y)
+    spot := self.room_at(self.col_x, self.col_w, top, tall, wide)
+    fx := if right then spot.0 + spot.1 - wide else spot.0
+    if bg := bx.bg
+        if inked(pst)
+            self.ops.push(draw.Op.Rect(
+                x: fx + bx.ml,
+                y: spot.2 + bx.mt,
+                w: bw,
+                h: bh,
+                color: tint(bg, pst),
+            ))
+    self.floats.push(Float(x: fx, y: spot.2, w: wide, h: tall, right))
+
 ## The values element `id`'s `::before` (`which` 0) or `::after` (1) takes,
 ## custom properties substituted; empty when no rule gives it any.
 fn Ctx.gen_style(mut self, id int, which int) Map[str, str]
+    key := self.gen_fill(id, which)
+    if key < 0
+        return Map[str, str]()
+    self.gens[key]
+
+## The key of `gen_style`'s values in `gens`, worked out once per layout;
+## -1 when the element has no such pseudo-element rules.
+fn Ctx.gen_fill(mut self, id int, which int) int
     ## The sheets are read in place, never bound: a binding copies a
     ## sheet's every rule.
     if (if which == 0 then self.befores.rules.len() else self.afters.rules.len()) == 0
         or id < 0
         or self.d.nodes[id].kind != Element
-        return Map[str, str]()
+        return -1
     key := 2 * id + which
-    if c := self.gens.get(key)
-        return c
+    if self.gens.contains(key)
+        return key
     mut pcs := Map[str, str]()
     owner := self.var_owner_of(id)
     none_own := Map[str, str]()
@@ -4612,7 +4741,7 @@ fn Ctx.gen_style(mut self, id int, which int) Map[str, str]
             if v != INVALID_VAR
                 pcs[k] = v
     self.gens[key] = pcs
-    pcs
+    key
 
 ## The flex item a container `id`'s `::before` (`which` 0) or `::after` (1)
 ## is, as a negative id (`pseudo_of` reads it back), or 0 when it makes no
@@ -4744,7 +4873,10 @@ fn content_text(v str, d html.Doc, id int) str?
             if name == "attr"
                 out.push(d.attr(id, arg) else "")
             elif name == "counter" or name == "counters"
-                out.push("{sibling_place(d, id)}")
+                ## `counter(name, style)`: the style's last argument.
+                parts := arg.split(",")
+                style := if parts.len() > 1 then parts[parts.len() - 1].trim() else "decimal"
+                out.push(counter_in(sibling_place(d, id), style))
             elif name == "open-quote"
                 out.push("\u{201c}")
             elif name == "close-quote"
@@ -4753,6 +4885,32 @@ fn content_text(v str, d html.Doc, id int) str?
             continue
         i += 1
     out.join("")
+
+## Counter value `n` in list style `style` (CSS Counter Styles 3 §6):
+## `lower-alpha`/`lower-latin`, `upper-alpha`/`upper-latin`,
+## `lower-roman`, `upper-roman`; else decimal, as out of range.
+fn counter_in(n int, style str) str
+    if n >= 1
+        and (style == "lower-alpha" or style == "lower-latin" or style == "upper-alpha" or style == "upper-latin")
+        mut k := n
+        mut cs := List[char]()
+        while k > 0
+            k -= 1
+            cs.insert(0, char.from_code(0x61 + k % 26) else 'a')
+            k = k / 26
+        t := cs.join("")
+        return if style.starts_with("upper") then t.to_upper() else t
+    if n >= 1 and n < 4000 and (style == "lower-roman" or style == "upper-roman")
+        vals := [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+        syms := ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+        mut k := n
+        mut t := ""
+        for i in 0..vals.len()
+            while k >= vals[i]
+                t = "{t}{syms[i]}"
+                k -= vals[i]
+        return if style == "upper-roman" then t.to_upper() else t
+    "{n}"
 
 ## Element `id`'s 1-based place among its parent's elements of its type.
 fn sibling_place(d html.Doc, id int) int
@@ -4810,7 +4968,7 @@ fn styled_control(cs Map[str, str]) bool
 ## measured once per node (`max_content`).
 fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     tag := self.d.nodes[id].tag
-    st := text_style(tag, self.with_attrs(id, tag, cs), parent)
+    st := self.styled(id, tag, cs, parent)
     bx := box_of(tag, cs, st, avail)
     mut wide := 0.0
     if bw := bx.width
@@ -4911,6 +5069,11 @@ fn Ctx.children(mut self, id int, st St, x float, w float)
     saved_indent := self.indent
     self.indent = st.indent + st.indent_pc * w / 100.0
     for c in self.d.layout_kids(id)
+        ## A first frame's layout stops below its line (`layout_cut`); not
+        ## while measuring, whose very wide or one-pixel column it would cut.
+        if self.cut >= 0.0 and self.y + self.pend > self.cut and w < SHRINK_W and w > 1.0
+            self.stopped = true
+            break
         self.flow_child(c, st, x, w)
     self.generated(id, 1, st)
     self.flush(x, w, st.align)
@@ -4930,7 +5093,7 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
         n := self.d.nodes[c]
         cs := self.element_style(c)
         if (cs.get("display") else "") == "contents"
-            cst := text_style(n.tag, self.with_attrs(c, n.tag, cs), st)
+            cst := self.styled(c, n.tag, cs, st)
             for g in self.d.layout_kids(c)
                 self.flow_child(g, cst, x, w)
             return
@@ -4970,7 +5133,7 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
 ## collapsing with the next block's (the float takes no part in it).
 fn Ctx.place_float(mut self, id int, st St, x float, w float, right bool, clear_to float)
     cs := self.element_style(id)
-    fst := text_style(self.d.nodes[id].tag, self.with_attrs(id, self.d.nodes[id].tag, cs), st)
+    fst := self.styled(id, self.d.nodes[id].tag, cs, st)
     bx := box_of(self.d.nodes[id].tag, cs, fst, w)
     ## The measured extent already includes the left margin (the box is laid out from x = 0).
     wide := fmin(
@@ -5228,12 +5391,12 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             ## (ddg's drawer: `top: 100%` inside a plain div).
             if self.passes_out_of_flow(c, cs) or (late and (pos == "" or pos == "static"))
                 ptag := self.d.nodes[c].tag
-                pst := text_style(ptag, self.with_attrs(c, ptag, cs), st)
+                pst := self.styled(c, ptag, cs, st)
                 for g in self.d.layout_kids(c)
                     self.absolute_kid(g, pst, late, boxh)
             return
         tag := self.d.nodes[c].tag
-        cst := text_style(tag, self.with_attrs(c, tag, cs), st)
+        cst := self.styled(c, tag, cs, st)
         bx := box_of(tag, cs, cst, self.aw)
         ## A percentage `top` is of the containing block's height, known
         ## once its box ends: such a box waits for the late pass, as one
@@ -5516,11 +5679,11 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if display == "none"
         return
     if display == "contents"
-        self.children(id, text_style(tag, self.with_attrs(id, tag, cs), parent), x, w)
+        self.children(id, self.styled(id, tag, cs, parent), x, w)
         return
     if tag == "svg"
         ## An icon is drawn; one that draws nothing is stood for by its link's label.
-        st0 := text_style(tag, self.with_attrs(id, tag, cs), parent)
+        st0 := self.styled(id, tag, cs, parent)
         if a := self.svg_atom(id, cs, st0, w)
             bx0 := box_of(tag, cs, st0, w)
             self.pend = collapse(self.pend, bx0.mt)
@@ -5549,7 +5712,6 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.add_text(parent.alt, parent)
             self.flush(x, w, parent.align)
         return
-    ecs := self.with_attrs(id, tag, cs)
     mut from := parent
     if tag == "table" and self.d.doctype == ""
         ## Quirks mode: a table does not inherit the text's size, weight,
@@ -5560,12 +5722,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         from.align = "left"
         from.lh = 0.0
         from.lh_px = 0.0
+        from.lh_zero = false
         from.nowrap = false
         from.pre = false
         from.lines = false
-    mut st := text_style(tag, ecs, from)
+    mut st := self.styled(id, tag, cs, from)
     st.raise = 0.0
-    mut bx := box_of(tag, cs, st, w)
+    mut bx := self.elem_box(id, tag, cs, st, w)
     if forced >= 0.0
         bx.height = forced
     else
@@ -8198,7 +8361,7 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
             cw += gap_x * (end - cell.col - 1).to_float()
             tag := self.d.nodes[cell.node].tag
             cs := self.element_style(cell.node)
-            cst := text_style(tag, self.with_attrs(cell.node, tag, cs), rst)
+            cst := self.styled(cell.node, tag, cs, rst)
             bx := box_of(tag, cs, cst, cw)
             mut bg_slot := -1
             if inked(cst) and (bx.bg != none or rbx.bg != none)
@@ -8263,7 +8426,7 @@ fn Ctx.finish_cell(mut self, l Laid, g Grid, st St, top float, tall float)
     rcs := self.element_style(row)
     tag := self.d.nodes[cell.node].tag
     cs := self.element_style(cell.node)
-    cst := text_style(tag, self.with_attrs(cell.node, tag, cs), rst)
+    cst := self.styled(cell.node, tag, cs, rst)
     bx := box_of(tag, cs, cst, l.w)
     mut va := (cs.get("vertical-align") else "").trim()
     if va == ""
@@ -8424,6 +8587,27 @@ pub fn layout_kept(
     editing int,
     mut kept Cascades,
 ) Scene
+    layout_cut(d, url, width, height, all, key, sizes, meas, editing, mut kept, -1.0)
+
+## `layout_kept` for a first frame: the block flow stops once it is below
+## `cut` pixels (-1: the whole page), so a long page shows its top before
+## the rest is laid out, as a browser paints a page still arriving. The
+## scene says whether it stopped (`Scene.cut`); the caller lays the whole
+## page out next. Content placed above the line by what comes after it (a
+## box centred against a taller neighbour) may move then.
+pub fn layout_cut(
+    d html.Doc,
+    url str,
+    width float,
+    height float,
+    all css.Sheet,
+    key str,
+    sizes Map[str, List[int]],
+    meas Map[str, float],
+    editing int,
+    mut kept Cascades,
+    cut float,
+) Scene
     fps := prints(d)
     ## With `:has()` a style also depends on the element's subtree and later
     ## siblings: a cascade is kept only when its parent's whole subtree is
@@ -8542,6 +8726,8 @@ pub fn layout_kept(
         befores: css.pseudo_sheet(all, "::before"),
         afters: css.pseudo_sheet(all, "::after"),
         gens: {},
+        bxs: {},
+        cut,
         root_px: 16.0,
         spaced_w: {},
     )
@@ -8585,6 +8771,7 @@ pub fn layout_kept(
         probes: c.probes,
         bits: c.svgs,
         wants: c.wants,
+        cut: c.stopped,
     )
 
 ## The room `scrollbar-gutter` on the root `cs` keeps for a scrollbar:

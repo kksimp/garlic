@@ -146,8 +146,10 @@ way the editor's screen does (ADR 0181).
   style sheets fetched, its scripts sent to the background fetch, and it is
   laid out with `<noscript>` hidden: this frame is the first paint (the
   first page of a window waits for the host's page size, not laid out
-  first at a guessed one; the pixel window lays the text cells out only in
-  (5)); (2) its scripts come from the background (the step waits for the
+  first at a guessed one, and lays out only the page's top, two windows
+  deep, with the rest laid out at the next update (`gfx.layout_cut`); the
+  pixel window lays the text cells out only in (5)); each sheet is parsed
+  once per load and its `@font-face` rules read once; (2) its scripts come from the background (the step waits for the
   `fetched` event, not blocking the window), its modules are fetched and
   its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
@@ -478,7 +480,14 @@ module lays the document out in CSS pixels, with no cells:
   shrink-to-fit widths, negative spacing too); the words of two text nodes
   with nothing between are two strings; a line takes words up to its width
   with only float noise over (`FIT_SLACK`, as Chromium's 1/64 px units); a
-  list in a list has no block margins;
+  list in a list has no block margins; a line breaks after a hyphen between
+  digits (`2299-` `0984`, as ICU) and before a `nowrap` box when what
+  precedes it wraps (a citation after `.`); `line-height: 0` is no line
+  height (`St.lh_zero`), not `normal`; an inline box's edges sit on the
+  line as its text does; an empty floated `::before` or `::after` of a set
+  size is a float the lines go around (Wikipedia's caption corner); a
+  `counter()` takes its list style (`lower-alpha`, `roman`); a picture's
+  percentage width is of its containing block;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
   than its line between characters, `word-break: break-all` cuts any word
   that overflows, `anywhere` and `break-all` also in min-content; a soft
@@ -508,7 +517,10 @@ module lays the document out in CSS pixels, with no cells:
   left-to-right line are drawn in reverse order (`ltr_visual_order`). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
-  side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
+  side by side (24 at most, once per address; first the faces of families
+  the sheets use, in the weights they name, upright unless something is
+  italic; in the window in the background, so the first frame does not
+  wait: the page is laid out again in them when they arrive) and read from TTF/OTF, WOFF
   (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's

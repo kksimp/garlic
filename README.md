@@ -58,7 +58,7 @@ Garlic against Chromium (Playwright, headful under Xvfb) at 1280 x 800, per site
 
 ## Load benchmark: `tools/loadbench.sh`
 
-Garlic's window (std.app GTK host under Xvfb, `--timings`) against Chromium (Playwright) for the sites of `tools/parity/sites.txt`, three rounds each: medians of first paint (`first.frame.ms` against first-contentful-paint) and load complete (`load.complete.ms`, else `nav.total`, against the `load` event), the Garlic over Chromium ratios, Garlic's `first.picture.ms`, and the geometric means. `tools/loadbench.sh hn wiki-main` runs some. About 6 minutes for all 16 (`LOADBENCH_ROUNDS`, `LOADBENCH_TIMEOUT` 25 s; a site that times out is not run again). A Chromium status of 400 or more marks a bot wall (`ref?`), left out of the means; github.com answers this container's Garlic with a proxy refusal, so its row is not a reference either.
+Garlic's window (std.app GTK host under Xvfb, `--timings`) against Chromium (Playwright) for the sites of `tools/parity/sites.txt`, three rounds each: medians of first paint (`first.frame.ms` against first-contentful-paint) and load complete (`load.complete.ms`, else `nav.total`, against the `load` event), the Garlic over Chromium ratios, Garlic's `first.picture.ms` and peak RSS (the browser process's `VmHWM` in MB, sampled every 100 ms until the run stops), and the geometric means. `tools/loadbench.sh hn wiki-main` runs some. About 6 minutes for all 16 (`LOADBENCH_ROUNDS`, `LOADBENCH_TIMEOUT` 25 s; a site that times out is not run again). A Chromium status of 400 or more marks a bot wall (`ref?`), left out of the means; github.com answers this container's Garlic with a proxy refusal, so its row is not a reference either.
 
 ## Script benchmark: `tools/jsbench.sh`
 
