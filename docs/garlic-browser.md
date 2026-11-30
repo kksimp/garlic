@@ -613,7 +613,8 @@ module lays the document out in CSS pixels, with no cells:
   `display`; `images.svg_render_styled`), and `fill-rule: evenodd` is honoured. A custom property declared
   `initial`, or a missing one with no fallback, is invalid and drops the declaration; custom properties may
   name each other in any order. Each border side has its own colour (`Bx.bcolors`; the sides between the top
-  and bottom borders). An inline `<svg>`'s `<text>` is drawn as text through its `viewBox`
+  and bottom borders); a rounded border on a box with no background draws only its ring
+  (`rounded_ring`), so what is under it shows through. An inline `<svg>`'s `<text>` is drawn as text through its `viewBox`
   (`Ctx.svg_texts`: `font-size`, `fill`, `font-weight`, `text-anchor`). An SVG file without a `viewBox`
   scales to its shown size (`images.file_view`); a PNG whose CRC or Adler-32 is wrong is read as browsers
   read it (`images.repaired_png`); an unquoted `url()` with a quote, `(` or inner space names nothing.
