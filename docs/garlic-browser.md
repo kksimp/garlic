@@ -594,7 +594,13 @@ module lays the document out in CSS pixels, with no cells:
   filling their rows; the presentational attributes `width`, `height`,
   `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`, `border`,
   `nowrap`, `<center>` and `<font>` are hints below author CSS; quirks-mode
-  tables reset the inherited font size and alignment),
+  tables reset the inherited font size and alignment; `table-layout: fixed`
+  with a set `width` takes the columns from `col` and the first row's cells
+  and shares the rest equally, §17.5.2.1; a cell is its columns' width and
+  its content is aligned within a set `height`), `text-box: cap
+  alphabetic` (CSS Inline 3 `text-box-trim`/`-edge`) on a block of lines
+  (cap height from OS/2), a `display: block` `::before`/`::after` of a set
+  `height`,
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
