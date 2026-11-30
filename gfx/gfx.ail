@@ -5806,10 +5806,11 @@ fn no_op() draw.Op
 ## radius `r` is painted over in the colour under the box (`MASK_UNDER`
 ## until `resolve_masks`). A YouTube card's white inside then shows its
 ## card's round corners over its shadow.
-fn Ctx.round_corners(mut self, o0 int, cx float, cy float, cw float, ch float, r0 float)
+fn Ctx.round_corners(mut self, o0 int, cx float, cy float, cw float, ch float, r0 float) int
     r := fmin(r0, fmin(cw, ch) / 2.0)
-    if r < 1.0
-        return
+    ## A measure draws nothing that is kept.
+    if r < 1.0 or self.measuring > 0
+        return 0
     x1 := cx + cw
     y1 := cy + ch
     mut reaches := false
@@ -5828,7 +5829,8 @@ fn Ctx.round_corners(mut self, o0 int, cx float, cy float, cw float, ch float, r
         if reaches
             break
     if not reaches
-        return
+        return 0
+    n0 := self.ops.len()
     mut i := 0.0
     while i < r
         rh := fmin(1.0, r - i)
@@ -5838,19 +5840,23 @@ fn Ctx.round_corners(mut self, o0 int, cx float, cy float, cw float, ch float, r
                 self.ops.push(draw.Op.Rect(x: cx, y: y, w: inset, h: rh, color: MASK_UNDER))
                 self.ops.push(draw.Op.Rect(x: x1 - inset, y: y, w: inset, h: rh, color: MASK_UNDER))
         i += rh
+    self.ops.len() - n0
 
 ## The colour `round_corners` paints a corner with until the box's own
 ## background and shadow are in (`resolve_masks`): what lies under it.
 MASK_UNDER := -2
 
-## Gives each corner piece `round_corners` left from operation `o0` on the
-## colour drawn under it before its box's `Clip` (the box's shadow, its
-## parent's background), else `under`.
-fn Ctx.resolve_masks(mut self, o0 int, under int)
-    for k in o0..self.ops.len()
+## Gives the `n` corner pieces `round_corners` left last (found from the
+## end back) the colour drawn under them before their box's `Clip` (the
+## box's shadow, its parent's background), else `under`.
+fn Ctx.resolve_masks(mut self, n int, under int)
+    mut left := n
+    mut k := self.ops.len() - 1
+    while k >= 0 and left > 0
         match self.ops[k]
             Rect(x, y, w, h, c) =>
                 if c == MASK_UNDER
+                    left -= 1
                     self.ops[k] = draw.Op.Rect(
                         x,
                         y,
@@ -5858,7 +5864,8 @@ fn Ctx.resolve_masks(mut self, o0 int, under int)
                         h,
                         color: self.under_clip(k, x + w / 2.0, y + h / 2.0, under),
                     )
-            Text | Str | Pic | Clip | Unclip => continue
+            Text | Str | Pic | Clip | Unclip => left = left
+        k -= 1
 
 ## The colour of the last rectangle over (`px`, `py`) drawn before the
 ## `Clip` that operation `k` lies in, else `under`.
@@ -5872,7 +5879,7 @@ fn Ctx.under_clip(self, k int, px float, py float, under int) int
             Rect(x, y, w, h, c) =>
                 if depth < 0 and c >= 0 and px >= x and px < x + w and py >= y and py < y + h
                     return c
-            Text | Str | Pic => continue
+            Text | Str | Pic => depth = depth
         ## Past the box's own `Clip`, everything drawn counts.
         if depth < 0
             depth = -1000000
@@ -5889,7 +5896,7 @@ fn Ctx.under_clip(self, k int, px float, py float, under int) int
 ## (find, the page model, `--pixels-dump`) never meet them; rectangles are
 ## cut to it. A hit box outside goes, one across the edge is
 ## cut, so nothing hidden can be clicked.
-fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch float, r float)
+fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch float, r float) int
     x1 := cx + cw
     y1 := cy + ch
     self.ops[o0] = draw.Op.Clip(x: cx, y: cy, w: cw, h: ch)
@@ -5937,7 +5944,7 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                 if x >= x1 or x + w <= cx or oy >= y1 or oy + h <= cy
                     self.ops[k] = no_op()
             Text | Clip | Unclip => continue
-    self.round_corners(o0 + 1, cx, cy, cw, ch, r)
+    masks := self.round_corners(o0 + 1, cx, cy, cw, ch, r)
     self.ops.push(draw.Op.Unclip)
     mut kept := List[Hit]()
     for k in h0..self.hits.len()
@@ -5959,6 +5966,7 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
     while self.hits.len() > h0
         self.hits.pop()
     self.hits.extend(kept)
+    masks
 
 ## Moves the element boxes that end after operation `o0` and by `o1` down
 ## by `dy`. A box ending exactly at `o0` ended before the range began.
@@ -6736,6 +6744,8 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     ## (CSS Overflow 3 §3.3), which Garlic scrolls, and the one-pixel column
     ## `min_content` measures in cuts nothing.
     cuts := boxed and bx.clips and tag != "html" and tag != "body" and w > 1.0
+    ## Corner pieces a rounded clip left for `resolve_masks`.
+    mut masks := 0
     clip_at := self.ops.len()
     if cuts
         self.ops.push(no_op())
@@ -6940,7 +6950,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.ah = saved_ah
         if cuts
             cw := if border_w >= SHRINK_W then 4.0 * SHRINK_W else border_w - bx.bl - bx.br
-            self.clip_from(
+            masks = self.clip_from(
                 clip_at,
                 h_in,
                 left + bx.bl,
@@ -7152,8 +7162,8 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 for k in 0..shadow.len()
                     self.ops.insert(slot + k, shadow[k])
                 self.layers_moved(slot, shadow.len())
-        if cuts
-            self.resolve_masks(o_box, bx.grad_under)
+        if masks > 0
+            self.resolve_masks(masks, bx.grad_under)
         self.pend = bx.mb
     else
         self.pend = collapse(self.pend, bx.mb)
@@ -10968,7 +10978,7 @@ fn color_at(s Scene, x float, y float) int
     c
 
 @test fn a_rounded_box_that_cuts_its_overflow_cuts_its_childs_corners()
-    src := "<style>body \{ margin: 0; background: #ffffff } #c \{ margin: 20px; width: 100px; border-radius: 12px; overflow: hidden } #i \{ height: 40px; background: #00ff00 }</style><div id=c><div id=i></div></div>"
+    src := "<style>body \{ margin: 0; background: #ffffff } #c \{ margin: 20px; width: 100px; border-radius: 12px; overflow: hidden } #i \{ height: 40px; background: #00ff00 }</style><div id=c><div id=i>b</div></div>"
     s := test_scene(src, 200.0)
     assert_eq(color_at(s, 20.5, 20.5), 0xffffff)
     assert_eq(color_at(s, 119.5, 59.5), 0xffffff)
