@@ -51,7 +51,7 @@ url ─► fetch (std.net) ─► bytes ─► decode ─► HTML tokenizer ─�
 | Decode | `str` | gzip, deflate, br and zstd undone (`body_text`); charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
 | Tokenize | `html` | WHATWG tokenizer driven by the tree builder: data, RCDATA, RAWTEXT, script data (with its escaped states), PLAINTEXT, CDATA in foreign content, tags, attributes, comments, doctype with public and system ids, the full named-reference table (`html/entities.ail`, legacy names without `;`) | parse-error reporting; encoding sniffing is elsewhere |
 | Tree | `html` | WHATWG tree construction: every insertion mode, active formatting elements and the adoption agency algorithm, foster parenting, templates (contents are the template's children), foreign content (SVG, MathML namespaces in `TreeNode.ns`), quirks mode (`Doc.quirks`). html5lib-tests tree-construction (html5lib 1.1 data, no fragment or scripting-on cases): 1515/1516 through `html.parse(src).dump()`. Fragment parsing (13.4, `html.parse_fragment` with a context element) for `innerHTML`, `outerHTML` and `insertAdjacentHTML`, and `DOMParser` documents, through the JS engine's `HtmlParser` hook (`jsdom.PageParser`); tools/conformance h5 through DOMParser: 1583/1753. Shadow trees (DOM §4.8): a shadow root is an element named `#shadow-root` whose `parent` is its host (`TreeNode.shadow` links the host to it), declarative ones (`<template shadowrootmode>`) attached by `Doc.declarative_shadows` after a page parses; layout and `--print` walk the flat tree (`Doc.kids`: a host's shadow children, each `<slot>` replaced by its assigned nodes or its fallback) | `document.write` still uses the engine's small parser; the customizable `<select>` and processing-instruction rules; slot `display` other than `contents` |
-| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:has()` (relative selectors), `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`); a host's own tree wins over its `:host` rules unless they are `!important`; shadow roots whose `<style>` elements are the same share one parsed and indexed copy of their rules (`Sheet.shares`), so a component's thousand instances cost one sheet; the sheets a document or shadow root adopted (`adoptedStyleSheets`, kept in the `data-garlic-adopted` attribute of the document or `#shadow-root` node with a key that lets roots with the same sheets share one parse) follow its `<style>` elements; a `:host` rule reaches only its own tree's host, never an element of the tree or of the document; `::slotted(sel)` and `slot::slotted(sel)` reach the elements assigned to that tree's slots and lose to the elements' own tree as `:host` rules do; hex escapes (`\2c `) take their trailing space (no `::part` or `:host-context` yet; a `<slot>` is always `display: contents`); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, pseudo-elements other than `::before` and `::after`, `@supports`, colors and margins on cells, then the box model in pixels |
+| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:has()` (relative selectors), `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`); a host's own tree wins over its `:host` rules unless they are `!important`; shadow roots whose `<style>` elements are the same share one parsed and indexed copy of their rules (`Sheet.shares`), so a component's thousand instances cost one sheet; the sheets a document or shadow root adopted (`adoptedStyleSheets`, kept in the `data-garlic-adopted` attribute of the document or `#shadow-root` node with a key that lets roots with the same sheets share one parse) follow its `<style>` elements; a `:host` rule reaches only its own tree's host, never an element of the tree or of the document; `::slotted(sel)` and `slot::slotted(sel)` reach the elements assigned to that tree's slots and lose to the elements' own tree as `:host` rules do; hex escapes (`\2c `) take their trailing space `H::part(a b)` reaches the elements of H's shadow tree whose `part` names a and b, and wins over their own tree's normal rules (no `exportparts` forwarding yet); `:host-context(sel)` matches the host when it or a shadow-including ancestor matches `sel`; a `<slot>` is a box of its own, `display: contents` by default (the user-agent sheet's), so `slot { display: inline-flex }` lays it out, and inheritance, `inherit` and custom properties follow the flat tree (a slotted element inherits from its slot, a shadow root's child from the host); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, pseudo-elements other than `::before` and `::after`, `@supports`, colors and margins on cells, then the box model in pixels |
 | Layout | `page` | text cells: block flow, inline runs, whitespace collapsing, word wrap to the window's width, lists, block quotes, `pre`; data tables (one line of text and links per cell, no `colspan`, fits the width) as aligned columns, others as cells joined by ` | ` | CSS box model on the cell grid, then pixels (needs a pixel layer) |
 | Paint | `std.ui` | the text-cell window (`put_styled`), colors per run, link highlighting | pixels, images, fonts (see Dependencies) |
 | Script | none | no JavaScript (decision pending with the designer) | see below |
@@ -475,8 +475,10 @@ module lays the document out in CSS pixels, with no cells:
   of a size relative to a keyword), never under a length; `smaller` and
   `larger` divide and multiply by 1.2. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
   word is drawn at its own x, as one string, and its spacing counts in
-  shrink-to-fit widths); the words of two text nodes with nothing between
-  are two strings;
+  shrink-to-fit widths, negative spacing too); the words of two text nodes
+  with nothing between are two strings; a line takes words up to its width
+  with only float noise over (`FIT_SLACK`, as Chromium's 1/64 px units); a
+  list in a list has no block margins;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
   than its line between characters, `word-break: break-all` cuts any word
   that overflows, `anywhere` and `break-all` also in min-content; a soft
@@ -498,7 +500,12 @@ module lays the document out in CSS pixels, with no cells:
   lacks come from the faces fontconfig gives Chromium on Linux, in its
   order (DejaVu Sans, the CJK faces, Loma, FreeSans, FreeSerif, Unifont),
   else 0.6 em (1 em for CJK); emoji from Noto Color Emoji first, a skin
-  tone or a joined emoji taking no room. TrueType and CFF (`.otf`) faces and collections are read; widths are
+  tone or a joined emoji taking no room. With `line-height: normal` a word
+  drawn partly from fallback faces is as tall as the most room above and
+  below the baseline any of them takes (rounded ascent and descent, the
+  line gap's lower half above: `Book.line_room`, `Book.fallback_line`), as
+  Chromium unites a line's used fonts. Right-to-left words in a
+  left-to-right line are drawn in reverse order (`ltr_visual_order`). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
   side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
@@ -554,10 +561,11 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
-  stretch to the line, `min-height` sets a line's least height, and a
-  row's `::before` and `::after` are items too; `auto` margins share no
-  space while a row is measured; a column item is aligned by its width
-  within `min-width` and `max-width`), grid
+  stretch to the line, `min-height` sets a line's least height, a row's
+  `::before` and `::after` are items too, `auto` margins share no space
+  while a row is measured, and a column's centred or
+  end-aligned item is as wide as its width or content within its
+  `max-width` and `min-width`), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
   `min-content`/`max-content` tracks do not stretch (a `min-content` track takes its items' narrowest layout), nor do auto tracks under a `justify-content` other than `normal`/`stretch`, which places them; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it) except on a table cell, where it is a least height, a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
@@ -581,6 +589,12 @@ module lays the document out in CSS pixels, with no cells:
   `background-size`, `background-position` and `background-repeat` (whole tiles only; `cover` is stretched,
   since `draw.Op` has no clip); its picture is fetched after the first layout (`Scene.wants`) and the page is
   laid out again. A `mask-image` icon is its picture's alpha in the background colour (`images.mask_key`).
+  A `linear-gradient` first layer is drawn as at most 96 bands along its nearest axis (`gfx.gradient_bands`;
+  no rounding), `box-shadow` as four fading rings under the box, a transparent border keeps its width and
+  draws nothing. An inline `<svg>` takes the page CSS of its shapes (`fill`, `stroke`, `fill-rule`,
+  `display`; `images.svg_render_styled`), and `fill-rule: evenodd` is honoured. A custom property declared
+  `initial`, or a missing one with no fallback, is invalid and drops the declaration; custom properties may
+  name each other in any order.
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Widths and lines**: `width: min-content | max-content | fit-content`

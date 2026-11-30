@@ -46,6 +46,9 @@ pub struct Alts
     pub sels List[Selector]
     pub weight int
     pub leads List[str] = []
+    ## `:host-context()`: one of `sels` matches the element or one of its
+    ## shadow-including ancestors.
+    pub context bool = false
 
 ## A compound selector: a `Neg`'s tests plus the simple `:not(...)` ones,
 ## none of which may hold, and the `:is()`/`:where()`/`:not(list)` ones.
@@ -289,6 +292,12 @@ USED := {
     "text-indent",
     "column-width",
     "-webkit-line-clamp",
+    "box-shadow",
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
     "scrollbar-gutter",
     "direction",
 }
@@ -666,7 +675,7 @@ fn index_keys(c Compound) List[str]
     if c.tag != ""
         return [c.tag]
     for alt in c.alts
-        if alt.negate
+        if alt.negate or alt.context
             continue
         mut keys := List[str]()
         for sel in alt.sels
@@ -1340,6 +1349,35 @@ fn parse_selector(text str) Selector?
                     parts.push(slot)
                     comb.push("slotted")
                     parts.push(compound(inner)?)
+                elif p := word.to_lower().find("::part(")
+                    ## `H::part(a b)` (CSS Shadow Parts 1 §4.1): an element
+                    ## of H's shadow tree whose `part` names a and b, kept
+                    ## as H (any element when empty), a "part" link, then
+                    ## `[part~=a][part~=b]`.
+                    if not word.ends_with(")")
+                        return none
+                    left := word.slice(0, p)
+                    names := word.slice(p + 7, word.len() - 1).split(" ")
+                    mut tests := List[AttrTest]()
+                    for nm in names
+                        if nm.trim() != ""
+                            tests.push(AttrTest(name: "part", op: "~=", value: nm.trim()))
+                    if tests.len() == 0
+                        return none
+                    host := compound(if left == "" then "*" else left)?
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    parts.push(host)
+                    comb.push("part")
+                    parts.push(Compound(
+                        tag: "",
+                        ids: [],
+                        classes: [],
+                        attrs: tests,
+                        pseudos: [],
+                        nots: [],
+                        alts: [],
+                    ))
                 else
                     c := compound(word)?
                     if parts.len() > 0
@@ -1489,6 +1527,16 @@ fn add_pseudo(mut c Compound, name str, arg str) bool
     if name == "host"
         c.pseudos.push("host")
         return arg.trim() == "" or add_alts(mut c, false, false, arg)
+    ## `:host-context(sel)`: the host, when it or a shadow-including
+    ## ancestor matches `sel` (CSS Scoping 1 §3.2.1).
+    if name == "host-context"
+        c.pseudos.push("host")
+        n0 := c.alts.len()
+        if arg.trim() == "" or not add_alts(mut c, false, false, arg)
+            return false
+        if c.alts.len() > n0
+            c.alts[c.alts.len() - 1].context = true
+        return true
     if NTH_PSEUDOS.contains(name)
         if nth_ab(arg).len() == 0
             return false
@@ -2009,6 +2057,14 @@ fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
                 if rel_match(d, m, id, alt.leads[k], s, 0)
                     hit = true
                     break
+            elif alt.context
+                mut n := id
+                while n > 0 and not hit
+                    if d.nodes[n].kind == html.Kind.Element and d.nodes[n].tag != "#shadow-root"
+                        hit = matches_from(d, m, n, s, s.parts.len() - 1)
+                    n = d.nodes[n].parent
+                if hit
+                    break
             elif matches_from(d, m, id, s, s.parts.len() - 1)
                 hit = true
                 break
@@ -2062,6 +2118,9 @@ fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
     if op == "slotted"
         slot := d.assigned_slot(id)
         return slot >= 0 and matches_from(d, m, slot, s, k - 1)
+    if op == "part"
+        host := part_host(d, id)
+        return host >= 0 and matches_from(d, m, host, s, k - 1)
     while p > 0
         if matches_from(d, m, p, s, k - 1)
             return true
@@ -2182,12 +2241,15 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
     hosted := scope_rules(sheet, if d.shadows > 0 then d.nodes[id].shadow else -1)
     slot := if d.shadows > 0 then d.assigned_slot(id) else -1
     slotted := if slot >= 0 then scope_rules(sheet, d.tree_scope(slot)) else -1
+    ## The `::part()` rules of the tree around this element's host reach it.
+    phost := if d.shadows > 0 then part_host(d, id) else -1
+    parted := if phost >= 0 then scope_rules(sheet, d.tree_scope(phost)) else -2
     for k in candidates(d, m, id, sheet)
         if sheet.rules[k].scope == mine
             if d.shadows > 0
-                and (host_rule(sheet.rules[k].selector) or slotted_rule(sheet.rules[k].selector))
+                and (host_rule(sheet.rules[k].selector) or slotted_rule(sheet.rules[k].selector) or part_rule(sheet.rules[k].selector))
                 continue
-        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector)) or (slotted >= 0 and sheet.rules[k].scope == slotted and slotted_rule(sheet.rules[k].selector)))
+        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector)) or (slotted >= 0 and sheet.rules[k].scope == slotted and slotted_rule(sheet.rules[k].selector)) or (sheet.rules[k].scope == parted and part_rule(sheet.rules[k].selector)))
             continue
         if not matches_from(
             d,
@@ -2203,11 +2265,16 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
         ## A `:host` rule comes from the shadow tree, a context inside the
         ## host's own: its normal declarations lose to the host's tree's and
         ## its important ones win (Cascade 5, 6.1 "Context").
-        inner := sheet.rules[k].scope != mine
+        ## A `::part()` rule comes from the context outside the element's
+        ## tree, so its normal declarations win and its important ones lose.
+        outer := sheet.rules[k].scope != mine and part_rule(sheet.rules[k].selector)
+        inner := sheet.rules[k].scope != mine and not outer
         for decl in sheet.rules[k].decls
             mut weight := rule_weight(decl.important, layer, spec, order)
             if inner
                 weight = if decl.important then weight + CONTEXT_SHIFT else weight - CONTEXT_SHIFT
+            elif outer
+                weight = if decl.important then weight - CONTEXT_SHIFT else weight + CONTEXT_SHIFT
             if weight >= (best.get(decl.name) else NO_WEIGHT)
                 best[decl.name] = weight
                 out[decl.name] = decl.value
@@ -2257,6 +2324,16 @@ fn scope_rules(sheet Sheet, scope int) int
     if scope < 0
         return scope
     sheet.shares.get(scope) else scope
+
+## The host of the shadow tree element `id` is in, or -1.
+fn part_host(d html.Doc, id int) int
+    root := d.tree_scope(id)
+    if root < 0 then -1 else d.nodes[root].parent
+
+## Whether selector `s` is about a shadow tree's part: its last link is
+## `::part()`.
+fn part_rule(s Selector) bool
+    s.comb.len() > 0 and s.comb[s.comb.len() - 1] == "part"
 
 ## Whether selector `s` is about an element assigned to a slot: its last
 ## link is `::slotted()`.
@@ -2699,6 +2776,19 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     assert_eq(cascade(d, spans[1], sheet).get("display"), none)
     assert_eq(cascade(d, d.first("i")?, sheet)["color"], "red")
     assert_eq(cascade(d, d.first("em")?, sheet).get("color"), none)
+
+@test fn css_part_and_host_context_rules_match_across_the_shadow_boundary()
+    mut d := html.parse("<body class=dark><style>x-a::part(lbl) \{ color: red } ::part(lbl big) \{ display: block }</style><x-a><template shadowrootmode=open><style>b \{ color: blue } :host-context(.dark) \{ display: flex } :host-context(.light) \{ margin: 0 }</style><b part='lbl big'>t</b><i part=lbl>u</i></template></x-a></body>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    b := d.first("b")?
+    got := cascade(d, b, sheet)
+    assert_eq(got["color"], "red")
+    assert_eq(got["display"], "block")
+    assert_eq(cascade(d, d.first("i")?, sheet).get("display"), none)
+    host := cascade(d, d.first("x-a")?, sheet)
+    assert_eq(host["display"], "flex")
+    assert_eq(host.get("margin-top"), none)
 
 @test fn css_the_hosts_tree_wins_over_host_rules_unless_they_are_important()
     mut d := html.parse("<style>#h \{ color: blue; display: inline }</style><div id=h><template shadowrootmode=open><style>:host(#h) \{ color: green; margin: 0 } :host \{ display: flex !important }</style><p>in</p></template></div>")
