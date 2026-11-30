@@ -160,6 +160,9 @@ struct Browser
     ## on its way (its serial, 0 for none), and what the last pixel layout
     ## cost (ms), which spaces the repaints of a load (`repaint_gap`).
     bg Background
+    ## The lanes that answer the page's `fetch` and XMLHttpRequest asks
+    ## (`Wire`); none until `main` starts them.
+    wire Wire? = none
     pic_serial int
     pixel_ms int
     ## The web fonts on their way in the background (`web_fonts`): the
@@ -239,7 +242,7 @@ struct Got
 MAX_HOPS := 10
 
 ## Replies to a page's `fetch` and XMLHttpRequest asks, per load.
-MAX_REPLIES := 32
+MAX_REPLIES := 256
 
 ## How many console lines and requests the page model keeps, and how many
 ## one-second rounds `wait` lets the page's timers run.
@@ -2163,8 +2166,10 @@ fn serve_page(
     mut socks Map[int, ws.Sock],
     mut cache Map[str, Cached],
     perf ref Perf,
+    wire Wire?,
 ) jsdom.Outcome
     mut sv := serving(first)
+    sv.wire = wire
     while not sv.done
         sv.turn(mut live, mut d, at, mut cj, mut socks, mut cache, perf)
     sv.out
@@ -2182,6 +2187,13 @@ struct Serving
     ## What `fetch_ahead` got for the scripts, modules and requests still
     ## waiting, by `ahead_key`.
     ahead Map[str, Walked] = {}
+    ## The asks' lanes (`Wire`), when the browser has them; what they sent
+    ## back and is not delivered yet, by ask id; the asks on their way.
+    wire Wire? = none
+    arrived Map[int, Walked] = {}
+    sent Set[int] = Set[int]()
+    flying int = 0
+    serial int = 0
     work int
     late int
     ## Time spent fetching what the scripts asked for (ms).
@@ -2227,6 +2239,9 @@ fn Serving.turn(
     if self.done or self.work >= MAX_REPLIES
         self.done = true
         return
+    self.send_asks(at, cj)
+    self.take_arrived()
+    pick := self.ready_ask()
     ## The batch is network waiting too: it moves the scripts' deadline on.
     t_ahead := time.now_ms()
     if self.fetch_ahead(at, mut cj, mut cache, perf)
@@ -2280,8 +2295,21 @@ fn Serving.turn(
         more = live.module(mut d, want, src else "", src != none, 1000.0)
         spent(perf, "script.run", t1)
         self.work += 1
-    elif self.asks.len() > 0
-        ask := self.asks.remove_at(0)
+    elif pick >= 0 and self.arrived.contains(self.asks[pick].id)
+        ## A reply the lanes brought back (`Wire`): delivered as it comes,
+        ## as a browser does, in the order asked among those that came.
+        ask := self.asks.remove_at(pick)
+        w := self.arrived[ask.id]
+        self.arrived.remove(ask.id)
+        self.out.net.push("{ask.method} {ask.url}")
+        reply := reply_walked(w, ask, at, mut cj, perf)
+        tally(perf, "replies", 1)
+        t1 := time.now_ms()
+        more = live.reply(mut d, ask.id, reply, 1000.0)
+        spent(perf, "script.run", t1)
+        self.work += 1
+    elif pick >= 0
+        ask := self.asks.remove_at(pick)
         self.out.net.push("{ask.method} {ask.url}")
         t0 := time.now_ms()
         reply := if w := self.ahead.get("a {ask.id}") then reply_walked(
@@ -2316,6 +2344,11 @@ fn Serving.turn(
         self.worked = true
         more = live.workers_poll(mut d, 1000.0)
         self.work += 1
+    elif self.flying > 0
+        ## Nothing to do but wait for the replies still on their way: a
+        ## short wait, so the window keeps its frames.
+        self.wait_wire(perf)
+        return
     else
         self.done = true
         return
@@ -2342,6 +2375,116 @@ fn Serving.turn(
         self.worked = false
     if self.work >= MAX_REPLIES
         self.done = true
+
+## The asks' lanes (a browser's network stack for `fetch` and
+## XMLHttpRequest): `WIRE_LANES` tasks, started by `main`, take requests
+## from `jobs` and put each response in `done` as it ends, so a slow
+## request (YouTube's player gets a 403 from googlevideo.com after 1.5 s,
+## three times) holds up no other reply and no script. A serving sends its
+## asks as they are made (`Serving.send_asks`) and delivers each reply when
+## it comes (`Serving.turn`); `serial` tells servings apart, so a reply
+## for one that ended (at `MAX_REPLIES`) is dropped.
+struct Wire
+    jobs Channel[WireJob]
+    done Channel[WireDone]
+    serials Mutex[List[int]]
+
+struct WireJob
+    serial int
+    id int
+    want Want
+    cj jar.Jar
+
+struct WireDone
+    serial int
+    id int
+    walked Walked
+
+WIRE_LANES := 16
+
+## How long a turn waits for a reply when nothing else is left (ms).
+WIRE_WAIT_MS := 50
+
+fn new_wire() Wire
+    Wire(jobs: Channel[WireJob](1024), done: Channel[WireDone](1024), serials: Mutex([0]))
+
+fn Wire.next(self) int
+    cell := self.serials
+    mut n := 0
+    with cell as mut v
+        v[0] += 1
+        n = v[0]
+    n
+
+## A lane of `Wire`: sends each job's request and posts its response, until
+## `jobs` closes.
+fn wire_lane(jobs Channel[WireJob], done Channel[WireDone])
+    for job in jobs
+        w := job.want
+        mut cj := job.cj
+        t0 := time.now_ms()
+        got := walk_on(
+            w.method,
+            w.url,
+            w.body,
+            w.ctype,
+            w.from,
+            false,
+            w.creds,
+            w.cond,
+            w.meta,
+            true,
+            mut cj,
+            images.new_tally(),
+        )
+        trace_net(w.method, w.url, got, t0)
+        done.send(WireDone(serial: job.serial, id: job.id, walked: got))
+
+## Sends the asks not sent yet to the lanes, with the jar as it is now.
+## An ask that is not a web request stays to be answered in turn.
+fn Serving.send_asks(mut self, at str, cj jar.Jar)
+    wire := self.wire else return
+    for ask in self.asks
+        if self.sent.contains(ask.id) or not web_url(ask.url)
+            continue
+        want := reply_want(ask, at) else continue
+        if self.serial == 0
+            self.serial = wire.next()
+        self.sent.add(ask.id)
+        self.flying += 1
+        wire.jobs.send(WireJob(serial: self.serial, id: ask.id, want, cj))
+
+## Takes the replies the lanes have brought back so far.
+fn Serving.take_arrived(mut self)
+    wire := self.wire else return
+    while true
+        got := wire.done.try_recv() else return
+        self.keep(got)
+
+fn Serving.keep(mut self, got WireDone)
+    if got.serial != self.serial or self.serial == 0
+        return
+    self.arrived[got.id] = got.walked
+    self.flying -= 1
+
+## Waits up to `WIRE_WAIT_MS` for a reply; the wait moves the scripts'
+## deadline on, as network waiting does.
+fn Serving.wait_wire(mut self, perf ref Perf)
+    wire := self.wire else return
+    t0 := time.now_ms()
+    if got := wire.done.recv_for(WIRE_WAIT_MS)
+        self.keep(got)
+    spent(perf, "fetch.replies", t0)
+    self.waited += time.now_ms() - t0
+
+## The ask to answer next: the first, in the order asked, whose reply came
+## or that the lanes do not carry; -1 when every ask is still on its way.
+fn Serving.ready_ask(self) int
+    for k in 0..self.asks.len()
+        id := self.asks[k].id
+        if self.arrived.contains(id) or not self.sent.contains(id)
+            return k
+    -1
 
 ## Sends the scripts, modules and GET requests waiting in this serving
 ## that are not fetched yet side by side, as a browser fetches them, when
@@ -2381,9 +2524,13 @@ fn Serving.fetch_ahead(
             creds: origin_of(at) == origin_of(u),
             meta: "cors script",
         ))
+    wired := if _ := self.wire then true else false
     for ask in self.asks
         key := "a {ask.id}"
-        if self.ahead.contains(key) or ask.method.to_upper() != "GET" or not web_url(ask.url)
+        if wired
+            or self.ahead.contains(key)
+            or ask.method.to_upper() != "GET"
+            or not web_url(ask.url)
             continue
         if want := reply_want(ask, at)
             keys.push(key)
@@ -2953,6 +3100,7 @@ fn Browser.pump(mut self)
         mut self.socks,
         mut self.cache,
         self.perf,
+        self.wire,
     )
     self.js = s
     self.record(out)
@@ -3026,6 +3174,7 @@ fn Browser.settle(mut self) bool
         mut self.socks,
         mut self.cache,
         self.perf,
+        self.wire,
     )
     self.js = s
     self.record(out)
@@ -3385,6 +3534,7 @@ fn Browser.load_run_step(mut self)
         self.ld.changed = true
     if not live.loading()
         self.ld.serving = serving(self.ld.out)
+        self.ld.serving.wire = self.wire
         self.ld.stage = LOAD_SERVE
     self.ld.live = live
     self.paint_progress()
@@ -3896,6 +4046,7 @@ fn Browser.js_click(mut self, id int) bool
         mut self.socks,
         mut self.cache,
         self.perf,
+        self.wire,
     )
     self.js = s
     self.record(out)
@@ -3942,6 +4093,7 @@ fn Browser.type_into(mut self, id int, text str)
             mut self.socks,
             mut self.cache,
             self.perf,
+            self.wire,
         )
         self.js = s
         self.record(out)
@@ -4036,6 +4188,7 @@ fn Browser.submit(mut self, id int)
             mut self.socks,
             mut self.cache,
             self.perf,
+            self.wire,
         )
         self.js = s
         self.record(out)
@@ -7300,8 +7453,18 @@ fn main() !
     g := TaskGroup()
     for slot in pool.slots
         g.add(spawn worker_task(slot, pool.free, inbox, not headless))
-    run_cli(args, width, height, pool, inbox) else err
+    ## The lanes that answer the page's requests (`Wire`); at the end a
+    ## request still on its way is cancelled.
+    wire := new_wire()
+    lanes := TaskGroup()
+    for _ in 0..WIRE_LANES
+        lanes.add(spawn wire_lane(wire.jobs, wire.done))
+    run_cli(args, width, height, pool, inbox, wire) else err
         print("garlic: {err}")
+    wire.jobs.close()
+    lanes.cancel()
+    lanes.wait_all() else
+        print("garlic: a request lane trapped")
     pool.shutdown()
     g.wait_all()?
 
@@ -7325,8 +7488,9 @@ HEADLESS := [
 ]
 
 ## What `garlic` does for its arguments once the pool of worker threads runs.
-fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inbox) !
+fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inbox, wire Wire) !
     mut b := Browser.empty(cli_target(target_of(args)), width, height)
+    b.wire = wire
     b.book = ref fonts.system()
     b.zone = tz.system()
     b.dark = args.contains("--dark") and not args.contains("--light")
@@ -8300,7 +8464,13 @@ fn probe_font(style str) str
     assert(css.matches(d, a, css.selector("a:link")?))
     assert(css.selector("li::marker") == none)
     assert(not css.matches(d, lis[0], css.selector("li::before")?))
-    assert(css.selector("a:focus-within") == none)
+    assert(not css.matches(d, a, css.selector("a:focus-within")?))
+    mut fd := d
+    fd.focused = a
+    assert(css.matches(fd, a, css.selector("a:focus")?))
+    assert(css.matches(fd, fd.nodes[a].parent, css.selector(":focus-within")?))
+    assert(not css.matches(fd, a, css.selector("a:focus-visible")?))
+    assert(not css.matches(fd, lis[0], css.selector("li:focus-within")?))
     assert(css.selector("li >") == none)
     assert(css.selector("li:not(.a):first-child")?.specificity > css.selector("li:first-child")?.specificity)
 
@@ -10355,6 +10525,39 @@ fn pic_box(op draw.Op) List[float]
         assert_eq(got[k].text, fs.read_text("{testdata()}/{picked[k]}") else "")
     assert_eq(perf.counts.get("requests") else 0, 12)
     assert_eq(perf.counts.get("requests.failed") else 0, 0)
+
+## A page that asks for `/slow` and then `/fast`, and writes the replies in
+## the order they come; `/slow` answers after 1.2 s.
+fn slow_and_fast(req net.Request) net.Response
+    if req.path == "/slow"
+        time.sleep_ms(1200)
+        return http.text(200, "slow")
+    if req.path == "/fast"
+        return http.text(200, "fast")
+    http.html(
+        200,
+        "<p id=o>none</p><script>var o = []; function put(t) \{ o.push(t); document.getElementById('o').textContent = o.join(' '); } fetch('/slow').then(r => r.text()).then(put); fetch('/fast').then(r => r.text()).then(put);</script>",
+    )
+
+@needs(net, net.serve) @test fn a_slow_reply_holds_up_no_other()
+    srv := net.serve("127.0.0.1:0") else
+        assert(false)
+        return
+    t := spawn http.run(srv, slow_and_fast)
+    wire := new_wire()
+    lanes := TaskGroup()
+    for _ in 0..4
+        lanes.add(spawn wire_lane(wire.jobs, wire.done))
+    url := "http://{srv.addr()}/"
+    mut b := Browser.empty(url, 60, 12)
+    b.wire = wire
+    b.load(url, "GET", "")
+    wire.jobs.close()
+    lanes.wait_all() else return
+    srv.shutdown()
+    t.wait() else return
+    ## Both answered, the fast one first, as it came.
+    assert(b.pg.text().contains("fast slow"))
 
 ## The `Sec-Fetch-*` headers a request came with, as `site mode dest user`;
 ## `/hop` sends it on to `localhost` on the same port (another site).
