@@ -6543,7 +6543,25 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     elif (tag == "select" or tag == "input" or tag == "textarea") and bx.height == none
         ## A block-level field is still its control: one line of its height
         ## (ddg's `select { display: block }`, x's sign-in field had none).
-        if a := self.control_atom(id, st)
+        if a0 := self.control_atom(id, st)
+            mut a := a0
+            ## A text field with a set `line-height` is that line, with the
+            ## padding and border Chromium's own sheet gives it (1 px, 2 px)
+            ## unless the page sets them, which the box adds
+            ## (x's `line-height: 20px` sign-in field is 20 px tall).
+            ty := (self.d.attr(id, "type") else "text").trim().to_lower()
+            boxy := ty == "checkbox" or ty == "radio" or ty == "image"
+            if tag == "input"
+                and not boxy
+                and a.fill == 0xffffff
+                and (st.lh > 0.0 or st.lh_px > 0.0)
+                pads := cs.contains("padding-top") or cs.contains("padding")
+                edges := cs.contains("border-top-style")
+                    or cs.contains("border-top-width")
+                    or cs.contains("border")
+                    or cs.contains("border-style")
+                    or cs.contains("border-width")
+                a.h = line_px(st) + (if pads then 0.0 else 2.0) + (if edges then 0.0 else 4.0)
             self.settle()
             y_field := self.y
             self.atoms.push(a)
@@ -6937,12 +6955,14 @@ fn Ctx.placed(
         for k in b0..self.boxes.len()
             b := self.boxes[k]
             self.boxes[k] = Box(node: b.node, x: b.x + dx, y: b.y + dy, w: b.w, h: b.h, at: b.at)
-    ## A scale shrinks or grows the box about its centre, after the moves
-    ## above (the default `transform-origin`, CSS Transforms 1 §8).
+    ## A scale shrinks or grows the box about its `transform-origin` (the
+    ## centre by default, CSS Transforms 1 §8), after the moves above.
     sc := if measuring then (1.0, 1.0) else scale_of(cs.get("transform") else "")
     if (sc.0 != 1.0 or sc.1 != 1.0) and sc.0 > 0.0 and sc.1 > 0.0
-        ox := left + dx + border_w / 2.0
-        oy := top + dy + tall / 2.0
+        em := length(cs.get("font-size") else "", 16.0, 16.0) else 16.0
+        at := origin_of(cs.get("transform-origin") else "", border_w, tall, em)
+        ox := left + dx + at.0
+        oy := top + dy + at.1
         for k in o0..self.ops.len()
             self.ops[k] = scaled(self.ops[k], ox, oy, sc.0, sc.1)
         for k in h0..self.hits.len()
@@ -7053,6 +7073,33 @@ fn translate_of(v str, size float)(float, float, float, float, bool)
 ## The scale in `transform` value `v` as (x, y): the product of its
 ## `scale()`, `scaleX()`, `scaleY()` and `scale3d()` parts, and a
 ## `matrix()` with no rotation or skew; (1, 1) for none.
+## The point `transform-origin` value `v` names in a `w` x `h` border box,
+## from its top left corner (CSS Transforms 1 §8): keywords, lengths
+## (`size` is the font size, for `em`) and percentages, x then y; one
+## vertical keyword alone or first is the y. The centre when `v` is empty
+## or not understood.
+fn origin_of(v str, w float, h float, size float)(float, float)
+    parts := v.trim().to_lower().split(" ").filter(|p| p != "")
+    if parts.len() == 0
+        return (w / 2.0, h / 2.0)
+    mut xs := parts[0]
+    mut ys := if parts.len() > 1 then parts[1] else "center"
+    if xs == "top" or xs == "bottom" or ys == "left" or ys == "right"
+        t := xs
+        xs = ys
+        ys = t
+    x := match xs
+        "left" => 0.0
+        "center" => w / 2.0
+        "right" => w
+        _ => length(xs, size, w) else w / 2.0
+    y := match ys
+        "top" => 0.0
+        "center" => h / 2.0
+        "bottom" => h
+        _ => length(ys, size, h) else h / 2.0
+    (x, y)
+
 fn scale_of(v str)(float, float)
     t := v.trim().to_lower()
     if not (t.contains("scale") or t.contains("matrix("))
@@ -11188,6 +11235,33 @@ fn box_with_id(src str, width float, want str) List[float]
     assert_near(l1[0], 100.0, 0.5)
     assert_near(l2[0], 200.0, 0.5)
     assert_near(l1[1], i[1], 0.5)
+
+@test fn a_block_text_field_with_a_line_height_is_that_line_tall()
+    src := "<body style='margin:0'><input id=a style='display:block;border:none;padding:0;font-size:17px;line-height:20px'><input id=b style='display:block;font-size:17px;line-height:20px'></body>"
+    assert_eq(box_with_id(src, 800.0, "a")[3], 20.0)
+    assert_eq(box_with_id(src, 800.0, "b")[3], 26.0)
+
+@test fn a_registered_custom_property_has_its_initial_value()
+    ## Tailwind 4: `.border` is `border-style: var(--tw-border-style)`,
+    ## which only `@property` gives a value.
+    sheet := "@property --s \{ syntax: \"*\"; inherits: false; initial-value: solid } .b \{ border-style: var(--s); border-width: 10px } .c \{ --s: none }"
+    d := html.parse("<body style='margin:0'><div id=a class=b>x</div><div id=n class='b c'>y</div></body>")
+    l := layout(d, "file:///t.html", 800.0, css.parse(sheet, 0))
+    mut hs := Map[str, float]()
+    for b in l.boxes
+        name := d.attr(b.node, "id") else ""
+        hs[name] = b.h
+    assert(hs["a"] > hs["n"] + 19.0)
+
+@test fn transform_origin_names_the_point_a_scale_keeps()
+    assert_eq(origin_of("", 100.0, 40.0, 16.0), (50.0, 20.0))
+    assert_eq(origin_of("left top", 100.0, 40.0, 16.0), (0.0, 0.0))
+    assert_eq(origin_of("top right", 100.0, 40.0, 16.0), (100.0, 0.0))
+    assert_eq(origin_of("0px 0px", 100.0, 40.0, 16.0), (0.0, 0.0))
+    assert_eq(origin_of("25% bottom", 100.0, 40.0, 16.0), (25.0, 40.0))
+    assert_eq(origin_of("bottom", 100.0, 40.0, 16.0), (50.0, 40.0))
+    src := "<body style='margin:0'><div id=d style='width:100px;height:40px;transform:scale(2);transform-origin:left top'>a</div></body>"
+    assert_eq(box_with_id(src, 800.0, "d"), [0.0, 0.0, 200.0, 80.0])
 
 @test fn a_hidden_fixed_modal_spans_the_window_and_scales_its_dialog()
     ## Stack Overflow's closed modals: `inset: 0`, a centred dialog moved
