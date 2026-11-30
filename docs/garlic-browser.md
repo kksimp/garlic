@@ -462,8 +462,20 @@ module lays the document out in CSS pixels, with no cells:
   16 px sans or serif, 19 px mono); a length or percentage is inherited as
   pixels; text sits half its leading below the line top. `sup`, `sub` and
   `vertical-align: super | sub | <length>` shift the baseline. An `a`
-  without `href` is plain text. The `font` shorthand sets size, line
-  height and family.
+  without `href` is plain text. `letter-spacing` and `word-spacing` widen
+  words and spaces (a spaced word is drawn at its own x); `text-indent`
+  moves the first line of a block (lengths and percentages).
+- **Cascade** (`css/shorthand.ail`): shorthands (`margin`, `padding`,
+  `inset`, `border*`, `font`, `background`, `flex`, `flex-flow`, `gap`,
+  `overflow`, `grid-template`, `grid-area`, `grid-row`/`-column`, `place-*`,
+  `columns`, `list-style`) and the logical `*-block`/`*-inline` properties
+  are split into physical longhands at parse, so the cascade picks a winner
+  per longhand (a later `margin: 0` beats an earlier `margin-top`). A
+  shorthand with `var()` is split after substitution. `inherit`,
+  `initial`, `unset` and `revert` work on every longhand (`initial` takes
+  the property's initial value; `revert` leaves the tag's default). Border
+  sides are cascaded per width, style and colour and joined again for the
+  layout.
 - **Blocks**: lists with markers, tables (CSS 2.1 §17.5.2.2 automatic
   layout: a cell grid with `colspan`/`rowspan`, column minimum and maximum
   widths measured by laying cells out at 1 px and unbounded, shrink-to-fit
