@@ -876,6 +876,9 @@ struct St
     ## §8.2): added after each character and to each space.
     ls float = 0.0
     wsp float = 0.0
+    ## The absolute size keyword (`KEYWORDS`) the font size is, 0 when it
+    ## is relative to one, -1 when a length set it.
+    kw int = 4
     ## `overflow-wrap` (`word-wrap`) and `word-break` as `wrap_of` reads them.
     ow int = 0
     wb int = 0
@@ -977,6 +980,12 @@ fn size_keyword(v str) float?
         "xx-large" => 32.0
         _ => none
 
+## The absolute size keywords in order, their sizes, and the sizes the
+## generic `monospace` takes for them (Chromium's tables for 16 and 13 px).
+KEYWORDS := ["", "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large"]
+KEYWORD_PX := [16.0, 9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0]
+MONO_KEYWORD_PX := [13.0, 9.0, 10.0, 12.0, 13.0, 16.0, 20.0, 26.0]
+
 HEADING_SIZE := {"h1": 2.0, "h2": 1.5, "h3": 1.17, "h4": 1.0, "h5": 0.83, "h6": 0.67}
 
 ## The first color stop of a `linear-gradient(...)` in `v`.
@@ -1012,14 +1021,12 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         "code" | "kbd" | "samp" | "tt" =>
             st.mono = true
             st.family = "monospace"
-            st.size = parent.size * 0.9
         "pre" =>
             st.mono = true
             st.family = "monospace"
             st.pre = true
             st.nowrap = true
             st.lines = true
-            st.size = parent.size * 0.9
         "small" => st.size = parent.size * 0.83
         "sup" =>
             st.size = parent.size * 0.83
@@ -1043,11 +1050,23 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.color = if st.color == 0xe8e8e8 then 0x9e9eff else LINK
     if f := cs.get("font")
         font_parts(f, parent, mut st)
+    ## A size relative to the parent's keeps it keyword-derived (`kw`).
+    if st.size != parent.size
+        st.kw = if parent.kw >= 0 then 0 else -1
+    mut own_kw := -1
     if fs := cs.get("font-size")
-        if k := size_keyword(fs.trim())
+        t := fs.trim().to_lower()
+        if t == "smaller" or t == "larger"
+            st.size = if t == "smaller" then parent.size / 1.2 else parent.size * 1.2
+            st.kw = if parent.kw >= 0 then 0 else -1
+        elif k := size_keyword(t)
             st.size = k
+            own_kw = KEYWORDS.index_of(t) else -1
+            st.kw = own_kw
         elif x := length(fs, parent.size, parent.size)
             st.size = x
+            relative := (t.ends_with("em") and not t.ends_with("rem")) or t.ends_with("%")
+            st.kw = if relative and parent.kw >= 0 then 0 else -1
     if w := cs.get("font-weight")
         st.bold = page.font_bold(w, parent.bold)
         st.weight = css_weight(w, parent.weight)
@@ -1115,13 +1134,21 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.pre = w == "pre" or w == "pre-wrap" or w == "break-spaces"
         st.nowrap = w == "nowrap" or w == "pre"
         st.lines = st.pre or w == "pre-line"
-    ## Only the generic `monospace` alone is drawn smaller (Chromium's
-    ## monospace size); `code` set in another family keeps its parent's size.
-    if MONO_TAGS.contains(tag)
-        and st.family != "monospace"
+    ## Only the generic `monospace` alone is drawn at the fixed size, 13
+    ## pixels for `medium`, and only where the size comes from a keyword:
+    ## a keyword takes the monospace keyword table, a size relative to one
+    ## scales by 13/16, a length stays (Chromium's generic family change).
+    ## `code` set in another family keeps its parent's size.
+    mono_now := st.family.trim() == "monospace"
+    if own_kw >= 0 and mono_now
+        st.size = MONO_KEYWORD_PX[own_kw]
+    elif mono_now != (parent.family.trim() == "monospace")
+        and own_kw < 0
         and not cs.contains("font-size")
-        and not cs.contains("font")
-        st.size = parent.size
+        if st.kw >= 1
+            st.size = if mono_now then MONO_KEYWORD_PX[st.kw] else KEYWORD_PX[st.kw]
+        elif st.kw == 0
+            st.size = if mono_now then st.size * 13.0 / 16.0 else st.size * 16.0 / 13.0
     if v := cs.get("letter-spacing")
         st.ls = spacing(v, st.size)
     if v := cs.get("word-spacing")
@@ -1150,8 +1177,6 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         and (st.family != parent.family or st.weight != parent.weight or st.italic != parent.italic or parent.face < 0)
         st.face = face_of(st)
     st
-
-MONO_TAGS := ["code", "kbd", "samp", "tt", "pre"]
 
 ## The face of the book that draws text in `st`, or -1 (estimated).
 fn face_of(st St) int
@@ -2537,7 +2562,7 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
         i += 1
         mut a := pending[i]
         if a.kind == BREAK
-            self.emit(line, lx, room, align, a.h)
+            self.emit(line, lx, room, last_align(align), a.h)
             line = []
             lw = 0.0
         elif a.kind == SPACE
@@ -2601,7 +2626,12 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
             line.push(a)
             lw += a.w
     if self.has_content(line)
-        self.emit(line, lx, room, align, 0.0)
+        self.emit(line, lx, room, last_align(align), 0.0)
+
+## The alignment of a block's last line, and of a line a forced break
+## ends: `justify` lines it up at the start (CSS Text 3 §7.2.2).
+fn last_align(align str) str
+    if align == "justify" then "left" else align
 
 WRAP_WORD := 1
 WRAP_ANY := 2
@@ -2845,6 +2875,15 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         self.first_base = self.y + asc
     self.last_base = self.y + asc
     mut cx := x
+    ## `justify` widens each space of the line alike (CSS Text 3 §7.3).
+    mut just := 0.0
+    if align == "justify" and w < SHRINK_W and w > total
+        mut gaps := 0
+        for a in line
+            if a.kind == SPACE
+                gaps += 1
+        if gaps > 0
+            just = (w - total) / gaps.to_float()
     if align == "center" or align == "-webkit-center"
         cx = x + fmax((w - total) / 2.0, 0.0)
     elif align == "right" or align == "end" or align == "-webkit-right"
@@ -2883,7 +2922,9 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             ## each word is drawn at its own place.
             ## Pieces of one word (`pop-` `ups`, split where it may break) stay
             ## one string, so the word is one word in the dump too.
-            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
+            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0 or just > 0.0
+            if a.kind == SPACE
+                run_w += just
             while j < line.len()
                 and joins_run(line[j - 1], line[j], spaced)
                 and same_look(line[j].st, a.st)

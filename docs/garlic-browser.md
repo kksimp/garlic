@@ -454,7 +454,9 @@ module lays the document out in CSS pixels, with no cells:
   canvas color from `body`/`html`. `width`, `height` and their limits size
   the content box unless `box-sizing: border-box` (buttons and selects are
   border-box by default).
-- **Text**: proportional, sized by `font-size`, `line-height`, `text-align`,
+- **Text**: proportional, sized by `font-size`, `line-height`, `text-align`
+  (`justify` widens the spaces of every line but the last and those a
+  forced break ends),
   weight, style, color, underline; every word is drawn at its own x (so
   drift between fonts never accumulates). Widths come from the font files
   (see "Fonts" below); without one, from a Helvetica advance-width table.
@@ -465,7 +467,10 @@ module lays the document out in CSS pixels, with no cells:
   `sup`, `sub` and `vertical-align: super | sub | <length>` shift the
   baseline. An `a` without `href` is plain text. The `font` shorthand sets
   size, weight, line height and family; `rem` is the root element's font
-  size. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
+  size. The generic `monospace` alone takes Chromium's fixed size where the
+  size comes from a keyword (13 px for `medium`, its own keyword table, 13/16
+  of a size relative to a keyword), never under a length; `smaller` and
+  `larger` divide and multiply by 1.2. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
   word is drawn at its own x, as one string, and its spacing counts in
   shrink-to-fit widths); a flex item is as wide as its content, no slack;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
