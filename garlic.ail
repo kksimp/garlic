@@ -314,6 +314,7 @@ TIMING_PHASES := [
     "fetch.modules",
     "script.run",
     "fetch.replies",
+    "fetch.ahead",
     "fetch.sheets",
     "css.parse",
     "sheet.build",
@@ -461,6 +462,12 @@ struct Want
     url str
     from str
     cond Map[str, str]
+    ## A script's own request (`Serving.fetch_ahead`): its method, body and
+    ## its type, and whether cookies go with it.
+    method str = "GET"
+    body str = ""
+    ctype str = ""
+    creds bool = true
 
 ## A `Walked` for a request no lane got to (a lane that trapped).
 fn not_fetched(url str) Walked
@@ -502,6 +509,24 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
     for w in got
         take_walked(w, mut cj, perf)
     got
+
+## What each request in `wants` got, side by side as `fetch_many` sends
+## them, with nothing applied: the caller hands each to `take_walked` when
+## it uses it, in its own order (`Serving.fetch_ahead`).
+fn fetch_lanes(wants List[Want], cj jar.Jar, perf ref Perf) List[Walked]
+    n := wants.len()
+    if n == 0
+        return []
+    queue := Channel[int](n)
+    for k in 0..n
+        queue.send(k)
+    queue.close()
+    out := Mutex([not_fetched(w.url) for w in wants])
+    nt := images.new_tally()
+    run_text_lanes(wants, queue, out, cj, nt, n.min(images.LANES))
+    tally(perf, "fetch.batches", 1)
+    count_retries(perf, nt)
+    out.get()
 
 ## Counts what lane request `w` sent and got, and stores the cookies it set.
 fn take_walked(w Walked, mut cj jar.Jar, perf ref Perf)
@@ -551,8 +576,20 @@ fn text_lane(
         s := page.scheme(w.url)
         if s == "http" or s == "https"
             t0 := time.now_ms()
-            got = walk_on("GET", w.url, "", "", w.from, false, true, w.cond, true, mut own, nt)
-            trace_net("GET", w.url, got, t0)
+            got = walk_on(
+                w.method,
+                w.url,
+                w.body,
+                w.ctype,
+                w.from,
+                false,
+                w.creds,
+                w.cond,
+                true,
+                mut own,
+                nt,
+            )
+            trace_net(w.method, w.url, got, t0)
         else
             got = file_walk(w.url)
         with out as mut results
@@ -2081,6 +2118,9 @@ struct Serving
     ops List[jsdom.SockOp]
     mods List[str]
     wanted List[jsdom.ScriptAsk]
+    ## What `fetch_ahead` got for the scripts, modules and requests still
+    ## waiting, by `ahead_key`.
+    ahead Map[str, Walked] = {}
     work int
     late int
     ## Time spent fetching what the scripts asked for (ms).
@@ -2126,6 +2166,11 @@ fn Serving.turn(
     if self.done or self.work >= MAX_REPLIES
         self.done = true
         return
+    ## The batch is network waiting too: it moves the scripts' deadline on.
+    t_ahead := time.now_ms()
+    if self.fetch_ahead(at, mut cj, mut cache, perf)
+        spent(perf, "fetch.ahead", t_ahead)
+        self.waited += time.now_ms() - t_ahead
     mut more := quiet()
     if self.wanted.len() > 0 and self.late < MAX_LATE_SCRIPTS
         ## A classic script the page inserted (HTML §4.12.1.1): fetched
@@ -2134,7 +2179,19 @@ fn Serving.turn(
         want := self.wanted.remove_at(0)
         self.late += 1
         t0 := time.now_ms()
-        src := script_source(local_url(want.url), at, mut cj, mut cache, perf)
+        u := local_url(want.url)
+        mut pre := Map[str, Walked]()
+        if w := self.ahead.get("s {u}")
+            pre[u] = w
+            self.ahead.remove("s {u}")
+        src := if u.starts_with("data:") then data_text(u) else script_got(
+            u,
+            at,
+            mut cj,
+            mut cache,
+            perf,
+            pre,
+        )
         spent(perf, "fetch.scripts", t0)
         self.waited += time.now_ms() - t0
         tally(perf, "scripts.inserted", 1)
@@ -2147,7 +2204,14 @@ fn Serving.turn(
         ## engine, which goes on with the imports waiting for it.
         want := self.mods.remove_at(0)
         t0 := time.now_ms()
-        src := module_source(want, at, mut cj, perf)
+        src := if w := self.ahead.get("m {want}") then module_walked(
+            w,
+            want,
+            at,
+            mut cj,
+            perf,
+        ) else module_source(want, at, mut cj, perf)
+        self.ahead.remove("m {want}")
         spent(perf, "fetch.modules", t0)
         self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
@@ -2159,7 +2223,14 @@ fn Serving.turn(
         ask := self.asks.remove_at(0)
         self.out.net.push("{ask.method} {ask.url}")
         t0 := time.now_ms()
-        reply := script_reply(ask, at, mut cj, perf)
+        reply := if w := self.ahead.get("a {ask.id}") then reply_walked(
+            w,
+            ask,
+            at,
+            mut cj,
+            perf,
+        ) else script_reply(ask, at, mut cj, perf)
+        self.ahead.remove("a {ask.id}")
         spent(perf, "fetch.replies", t0)
         self.waited += time.now_ms() - t0
         tally(perf, "replies", 1)
@@ -2210,6 +2281,120 @@ fn Serving.turn(
         self.worked = false
     if self.work >= MAX_REPLIES
         self.done = true
+
+## Sends the scripts, modules and GET requests waiting in this serving
+## that are not fetched yet side by side, as a browser fetches them, when
+## two or more are; each is used in turn as before (`turn`), so the page
+## sees the same order. A script with a fresh kept copy is not sent.
+## Whether it sent a batch.
+fn Serving.fetch_ahead(
+    mut self,
+    at str,
+    mut cj jar.Jar,
+    mut cache Map[str, Cached],
+    perf ref Perf,
+) bool
+    now := time.now_ms()
+    mut wants := List[Want]()
+    mut keys := List[str]()
+    for k in 0..self.wanted.len().min(MAX_LATE_SCRIPTS - self.late)
+        u := local_url(self.wanted[k].url)
+        key := "s {u}"
+        if self.ahead.contains(key) or keys.contains(key) or not web_url(u)
+            continue
+        if h := cache.get(u)
+            if h.fresh_until > now
+                continue
+        keys.push(key)
+        wants.push(Want(url: u, from: at, cond: {}))
+    for m in self.mods
+        u := local_url(m)
+        key := "m {m}"
+        if self.ahead.contains(key) or keys.contains(key) or not web_url(u)
+            continue
+        keys.push(key)
+        wants.push(Want(
+            url: u,
+            from: at,
+            cond: cors_headers(at, u),
+            creds: origin_of(at) == origin_of(u),
+        ))
+    for ask in self.asks
+        key := "a {ask.id}"
+        if self.ahead.contains(key) or ask.method.to_upper() != "GET" or not web_url(ask.url)
+            continue
+        if want := reply_want(ask, at)
+            keys.push(key)
+            wants.push(want)
+    if wants.len() < 2
+        return false
+    got := fetch_lanes(wants, cj, perf)
+    for k in 0..keys.len()
+        self.ahead[keys[k]] = got[k]
+    true
+
+## Whether `u` is fetched over the network (http or https).
+fn web_url(u str) bool
+    s := page.scheme(u)
+    s == "http" or s == "https"
+
+## A script's own source, as `script_source` gets it, with `pre` the
+## response `Serving.fetch_ahead` got for it, if any.
+fn script_got(
+    url str,
+    from str,
+    mut cj jar.Jar,
+    mut cache Map[str, Cached],
+    perf ref Perf,
+    pre Map[str, Walked],
+) str?
+    if pre.len() == 0
+        return script_source(url, from, mut cj, mut cache, perf)
+    got := fetch_gots_with([url], from, mut cj, mut cache, perf, pre)
+    if not got[0].ok
+        return none
+    got[0].text
+
+## A module's source from `w`, the response `Serving.fetch_ahead` got for
+## `u` (`module_source` sends it itself).
+fn module_walked(w Walked, u str, from str, mut cj jar.Jar, perf ref Perf) str?
+    take_walked(w, mut cj, perf)
+    tally(perf, "fetched.ahead", 1)
+    if w.failure != "" or w.status >= 400
+        return none
+    if origin_of(w.url) != origin_of(from)
+        allow := w.headers.get("access-control-allow-origin") else ""
+        if allow != "*" and allow != origin_of(from)
+            return none
+    w.text
+
+## The request `script_reply` sends for `ask`, as a `Want`; none when the
+## ask can't be sent.
+fn reply_want(ask jsdom.Ask, from str) Want?
+    a := unpack_ask(ask.packed)
+    if not a.ok
+        return none
+    mut extra := a.headers
+    if not extra.contains("accept")
+        extra["accept"] = "*/*"
+    o := script_origin(from, ask.url, ask.method.to_upper())
+    if o != ""
+        extra["origin"] = o
+    Want(
+        url: ask.url,
+        from,
+        cond: extra,
+        method: ask.method,
+        body: a.body,
+        ctype: a.ctype,
+        creds: origin_of(from) == origin_of(ask.url),
+    )
+
+## `script_reply` for `w`, the response `Serving.fetch_ahead` got for it.
+fn reply_walked(w Walked, ask jsdom.Ask, from str, mut cj jar.Jar, perf ref Perf) str
+    take_walked(w, mut cj, perf)
+    tally(perf, "fetched.ahead", 1)
+    reply_of(w, from)
 
 ## Classic scripts a page may insert and have run, per `serve_page` call.
 MAX_LATE_SCRIPTS := 64
@@ -2450,6 +2635,12 @@ fn script_reply(ask jsdom.Ask, from str, mut cj jar.Jar, perf ref Perf) str
         extra["origin"] = o
     same := origin_of(from) == origin_of(ask.url)
     w := walk(ask.method, ask.url, a.body, a.ctype, from, false, same, extra, mut cj, perf)
+    reply_of(w, from)
+
+## What a script gets for its request's response `w` (JSON for the engine):
+## a failure, or a cross-origin answer CORS does not allow, is an error.
+fn reply_of(w Walked, from str) str
+    failed := r"""{"error":true}"""
     if w.failure != ""
         return failed
     if origin_of(w.url) != origin_of(from)
@@ -9725,6 +9916,39 @@ fn pic_box(op draw.Op) List[float]
         assert_eq(a.g.b.sizes["file://{dir}/gray8.png"], [37, 29])
         assert_eq(a.g.b.stamp - before, case.1)
         assert(a.g.b.perf.counts.contains("first.picture.ms"))
+
+@test fn script_requests_fetched_ahead_answer_as_sent_alone()
+    ask := jsdom.Ask(
+        id: 3,
+        method: "GET",
+        url: "https://api.test/q",
+        packed: "text/plain\nX-Mine\u{1}1\n\n",
+    )
+    want := reply_want(ask, "https://x.test/p")?
+    assert_eq(want.method, "GET")
+    assert_eq(want.cond["x-mine"], "1")
+    assert_eq(want.cond["accept"], "*/*")
+    assert(not want.creds)
+    mut w := Walked(
+        url: "https://api.test/q",
+        failure: "",
+        status: 200,
+        headers: {"access-control-allow-origin": "*"},
+        text: "ok",
+        cookies: [],
+        bytes: 2,
+        requests: 1,
+    )
+    mut b := Browser.empty("https://x.test/", 60, 12)
+    reply := reply_walked(w, ask, "https://x.test/p", mut b.cj, b.perf)
+    assert_eq(reply, reply_of(w, "https://x.test/p"))
+    assert(reply.contains("\"body\":\"ok\""))
+    assert_eq(b.perf.counts["fetched.ahead"], 1)
+    ## A module from another origin needs CORS's leave.
+    assert_eq(module_walked(w, "https://api.test/q", "https://x.test/p", mut b.cj, b.perf), "ok")
+    w.headers = {}
+    assert(module_walked(w, "https://api.test/q", "https://x.test/p", mut b.cj, b.perf) == none)
+    assert(reply_of(w, "https://x.test/p").contains("error"))
 
 @test fn scripts_fetched_ahead_are_used_without_asking_again()
     mut b := Browser.empty("https://x.test/", 60, 12)

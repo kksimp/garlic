@@ -154,7 +154,9 @@ way the editor's screen does (ADR 0181).
   its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
   XMLHttpRequest replies, inserted scripts, modules, sockets, workers) is
-  answered, in slices too; a refresh or a script navigation is another (1)
+  answered, in slices too (the inserted scripts, modules and GET requests
+  waiting together are fetched side by side, then used in turn,
+  `Serving.fetch_ahead`); a refresh or a script navigation is another (1)
   to (4); (5) the page as the scripts left it is laid out with its sheets
   (the ones (1) fetched are not fetched again); then the favicon. From the
   first frame on, the pictures near the window go to the background a
@@ -225,8 +227,9 @@ way the editor's screen does (ADR 0181).
   prints `js.steps`, `script.run` and CPU seconds per run, and
   `tools/jsbench.sh cg` instructions under callgrind. The recordings of
   2026-11-30 (7 MB) are in `/mnt/project-files/garlic/jsbench`
-  (`JSBENCH_DIR`). `--js-prof` prints where the statements went, one sample
-  per 4,096 by script and function (`jsprof: STEPS URL FUNCTION`), and
+  (`JSBENCH_DIR`). `--js-prof` prints where the statements went, tree
+  walker and bytecode alike, one sample per 4,096 by script and function
+  (`jsprof: STEPS URL FUNCTION`), and
   `--dom-dump` prints the document after the scripts in the html5lib tree
   format.
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at

@@ -507,6 +507,15 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   keys, descriptors, the prototype and `Object.keys` read the target
   without calling `ownKeys`, `getOwnPropertyDescriptor` or `getPrototypeOf`
   traps. No `Proxy.revocable`, and no invariant checks on trap results.
+  `Reflect.set` follows OrdinarySet (§10.1.9.2, `Vm.reflect_set`): a
+  data property is written to the receiver, never the target, and it returns
+  false when refused. Until 2026-11-30 it wrote to the target, and core-js's
+  feature test `Reflect.set(Object.prototype, "a", 1, t)` set
+  `Object.prototype.a`; React then took every `<a>` for a void element and
+  BBC News re-rendered on error 137 (48.7M statements, now 19.3M).
+- `HTMLImageElement.complete` is true for a picture from the markup (Garlic
+  fetches it to draw, outside the scripts), and false for one a script points
+  elsewhere until it settles and fires `load` or `error` (`Vm.img_settle`).
 - `AbortController` and `AbortSignal` (`vm/abort.ail`): `abort()` sets
   `aborted` and `reason` and runs the signal's `abort` listeners, then
   `onabort`. No `AbortSignal.abort()`/`timeout()`/`any()`, and nothing
