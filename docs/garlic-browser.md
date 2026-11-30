@@ -490,7 +490,7 @@ module lays the document out in CSS pixels, with no cells:
   CJK). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
-  side by side (24 at most, once per address) and read from TTF/OTF, WOFF
+  side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
   (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
