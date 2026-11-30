@@ -20,6 +20,7 @@ pub fn new_vm_with(cache Preludes) Vm
         prim: Undef,
         id: 1,
         extra: none,
+        lazy_proto: false,
     )
     env := new_env(none, true)
     env.has_this = true
@@ -36,6 +37,8 @@ pub fn new_vm_with(cache Preludes) Vm
         cur_url: "",
         cur_stmt: syntax.Stmt.Empty(pos: syntax.Pos(line: 0, col: 0, offset: 0)),
         step_count: 0,
+        prof: {},
+        prof_on: false,
         step_limit: 0,
         deadline: 0,
         timed_out: false,
@@ -439,7 +442,7 @@ fn Vm.setup(mut self)
 ## Natives that `new` may call.
 pub fn native_is_ctor(name str) bool
     match name
-        "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" | "AggregateError" | "Map" | "Set" | "Proxy" | "proxy" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "IntersectionObserver" | "ResizeObserver" | "PerformanceObserver" | "RegExp" | "Date" | "Promise" | "dom.Event" | "dom.MutationObserver" | "dom.illegal" | "dom.URL" | "dom.URLSearchParams" | "dom.Image" | "dom.abort.new.AbortController" =>
+        "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" | "AggregateError" | "Map" | "Set" | "Proxy" | "proxy" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "IntersectionObserver" | "ResizeObserver" | "PerformanceObserver" | "RegExp" | "Date" | "Promise" | "Iterator" | "dom.Event" | "dom.MutationObserver" | "dom.illegal" | "dom.URL" | "dom.URLSearchParams" | "dom.Image" | "dom.abort.new.AbortController" =>
             true
         _ => name.starts_with("bin.new.") or name.starts_with("intl.new.")
 
@@ -475,7 +478,7 @@ fn native_route(name str) NativeRoute
         return NativeRoute(group: 5, rest: name)
     if m := name.strip_prefix("Reflect.")
         return NativeRoute(group: 6, rest: m)
-    if name.starts_with("Iterator.")
+    if name.starts_with("Iterator.") or name == "Iterator"
         return NativeRoute(group: 7, rest: name)
     if m := name.strip_prefix("Generator.prototype.")
         return NativeRoute(group: 8, rest: m)
@@ -559,7 +562,11 @@ fn Vm.native_group(
             self.dom_native(m, this_val, args, new_target)?
         5 => self.proxy_new(args, new_target)?
         6 => self.reflect_function(m, args)?
-        7 => self.iterator_native(name, this_val)?
+        7 => if name
+            == "Iterator" then self.iterator_construct(f, new_target)? else self.iterator_native(
+                name,
+                this_val,
+            )?
         8 => self.generator_native(m, this_val, args)?
         9 => self.async_native(name, this_val, args)?
         10 => self.module_native(m, this_val, args)?
@@ -1002,6 +1009,10 @@ fn Vm.run_program_value(mut self, prog syntax.Program) Value ! Thrown
 
 fn Vm.object_function(mut self, m str, args List[Value]) Value ! Thrown
     a0 := arg_at(args, 0)
+    # Object.freeze, defineProperty, ... see a function's whole table.
+    if f := obj_of(a0)
+        if f.lazy_proto
+            made_prototype(f)
     match m
         "keys" => array([Value.Str(k) for k in enum_keys(to_object(a0)?)])
         "values" =>

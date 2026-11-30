@@ -105,8 +105,9 @@ dependency and imports `garlicjs.vm` from `tools/garlic/jsdom`.
 
 In Garlic (`tools/garlic/jsdom`, `load_doc` in `garlic.ail`), a page's
 scripts run after it is parsed, with external scripts fetched first, a
-budget of 1 s of virtual time and 5,000,000 steps, and the real time as the
-clock. Their changes are replayed into Garlic's tree. A classic script a
+budget of 1 s of virtual time, 50,000,000 steps and 10 s of running time
+(docs/garlic-browser.md, "Time limit"), and the real time as the clock (the
+recorded time when a load is recorded or replayed, `tools/jsbench.sh`). Their changes are replayed into Garlic's tree. A classic script a
 script inserts (`fetch-script`, `Outcome.missing`) is fetched by the browser
 and run with `Session.script`, which fires `load` or `error` on its element;
 up to 64 per round, not counted against the 32 `fetch` replies. Once the
@@ -345,10 +346,18 @@ arrays yet) are a RangeError, not an out-of-memory trap.
 - **`fetch` and XMLHttpRequest** are JavaScript over one native hook
   (`vm/netapi.ail`). A request is a `fetch` host request with a number; the
   browser makes it (cookies for the page's own origin only, CORS by
-  `Access-Control-Allow-Origin`, no preflight or custom headers) and hands
-  the JSON reply to the live engine (`Session.reply`), which runs the
-  page's callback. No script runs twice. Pages restored by Back have no
-  engine, so they make no requests.
+  `Access-Control-Allow-Origin`, no preflight) and hands the JSON reply to
+  the live engine (`Session.reply`), which runs the page's callback. No
+  script runs twice. Pages restored by Back have no engine, so they make no
+  requests. The request carries the headers the page set, less the
+  forbidden names of Fetch §2.2.2; `Accept: */*` unless set; `Origin` to
+  another origin, and to its own for methods other than GET and HEAD
+  (Fetch §3.1.7); and the `Referer` of strict-origin-when-cross-origin.
+  `fetch(request)` takes a Request's method, headers and body; a Request's
+  members are read-only getters, as in Chrome. Bodies of bytes (buffers,
+  Blobs) cross to the browser in base64: std.net sends text only, so bytes
+  that are not UTF-8 go decompressed when `Content-Encoding` is gzip,
+  deflate or br, and otherwise fail as a network error.
 - **Blob and Response are binary-safe** (webapi.ail, netapi.ail). A `Blob`
   keeps its bytes (`_bytes`, a Uint8Array; `_text` decodes them as UTF-8), so
   `arrayBuffer`, `slice`, `FileReader` and `Response.blob/arrayBuffer/bytes`
@@ -579,6 +588,17 @@ it comes later for speed, and these frames will move onto it).
   API; WebGPU is null. `WebAssembly`,
   geolocation and service workers are missing: pages that feature-test
   them report them unsupported.
+- Feature tests answer as Chrome does where Garlic has the feature, so
+  loaders pick their modern bundles (Reddit skips core-js): an array's,
+  typed array's and set's `[Symbol.iterator]` is its `values` function and
+  a map's is `entries`; list iterators inherit from `Iterator.prototype`
+  (the global `Iterator`, with the ES2025 helpers, `Iterator.from`, Set
+  methods and `Promise.try` in esnext.ail); `HTMLScriptElement.noModule`
+  and `supports` (classic, module, importmap); `loading` on images and
+  frames (pictures load eagerly); `IntersectionObserverEntry`, `CloseEvent`
+  and `ValidityState` with `required`, `pattern` and custom messages
+  (platform.ail). `CSS.supports("selector(:has(...))")` stays false, as the
+  style engine has no `:has()`.
 - Media (mediaapi.ail): `navigator.mediaDevices`, `MediaStream`,
   `RTCPeerConnection` (SDP offer/answer, signalling states, data channels,
   transceivers) and `AudioContext`/`OfflineAudioContext` with the common
@@ -796,6 +816,28 @@ punctuators are dispatched on their first character, shared constants, and
 carry their binary precedence. A scope keeps one map of name kinds, and a
 block that declares nothing reuses an empty scope. A `@test` in
 `jsdom/jsdom.ail` parses a function of 20,000 `var`s in under 300 ms.
+
+**Tree-walker quick wins** (2026-11-30, garlic parity plan-scripts item 4;
+measured with `tools/jsbench.sh cg`, table in the round-2 report). A
+function's `var` names, and its parameters then `var`s when every parameter
+is a plain distinct name, are found once when it is parsed
+(`syntax.FuncScope`, `js/syntax/hoist.ail`), so a call neither walks its
+body for `var`s nor adds bindings one by one: its table starts on the
+function's shared name list (`slot_vars`; a table copies the list before it
+adds a name, and a binding past the flag list's end is ready and mutable).
+The bytecode VM's scope layouts share their names the same way. A
+constructor-capable closure makes its `prototype` object on first use
+(`JsObject.lazy_proto`, `Vm.made_prototype`: on a read, write, define or
+delete of the key, on any key added, on `own_keys`, and in every `Object.*`
+function), with the id kept for it, so key order and ids are those of an
+eager one; function objects are built on shared shapes in one step
+(`props_of`). An integer below 10^15 prints without taking float text apart
+(`number_to_string`, so `o[i]` keys too); `/` and the bit operators have
+int32 paths; BigInt shifts, `& | ^`, `asIntN`/`asUintN`, radix text and the
+64-bit typed-array forms work on base-2^32 limbs instead of std.bigint
+division (std.bigint has no bit operations); `typeof name` looks the name up
+once. Under the VM (call2 2,180, unchanged): mkclos 9,868 to 6,055
+instructions per closure.
 
 `js/testdata/bench/run.sh` times six pure-JS scripts (properties, calls,
 strings, arrays, Map and Set, loops) against Node's output.

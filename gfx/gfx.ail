@@ -18,6 +18,7 @@ use css
 use draw
 use page
 use images
+use fonts
 
 ## The screen rectangle of a link, in page pixels.
 pub struct Hit
@@ -816,6 +817,12 @@ struct St
     fade float
     ## `color: transparent`: the text takes its room and is not drawn.
     clear bool
+    ## The `font-family` list ("" for the initial value), the numeric
+    ## `font-weight`, and the face of `book` they choose (-1: estimated).
+    family str
+    weight int
+    face int
+    book ref fonts.Book
     ## `letter-spacing` and `word-spacing` in pixels (CSS Text 3 §8.1,
     ## §8.2): added after each character and to each space.
     ls float = 0.0
@@ -941,14 +948,22 @@ fn text_style(tag str, cs Map[str, str], parent St) St
     if m := HEADING_SIZE.get(tag)
         st.size = parent.size * m
         st.bold = true
+        st.weight = 700
     match tag
-        "b" | "strong" | "th" => st.bold = true
+        "b" | "strong" =>
+            st.bold = true
+            st.weight = bolder(parent.weight)
+        "th" =>
+            st.bold = true
+            st.weight = 700
         "i" | "em" | "cite" | "var" | "dfn" => st.italic = true
         "code" | "kbd" | "samp" | "tt" =>
             st.mono = true
+            st.family = "monospace"
             st.size = parent.size * 0.9
         "pre" =>
             st.mono = true
+            st.family = "monospace"
             st.pre = true
             st.nowrap = true
             st.lines = true
@@ -983,6 +998,7 @@ fn text_style(tag str, cs Map[str, str], parent St) St
             st.size = x
     if w := cs.get("font-weight")
         st.bold = page.font_bold(w, parent.bold)
+        st.weight = css_weight(w, parent.weight)
     if s := cs.get("font-style")
         st.italic = page.font_italic(s, parent.italic)
     if c := cs.get("color")
@@ -1031,6 +1047,11 @@ fn text_style(tag str, cs Map[str, str], parent St) St
             st.raise = parent.raise + x
     if ff := cs.get("font-family")
         low := ff.to_lower()
+        ft := low.trim()
+        if ft == "initial"
+            st.family = ""
+        elif ft != "inherit" and ft != "unset"
+            st.family = ft
         if low.contains("mono") or low.contains("courier") or low.contains("consolas")
             st.mono = true
         else
@@ -1042,6 +1063,13 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.pre = w == "pre" or w == "pre-wrap" or w == "break-spaces"
         st.nowrap = w == "nowrap" or w == "pre"
         st.lines = st.pre or w == "pre-line"
+    ## Only the generic `monospace` alone is drawn smaller (Chromium's
+    ## monospace size); `code` set in another family keeps its parent's size.
+    if MONO_TAGS.contains(tag)
+        and st.family != "monospace"
+        and not cs.contains("font-size")
+        and not cs.contains("font")
+        st.size = parent.size
     if v := cs.get("letter-spacing")
         st.ls = spacing(v, st.size)
     if v := cs.get("word-spacing")
@@ -1054,7 +1082,46 @@ fn text_style(tag str, cs Map[str, str], parent St) St
                 st.indent_pc = css_float(p) else 0.0
             elif x := length(t, st.size, 0.0)
                 st.indent = x
+    ## The weight follows the bold flag where something set only the flag.
+    if st.bold and st.weight < 600
+        st.weight = 700
+    elif not st.bold and st.weight >= 600
+        st.weight = 400
+    if st.book.on
+        and (st.family != parent.family or st.weight != parent.weight or st.italic != parent.italic or parent.face < 0)
+        st.face = face_of(st)
     st
+
+MONO_TAGS := ["code", "kbd", "samp", "tt", "pre"]
+
+## The face of the book that draws text in `st`, or -1 (estimated).
+fn face_of(st St) int
+    if not st.book.on
+        return -1
+    st.book.face_for(st.family, st.weight, st.italic)
+
+## `font-weight: bolder` over `w` (CSS Fonts 4 §2.2).
+fn bolder(w int) int
+    if w < 350
+        400
+    elif w < 550
+        700
+    else
+        900
+
+## A `font-weight` value as a number, given the parent's.
+fn css_weight(v str, parent int) int
+    t := v.trim().to_lower()
+    if t == "inherit" or t == "unset"
+        return parent
+    if t == "bold"
+        return 700
+    if t == "bolder"
+        return bolder(parent)
+    if t == "lighter"
+        return if parent < 550 then 100 elif parent < 750 then 400 else 700
+    n := t.to_int() else return 400
+    n.max(1).min(1000)
 
 ## A `letter-spacing` or `word-spacing` value in pixels: `normal` is 0, a
 ## percentage is of the font size.
@@ -1109,6 +1176,8 @@ fn font_parts(v str, parent St, mut st St)
                     rest += 1
             line_height(if lh_t == "" then "normal" else lh_t, mut st)
             family := ts[rest..ts.len()].join(" ").to_lower()
+            st.family = family.trim()
+            st.weight = shorthand_weight(ts[0..k], parent.weight)
             if family != ""
                 if family.contains("mono")
                     or family.contains("courier")
@@ -1119,6 +1188,15 @@ fn font_parts(v str, parent St, mut st St)
                     st.serif = first_family_is_serif(family)
             return
         k += 1
+
+## The weight among the words before the size of a `font` shorthand (400
+## when none names one).
+fn shorthand_weight(words List[str], parent int) int
+    for w in words
+        t := w.to_lower()
+        if t == "bold" or t == "bolder" or t == "lighter" or (t.to_int() != none and t.len() == 3)
+            return css_weight(t, parent)
+    400
 
 ## The box of element `id`, from its tag defaults and cascaded values.
 fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
@@ -1578,6 +1656,8 @@ struct Ctx
     meas Map[str, float]
     probes List[Probe]
     probed Set[str]
+    ## The widths this layout worked out, by `probe_key`.
+    widths Map[str, float]
     ## Floats in force, the positioned ancestor's padding box, and the
     ## column being filled.
     floats List[Float]
@@ -2289,18 +2369,34 @@ fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) floa
     key := probe_key(text, size, bold, italic, font)
     if w := self.meas.get(key)
         return w
+    if w := self.widths.get(key)
+        return w
     if text != "" and not self.probed.contains(key)
         self.probed.add(key)
         self.probes.push(Probe(text, size, bold, italic, font))
+    w := run_width(self.sheet.book, text, size, bold, italic, font)
+    self.widths[key] = w
+    w
+
+## The width of a run drawn in host font `font` (a family of `book`, or
+## `sans`, `serif`, `mono`): the face's own advances and kerning when the
+## book has the family, else the estimate (`text_width`).
+pub fn run_width(book ref fonts.Book, text str, size float, bold bool, italic bool, font str) float
+    if book.on and font != "sans" and font != "serif" and font != "mono"
+        k := book.face_for(font, if bold then 700 else 400, italic)
+        if k >= 0
+            return book.width(k, text, size)
     text_width(text, size, bold, font == "mono")
 
 fn Ctx.word_atom(mut self, text str, st St) Atom
+    self.kern_before(text, st)
     mut w := self.tw(text, st.size, st.bold, st.italic, font_of(st))
     if st.ls != 0.0
         w += st.ls * text.chars().len().to_float()
     atom_of(WORD, text, w, line_px(st), st)
 
 fn Ctx.space_atom(mut self, st St) Atom
+    self.kern_before(" ", st)
     atom_of(
         SPACE,
         " ",
@@ -2308,6 +2404,32 @@ fn Ctx.space_atom(mut self, st St) Atom
         line_px(st),
         st,
     )
+
+## Shaping kerns across the gaps between atoms too (`A` before a space is
+## narrower in Liberation Sans): the pair of the last atom's last character
+## and `text`'s first goes to the last atom when both are text in one face
+## and size, unless the host measured that atom.
+fn Ctx.kern_before(mut self, text str, st St)
+    n := self.atoms.len()
+    if st.face < 0 or n == 0 or text == ""
+        return
+    prev := self.atoms[n - 1]
+    if (prev.kind != WORD and prev.kind != SPACE)
+        or prev.st.face != st.face
+        or prev.size != st.size
+        or prev.text == ""
+        return
+    if self.meas.len() > 0 and self.meas.contains(probe_key(
+        prev.text,
+        prev.size,
+        prev.st.bold,
+        prev.st.italic,
+        font_of(prev.st),
+    ))
+        return
+    a := prev.text.char_at(prev.text.len() - 1) else return
+    b := text.char_at(0) else return
+    self.atoms[n - 1].w += st.book.pair(st.face, a, b, st.size)
 
 fn Ctx.break_atom(mut self, st St) Atom
     atom_of(BREAK, "", 0.0, line_px(st), st)
@@ -2417,6 +2539,8 @@ fn Ctx.line_room(mut self, x float, w float, a Atom)(float, float)
 
 ## The host font family a style is drawn in.
 fn font_of(st St) str
+    if st.face >= 0
+        return st.book.host_name(st.face)
     if st.mono
         return "mono"
     if st.serif then "serif" else "sans"
@@ -2465,6 +2589,7 @@ fn same_look(a St, b St) bool
         and a.underline == b.underline
         and a.mono == b.mono
         and a.serif == b.serif
+        and a.face == b.face
         and a.href == b.href
         and a.ghost == b.ghost
         and a.fade == b.fade
@@ -2490,6 +2615,8 @@ fn atom_asc(a Atom) float
         if a.va == "text-bottom"
             return a.h - a.size * 0.2
         return (if a.base >= 0.0 then a.base else a.h) + a.st.raise
+    if a.st.face >= 0 and (a.kind == WORD or a.kind == SPACE or a.kind == BREAK)
+        return half_leading(a.h, a.st) + a.st.book.ascent(a.st.face, a.size) + a.st.raise
     (a.h - a.size) / 2.0 + a.size * 0.9 + a.st.raise
 
 ## Whether atom `a` is aligned to the line box's top or bottom rather than
@@ -2513,6 +2640,8 @@ fn line_px(st St) float
         return st.lh_px
     if st.lh > 0.0
         return st.size * st.lh
+    if st.face >= 0
+        return st.book.line(st.face, st.size)
     normal_line(st.size, font_of(st))
 
 fn normal_line(size float, font str) float
@@ -2527,6 +2656,8 @@ fn normal_line(size float, font str) float
 ## text's box sits in Chromium (CSS 2.1 §10.8.1); negative under a tight
 ## `line-height`.
 fn half_leading(h float, st St) float
+    if st.face >= 0
+        return (h - st.book.ascent(st.face, st.size) - st.book.descent(st.face, st.size)) / 2.0
     (h - normal_line(st.size, font_of(st)) + (st.size * 0.033).round()) / 2.0
 
 ## Draws one line of atoms at `y`; `empty` is the height of an empty
@@ -2799,6 +2930,34 @@ fn fit_words(text str, size float, bold bool, mono bool, room float) str
     while n < cs.len() and cs[n] != ' ' and cs[n - 1] != ' '
         n += 1
     cs[0..n].join("")
+
+## `fit_words` measured with the book's faces: the words of `text` that
+## start within `room` pixels.
+fn fit_run(
+    book ref fonts.Book,
+    text str,
+    size float,
+    bold bool,
+    italic bool,
+    font str,
+    room float,
+) str
+    words := text.split(" ")
+    mut out := List[str]()
+    mut x := 0.0
+    for w in words
+        if x >= room and out.len() > 0
+            break
+        out.push(w)
+        x = run_width(
+            book,
+            out.join(" "),
+            size,
+            bold,
+            italic,
+            font,
+        ) + run_width(book, " ", size, bold, italic, font)
+    out.join(" ")
 
 ## A picture (`img`, or a `canvas` a script drew) as an atom: CSS 2.1
 ## §10.3.2 and §10.6.2 with CSS Sizing 4 §5 (`aspect-ratio`). A side CSS sets
@@ -3871,13 +4030,21 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
                 elif rl != x or rt != oy or rr != x + w or rb != oy + h
                     self.ops[k] = draw.Op.Rect(x: rl, y: rt, w: rr - rl, h: rb - rt, color: c)
             Str(x, oy, txt, font, size, fg, bold, italic, underline) =>
-                txt_w := text_width(txt, size, bold, font == "mono")
+                txt_w := run_width(self.sheet.book, txt, size, bold, italic, font)
                 if oy + size * 0.6 > y1 or oy + size * 0.4 < cy or x >= x1 or x + txt_w <= cx
                     self.ops[k] = no_op()
                 elif x + txt_w > x1 + 0.5
                     ## The words past the edge go too; the host cuts the one
                     ## across it.
-                    cut := fit_words(txt, size, bold, font == "mono", x1 - x)
+                    cut := if self.sheet.book.on then fit_run(
+                        self.sheet.book,
+                        txt,
+                        size,
+                        bold,
+                        italic,
+                        font,
+                        x1 - x,
+                    ) else fit_words(txt, size, bold, font == "mono", x1 - x)
                     self.ops[k] = if cut.trim() == "" then no_op() else draw.Op.Str(
                         x,
                         oy,
@@ -4020,7 +4187,13 @@ fn Ctx.max_content(mut self, id int, st St) float
     if cached := self.contents.get(id)
         return cached
     if self.d.nodes[id].kind == Text
-        w := text_width(html.collapse(self.d.nodes[id].text).trim(), st.size, st.bold, st.mono)
+        w := self.tw(
+            html.collapse(self.d.nodes[id].text).trim(),
+            st.size,
+            st.bold,
+            st.italic,
+            font_of(st),
+        )
         self.contents[id] = w
         return w
     extent := self.extent(id, st, 2.0 * SHRINK_W)
@@ -4082,10 +4255,14 @@ fn Ctx.extent(mut self, id int, st St, col float) float
                 extent,
                 fmin(x + w, cut),
             ) else extent
-            Str(x, _, t, _, size, _, bold, _, _) => extent = if x < SHRINK_W then fmax(extent, fmin(
-                x + text_width(t, size, bold, st.mono),
-                cut,
-            )) else extent
+            Str(x, _, t, font, size, _, bold, italic, _) => extent = if x < SHRINK_W then fmax(
+                extent,
+                fmin(
+                    x
+                        + (if self.sheet.book.on then run_width(self.sheet.book, t, size, bold, italic, font) else text_width(t, size, bold, st.mono)),
+                    cut,
+                ),
+            ) else extent
             Pic(x, _, w, _, _) => extent = if x + w < SHRINK_W then fmax(
                 extent,
                 fmin(x + w, cut),
@@ -6643,7 +6820,7 @@ pub fn layout_kept(
                 ## variables and inherited values the style read are too.
                 if st := kept.styles.get(id)
                     start_styles[id] = st
-    base := St(
+    mut base := St(
         color: INK,
         size: 16.0,
         bold: false,
@@ -6666,7 +6843,12 @@ pub fn layout_kept(
         ghost: false,
         fade: 1.0,
         clear: false,
+        family: "",
+        weight: 400,
+        face: -1,
+        book: all.book,
     )
+    base.face = face_of(base)
     mut c := Ctx(
         d,
         svgs: {},
@@ -6696,6 +6878,7 @@ pub fn layout_kept(
         meas,
         probes: [],
         probed: {},
+        widths: {},
         floats: [],
         ax: 0.0,
         ay: 0.0,

@@ -22,6 +22,7 @@ use page
 use css
 use draw
 use gfx
+use fonts
 use jsdom
 use images
 # Not called here: `ail test garlic.ail` runs the @test functions of the
@@ -67,6 +68,9 @@ struct Browser
     ## `sheet_gen` counts its changes.
     sheet css.Sheet
     sheet_gen int
+    ## The faces text is measured with: the system's in the command-line
+    ## browser (`run_cli`), none in tests (estimated widths).
+    book ref fonts.Book
     ## `sheet` and the document's `<style>` rules, all indexed, built once
     ## per style version `whole_key` (`Browser.whole_sheet`); and the rules
     ## of it the text cells use, for the key `cell_key`.
@@ -1110,6 +1114,88 @@ fn style_nodes(d html.Doc, id int, mut out List[int])
     for c in d.nodes[id].children
         style_nodes(d, c, mut out)
 
+## Web fonts fetched for one page at most.
+MAX_WEB_FONTS := 24
+
+## The formats of `@font-face` sources Garlic reads (CSS Fonts 4 §4.3.1).
+FONT_FORMATS := [
+    "",
+    "woff2",
+    "woff",
+    "truetype",
+    "opentype",
+    "woff2-variations",
+    "woff-variations",
+    "truetype-variations",
+    "opentype-variations",
+]
+
+## The page's web fonts: the `@font-face` rules of its linked sheets and
+## `<style>` elements whose `unicode-range` holds Latin letters, fetched
+## side by side (once per address) and put in the book, so text set in them
+## is measured with their own advances (docs/garlic-browser.md, "Fonts").
+fn Browser.web_fonts(mut self)
+    if not self.book.on
+        return
+    self.book.clear_web()
+    mut faces := List[css.FontFace]()
+    mut bases := List[str]()
+    for u in self.ld.sheets.keys().sorted()
+        for f in css.font_faces(self.ld.sheets[u])
+            faces.push(f)
+            bases.push(u)
+    base := page.base_of(self.doc, self.url)
+    for s in self.doc.all("style")
+        for f in css.font_faces(self.doc.text(s))
+            faces.push(f)
+            bases.push(base)
+    mut urls := List[str]()
+    ## The rules that name each address (one file may serve several
+    ## families).
+    mut users := Map[str, List[int]]()
+    for i in 0..faces.len()
+        f := faces[i]
+        if not css.in_range(f.range, 0x61)
+            continue
+        mut src := ""
+        for k in 0..f.urls.len()
+            low := f.urls[k].to_lower()
+            if FONT_FORMATS.contains(f.formats[k])
+                and not low.ends_with(".eot")
+                and not low.contains(".svg")
+                src = page.resolve(bases[i], f.urls[k])
+                break
+        if src == ""
+            continue
+        if k := self.book.known(src)
+            self.book.reuse(k, f.family)
+            continue
+        if not users.contains(src)
+            if urls.len() >= MAX_WEB_FONTS
+                continue
+            urls.push(src)
+        users.push(src, i)
+    if urls.len() == 0
+        return
+    t0 := time.now_ms()
+    got := images.fetch_bytes(urls, self.url, self.cj, image_options())
+    spent(self.perf, "fetch.fonts", t0)
+    tally(self.perf, "fonts", urls.len())
+    for j in 0..urls.len()
+        rules := users.get(urls[j]) else continue
+        f := faces[rules[0]]
+        k := if got[j].ok then self.book.add_web(
+            got[j].data,
+            f.family,
+            "web:f{self.book.faces.len()}",
+            f.weight_lo,
+            f.weight_hi,
+            f.italic,
+        ) else -1
+        self.book.remember(urls[j], k)
+        for r in rules[1..rules.len()]
+            self.book.reuse(k, faces[r].family)
+
 ## Whether a sheet in media queries `media` (one query list per line, as
 ## `css.Rule.media`) can apply in some window; print-only sheets can't.
 fn media_fits(media str) bool
@@ -1596,6 +1682,9 @@ struct Loading
     reload bool
     ## Hops fetched (refreshes and script navigations), `MAX_REFRESHES` at most.
     hops int
+    ## Hops whose scripts sent the browser back to the page's own address
+    ## (a reload), `MAX_SELF_HOPS` at most.
+    self_hops int
     ## The page's HTTP status when it was 400 or more, else 0.
     status int
     ## The page as parsed, its scripts not yet run.
@@ -1618,7 +1707,9 @@ struct Loading
     last_paint int
     changed bool
     ## When the page's scripts stop for good (`time.now_ms()`, 0 for never):
-    ## `script_ms` after its engine starts (`jsdom.Session.limit_time`).
+    ## `script_ms` after its engine starts (`jsdom.Session.limit_time`),
+    ## moved on by the time spent waiting for the network
+    ## (`Serving.waited`), so the limit counts the scripts' own time.
     deadline int
     ## The page's scripts fetched in the background from its first frame
     ## on (`Browser.send_scripts`): the batch's serial, whether it was sent and
@@ -1649,6 +1740,17 @@ fn script_ms() int
         return v.to_int() else SCRIPT_MS
     SCRIPT_MS
 
+## How many statements a page's scripts may run per document before they
+## are stopped for good: a guard against a clock that does not move, set
+## well past what the time limit (`SCRIPT_MS`) lets a page run; `--script-steps
+## N` changes it, 0 for no limit.
+SCRIPT_STEPS := 50000000
+
+fn script_steps() int
+    if v := flag(env.args(), "--script-steps")
+        return v.to_int() else SCRIPT_STEPS
+    SCRIPT_STEPS
+
 ## About how long one slice of a page's scripts runs in the window (ms)
 ## before the window handles its events and draws a frame.
 SCRIPT_SLICE_MS := 40
@@ -1678,6 +1780,7 @@ fn idle_load() Loading
         via: "",
         reload: false,
         hops: 0,
+        self_hops: 0,
         status: 0,
         d: html.parse(""),
         sheets: {},
@@ -1843,6 +1946,8 @@ struct Serving
     wanted List[jsdom.ScriptAsk]
     work int
     late int
+    ## Time spent fetching what the scripts asked for (ms).
+    waited int
     polled bool
     worked bool
     done bool
@@ -1862,6 +1967,7 @@ fn serving(first jsdom.Outcome) Serving
         wanted: first.missing,
         work: 0,
         late: 0,
+        waited: 0,
         polled: false,
         worked: false,
         done: false,
@@ -1893,6 +1999,7 @@ fn Serving.turn(
         t0 := time.now_ms()
         src := script_source(local_url(want.url), at, mut cj, mut cache, perf)
         spent(perf, "fetch.scripts", t0)
+        self.waited += time.now_ms() - t0
         tally(perf, "scripts.inserted", 1)
         self.out.net.push(if src != none then "GET {want.url} (script)" else "GET {want.url} (script, failed)")
         t1 := time.now_ms()
@@ -1905,6 +2012,7 @@ fn Serving.turn(
         t0 := time.now_ms()
         src := module_source(want, at, mut cj, perf)
         spent(perf, "fetch.modules", t0)
+        self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
         t1 := time.now_ms()
         more = live.module(mut d, want, src else "", src != none, 1000.0)
@@ -1916,6 +2024,7 @@ fn Serving.turn(
         t0 := time.now_ms()
         reply := script_reply(ask, at, mut cj, perf)
         spent(perf, "fetch.replies", t0)
+        self.waited += time.now_ms() - t0
         tally(perf, "replies", 1)
         t1 := time.now_ms()
         more = live.reply(mut d, ask.id, reply, 1000.0)
@@ -1998,6 +2107,10 @@ fn socket_op(
     if op.op == "open"
         asked := op.url.replace("ws://", "http://").replace("wss://", "https://")
         cookie := cj.header_from(asked, at, false)
+        ## A replayed load (`images.replay`) does not reach the network.
+        if images.replaying()
+            _ := live.ws_event(mut d, op.id, "error", "", 0, 1000.0)
+            return live.ws_event(mut d, op.id, "close", "", 1006, 1000.0)
         opened := ws.connect(op.url, op.text, origin_of(at), cookie) else err
             _ := live.ws_event(mut d, op.id, "error", "", 0, 1000.0)
             return live.ws_event(mut d, op.id, "close", "", 1006, 1000.0)
@@ -2084,8 +2197,7 @@ MAX_MODULES := 400
 ## The `Origin` header a module script request from page `from` to `url`
 ## carries (Fetch §3.1.7): none to its own origin. Servers such as
 ## redditstatic.com answer `Access-Control-Allow-Origin` only to a request
-## that has it. Script `fetch` and XMLHttpRequest do not send it yet: with
-## it, BBC's consent service answers and its scripts blank the page (gr4).
+## that has it. Script requests use `script_origin`.
 fn cors_headers(from str, url str) Map[str, str]
     o := origin_of(from)
     if o == "" or o == origin_of(url) or not o.starts_with("http")
@@ -2099,22 +2211,108 @@ fn origin_of(u str) str
         return ""
     parts[0..3].join("/")
 
+## A script request unpacked (vm/netapi.ail `ask`): its content type, the
+## headers the page set, and the body as it goes on the wire; `ok` is false
+## for a body Garlic cannot send.
+struct PageAsk
+    ctype str
+    headers Map[str, str]
+    body str
+    ok bool
+
+## Fetch §2.2.2: request headers a page may not set; the browser's own
+## (`User-Agent`, as in Chrome) stay.
+fn forbidden_header(k str) bool
+    match k
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method" | "connection" | "content-length" | "content-type" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "via" | "user-agent" => true
+        _ => k.starts_with("proxy-") or k.starts_with("sec-")
+
+## `packed`: the content type, the headers (name, \u{1}, value, ...), "b64"
+## for a body in base64, and the body, split at the first three newlines.
+## std.net sends a body as text (its `data` option is not built), so a body
+## of bytes goes as its UTF-8 text when it is that; a compressed one
+## (`Content-Encoding` gzip, deflate or br) goes decompressed without the
+## header, which servers take as the same request; any other is refused.
+fn unpack_ask(packed str) PageAsk
+    parts := packed.split("\n")
+    if parts.len() < 4
+        # The older two-part form: type, body.
+        return PageAsk(
+            ctype: parts[0],
+            headers: {},
+            body: parts[1..parts.len()].join("\n"),
+            ok: true,
+        )
+    mut hs := Map[str, str]()
+    fields := parts[1].split("\u{1}")
+    mut i := 0
+    while i + 1 < fields.len()
+        k := fields[i].trim().to_lower()
+        if k != "" and not forbidden_header(k)
+            hs[k] = fields[i + 1]
+        i += 2
+    body := parts[3..parts.len()].join("\n")
+    if parts[2] != "b64"
+        return PageAsk(ctype: parts[0], headers: hs, body, ok: true)
+    raw := bytes.from_base64(body) else return PageAsk(
+        ctype: parts[0],
+        headers: hs,
+        body: "",
+        ok: false,
+    )
+    if text := raw.to_str()
+        return PageAsk(ctype: parts[0], headers: hs, body: text, ok: true)
+    plain := undo_body_encoding(raw, (hs.get("content-encoding") else "").trim().to_lower())
+    if plain.len() > 0
+        if text := plain.to_str()
+            hs.remove("content-encoding")
+            return PageAsk(ctype: parts[0], headers: hs, body: text, ok: true)
+    PageAsk(ctype: parts[0], headers: hs, body: "", ok: false)
+
+## `raw` with content coding `enc` undone, or empty.
+fn undo_body_encoding(raw bytes, enc str) bytes
+    if enc == "gzip" or enc == "x-gzip"
+        return compress.gunzip(raw) else b""
+    if enc == "deflate"
+        return compress.unzlib(raw) else b""
+    if enc == "br"
+        return compress.unbrotli(raw) else b""
+    b""
+
+## The `Origin` a script request carries (Fetch §3.1.7 "append a request
+## `Origin` header"): to another origin always (CORS mode), to its own
+## origin for any method but GET and HEAD.
+fn script_origin(from str, url str, method str) str
+    o := origin_of(from)
+    if o == "" or not o.starts_with("http")
+        return ""
+    if o != origin_of(url) or (method != "GET" and method != "HEAD")
+        return o
+    ""
+
 ## What `fetch` or XMLHttpRequest from the page `from` gets for `ask`, as the
-## JSON the script side reads (jsdom, vm/netapi.ail). Cookies go only to the
-## page's own origin; another origin must allow it with
-## `Access-Control-Allow-Origin` (`*` or the page's origin), else the script
-## sees a network error, as in a browser. Custom request headers and
-## preflights are not sent.
+## JSON the script side reads (jsdom, vm/netapi.ail). The request carries the
+## headers the page set, `Accept: */*` unless it set one, and `Origin` as
+## Fetch says. Cookies go only to the page's own origin; another origin must
+## allow it with `Access-Control-Allow-Origin` (`*` or the page's origin),
+## else the script sees a network error, as in a browser. Preflights are not
+## sent.
 fn script_reply(ask jsdom.Ask, from str, mut cj jar.Jar, perf ref Perf) str
     failed := r"""{"error":true}"""
     s := page.scheme(ask.url)
     if s != "http" and s != "https"
         return failed
-    lines := ask.packed.split("\n")
-    ctype := lines[0]
-    body := lines[1..lines.len()].join("\n")
+    a := unpack_ask(ask.packed)
+    if not a.ok
+        return failed
+    mut extra := a.headers
+    if not extra.contains("accept")
+        extra["accept"] = "*/*"
+    o := script_origin(from, ask.url, ask.method.to_upper())
+    if o != ""
+        extra["origin"] = o
     same := origin_of(from) == origin_of(ask.url)
-    w := walk(ask.method, ask.url, body, ctype, from, false, same, {}, mut cj, perf)
+    w := walk(ask.method, ask.url, a.body, a.ctype, from, false, same, extra, mut cj, perf)
     if w.failure != ""
         return failed
     if origin_of(w.url) != origin_of(from)
@@ -2157,6 +2355,7 @@ fn Browser.empty(url str, width int, height int) Browser
         doc: d,
         sheet,
         sheet_gen: 0,
+        book: ref fonts.off(),
         whole: sheet,
         whole_key: "",
         cell_sheet: sheet,
@@ -2681,7 +2880,7 @@ fn Browser.script_step(mut self)
         self.ld.serving.done = true
         self.scripts_done()
         return
-    now := time.now_ms().to_float()
+    now := images.fixed_clock(time.now_ms()).to_float()
     t_run := time.now_ms()
     mut live := jsdom.begin(
         self.ld.d,
@@ -2691,10 +2890,12 @@ fn Browser.script_step(mut self)
         now,
         self.zone,
         1000.0,
-        5000000,
+        script_steps(),
         self.workers,
     )
     live.scheme(self.dark)
+    if env.args().contains("--js-prof")
+        live.profile()
     self.ld.live = live
     spent(self.perf, "script.run", t_run)
     limit := script_ms()
@@ -2738,7 +2939,7 @@ fn Browser.serve_step(mut self)
     slice := self.slice_ms()
     at := self.ld.at
     before := self.ld.serving.out.changes
-    live.limit_time(self.ld.deadline)
+    live.limit_time(self.ld.script_deadline())
     while not self.ld.serving.done
         self.ld.serving.turn(
             mut live,
@@ -2749,6 +2950,7 @@ fn Browser.serve_step(mut self)
             mut self.cache,
             self.perf,
         )
+        live.limit_time(self.ld.script_deadline())
         if slice > 0 and time.now_ms() - t0 >= slice
             break
     live.limit_time(0)
@@ -2786,6 +2988,24 @@ fn Browser.paint_progress(mut self)
     self.pics_due = true
     tally(self.perf, "repaints.during.load", 1)
 
+## When the page's scripts stop for good: `deadline` moved on by the time
+## spent fetching for them; 0 for never.
+fn Loading.script_deadline(self) int
+    if self.deadline == 0 then 0 else self.deadline + self.serving.waited
+
+## How many times a load follows its scripts back to the page's own
+## address (`Loading.self_hops`).
+MAX_SELF_HOPS := 1
+
+## Whether `a` and `b` are the same document: the same address without
+## the fragment.
+fn same_document(a str, b str) bool
+    a.split("#")[0] == b.split("#")[0]
+
+@test fn same_document_ignores_the_fragment()
+    assert(same_document("https://a.test/p#x", "https://a.test/p"))
+    assert(not same_document("https://a.test/p?q=1", "https://a.test/p"))
+
 ## The page's load has run and its asks are answered (`serving.done`):
 ## the cookies its scripts set are kept, and the page is done, or the
 ## navigation the scripts or a refresh asked for is the next hop.
@@ -2798,6 +3018,10 @@ fn Browser.scripts_done(mut self)
     mut stop_note := ""
     if live := session
         tally(self.perf, "js.steps", live.steps())
+        if env.args().contains("--js-prof")
+            pr := live.prof()
+            for k in pr.keys()
+                io.eprint("jsprof: {pr[k] * 4096} {k}")
         if live.stopped()
             tally(self.perf, "js.stopped", 1)
             if live.timed_out()
@@ -2810,6 +3034,15 @@ fn Browser.scripts_done(mut self)
         for line in out.console
             io.eprint("console: {line}")
     mut next := local_url(out.url)
+    ## A page that sends the browser back to its own address again and
+    ## again (BBC News reloads itself after its hydration fails) is shown as
+    ## its scripts left it after `MAX_SELF_HOPS` reloads.
+    if next != "" and same_document(next, at)
+        if self.ld.self_hops >= MAX_SELF_HOPS
+            next = ""
+            tally(self.perf, "js.reloads.stopped", 1)
+        else
+            self.ld.self_hops += 1
     if next == "" or (next == at and not out.reload)
         # A `<meta http-equiv=refresh>` in `<noscript>` is for browsers
         # without scripts (HTML §4.12.2).
@@ -2850,6 +3083,8 @@ fn Browser.first_paint(mut self)
         self.perf,
         mut self.ld.sheets,
     )
+    self.sheet.book = self.book
+    self.web_fonts()
     ## The render-blocking sheets first, alone; the scripts come while the
     ## first frame is laid out and drawn.
     self.send_scripts()
@@ -2903,6 +3138,8 @@ fn Browser.finish(mut self, loaded Loaded)
         self.perf,
         mut self.ld.sheets,
     )
+    self.sheet.book = self.book
+    self.web_fonts()
     self.sheet_gen += 1
     t_cells := time.now_ms()
     self.lay_cells()
@@ -5124,6 +5361,7 @@ fn Garlic.new_tab(mut self)
     self.tabs[self.cur] = self.g
     mut fresh := Browser.empty("", self.g.b.width, self.g.b.height).with_workers(self.g.b.workers)
     fresh.zone = self.g.b.zone
+    fresh.book = self.g.b.book
     fresh.dark = self.g.b.dark
     fresh.lazy_pics = self.g.b.lazy_pics
     fresh.cells = self.g.b.cells
@@ -6098,6 +6336,7 @@ VALUE_FLAGS := {
     "--budget",
     "--pixel-width",
     "--script-ms",
+    "--script-steps",
 }
 
 ## The command-line target: words (`"ddg ail language"`) search like the
@@ -6154,7 +6393,7 @@ fn op_line(op draw.Op) str
             bold,
             _,
             _,
-        ) => "str {x.round()},{y.round()} {font} {size.round()} #{fg.to_hex().pad_left(6, '0')}{if bold then " bold" else ""} {t}"
+        ) => "str {x.round()},{y.round()} {font.replace(" ", "_")} {size.round()} #{fg.to_hex().pad_left(6, '0')}{if bold then " bold" else ""} {t}"
         Pic(x, y, w, h, src) => "pic {x.round()},{y.round()} {w.round()}x{h.round()} {src}"
 
 ## `--pixels-dump`: the pixel layout of the page, one operation per line,
@@ -6195,7 +6434,7 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     if ops
         for op in s.ops
             print(op_line(op))
-            for w in op_words(op)
+            for w in op_words(b.sheet.book, op)
                 print(w)
     if boxes
         for bx in s.boxes
@@ -6228,18 +6467,39 @@ fn box_line(d html.Doc, bx gfx.Box) str
     "box {bx.node} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}{anchor}"
 
 ## The `word` lines of operation `op`: none unless it is a `str`.
-fn op_words(op draw.Op) List[str]
+fn op_words(book ref fonts.Book, op draw.Op) List[str]
     match op
-        Str(x, y, t, font, size, _, bold, _, _) => word_lines(x, y, t, font, size, bold)
+        Str(
+            x,
+            y,
+            t,
+            font,
+            size,
+            _,
+            bold,
+            italic,
+            _,
+        ) => word_lines(book, x, y, t, font, size, bold, italic)
         _ => List[str]()
 
 ## The words of a `str` operation of `--pixels-dump`, one line each:
 ## "word X,Y WxH TEXT", where the layout places the word in the run (the run's
-## `x` plus the measured width of the text before it) and its width.
-fn word_lines(x float, y float, t str, font str, size float, bold bool) List[str]
+## `x` plus the width of the text before it) and its width, measured as the
+## layout measures (`gfx.run_width`: the face's advances and kerning when the
+## book has it, else the estimate). Letter and word spacing are not in the
+## operation, so a run with them drifts.
+fn word_lines(
+    book ref fonts.Book,
+    x float,
+    y float,
+    t str,
+    font str,
+    size float,
+    bold bool,
+    italic bool,
+) List[str]
     mut out := List[str]()
     cs := t.chars()
-    mono := font == "mono"
     h := (size * 1.15).round().to_int()
     mut k := 0
     while k < cs.len()
@@ -6250,8 +6510,8 @@ fn word_lines(x float, y float, t str, font str, size float, bold bool) List[str
         while e < cs.len() and not is_gap(cs[e].code())
             e += 1
         word := t.slice(k, e)
-        wx := x + gfx.text_width(t.slice(0, k), size, bold, mono)
-        ww := gfx.text_width(word, size, bold, mono)
+        wx := x + gfx.run_width(book, t.slice(0, k), size, bold, italic, font)
+        ww := gfx.run_width(book, word, size, bold, italic, font)
         out.push("word {tenth(wx)},{tenth(y)} {tenth(ww)}x{h} {word}")
         k = e
     out
@@ -6390,6 +6650,7 @@ fn main() !
 HEADLESS := [
     "--marks",
     "--pixels-dump",
+    "--dom-dump",
     "--boxes-dump",
     "--session",
     "--print",
@@ -6407,6 +6668,7 @@ HEADLESS := [
 ## What `garlic` does for its arguments once the pool of worker threads runs.
 fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inbox) !
     mut b := Browser.empty(cli_target(target_of(args)), width, height)
+    b.book = ref fonts.system()
     b.zone = tz.system()
     b.dark = args.contains("--dark") and not args.contains("--light")
     b.workers = pool
@@ -6450,6 +6712,8 @@ fn run_cli(args List[str], width int, height int, pool jsdom.Pool, inbox app.Inb
         )
     elif args.contains("--session")
         b.session()
+    elif args.contains("--dom-dump")
+        print(b.doc.dump())
     elif args.contains("--print")
         print(b.pg.text())
     elif args.contains("--tables")
@@ -6505,6 +6769,32 @@ fn tree(src str) str
     )
     assert_eq(cors_headers("https://www.reddit.com/r/x/", "https://www.reddit.com/a.js").len(), 0)
     assert_eq(cors_headers("file:///t.html", "https://x.test/a.js").len(), 0)
+
+@test fn script_requests_carry_origin_as_fetch_says()
+    assert_eq(script_origin("https://a.test/p", "https://b.test/x", "GET"), "https://a.test")
+    assert_eq(script_origin("https://a.test/p", "https://a.test/x", "GET"), "")
+    assert_eq(script_origin("https://a.test/p", "https://a.test/x", "POST"), "https://a.test")
+    assert_eq(script_origin("file:///t.html", "https://a.test/x", "POST"), "")
+
+@test fn script_request_headers_and_bodies_unpack()
+    a := unpack_ask("application/json\nx-a\u{1}1\u{1}cookie\u{1}no\u{1}Sec-Fetch-Site\u{1}x\n\nbody\nmore")
+    assert(a.ok)
+    assert_eq(a.ctype, "application/json")
+    assert_eq(a.headers.len(), 1)
+    assert_eq(a.headers["x-a"], "1")
+    assert_eq(a.body, "body\nmore")
+    # Bytes that are UTF-8 go as text.
+    assert_eq(unpack_ask("t\n\nb64\naGk=").body, "hi")
+    # A gzip body goes decompressed, without its Content-Encoding.
+    z := compress.gzip("\{\"a\":1}")
+    g := unpack_ask("application/json\ncontent-encoding\u{1}gzip\nb64\n{z.base64()}")
+    assert(g.ok)
+    assert_eq(g.body, "\{\"a\":1}")
+    assert_eq(g.headers.len(), 0)
+    # Other bytes cannot cross std.net yet.
+    assert(not unpack_ask("t\n\nb64\n/w==").ok)
+    # The older form: type, body.
+    assert_eq(unpack_ask("text/plain\nx").body, "x")
 
 @test fn implied_html_head_and_body()
     assert_eq(tree("Hi"), "| <html>\n|   <head>\n|   <body>\n|     \"Hi\"")
@@ -7729,7 +8019,9 @@ fn bench(args List[str])
         return
     rounds := if args.len() > 1 then (args[1].to_int() else 5) else 5
     d := html.parse(src)
-    none_linked := css.parse("", 0)
+    mut none_linked := css.parse("", 0)
+    if not args.contains("--estimate")
+        none_linked.book = ref fonts.system()
     cells := page.page_sheet(d, none_linked, 100)
     pixels := gfx.page_sheet(d, none_linked, 1000.0, 625.0, true)
     names := ["html.parse ", "css sheet  ", "page sheet ", "page.layout", "gfx.layout "]
@@ -8259,9 +8551,9 @@ fn flat(s gfx.Scene) List[str]
 
 @test fn the_referer_follows_the_origin_policy()
     assert_eq(page.referrer("https://a.com/x?y=1#f", "https://a.com/z"), "https://a.com/x?y=1")
-    assert_eq(page.referrer("https://a.com/x", "https://b.com/z"), "https://a.com")
+    assert_eq(page.referrer("https://a.com/x", "https://b.com/z"), "https://a.com/")
     assert_eq(page.referrer("https://a.com/x", "http://a.com/z"), "")
-    assert_eq(page.referrer("http://a.com/x", "https://b.com/z"), "http://a.com")
+    assert_eq(page.referrer("http://a.com/x", "https://b.com/z"), "http://a.com/")
     assert_eq(page.referrer("file:///tmp/p.html", "https://b.com/"), "")
     assert_eq(page.referrer("", "https://b.com/"), "")
 
@@ -8358,7 +8650,7 @@ fn flat(s gfx.Scene) List[str]
     assert(named)
 
 @test fn word_lines_place_each_word_of_a_run_where_the_layout_measures_it()
-    lines := word_lines(10.0, 20.0, " ab  cd", "sans", 16.0, false)
+    lines := word_lines(ref fonts.off(), 10.0, 20.0, " ab  cd", "sans", 16.0, false, false)
     assert_eq(lines.len(), 2)
     w_ab := gfx.text_width("ab", 16.0, false, false)
     assert_eq(

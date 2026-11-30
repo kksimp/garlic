@@ -51,7 +51,7 @@ url ─► fetch (std.net) ─► bytes ─► decode ─► HTML tokenizer ─�
 | Decode | `str` | gzip, deflate, br and zstd undone (`body_text`); charset from `Content-Type`, then a `<meta charset>` in the first 1024 bytes, then UTF-8 when valid and windows-1252 when not; UTF-8 and windows-1252 (with its aliases `iso-8859-1`, `us-ascii`) decoded | other legacy charsets |
 | Tokenize | `html` | WHATWG tokenizer driven by the tree builder: data, RCDATA, RAWTEXT, script data (with its escaped states), PLAINTEXT, CDATA in foreign content, tags, attributes, comments, doctype with public and system ids, the full named-reference table (`html/entities.ail`, legacy names without `;`) | parse-error reporting; encoding sniffing is elsewhere |
 | Tree | `html` | WHATWG tree construction: every insertion mode, active formatting elements and the adoption agency algorithm, foster parenting, templates (contents are the template's children), foreign content (SVG, MathML namespaces in `TreeNode.ns`), quirks mode (`Doc.quirks`). html5lib-tests tree-construction (html5lib 1.1 data, no fragment or scripting-on cases): 1515/1516 through `html.parse(src).dump()`. Fragment parsing (13.4, `html.parse_fragment` with a context element) for `innerHTML`, `outerHTML` and `insertAdjacentHTML`, and `DOMParser` documents, through the JS engine's `HtmlParser` hook (`jsdom.PageParser`); tools/conformance h5 through DOMParser: 1583/1753. Shadow trees (DOM §4.8): a shadow root is an element named `#shadow-root` whose `parent` is its host (`TreeNode.shadow` links the host to it), declarative ones (`<template shadowrootmode>`) attached by `Doc.declarative_shadows` after a page parses; layout and `--print` walk the flat tree (`Doc.kids`: a host's shadow children, each `<slot>` replaced by its assigned nodes or its fallback) | `document.write` still uses the engine's small parser; the customizable `<select>` and processing-instruction rules; slot `display` other than `contents` |
-| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`; no `::slotted`, `::part` or `:host-context` yet); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements other than `::before` and `::after`, `@supports`, colors and margins on cells, then the box model in pixels |
+| Style | `css` | a fixed user-agent model (block vs inline elements, headings, `pre`, hidden elements) plus author CSS from `<style>`, linked sheets and their leading `@import` rules (64 sheets at most, each address fetched once, `disabled` and `alternate` links and print-only sheets skipped, imports 4 deep with their media queries; a link after a `<style>` element overrides it, one between two `<style>` elements still loses to the later) and `style=`; `@media` and `media=` by the window's width at 8 CSS pixels per cell (`min-width`, `max-width`, ranges, `px`/`em`/`rem`; a light screen without hover): type, `#id`, `.class` (with `\` escapes such as `.md\:flex`), `[attr]` and `[attr=~|^$*v]`, `:not()`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()` and the `-last-` and `-of-type` forms, `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, `:host` and `:host(sel)`, the descendant, `>`, `+` and `~` combinators, specificity, order, `!important`; a shadow tree's `<style>` rules apply only in that tree and through `:host` to its host, the document's only outside shadow trees (`Rule.scope`); a host's own tree wins over its `:host` rules unless they are `!important`; shadow roots whose `<style>` elements are the same share one parsed and indexed copy of their rules (`Sheet.shares`), so a component's thousand instances cost one sheet (no `::slotted`, `::part` or `:host-context` yet); `display` (`none`, block or inline), `visibility: hidden`, `font-weight`, `font-style`, `text-transform: uppercase`, `white-space: pre` | dynamic pseudo-classes (`:hover`, `:focus`; a static page never matches them, so the rule is dropped), `:is`, `:where`, `:has`, pseudo-elements other than `::before` and `::after`, `@supports`, colors and margins on cells, then the box model in pixels |
 | Layout | `page` | text cells: block flow, inline runs, whitespace collapsing, word wrap to the window's width, lists, block quotes, `pre`; data tables (one line of text and links per cell, no `colspan`, fits the width) as aligned columns, others as cells joined by ` | ` | CSS box model on the cell grid, then pixels (needs a pixel layer) |
 | Paint | `std.ui` | the text-cell window (`put_styled`), colors per run, link highlighting | pixels, images, fonts (see Dependencies) |
 | Script | none | no JavaScript (decision pending with the designer) | see below |
@@ -193,12 +193,40 @@ way the editor's screen does (ADR 0181).
   long script, since the script could not be resumed and the page would
   break.
 - **Time limit**: the same check is the load's watchdog. A page's scripts
-  get 10 s of wall-clock time per load (`SCRIPT_MS`, `--script-ms N`, 0 for
-  none), in the window and headless; the engine reads the clock every
-  4,096 statements (`Vm.deadline`), and past it the scripts stop for good
-  as the 5,000,000-step limit stops them: `js.stopped` and `js.timed_out`
-  in `--timings`, and the status line says "scripts stopped". Script
-  callbacks after the load (clicks, input) have no time limit.
+  get 10 s of their own running time per document (`SCRIPT_MS`,
+  `--script-ms N`, 0 for none), in the window and headless: the deadline
+  moves on by the time spent fetching what the scripts asked for
+  (`Serving.waited`), so a slow server does not eat the scripts' budget,
+  and every hop (a script navigation or refresh, at most 5) starts a new
+  engine with a fresh 10 s. The engine reads the clock every 4,096
+  statements (`Vm.deadline`), and past it the scripts stop for good, as the
+  step limit stops them; the step limit is 50,000,000 statements per
+  document (`SCRIPT_STEPS`, `--script-steps N`, 0 for none), a guard against
+  a clock that does not move rather than the working limit (until
+  2026-11-30 it was 5,000,000 and stopped X and YouTube before 10 s).
+  `js.stopped` and `js.timed_out` in `--timings`, and the status line says
+  "scripts stopped". Script callbacks after the load (clicks, input) have
+  no time limit. A page whose scripts send the browser back to its own
+  address is followed once (`MAX_SELF_HOPS`); after that its scripts' DOM
+  is shown (`js.reloads.stopped`; BBC News reloads itself after its
+  hydration fails).
+- **Script benchmark** (`tools/jsbench.sh`, `images/replay.ail`):
+  `GARLIC_RECORD=DIR` keeps every request `images.request` sends and its
+  answer in `DIR/net/` (by a hash of method, address and body; the first
+  answer wins) and the page clock in `DIR/clock.txt`; `GARLIC_REPLAY=DIR`
+  answers from there, and a request that was not recorded fails as a refused
+  connection, as do WebSockets. Both fix the page clock to the recorded one
+  and `crypto.getRandomValues` to a fixed sequence (`Math.random` is seeded
+  always), so a replayed load runs the same statements every time.
+  `tools/jsbench.sh record` records the sites of `tools/jsbench/sites.txt`
+  (DuckDuckGo, X, BBC News, YouTube), `tools/jsbench.sh` replays them and
+  prints `js.steps`, `script.run` and CPU seconds per run, and
+  `tools/jsbench.sh cg` instructions under callgrind. The recordings of
+  2026-11-30 (7 MB) are in `/mnt/project-files/garlic/jsbench`
+  (`JSBENCH_DIR`). `--js-prof` prints where the statements went, one sample
+  per 4,096 by script and function (`jsprof: STEPS URL FUNCTION`), and
+  `--dom-dump` prints the document after the scripts in the html5lib tree
+  format.
 - **Side-by-side fetches**: a page's linked sheets (a level of `@import`s at
   a time), its `<script src>`, its module graph (a level at a time, with its
   `<link rel=modulepreload>` addresses in the first) and its pictures go out
@@ -427,16 +455,47 @@ module lays the document out in CSS pixels, with no cells:
   the content box unless `box-sizing: border-box` (buttons and selects are
   border-box by default).
 - **Text**: proportional, sized by `font-size`, `line-height`, `text-align`,
-  weight, style, color, underline; every word is drawn at its own x from a
-  Helvetica advance-width table, because the host cannot measure text yet
-  (so drift between fonts never accumulates). `line-height: normal` is the
-  font's rounded ascent, descent and gap as Chromium has them (18 px for
-  16 px sans or serif, 19 px mono); a length or percentage is inherited as
-  pixels; text sits half its leading below the line top. `sup`, `sub` and
-  `vertical-align: super | sub | <length>` shift the baseline. An `a`
-  without `href` is plain text. `letter-spacing` and `word-spacing` widen
-  words and spaces (a spaced word is drawn at its own x); `text-indent`
-  moves the first line of a block (lengths and percentages).
+  weight, style, color, underline; every word is drawn at its own x (so
+  drift between fonts never accumulates). Widths come from the font files
+  (see "Fonts" below); without one, from a Helvetica advance-width table.
+  `line-height: normal` is the face's ascent, descent and line gap, each
+  rounded to whole pixels as Chromium does (Liberation Sans or Serif 18 px
+  at 16 px, DejaVu Sans Mono 19, Inter 20); a length or percentage is
+  inherited as pixels; text sits half its leading below the line top.
+  `sup`, `sub` and `vertical-align: super | sub | <length>` shift the
+  baseline. An `a` without `href` is plain text. The `font` shorthand sets
+  size, weight, line height and family. `letter-spacing` and `word-spacing`
+  widen words and spaces (a spaced word is drawn at its own x);
+  `text-indent` moves the first line of a block (lengths and percentages).
+- **Fonts** (`fonts/`, a metrics-only OpenType reader): the command-line
+  browser builds a `fonts.Book` of the system's font directories
+  (`/usr/share/fonts`, `~/.local/share/fonts`, macOS and Windows ones;
+  `GARLIC_FONT_DIRS` replaces them, `GARLIC_FONTS=off` keeps the estimate)
+  and puts it on the page's sheet (`css.Sheet.book`); tests use none. A
+  `font-family` list resolves by Chromium's table on Linux (`fonts.ALIASES`:
+  `sans-serif`, Arial, Helvetica to Liberation Sans; `serif`, Times and any
+  list that matches nothing to Liberation Serif; `monospace` to DejaVu Sans
+  Mono; Courier to Liberation Mono; `system-ui`, `-apple-system`, Segoe UI
+  to Inter; `GARLIC_FONT_ALIAS` adds entries), then to a face by CSS Fonts 4
+  §5.2 weight and style matching. A run's width is its `hmtx` advances plus
+  GPOS `kern` pair adjustments (else the `kern` table), kerning included
+  across the gap between a word and the space after it; characters the face
+  lacks come from DejaVu Sans and the CJK faces, else 0.6 em (1 em for
+  CJK). TrueType and CFF (`.otf`) faces and collections are read; widths are
+  cached per face. Web fonts: the `@font-face` rules of the linked sheets and
+  `<style>` elements whose `unicode-range` holds Latin letters are fetched
+  side by side (24 at most, once per address) and read from TTF/OTF, WOFF
+  (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
+  Variable faces are measured at the CSS weight and an optical size of the
+  font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
+  `font` is the face's family (`Liberation Sans`, `Inter SemiBold`) or
+  `web:fN[@WEIGHT]`, so the window's host draws and measures the face
+  that was measured; `--pixels-dump` writes it with `_` for spaces. Arabic
+  runs are shaped for width (joining forms from GSUB, `rlig` ligatures,
+  GDEF marks take no room). Not yet: other scripts' shaping (Indic, Thai), `gvar`
+  advances of a variable font without `HVAR`, kerning variations,
+  `size-adjust`, and sending web font bytes to the window's host (it draws
+  `web:` text in `sans`).
 - **Inline formatting**: a line breaks only where the text allows it (UAX
   #14 across inline box edges: a link followed by "." stays on its line);
   an inline box's margin, border and padding take room at its start and
@@ -514,7 +573,7 @@ module lays the document out in CSS pixels, with no cells:
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
   `auto` margins on flex items take the free space. `position: relative`
   and `sticky` do not stop margins collapsing.
-- **Not yet**: relative offsets on inline boxes, web fonts,
+- **Not yet**: relative offsets on inline boxes,
   interactive form controls in pixel mode, page-model boxes with pixel
   rectangles, a host text-measuring call. Unverified on a real window.
 

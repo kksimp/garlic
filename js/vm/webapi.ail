@@ -112,29 +112,67 @@ WEB_PRELUDE := r"""
   Object.defineProperty(FormData.prototype, Symbol.toStringTag, { value: "FormData", configurable: true });
   g.FormData = FormData;
 
+  // Fetch §5.4: a Request's members are read-only getters over its state,
+  // as in Chrome (pages that assign to them change nothing).
+  var RQ = Symbol("request");
   function Request(input, init) {
+    if (!new.target) throw new TypeError("Failed to construct 'Request': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     init = init || {};
-    var from = input instanceof Request ? input : null;
-    this.url = from ? from.url : new URL(String(input), g.location ? g.location.href : undefined).href;
-    this.method = String(init.method || (from ? from.method : "GET")).toUpperCase();
-    this.headers = new Headers(init.headers || (from ? from.headers : undefined));
-    this.mode = init.mode || (from ? from.mode : "cors");
-    this.credentials = init.credentials || (from ? from.credentials : "same-origin");
-    this.cache = init.cache || "default"; this.redirect = init.redirect || "follow"; this.referrer = "about:client";
-    this.referrerPolicy = init.referrerPolicy || ""; this.integrity = init.integrity || ""; this.keepalive = !!init.keepalive;
-    this.signal = init.signal || (g.AbortSignal && AbortSignal.abort ? new AbortController().signal : null);
-    this.destination = ""; this.isHistoryNavigation = false; this.isReloadNavigation = false;
-    var body = init.body !== undefined ? init.body : (from ? from._body : null);
-    if (body !== null && body !== undefined && (this.method === "GET" || this.method === "HEAD")) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
-    Object.defineProperty(this, "_body", { value: body === undefined ? null : body, enumerable: false, writable: true });
-    this.bodyUsed = false;
+    var from = input instanceof Request ? input[RQ] : null;
+    var st = {};
+    st.url = from ? from.url : new URL(String(input), g.location ? g.location.href : undefined).href;
+    st.method = String(init.method || (from ? from.method : "GET")).toUpperCase();
+    st.headers = new Headers(init.headers !== undefined ? init.headers : (from ? from.headers : undefined));
+    st.mode = init.mode || (from ? from.mode : "cors");
+    st.credentials = init.credentials || (from ? from.credentials : "same-origin");
+    st.cache = init.cache || (from ? from.cache : "default");
+    st.redirect = init.redirect || (from ? from.redirect : "follow");
+    st.referrer = init.referrer !== undefined ? (init.referrer === "" ? "" : "about:client") : (from ? from.referrer : "about:client");
+    st.referrerPolicy = init.referrerPolicy || (from ? from.referrerPolicy : "");
+    st.integrity = init.integrity || (from ? from.integrity : "");
+    st.keepalive = init.keepalive !== undefined ? !!init.keepalive : (from ? from.keepalive : false);
+    st.signal = init.signal || (from ? from.signal : (g.AbortController ? new AbortController().signal : null));
+    st.destination = ""; st.isHistoryNavigation = false; st.isReloadNavigation = false; st.duplex = "half";
+    var body = init.body !== undefined ? init.body : (from ? from.body : null);
+    if (body !== null && body !== undefined && (st.method === "GET" || st.method === "HEAD")) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+    st.body = body === undefined ? null : body;
+    st.bodyUsed = false;
+    if (st.body !== null && !st.headers.has("content-type")) {
+      var t = typeof st.body === "string" ? "text/plain;charset=UTF-8" : (st.body instanceof Blob ? st.body.type : (g.URLSearchParams && st.body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : ""));
+      if (t) st.headers.set("content-type", t);
+    }
+    Object.defineProperty(this, RQ, { value: st });
   }
-  Request.prototype.clone = function () { return new Request(this); };
-  Request.prototype.text = function () { this.bodyUsed = true; var b = this._body; return b instanceof Blob ? b.text() : Promise.resolve(b === null ? "" : (b instanceof FormData ? "" : String(b))); };
+  ["url", "method", "headers", "mode", "credentials", "cache", "redirect", "referrer", "referrerPolicy", "integrity", "keepalive", "signal", "destination", "isHistoryNavigation", "isReloadNavigation", "bodyUsed", "duplex"].forEach(function (k) {
+    Object.defineProperty(Request.prototype, k, { get: function () {
+      if (!this || !this[RQ]) throw new TypeError("Illegal invocation");
+      return this[RQ][k];
+    }, enumerable: true, configurable: true });
+  });
+  // The body as given, for fetch (netapi.ail); not a web-visible member.
+  Object.defineProperty(Request.prototype, "_body", { get: function () { return this[RQ] ? this[RQ].body : null; }, configurable: true });
+  function requestBytes(r) {
+    var st = r[RQ];
+    if (st.bodyUsed) return Promise.reject(new TypeError("Failed to execute 'text' on 'Request': body stream already read"));
+    st.bodyUsed = true;
+    var b = st.body;
+    if (b === null) return Promise.resolve(new Uint8Array(0));
+    if (b instanceof Blob) return b.arrayBuffer().then(function (a) { return new Uint8Array(a); });
+    if (b instanceof ArrayBuffer) return Promise.resolve(new Uint8Array(b.slice(0)));
+    if (ArrayBuffer.isView(b)) return Promise.resolve(new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)));
+    if (b instanceof FormData) return Promise.resolve(new Uint8Array(0));
+    return Promise.resolve(new TextEncoder().encode(String(b)));
+  }
+  Request.prototype.clone = function () {
+    if (this[RQ].bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+    return new Request(this);
+  };
+  Request.prototype.text = function () { return requestBytes(this).then(function (u) { return new TextDecoder().decode(u); }); };
   Request.prototype.json = function () { return this.text().then(JSON.parse); };
-  Request.prototype.arrayBuffer = function () { return this.text().then(function (t) { return new TextEncoder().encode(t).buffer; }); };
-  Request.prototype.blob = function () { return this.text().then(function (t) { return new Blob([t]); }); };
-  Request.prototype.formData = function () { var b = this._body; return Promise.resolve(b instanceof FormData ? b : new FormData()); };
+  Request.prototype.arrayBuffer = function () { return requestBytes(this).then(function (u) { return u.buffer; }); };
+  Request.prototype.bytes = function () { return requestBytes(this); };
+  Request.prototype.blob = function () { var type = this[RQ].headers.get("content-type") || ""; return requestBytes(this).then(function (u) { return new Blob([u], { type: type }); }); };
+  Request.prototype.formData = function () { var b = this[RQ].body; this[RQ].bodyUsed = true; return Promise.resolve(b instanceof FormData ? b : new FormData()); };
   Object.defineProperty(Request.prototype, Symbol.toStringTag, { value: "Request", configurable: true });
   g.Request = Request;
 

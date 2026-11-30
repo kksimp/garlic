@@ -22,6 +22,7 @@
 # GARLIC=path uses a built binary, PARITY_HEADLESS=1 captures headless, PARITY_SO_WAIT=1 lets a
 # capture wait for a page's own redirect after a JS check (chromium.js). Needs node with playwright,
 # python3 (Pillow for pictures), xvfb-run.
+# Garlic runs with --noisy (nothing hidden by hush), since Chromium hides nothing.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -120,7 +121,7 @@ for s in "${sites[@]}"; do
     fi
     [ -s "$out/$name.chromium.json" ] || { echo "$name  chromium capture failed (see $out/errors.log)"; continue; }
     t0="$(date +%s%N)"
-    timeout "${PARITY_TIMEOUT:-90}" "$bin" $scheme --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
+    timeout "${PARITY_TIMEOUT:-90}" "$bin" $scheme --noisy --pixels-dump --boxes-dump --pixel-width 1280 "$url" > "$out/$name.garlic.txt" 2> "$out/$name.garlic.err"
     rc=$?
     echo "$name rc=$rc ms=$(( ($(date +%s%N) - t0) / 1000000 )) at=$(date -u +%FT%TZ)" >> "$out/garlic-runs.log"
     if [ "$mode" = --first-diff ]; then
