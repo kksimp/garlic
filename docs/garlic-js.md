@@ -865,6 +865,12 @@ What a 12,700-line AIL program ran into, for the language's designers:
 - A program rooted at `tools/garlic` can't load `tools/garlic/js/vm`, whose
   files `use syntax` relative to their own root; `tools/garlic/js` is a
   package (`ail.pkg`) that Garlic declares as a dependency instead.
+- Two copies of one `Value.Num(NaN)` compare equal with `==` (the enum's
+  equality takes the shared box for equal values; a fresh `Num(nan)` is
+  unequal, as `trait.auto.1` says). Strict equality (`===`, `!==`, `switch`
+  cases, `indexOf`) goes through `interp.strict_eq`, which compares the
+  numbers. Cloudflare's challenge VM leaves its loop on `x !== x` and threw
+  "Uncaught Error" on every stackoverflow load until 2026-11-30.
 - The rest was direct: `T ! E` with `?` makes "first error stops the parse"
   a one-character cost per call.
 

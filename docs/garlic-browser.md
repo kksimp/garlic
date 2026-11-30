@@ -312,7 +312,10 @@ content="0;url=/httpservice/retry/enablejs?...">` inside `<noscript>`, so
 Garlic follows a meta refresh at once when its delay is at most 5 s (up to
 5 hops; longer delays stay, as the page asks to be read). A script's
 `location.reload()` is such a hop too (`jsdom.Outcome.reload`): a bot check
-such as AWS WAF sets its cookie and reloads, and the page comes back. Once scripts run,
+such as AWS WAF sets its cookie and reloads, and the page comes back.
+Cloudflare's check (stackoverflow: 403 "Just a moment...") runs its script,
+posts its results, then submits its own form; the answer redirects to the
+question, as in Chromium (about 3 s live, 2026-11-30; nothing is faked). Once scripts run,
 `<noscript>` content must be skipped (HTML parses it as raw text when
 scripting is on), or this refresh would fire on every search. Captures of
 Google's pages, taken with Garlic's headers, are in the project files for
