@@ -304,6 +304,10 @@ way the editor's screen does (ADR 0181).
   keeps them: dropping one to pass, or copying Chromium's TLS fingerprint,
   would be bot-check evasion. Round 3 got results only because it sent no
   `Sec-Fetch-*` at all.
+- **No client hints**: Garlic sends no `Sec-CH-UA`, `-Mobile` or
+  `-Platform` headers and has no `navigator.userAgentData`, as Firefox and
+  Safari: User-Agent Client Hints are Chromium's, and Garlic is not
+  Chromium. Its `User-Agent` string is unchanged.
 - **Layouts for the scripts** (`--pixels-dump`, `Browser.lay_for_scripts`):
   the page is laid out for its scripts on demand only: when one read a box
   (`getBoundingClientRect`, `offset*`/`client*`/`scroll*` sizes,
