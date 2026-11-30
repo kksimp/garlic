@@ -2455,21 +2455,20 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
     mut lw := 0.0
     mut lx := x
     mut room := w
-    pending := self.atoms
-    self.atoms = []
-    for i in 0..pending.len()
-        a := pending[i]
-        if a.kind == BREAK
-            self.emit(line, lx, room, align, a.h)
+    ## The atoms are read in place (nothing below adds any) and cleared at
+    ## the end: binding the list or an atom to a name would copy it.
+    for i in 0..self.atoms.len()
+        if self.atoms[i].kind == BREAK
+            self.emit(mut line, lx, room, align, self.atoms[i].h)
             line = []
             lw = 0.0
-        elif a.kind == SPACE
+        elif self.atoms[i].kind == SPACE
             if line.len() > 0 and line[line.len() - 1].kind != SPACE
-                line.push(a)
-                lw += a.w
+                line.push(self.atoms[i])
+                lw += self.atoms[i].w
         else
             if line.len() == 0
-                beside := self.line_room(x, w, a)
+                beside := self.line_room(x, w, self.atoms[i])
                 lx = beside.0
                 room = beside.1
                 ## The block's first line starts `text-indent` in.
@@ -2479,24 +2478,26 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
                     self.indent = 0.0
             ## A line breaks only before an atom that is not glued to the
             ## one before it, and the glued atoms after it go with it.
-            mut unit := a.w
-            if not a.glue
+            mut unit := self.atoms[i].w
+            glued := self.atoms[i].glue
+            if not glued
                 mut j := i + 1
-                while j < pending.len() and pending[j].glue
-                    unit += pending[j].w
+                while j < self.atoms.len() and self.atoms[j].glue
+                    unit += self.atoms[j].w
                     j += 1
-            if not a.glue and lw + unit > room + 0.5 and not a.st.nowrap
+            if not glued and lw + unit > room + 0.5 and not self.atoms[i].st.nowrap
                 if self.has_content(line)
-                    self.emit(line, lx, room, align, 0.0)
+                    self.emit(mut line, lx, room, align, 0.0)
                     line = []
                     lw = 0.0
-                    beside := self.line_room(x, w, a)
+                    beside := self.line_room(x, w, self.atoms[i])
                     lx = beside.0
                     room = beside.1
-            line.push(a)
-            lw += a.w
+            line.push(self.atoms[i])
+            lw += self.atoms[i].w
+    self.atoms = []
     if self.has_content(line)
-        self.emit(line, lx, room, align, 0.0)
+        self.emit(mut line, lx, room, align, 0.0)
 
 ## The part of the column from `x`, `w` wide that floats leave free between
 ## `top` and `bottom`, as (left edge, width).
@@ -2669,8 +2670,7 @@ fn half_leading(h float, st St) float
 
 ## Draws one line of atoms at `y`; `empty` is the height of an empty
 ## line (a `<br>`).
-fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty float)
-    mut line := atoms_in
+fn Ctx.emit(mut self, mut line List[Atom], x float, w float, align str, empty float)
     while line.len() > 0 and line[line.len() - 1].kind == SPACE
         line.pop()
     if line.len() == 0
@@ -2715,19 +2715,18 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     elif align == "right" or align == "end" or align == "-webkit-right"
         cx = x + fmax(w - total, 0.0)
     if self.marker != ""
-        first := line[0]
-        mw := self.tw(self.marker, first.size, false, false, "sans")
-        if inked(first.st)
+        mw := self.tw(self.marker, line[0].size, false, false, "sans")
+        if inked(line[0].st)
             self.ops.push(draw.Op.Str(
                 x: self.marker_x - mw,
                 y: self.y
                     + asc -
-                    atom_asc(first)
-                    + (if first.kind == WORD then half_leading(first.h, first.st) else 0.0),
+                    atom_asc(line[0])
+                    + (if line[0].kind == WORD then half_leading(line[0].h, line[0].st) else 0.0),
                 text: self.marker,
                 font: "sans",
-                size: first.size,
-                fg: tint(first.st.color, first.st),
+                size: line[0].size,
+                fg: tint(line[0].st.color, line[0].st),
                 bold: false,
                 italic: false,
                 underline: false,
@@ -2735,132 +2734,16 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         self.marker = ""
     mut k := 0
     while k < line.len()
-        a := line[k]
-        top := atom_top(a, self.y, asc, desc)
-        inks := inked(a.st)
-        ## Neighbouring words in one style are drawn as one string, so the
-        ## host spaces them itself; only the estimate places the string.
-        if a.kind == WORD or a.kind == SPACE
-            mut text := a.text
-            mut run_w := a.w
-            mut j := k + 1
-            ## With letter or word spacing the host's spacing would be wrong:
-            ## each word is drawn at its own place.
-            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
-            while not spaced
-                and j < line.len()
-                and (line[j].kind == WORD or line[j].kind == SPACE)
-                and same_look(line[j].st, a.st)
-                and line[j].size == a.size
-                and line[j].st.ls == 0.0
-                and line[j].st.wsp == 0.0
-                text = "{text}{line[j].text}"
-                run_w += line[j].w
-                j += 1
-            if text.trim() != "" and inks
-                if not a.st.clear
-                    self.ops.push(draw.Op.Str(
-                        x: cx,
-                        y: top + half_leading(a.h, a.st),
-                        text: text.trim_end(),
-                        font: font_of(a.st),
-                        size: a.size,
-                        fg: tint(a.st.color, a.st),
-                        bold: a.st.bold,
-                        italic: a.st.italic,
-                        underline: a.st.underline,
-                    ))
-                if a.st.href != ""
-                    self.hits.push(Hit(
-                        x: cx,
-                        y: top,
-                        w: run_w,
-                        h: a.h,
-                        href: a.st.href,
-                        node: -1,
-                        anchor: a.st.node,
-                    ))
-            cx += run_w
-            k = j
+        ## Each atom is read in place (`run_at`, `atom_at`): binding one to a
+        ## name would copy it.
+        top := atom_top(line[k], self.y, asc, desc)
+        if line[k].kind == WORD or line[k].kind == SPACE
+            run := self.run_at(line, k, cx, top)
+            k = run.0
+            cx += run.1
             continue
-        elif a.kind == IMAGE and inks
-            py := top
-            if a.src != ""
-                self.ops.push(draw.Op.Pic(
-                    x: cx + a.ox + (a.cw - a.pw) / 2.0,
-                    y: py + a.oy + (a.ch - a.ph) / 2.0,
-                    w: a.pw,
-                    h: a.ph,
-                    src: a.src,
-                ))
-            elif a.text != ""
-                self.alt_in_box(a, cx, py)
-            if a.st.href != ""
-                self.hits.push(Hit(
-                    x: cx,
-                    y: py,
-                    w: a.w,
-                    h: a.h,
-                    href: a.st.href,
-                    node: -1,
-                    anchor: a.st.node,
-                ))
-        elif a.kind == BOX
-            for op in a.sub
-                self.ops.push(moved(op, cx, top))
-            base := self.ops.len() - a.sub.len()
-            for b in a.sub_boxes
-                self.boxes.push(Box(
-                    node: b.node,
-                    x: b.x + cx,
-                    y: b.y + top,
-                    w: b.w,
-                    h: b.h,
-                    at: base + b.at,
-                ))
-            for hh in a.sub_hits
-                self.hits.push(Hit(
-                    x: hh.x + cx,
-                    y: hh.y + top,
-                    w: hh.w,
-                    h: hh.h,
-                    href: hh.href,
-                    node: hh.node,
-                    anchor: hh.anchor,
-                ))
-            if a.node >= 0 and inks
-                self.hits.push(Hit(
-                    x: cx,
-                    y: top,
-                    w: a.w,
-                    h: a.h,
-                    href: "",
-                    node: a.node,
-                    anchor: -1,
-                ))
-        elif a.kind == CONTROL and inks
-            cy := self.y + asc - a.h * 0.8
-            self.hits.push(Hit(x: cx, y: cy, w: a.w, h: a.h, href: "", node: a.node, anchor: -1))
-            self.ops.push(draw.Op.Rect(x: cx, y: cy, w: a.w, h: a.h, color: tint(a.edge, a.st)))
-            self.ops.push(draw.Op.Rect(
-                x: cx + 1.0,
-                y: cy + 1.0,
-                w: a.w - 2.0,
-                h: a.h - 2.0,
-                color: tint(a.fill, a.st),
-            ))
-            self.ops.push(draw.Op.Str(
-                x: cx + 6.0,
-                y: cy + (a.h - a.size) / 2.0 - 1.0,
-                text: a.text,
-                font: "sans",
-                size: a.size,
-                fg: tint(a.st.color, a.st),
-                bold: false,
-                italic: false,
-                underline: false,
-            ))
-        cx += a.w
+        self.atom_at(line[k], cx, top, asc)
+        cx += line[k].w
         k += 1
     ## An inline box's end edge closing the line counts in a measure, though
     ## it draws nothing.
@@ -2868,6 +2751,126 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         self.reach = fmax(self.reach, cx)
     self.y += asc + desc
     self.pend = 0.0
+
+## Draws the run of words and spaces of one look that starts at atom `k`
+## of `line`, at `cx` on a line box whose top is `top`; gives the index
+## after the run and the run's width.
+fn Ctx.run_at(mut self, line List[Atom], k int, cx float, top float)(int, float)
+    inks := inked(line[k].st)
+    mut text := line[k].text
+    mut run_w := line[k].w
+    mut j := k + 1
+    ## With letter or word spacing the host's spacing would be wrong:
+    ## each word is drawn at its own place.
+    spaced := line[k].st.ls != 0.0 or line[k].st.wsp != 0.0
+    while not spaced
+        and j < line.len()
+        and (line[j].kind == WORD or line[j].kind == SPACE)
+        and same_look(line[j].st, line[k].st)
+        and line[j].size == line[k].size
+        and line[j].st.ls == 0.0
+        and line[j].st.wsp == 0.0
+        text = "{text}{line[j].text}"
+        run_w += line[j].w
+        j += 1
+    if text.trim() != "" and inks
+        if not line[k].st.clear
+            self.ops.push(draw.Op.Str(
+                x: cx,
+                y: top + half_leading(line[k].h, line[k].st),
+                text: text.trim_end(),
+                font: font_of(line[k].st),
+                size: line[k].size,
+                fg: tint(line[k].st.color, line[k].st),
+                bold: line[k].st.bold,
+                italic: line[k].st.italic,
+                underline: line[k].st.underline,
+            ))
+        if line[k].st.href != ""
+            self.hits.push(Hit(
+                x: cx,
+                y: top,
+                w: run_w,
+                h: line[k].h,
+                href: line[k].st.href,
+                node: -1,
+                anchor: line[k].st.node,
+            ))
+    (j, run_w)
+
+## Draws atom `a` (a picture, box or control) at `cx` on a line box whose
+## top is `top` and baseline `asc` below it.
+fn Ctx.atom_at(mut self, a Atom, cx float, top float, asc float)
+    inks := inked(a.st)
+    if a.kind == IMAGE and inks
+        py := top
+        if a.src != ""
+            self.ops.push(draw.Op.Pic(
+                x: cx + a.ox + (a.cw - a.pw) / 2.0,
+                y: py + a.oy + (a.ch - a.ph) / 2.0,
+                w: a.pw,
+                h: a.ph,
+                src: a.src,
+            ))
+        elif a.text != ""
+            self.alt_in_box(a, cx, py)
+        if a.st.href != ""
+            self.hits.push(Hit(
+                x: cx,
+                y: py,
+                w: a.w,
+                h: a.h,
+                href: a.st.href,
+                node: -1,
+                anchor: a.st.node,
+            ))
+    elif a.kind == BOX
+        for op in a.sub
+            self.ops.push(moved(op, cx, top))
+        base := self.ops.len() - a.sub.len()
+        for b in a.sub_boxes
+            self.boxes.push(Box(
+                node: b.node,
+                x: b.x + cx,
+                y: b.y + top,
+                w: b.w,
+                h: b.h,
+                at: base + b.at,
+            ))
+        for hh in a.sub_hits
+            self.hits.push(Hit(
+                x: hh.x + cx,
+                y: hh.y + top,
+                w: hh.w,
+                h: hh.h,
+                href: hh.href,
+                node: hh.node,
+                anchor: hh.anchor,
+            ))
+        if a.node >= 0 and inks
+            self.hits.push(Hit(x: cx, y: top, w: a.w, h: a.h, href: "", node: a.node, anchor: -1))
+    elif a.kind == CONTROL and inks
+        cy := self.y + asc - a.h * 0.8
+        self.hits.push(Hit(x: cx, y: cy, w: a.w, h: a.h, href: "", node: a.node, anchor: -1))
+        self.ops.push(draw.Op.Rect(x: cx, y: cy, w: a.w, h: a.h, color: tint(a.edge, a.st)))
+        self.ops.push(draw.Op.Rect(
+            x: cx + 1.0,
+            y: cy + 1.0,
+            w: a.w - 2.0,
+            h: a.h - 2.0,
+            color: tint(a.fill, a.st),
+        ))
+        self.ops.push(draw.Op.Str(
+            x: cx + 6.0,
+            y: cy + (a.h - a.size) / 2.0 - 1.0,
+            text: a.text,
+            font: "sans",
+            size: a.size,
+            fg: tint(a.st.color, a.st),
+            bold: false,
+            italic: false,
+            underline: false,
+        ))
 
 ## The `alt` text of picture atom `a` that could not be drawn, inside its
 ## box at (`x`, `y`): wrapped to the box's width, and only the lines that
