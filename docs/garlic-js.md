@@ -875,6 +875,36 @@ division (std.bigint has no bit operations); `typeof name` looks the name up
 once. Under the VM (call2 2,180, unchanged): mkclos 9,868 to 6,055
 instructions per closure.
 
+**Lazy bodies** (2026-11-30, round 3). A page script of 16 KB or more
+(`LAZY_MIN`, `Preludes.script`) is parsed by `syntax.parse_lazy`: a function
+body is skipped token by token (`Parser.skip_body`, `js/syntax/lazy.ail`)
+and parsed on the function's first call (`syntax.ready_body`, from
+`Vm.ready` in the tree walker's call and frame set-up and from `bc_code`),
+then kept in its shared `FuncScope` for every copy. A skip reads a `/` as a
+regular expression or a division by the token before it (a `)` that closes
+an `if`, `while`, `for` or `with` head, a `}` that closes a block, and the
+words of `REGEX_AFTER` start one), keeps template `${}` nesting, notes a
+"use strict" directive, and records every name its tokens spell
+(`FuncScope.names`): an enclosing function's bytecode `Scan` takes those as
+the names the body may capture (`Scan.lazy_func`; `eval` among them refuses,
+as a direct eval would). A function in parentheses that are not a call's,
+or after `!`, is parsed at once, as browsers guess it is called at once; a
+lazily parsed body parses its nested functions with it, so no token is
+skipped twice. A bracket that closes the wrong opener, or a body that runs
+to the end, makes `parse_lazy` parse the whole source in full, for its
+error. Deviation: a syntax error inside a skipped body is thrown as a
+SyntaxError by the function's first call, not before the script runs.
+`GARLIC_LAZY_ALL=1` parses every script lazily (the run and page suites
+pass so); `testdata/run/lazy-*.js` always run lazily. On the YouTube replay
+41,149 bodies are skipped and 5,883 parsed later; parsing and the
+collection of its trees fell from 9.7 to 6.6 G instructions.
+
+Typed array elements read and written with a number key in compiled code
+skip the key text (`typed_of`, `Vm.view_index_get`, `Vm.view_index_set`);
+a byte-sized element is stored and read through the number cache, and a new
+buffer's bytes share one cached zero. Array `slice` and `indexOf` read an
+array's list in place.
+
 `js/testdata/bench/run.sh` times six pure-JS scripts (properties, calls,
 strings, arrays, Map and Set, loops) against Node's output.
 
