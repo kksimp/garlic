@@ -1293,13 +1293,17 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.ml_auto = true
+                b.ml = 0.0
             else
+                b.ml_auto = false
                 b.ml = length(v, size, avail) else b.ml
     for name in ["margin-right", "margin-inline-end", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.mr_auto = true
+                b.mr = 0.0
             else
+                b.mr_auto = false
                 b.mr = length(v, size, avail) else b.mr
     if v := cs.get("padding")
         p := sides(v, size, avail)
@@ -1721,6 +1725,10 @@ struct Ctx
     befores css.Sheet
     afters css.Sheet
     gens Map[int, Map[str, str]]
+    ## How many `extent` measures are open: an absolutely positioned box is
+    ## out of the flow and widens no shrink-to-fit measure (CSS 2.1
+    ## §10.3.5), so a measure lays none out.
+    measures int = 0
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -2773,6 +2781,16 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                         node: -1,
                         anchor: a.st.node,
                     ))
+            elif text.trim() != ""
+                ## Unpainted text (`visibility: hidden`, `opacity: 0`) still
+                ## takes its room: it counts in a shrink-to-fit measure.
+                self.reach = fmax(self.reach, cx + self.tw(
+                    text.trim_end(),
+                    a.size,
+                    a.st.bold,
+                    a.st.italic,
+                    font_of(a.st),
+                ))
             cx += run_w
             k = j
             continue
@@ -2853,6 +2871,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 italic: false,
                 underline: false,
             ))
+        if a.kind == IMAGE and not inks
+            self.reach = fmax(self.reach, cx + a.w)
         cx += a.w
         k += 1
     ## An inline box's end edge closing the line counts in a measure, though
@@ -4120,6 +4140,8 @@ fn Ctx.lower(mut self, o0 int, h0 int, dy float)
 ## Lays out the absolutely positioned children of `id` against the
 ## positioned ancestor's box, out of the flow.
 fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
+    if self.measures > 0
+        return
     for c in self.d.kids(id)
         if self.d.nodes[c].kind == Element and self.visible(c)
             cs := self.element_style(c)
@@ -4145,10 +4167,11 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             ## measure), at most the room `left` and `right` leave (CSS 2.1
             ## §10.3.7).
             room := ow - (bx.left else 0.0) - (bx.right else 0.0)
-            mut wide := if bw := bx.width then fmin(bw + bx.ml + bx.mr, ow) else fmax(
-                fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room),
-                0.0,
-            )
+            kw := content_keyword(cs.get("width") else "")
+            mut wide := if bw := bx.width then fmin(
+                bw + bx.ml + bx.mr,
+                ow,
+            ) else (if kw != "" then self.keyword_width(c, st, bx, kw, room) + bx.ml + bx.mr else fmax(fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room), 0.0))
             ## Both `left` and `right` with no `width` stretch the box between
             ## them.
             if bx.width == none
@@ -4180,6 +4203,27 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
                 self.lower(o0, h0, delta)
             self.y = y0
             self.pend = p0
+
+## `max-content`, `min-content` or `fit-content` for a `width` of that
+## keyword (or its prefixed form), else "".
+fn content_keyword(v str) str
+    t := v.trim().strip_prefix("-webkit-") else (v.trim().strip_prefix("-moz-") else v.trim())
+    if t == "max-content" or t == "min-content" or t == "fit-content"
+        return t
+    ""
+
+## The border-box width keyword `kw` (`content_keyword`) gives block `id`
+## with frame `bx` in a column `room` wide: its max-content or min-content
+## width, or for `fit-content` the max-content width capped at the room but
+## at least the min-content width (CSS Sizing 3 §3.2, §5.1).
+fn Ctx.keyword_width(mut self, id int, st St, bx Bx, kw str, room float) float
+    frame := 0.0 - bx.ml + bx.pr + bx.br + 0.5
+    if kw == "min-content"
+        return fmax(self.min_content(id, st) + frame, 0.0)
+    wide := fmax(self.max_content(id, st) + frame, 0.0)
+    if kw == "fit-content"
+        return fmin(wide, fmax(room, self.min_content(id, st) + frame))
+    wide
 
 ## The width node `id` takes when nothing makes it wrap: laid out once in a
 ## very wide column and measured, then taken back.
@@ -4234,7 +4278,9 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     first := self.first_y
     self.floats = []
     self.deferred = []
+    self.measures += 1
     self.block(id, st, 0.0, col)
+    self.measures -= 1
     self.first_base = fb0
     self.last_base = lb0
     self.clamp = c0
@@ -4433,6 +4479,10 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     mut inner_w := w - bx.ml - bx.mr
     mut left := x + bx.ml
     mut set_w := bx.width
+    if set_w == none and not measuring and forced_w < 0.0
+        kw := content_keyword(cs.get("width") else "")
+        if kw != ""
+            set_w = self.keyword_width(id, parent, bx, kw, inner_w)
     if m := bx.max_width
         if set_w == none
             if m < inner_w and not measuring
@@ -4757,6 +4807,17 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             top = self.first_y
         if outer_first >= 0.0
             self.first_y = outer_first
+        if positioned
+            ## A relative or sticky box with no frame still holds the
+            ## absolute boxes placed by `bottom` or a percentage `top`
+            ## (a menu's `top: 100%`).
+            self.ax = left
+            self.ay = top
+            self.aw = border_w
+            self.absolutes(id, st, true, fmax(self.y - top, 0.0))
+            self.ax = saved_ax
+            self.ay = saved_ay
+            self.aw = saved_aw
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -6919,7 +6980,17 @@ pub fn layout_kept(
             st.color = DARK_INK
             st.under = DARK_CANVAS
             c.canvas = DARK_CANVAS
-    c.block(0, st, 0.0, width)
+    ## A root with `scrollbar-gutter: stable` keeps room for a classic
+    ## scrollbar on the right whether the page scrolls or not (CSS Overflow 4
+    ## §3.1): Chromium's 15 px on Linux and Windows. The viewport units keep
+    ## the whole window (`view_w`).
+    mut col := width
+    if root := d.first("html")
+        col -= root_gutter(c.cascaded(root))
+    c.aw = col
+    c.page_w = col
+    c.col_w = col
+    c.block(0, st, 0.0, col)
     c.settle()
     kept = Cascades(key: key, fps: fps, cascades: c.cascades, styles: c.styles, calls: c.calls)
     Scene(
@@ -6932,6 +7003,18 @@ pub fn layout_kept(
         bits: c.svgs,
         wants: c.wants,
     )
+
+## The room `scrollbar-gutter` on the root `cs` keeps for a scrollbar:
+## 15 px for `stable` unless the root's overflow is hidden or visible-only
+## (a gutter is kept only where a scrollbar can be), else 0.
+fn root_gutter(cs Map[str, str]) float
+    v := cs.get("scrollbar-gutter") else return 0.0
+    if not v.contains("stable")
+        return 0.0
+    o := cs.get("overflow-y") else (cs.get("overflow") else "visible")
+    if o.contains("hidden") or o.contains("clip")
+        return 0.0
+    15.0
 
 ## Display list `ops` in paint order (CSS 2.1 Appendix E, simplified):
 ## in each stacking context its own operations, with the layers of
