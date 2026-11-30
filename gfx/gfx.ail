@@ -9383,6 +9383,67 @@ pub fn layout_cut(
                 ## variables and inherited values the style read are too.
                 if st := kept.styles.get(id)
                     start_styles[id] = st
+    base := base_style(all.book)
+    mut c := new_ctx(
+        d,
+        url,
+        width,
+        height,
+        all,
+        sizes,
+        meas,
+        editing,
+        start,
+        start_styles,
+        base,
+        cut,
+    )
+    ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
+    ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
+    ## the page is light, whatever the system's scheme. The root's cascade
+    ## is kept for the layout that follows.
+    mut st := base
+    if root := d.first("html")
+        c.root_px = c.root_font(root)
+        if c.used_dark(root)
+            st.color = DARK_INK
+            st.under = DARK_CANVAS
+            c.canvas = DARK_CANVAS
+    ## A root with `scrollbar-gutter: stable` keeps room for a classic
+    ## scrollbar on the right whether the page scrolls or not (CSS Overflow 4
+    ## §3.1): Chromium's 15 px on Linux and Windows. The viewport units keep
+    ## the whole window (`view_w`).
+    mut col := width
+    if root := d.first("html")
+        col -= root_gutter(c.cascaded(root))
+    c.aw = col
+    c.page_w = col
+    c.col_w = col
+    c.block(0, st, 0.0, col)
+    c.settle()
+    kept = Cascades(
+        key: key,
+        fps: fps,
+        subs,
+        cascades: c.cascades,
+        styles: c.styles,
+        calls: c.calls,
+    )
+    Scene(
+        ops: stacked(c.ops, c.layers),
+        hits: c.hits,
+        boxes: c.boxes,
+        height: c.y,
+        bg: c.canvas,
+        probes: c.probes,
+        bits: c.svgs,
+        wants: c.wants,
+        cut: c.stopped,
+    )
+
+## The text style a page starts from: 16 px, the browser's ink, the
+## sheet's font `book`.
+fn base_style(book ref fonts.Book) St
     mut base := St(
         color: INK,
         size: 16.0,
@@ -9409,10 +9470,28 @@ pub fn layout_cut(
         family: "",
         weight: 400,
         face: -1,
-        book: all.book,
+        book: book,
     )
     base.face = face_of(base)
-    mut c := Ctx(
+    base
+
+## A layout context for `d` in a window `width` by `height` with sheet
+## `all`, before anything is laid: `layout_cut` and `Styler` start here.
+fn new_ctx(
+    d html.Doc,
+    url str,
+    width float,
+    height float,
+    all css.Sheet,
+    sizes Map[str, List[int]],
+    meas Map[str, float],
+    editing int,
+    start Map[int, Map[str, str]],
+    start_styles Map[int, Map[str, str]],
+    base St,
+    cut float,
+) Ctx
+    Ctx(
         d,
         svgs: {},
         wants: [],
@@ -9483,48 +9562,6 @@ pub fn layout_cut(
         cut,
         root_px: 16.0,
         spaced_w: {},
-    )
-    ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
-    ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
-    ## the page is light, whatever the system's scheme. The root's cascade
-    ## is kept for the layout that follows.
-    mut st := base
-    if root := d.first("html")
-        c.root_px = c.root_font(root)
-        if c.used_dark(root)
-            st.color = DARK_INK
-            st.under = DARK_CANVAS
-            c.canvas = DARK_CANVAS
-    ## A root with `scrollbar-gutter: stable` keeps room for a classic
-    ## scrollbar on the right whether the page scrolls or not (CSS Overflow 4
-    ## §3.1): Chromium's 15 px on Linux and Windows. The viewport units keep
-    ## the whole window (`view_w`).
-    mut col := width
-    if root := d.first("html")
-        col -= root_gutter(c.cascaded(root))
-    c.aw = col
-    c.page_w = col
-    c.col_w = col
-    c.block(0, st, 0.0, col)
-    c.settle()
-    kept = Cascades(
-        key: key,
-        fps: fps,
-        subs,
-        cascades: c.cascades,
-        styles: c.styles,
-        calls: c.calls,
-    )
-    Scene(
-        ops: stacked(c.ops, c.layers),
-        hits: c.hits,
-        boxes: c.boxes,
-        height: c.y,
-        bg: c.canvas,
-        probes: c.probes,
-        bits: c.svgs,
-        wants: c.wants,
-        cut: c.stopped,
     )
 
 ## The room `scrollbar-gutter` on the root `cs` keeps for a scrollbar:
@@ -11262,3 +11299,151 @@ fn box_with_id(src str, width float, want str) List[float]
     ## sets the width of its shrink-to-fit column.
     src := "<body style='margin:0'><div id=s style='display:inline-block'><div style='max-width:700px;margin:0 16px 0 0'><p style='margin:0'>long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long</p></div></div></body>"
     assert_eq(box_with_id(src, 1280.0, "s")[2], 716.0)
+
+# ---- Computed styles for scripts -----------------------------------------------
+
+## A page's styles as its scripts read them (CSSOM §9, `getComputedStyle`):
+## each element's resolved values (`element_style`), the inherited ones it
+## does not set from its ancestors, every custom property in scope with
+## its `var()`s substituted, and `font-size` in pixels. Built on the first
+## question (`c`), so a page whose scripts never ask pays nothing.
+pub struct Styler
+    d html.Doc
+    url str
+    sheet css.Sheet
+    w float
+    h float
+    dark bool
+    c Ctx?
+    px Map[int, float]
+    done Map[int, Map[str, str]]
+
+## A `Styler` for `d` at `url` with its linked sheets `sheet`, in a window
+## `w` by `h` CSS pixels with a dark or light colour scheme.
+pub fn styler(d html.Doc, url str, sheet css.Sheet, w float, h float, dark bool) Styler
+    Styler(d, url, sheet, w, h, dark, c: none, px: {}, done: {})
+
+## The inherited properties a script reads that `Styler.computed` fills in
+## from an ancestor when the element sets none.
+SHOWN_INHERITED := [
+    "color",
+    "font-family",
+    "font-weight",
+    "font-style",
+    "line-height",
+    "text-align",
+    "text-transform",
+    "white-space",
+    "visibility",
+    "direction",
+    "letter-spacing",
+    "cursor",
+]
+
+## Element `id`'s computed values by property name, when it is an element
+## whose tag is `tag` (the script's tree may have moved on); else none.
+pub fn Styler.computed(mut self, id int, tag str) Map[str, str]
+    if id <= 0
+        or id >= self.d.nodes.len()
+        or self.d.nodes[id].kind != Element
+        or self.d.nodes[id].tag != tag
+        return Map[str, str]()
+    if got := self.done.get(id)
+        return got
+    if self.c == none
+        all := page_sheet(self.d, self.sheet, self.w, self.h, self.dark)
+        mut made := new_ctx(
+            self.d,
+            self.url,
+            self.w,
+            self.h,
+            all,
+            {},
+            {},
+            -1,
+            {},
+            {},
+            base_style(all.book),
+            -1.0,
+        )
+        if root := self.d.first("html")
+            made.root_px = made.root_font(root)
+        self.c = made
+    mut cx := self.c else return Map[str, str]()
+    self.c = none
+    mut out := cx.element_style(id)
+    ## Inherited values and custom properties, nearest ancestor first.
+    mut p := self.d.nodes[id].parent
+    mut guard := 0
+    while p > 0 and guard < 4096
+        guard += 1
+        if self.d.nodes[p].kind == Element
+            st := cx.element_style(p)
+            for k in SHOWN_INHERITED
+                if not out.contains(k)
+                    if v := st.get(k)
+                        out[k] = v
+        p = self.d.nodes[p].parent
+    mut q := id
+    guard = 0
+    owner := cx.var_owner_of(id)
+    while q > 0 and guard < 4096
+        guard += 1
+        if self.d.nodes[q].kind == Element
+            for k in cx.cascaded(q).keys()
+                if k.starts_with("--") and not out.contains(k)
+                    v := cx.var_value(owner, k) else ""
+                    if v != INVALID_VAR
+                        out[k] = v
+        q = self.d.nodes[q].parent
+    size := self.font_px(mut cx, id)
+    out["font-size"] = if size == size.floor() then "{size.to_int()}px" else "{size}px"
+    self.c = cx
+    self.done[id] = out
+    out
+
+## Element `id`'s font size in pixels, from its parent's (16 at the top):
+## the heading and `small` defaults, keywords, lengths and `inherit`.
+fn Styler.font_px(mut self, mut cx Ctx, id int) float
+    if id <= 0 or id >= self.d.nodes.len()
+        return 16.0
+    if got := self.px.get(id)
+        return got
+    up := self.font_px(mut cx, self.d.nodes[id].parent)
+    if self.d.nodes[id].kind != Element
+        return up
+    tag := self.d.nodes[id].tag
+    mut size := up
+    if m := HEADING_SIZE.get(tag)
+        size = up * m
+    elif tag == "small" or tag == "sup" or tag == "sub"
+        size = up * 0.83
+    if fs := cx.element_style(id).get("font-size")
+        t := fs.trim().to_lower()
+        if t == "inherit" or t == "unset"
+            size = up
+        elif t == "smaller" or t == "larger"
+            size = if t == "smaller" then up / 1.2 else up * 1.2
+        elif k := size_keyword(t)
+            size = k
+        elif x := length(fs, up, up)
+            size = x
+    self.px[id] = size
+    size
+
+@test fn styler_reads_sheet_values_and_inherited_font_size()
+    d := html.parse("<!DOCTYPE html><html><head><style>:root\{--nav: 17px} nav\{font-size:17px} p\{font-size:2em;color:red}</style></head><body><nav><a>x</a></nav><p><b>y</b></p></body></html>")
+    mut s := styler(d, "https://t.test/", css.parse("", 0), 1280.0, 800.0, false)
+    a := d.first("a") else
+        assert(false)
+        return
+    got := s.computed(a, "a")
+    assert(got.get("font-size") == "17px")
+    assert(got.get("--nav") == "17px")
+    b := d.first("b") else
+        assert(false)
+        return
+    gb := s.computed(b, "b")
+    assert(gb.get("font-size") == "32px")
+    assert(gb.get("color") == "red")
+    assert(s.computed(b, "i").len() == 0)
