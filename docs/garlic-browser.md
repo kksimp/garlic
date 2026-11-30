@@ -569,7 +569,14 @@ module lays the document out in CSS pixels, with no cells:
   `initial`, `unset` and `revert` work on every longhand (`initial` takes
   the property's initial value; `revert` leaves the tag's default). Border
   sides are cascaded per width, style and colour and joined again for the
-  layout.
+  layout. A registered custom property (`@property`) takes its
+  `initial-value` wherever it is not set (a `:where(:root)` declaration;
+  simplified: it inherits even with `inherits: false`), as Tailwind 4's
+  `border-style: var(--tw-border-style)` needs. A `scale()` keeps its
+  `transform-origin` point (keywords, lengths, percentages; the centre by
+  default). A block-level text field with a set `line-height` is that line
+  tall, plus Chromium's 1 px padding and 2 px border where the page sets
+  none.
 - **Blocks**: lists with markers, tables (CSS 2.1 §17.5.2.2 automatic
   layout: a cell grid with `colspan`/`rowspan`, column minimum and maximum
   widths measured by laying cells out at 1 px and unbounded, shrink-to-fit
