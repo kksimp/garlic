@@ -540,7 +540,9 @@ module lays the document out in CSS pixels, with no cells:
   `columns`, `list-style`) and the logical `*-block`/`*-inline` properties
   are split into physical longhands at parse, so the cascade picks a winner
   per longhand (a later `margin: 0` beats an earlier `margin-top`). A
-  shorthand with `var()` is split after substitution. `inherit`,
+  shorthand with `var()` is split after substitution. An element's custom
+  properties see each other whatever their order, and one in a reference
+  cycle is invalid, so a `var()` naming it takes its fallback. `inherit`,
   `initial`, `unset` and `revert` work on every longhand (`initial` takes
   the property's initial value; `revert` leaves the tag's default). Border
   sides are cascaded per width, style and colour and joined again for the
@@ -557,10 +559,11 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
-  stretch to the line and `min-height` sets a line's least height), grid
+  stretch to the line, `min-height` sets a line's least height, and a
+  row's `::before` and `::after` are items too), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
-  `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter), shrink-to-fit widths
+  `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter; with `grid-template-areas`, items without an area are auto-placed into the cells no item's area takes), a set length `height` that is exact (content overflows it), a `box-sizing: border-box` flex basis no smaller than its padding and border, shrink-to-fit widths
   (floats, inline-blocks, cells) that take `min-width` as a floor and stop
   at `max-width`, a `display: table` element with a `table-caption` child
   as wide as its other children, floats per block formatting context

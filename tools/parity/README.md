@@ -8,7 +8,8 @@ than Garlic's run turned hn from 100 into 34), scores the pair and prints one ro
 tools/parity/run.sh                      every site of sites.txt
 tools/parity/run.sh hn wiki-main         some; NAME=URL for any page
 tools/parity/run.sh --fixtures           fixtures/*.html, exits 1 under a floor of floor.txt
-tools/parity/run.sh --frozen [SITE...]   script-free copies (freeze.js) in PARITY_OUT/frozen/, made once
+tools/parity/run.sh --frozen [SITE...]   script-free copies (freeze.js) in PARITY_OUT/frozen/, made once,
+                                         served to both browsers from 127.0.0.1 (serve.py)
 tools/parity/run.sh --firefox [SITE...]  adds Firefox's row (NAME/fi), scored in Garlic's place
 tools/parity/run.sh --first-diff SITE [N]   the first N elements whose box diverges, document order
 python3 tools/parity/score.py --runs DIR...  median and half range over runs (PARITY_OUT directories)
@@ -17,6 +18,13 @@ python3 tools/parity/score.py --runs DIR...  median and half range over runs (PA
 Environment: `GARLIC` (a built binary), `PARITY_OUT` (`/tmp/parity`), `PARITY_SHOTS=0` (no window
 pictures: `look` is "-" and `parity` the mean of the other three), `PARITY_REUSE=1`, `PARITY_SCHEME=dark`,
 `PARITY_HEADLESS=1`, `PARITY_SO_WAIT=0` (below), `PARITY_MAX_Y` (6000).
+`PARITY_FROZEN=1` makes `--first-diff` use the frozen page.
+
+A frozen page keeps the webfonts Chromium loaded (`NAME.files/`), and its `@font-face` rules point at
+`__PARITY_ORIGIN__`, which `serve.py` replaces with its own origin. From `file://` Chromium refused
+every cross-origin font without CORS headers and fell back to another face (mdn's Inter, ddg's
+DuckSans), while Garlic loaded them; that cost mdn about 30 parity points. Pages frozen before
+2026-11-30 have no fonts kept: freeze them again.
 
 ## The reference
 

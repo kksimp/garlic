@@ -6,12 +6,15 @@
 #   tools/parity/run.sh --fixtures      every page of fixtures/ as fx-NAME, and
 #                                       exits 1 when a row is under its floor in floor.txt
 #   tools/parity/run.sh --frozen [SITE...]   the sites frozen (freeze.js: the DOM and CSS Chromium has
-#                                       after load, no scripts) into PARITY_OUT/frozen/NAME.html once,
-#                                       then scored from that file: layout alone, stable from run to run
+#                                       after load, no scripts, its webfonts kept) into PARITY_OUT/frozen/
+#                                       once, then scored from there: layout alone, stable from run to run.
+#                                       Both browsers load it from serve.py on 127.0.0.1, so the fonts load
+#                                       same-origin (from file:// Chromium drops cross-origin fonts)
 #   tools/parity/run.sh --firefox [SITE...]  also captures each site with Firefox and prints its row
 #                                       (NAME/fi) scored in Garlic's place: what a second real browser reaches
 #   tools/parity/run.sh --first-diff SITE [N]  captures SITE, runs Garlic, and prints the first N elements
-#                                       (document order) whose box diverges from Chromium's
+#                                       (document order) whose box diverges from Chromium's; with
+#                                       PARITY_FROZEN=1, of SITE's frozen page (frozen first if need be)
 # Each site is captured by Chromium and then loaded by Garlic straight after, so a live page is the
 # same page for both. Chromium runs headful under xvfb-run (headless gets bot walls); a capture whose
 # final status is 429 or 503, or that wrote nothing, is retried once. Rows whose reference is not the page (status not 200,
@@ -82,14 +85,21 @@ fi
 export PARITY_SCHEME="${PARITY_SCHEME:-light}"
 scheme=""; [ "$PARITY_SCHEME" = dark ] && scheme="--dark"
 export PARITY_GARLIC_SCHEME="${scheme:---light}"
-if [ "$mode" = --frozen ]; then
+if [ "$mode" = --frozen ] || { [ "$mode" = --first-diff ] && [ "${PARITY_FROZEN:-0}" = 1 ]; }; then
     mkdir -p "$out/frozen"
     for k in "${!sites[@]}"; do
         name="${sites[$k]%%=*}"; url="${sites[$k]#*=}"
         if [ ! -s "$out/frozen/$name.html" ]; then
             (cd "$here" && "${xv[@]}" node freeze.js "$name" "$url" "$out/frozen") 2>> "$out/errors.log"
         fi
-        sites[$k]="$name=file://$out/frozen/$name.html"
+    done
+    # One server for the run; its port is on its first line.
+    coproc SERVE { exec python3 "$here/serve.py" "$out/frozen"; }
+    trap 'kill "$SERVE_PID" 2>/dev/null' EXIT
+    read -r -t 10 port <&"${SERVE[0]}" || { echo "parity: serve.py did not start" >&2; exit 1; }
+    for k in "${!sites[@]}"; do
+        name="${sites[$k]%%=*}"
+        sites[$k]="$name=http://127.0.0.1:$port/$name.html"
     done
 fi
 if [ "$mode" = --firefox ]; then

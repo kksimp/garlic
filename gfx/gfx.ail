@@ -2272,6 +2272,48 @@ fn Ctx.cascaded(mut self, id int) Map[str, str]
     self.cascades[id] = r
     r
 
+## The value a custom property in a reference cycle computes to: `subst_at`
+## takes a `var()`'s fallback for it (CSS Variables 1 §2.3).
+INVALID_VAR := "<invalid custom property>"
+
+## Resolves the element's own custom property `k` from its declared values
+## `raw` into `own`, the ones it names first; one met again while being
+## resolved is in a cycle and becomes `INVALID_VAR`.
+fn Ctx.own_var(mut self, k str, raw Map[str, str], mut own Map[str, str], mut busy Set[str], up int)
+    if own.contains(k)
+        return
+    if busy.contains(k)
+        own[k] = INVALID_VAR
+        return
+    busy.add(k)
+    v := raw.get(k) else ""
+    for name in var_names(v)
+        if raw.contains(name)
+            self.own_var(name, raw, mut own, mut busy, up)
+    busy.remove(k)
+    if (own.get(k) else "") == INVALID_VAR
+        return
+    own[k] = self.subst_at(v, own, up)
+
+## The custom property names `v`'s `var()`s name, in order.
+fn var_names(v str) List[str]
+    mut out := List[str]()
+    cs := v.chars()
+    mut k := 0
+    while k + 4 <= cs.len()
+        if cs[k] == 'v' and cs[k + 1] == 'a' and cs[k + 2] == 'r' and cs[k + 3] == '('
+            mut j := k + 4
+            while j < cs.len() and cs[j] == ' '
+                j += 1
+            mut e := j
+            while e < cs.len() and cs[e] != ',' and cs[e] != ')' and cs[e] != ' '
+                e += 1
+            out.push(cs[j..e].join(""))
+            k = e
+        else
+            k += 1
+    out
+
 ## The key of custom property `name` declared on element `owner` in `var_vals`.
 fn var_key(owner int, name str) str
     "{owner}|{name}"
@@ -2287,10 +2329,18 @@ fn Ctx.var_owner_of(mut self, id int) int
     mut owner := up
     if self.d.nodes[id].kind == Element
         r := self.cascaded(id)
-        mut own := Map[str, str]()
+        ## Each value sees all of the element's own declarations, whatever
+        ## their order: substitution is at computed-value time, and a
+        ## property in a reference cycle is invalid (CSS Variables 1 §2.3,
+        ## §3), so a `var()` naming it takes its fallback.
+        mut raw := Map[str, str]()
         for k in r.keys()
             if k.starts_with("--")
-                own[k] = self.subst_at(r[k], own, up)
+                raw[k] = r[k]
+        mut own := Map[str, str]()
+        mut busy := Set[str]()
+        for k in raw.keys()
+            self.own_var(k, raw, mut own, mut busy, up)
         if own.len() > 0
             for k in own.keys()
                 self.var_vals[var_key(id, k)] = own[k]
@@ -2344,6 +2394,8 @@ fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
             val = mine
         elif found := self.var_value(owner, name)
             val = found
+        if val == INVALID_VAR
+            val = fallback
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
     out
 
@@ -4095,31 +4147,9 @@ fn Ctx.inline_kids(mut self, id int, st St, avail float)
 ## Pseudo 4 §2). A block one with no text (the clearfix idiom) draws
 ## nothing; one with text takes its own line.
 fn Ctx.generated(mut self, id int, which int, st St)
-    ## The sheets are read in place, never bound: a binding copies a
-    ## sheet's every rule.
-    if (if which == 0 then self.befores.rules.len() else self.afters.rules.len()) == 0
-        or self.d.nodes[id].kind != Element
-        return
-    key := 2 * id + which
-    if not self.gens.contains(key)
-        mut pcs := Map[str, str]()
-        owner := self.var_owner_of(id)
-        none_own := Map[str, str]()
-        r := if which == 0 then css.cascade_rules(
-            self.d,
-            id,
-            self.befores,
-            self.prep,
-        ) else css.cascade_rules(self.d, id, self.afters, self.prep)
-        for k in r.keys()
-            if not k.starts_with("--")
-                pcs[k] = rem_px(
-                    viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
-                    self.root_px,
-                )
-        self.gens[key] = pcs
     ## Most elements generate nothing: their values are not copied out.
-    if not self.gens[key].contains("content")
+    key := self.gen_fill(id, which)
+    if key < 0 or not self.gens[key].contains("content")
         return
     pcs := self.gens[key]
     content := pcs.get("content") else return
@@ -4169,6 +4199,119 @@ fn Ctx.generated(mut self, id int, which int, st St)
         mut end := atom_of(PAD, "", trail, line_px(pst), pst)
         end.glue = text != ""
         self.atoms.push(end)
+
+## The values element `id`'s `::before` (`which` 0) or `::after` (1) takes,
+## custom properties substituted; empty when no rule gives it any.
+fn Ctx.gen_style(mut self, id int, which int) Map[str, str]
+    key := self.gen_fill(id, which)
+    if key < 0
+        return Map[str, str]()
+    self.gens[key]
+
+## The key of `gen_style`'s values in `gens`, worked out once per layout;
+## -1 when the element has no such pseudo-element rules.
+fn Ctx.gen_fill(mut self, id int, which int) int
+    ## The sheets are read in place, never bound: a binding copies a
+    ## sheet's every rule.
+    if (if which == 0 then self.befores.rules.len() else self.afters.rules.len()) == 0
+        or id < 0
+        or self.d.nodes[id].kind != Element
+        return -1
+    key := 2 * id + which
+    if self.gens.contains(key)
+        return key
+    mut pcs := Map[str, str]()
+    owner := self.var_owner_of(id)
+    none_own := Map[str, str]()
+    r := if which == 0 then css.cascade_rules(
+        self.d,
+        id,
+        self.befores,
+        self.prep,
+    ) else css.cascade_rules(self.d, id, self.afters, self.prep)
+    for k in r.keys()
+        if not k.starts_with("--")
+            pcs[k] = rem_px(
+                viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+                self.root_px,
+            )
+    self.gens[key] = pcs
+    key
+
+## The flex item a container `id`'s `::before` (`which` 0) or `::after` (1)
+## is, as a negative id (`pseudo_of` reads it back), or 0 when it makes no
+## box in the flow (CSS Flexbox 1 §4: a generated box is an item too).
+fn Ctx.pseudo_item(mut self, id int, which int) int
+    pcs := self.gen_style(id, which)
+    content := pcs.get("content") else return 0
+    if content_text(content, self.d, id) == none
+        return 0
+    if (pcs.get("display") else "").trim() == "none" or hidden_box(pcs)
+        return 0
+    pos := (pcs.get("position") else "").trim()
+    if pos == "absolute" or pos == "fixed"
+        return 0
+    0 - (2 * id + which) - 1
+
+## The element and which pseudo-element (0 `::before`, 1 `::after`) the
+## negative item id `it` names (`Ctx.pseudo_item`).
+fn pseudo_of(it int)(int, int)
+    k := 0 - it - 1
+    (k / 2, k % 2)
+
+## The child items of row flex container `id` with its generated boxes:
+## `::before` first, `::after` last.
+fn Ctx.flex_items(mut self, id int) List[int]
+    mut out := List[int]()
+    b := self.pseudo_item(id, 0)
+    if b != 0
+        out.push(b)
+    out.extend(self.items(id))
+    a := self.pseudo_item(id, 1)
+    if a != 0
+        out.push(a)
+    out
+
+## Generated item `it` (`Ctx.pseudo_item`) laid out at `x`, `w` wide and
+## `h` tall when `h` >= 0: its background and its text, in style `parent`
+## of its element.
+fn Ctx.pseudo_block(mut self, it int, parent St, x float, w float, h float)
+    p := pseudo_of(it)
+    pcs := self.gen_style(p.0, p.1)
+    pst := text_style("", pcs, parent)
+    bx := box_of("", pcs, pst, w)
+    text := content_text(pcs.get("content") else "", self.d, p.0) else ""
+    top := self.y + bx.mt
+    self.y = top + bx.bt + bx.pt
+    o_text := self.ops.len()
+    if text != ""
+        self.add_text(text, pst)
+        self.flush(
+            x + bx.ml + bx.bl + bx.pl,
+            fmax(w - bx.ml - bx.mr - bx.bl - bx.br - bx.pl - bx.pr, 0.0),
+            pst.align,
+        )
+    self.y += bx.pb + bx.bb
+    mut tall := self.y - top
+    if hh := bx.height
+        tall = hh
+    if h >= 0.0
+        tall = h - bx.mt - bx.mb
+    if mh := bx.min_height
+        tall = fmax(tall, mh)
+    ## A masked one is an icon, drawn by the paint pass, not a filled box.
+    masked := pcs.contains("mask-image") or pcs.contains("-webkit-mask-image")
+    if bg := bx.bg
+        if inked(pst) and tall > 0.0 and not masked
+            self.ops.insert(o_text, draw.Op.Rect(
+                x: x + bx.ml,
+                y: top,
+                w: fmax(w - bx.ml - bx.mr, 0.0),
+                h: tall,
+                color: tint(bg, pst),
+            ))
+    self.y = top + tall + bx.mb
+    self.pend = 0.0
 
 ## The text of `content` value `v` on element `id` of `d` (CSS 2.1 §12.2):
 ## strings with their escapes, `attr()`, quotes, and `counter()` as the
@@ -5292,6 +5435,12 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.grid(id, st, cs, content_x, content_w)
     elif column_count(cs) > 1 and content_w < SHRINK_W
         self.columns(id, st, cs, content_x, content_w, column_count(cs))
+    elif (tag == "select" or tag == "input" or tag == "textarea") and bx.height == none
+        ## A block-level field is still its control: one line of its height
+        ## (ddg's `select { display: block }`, x's sign-in field had none).
+        if a := self.control_atom(id, st)
+            self.atoms.push(a)
+            self.flush(content_x, content_w, st.align)
     else
         self.children(id, st, content_x, content_w)
     if clamps
@@ -5313,7 +5462,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.settle()
         self.y += bx.pb + bx.bb
         if hh := bx.height
-            self.y = fmax(self.y, top + hh)
+            ## A set length is the height; what overflows it spills out
+            ## (CSS 2.1 §10.5, §11.1). A percentage, resolved or not, still
+            ## grows to its content.
+            if (cs.get("height") else "").contains("%")
+                self.y = fmax(self.y, top + hh)
+            else
+                self.y = top + hh
         if mh := bx.min_height
             self.y = fmax(self.y, top + mh)
         ## A box that cuts its overflow ends at its set height, and at most
@@ -5856,7 +6011,9 @@ fn Ctx.row_item(
     o0 := self.ops.len()
     h0 := self.hits.len()
     bstarts.push(self.boxes.len())
-    if self.d.nodes[item].kind == Text
+    if item < 0
+        self.pseudo_block(item, parent, x + at, w, h)
+    elif self.d.nodes[item].kind == Text
         self.add_text(self.d.nodes[item].text, parent)
         self.flush(x + at, w, parent.align)
     else
@@ -5872,7 +6029,7 @@ fn Ctx.row_item(
 ## -1 when it doesn't stretch: text, a set `height`, or an `auto` margin
 ## on the cross axis (CSS Flexbox 1 §9.4 step 11, §8.1).
 fn Ctx.stretch_to(mut self, item int, parent St, w float, tall float) float
-    if self.d.nodes[item].kind != Element
+    if item < 0 or self.d.nodes[item].kind != Element
         return -1.0
     cs := self.element_style(item)
     hv := (cs.get("height") else "auto").trim()
@@ -6085,7 +6242,10 @@ fn Ctx.flex_order(mut self, items List[int]) List[int]
     mut reordered := false
     for it in items
         mut o := 0
-        if self.d.nodes[it].kind == Element
+        if it < 0
+            p := pseudo_of(it)
+            o = (self.gen_style(p.0, p.1).get("order") else "0").trim().to_int() else 0
+        elif self.d.nodes[it].kind == Element
             o = (self.element_style(it).get("order") else "0").trim().to_int() else 0
         if o != 0
             reordered = true
@@ -6140,7 +6300,7 @@ fn Ctx.item_content(mut self, it int, st St, ib Bx) float
 ## by `flex-shrink` weighted by the base size; `justify-content` places the
 ## rest, `align-items` and `align-self` place items in the line.
 fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h float)
-    mut items := self.flex_order(self.items(id))
+    mut items := self.flex_order(self.flex_items(id))
     if flex_dir(cs) == "row-reverse"
         items = items.reversed()
     measuring := w >= SHRINK_W
@@ -6161,6 +6321,28 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     ## How many `auto` margins each item has before and after it.
     mut autos := List[(int, int)]()
     for it in items
+        if it < 0
+            ## A generated item: its set width, else its text's.
+            p := pseudo_of(it)
+            pcs := self.gen_style(p.0, p.1)
+            pst := text_style("", pcs, st)
+            pb := box_of("", pcs, pst, w)
+            frame := pb.ml + pb.mr + pb.bl + pb.br + pb.pl + pb.pr
+            text := content_text(pcs.get("content") else "", self.d, p.0) else ""
+            mut size := frame
+            if bw := pb.width
+                size = bw + pb.ml + pb.mr
+            elif text != ""
+                size += self.tw(text, pst.size, pst.bold, pst.italic, font_of(pst)) + 0.5
+            pfx := flex_of(pcs)
+            sizes.push(size)
+            los.push(if pb.width != none then size else 0.0)
+            his.push(1.0e12)
+            grows.push(if measuring then 0.0 else pfx.grow)
+            shrinks.push(pfx.shrink)
+            aligns.push(align_of((pcs.get("align-self") else "").trim(), align_items))
+            autos.push((if pb.ml_auto then 1 else 0, if pb.mr_auto then 1 else 0))
+            continue
         if self.d.nodes[it].kind == Text
             sizes.push(self.max_content(it, st))
             los.push(0.0)
@@ -6197,8 +6379,10 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             and not (measuring and fx.basis.ends_with("%"))
             basis = length(fx.basis, ist.size, w)
         if b0 := basis
-            ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
-            b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
+            ## `flex-basis` sizes the box `box-sizing` names, as `width` does;
+            ## a border box is never under its padding and border (`flex: 1`
+            ## is a 0% basis).
+            b := if ib.border_box then fmax(b0 - ib.bl - ib.br - ib.pl - ib.pr, 0.0) else b0
             if measuring
                 sizes.push(fmax(b + extra, self.item_content(it, st, ib)))
             else
@@ -7123,9 +7307,12 @@ fn Ctx.grid_areas(
         tracks.pop()
     while tracks.len() < ncols
         tracks.push(Track(kind: TRACK_FR, size: 1.0, lo: 0.0, hi: -1.0, give: false))
-    ## Each item's box: [row0, row1, col0, col1]; unplaced ones get new rows.
-    mut cells := List[List[int]]()
-    mut extra := areas.len()
+    ## Each item's start and span on both axes: a named area's cells, else
+    ## its own lines or auto placement into the cells no item's area takes
+    ## (CSS Grid 1 §8.5; mdn's footer leaves its `links` area to three
+    ## auto-placed lists).
+    mut cols := List[List[int]]()
+    mut rows := List[List[int]]()
     for it in items
         mut name := ""
         if self.d.nodes[it].kind == Element
@@ -7134,11 +7321,17 @@ fn Ctx.grid_areas(
                 ## `grid-row-start: name` and the like name an area too.
                 name = (self.element_style(it).get("grid-row-start") else "").trim().to_lower()
         b := if name != "" and not name.contains("/") then area_box(areas, name) else []
-        if b.len() == 0
-            cells.push([extra, extra, 0, ncols - 1])
-            extra += 1
+        if b.len() > 0
+            rows.push([b[0], b[1] - b[0] + 1])
+            cols.push([b[2], b[3] - b[2] + 1])
+        elif self.d.nodes[it].kind == Element
+            ics := self.element_style(it)
+            cols.push(grid_range(grid_lines(ics, "column"), ncols, false))
+            rows.push(grid_range(grid_lines(ics, "row"), areas.len(), true))
         else
-            cells.push(b)
+            cols.push([-1, 1])
+            rows.push([-1, 1])
+    cells := grid_place(cols, rows, ncols)
     self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs), areas.len())
 
 ## One cell of a table's grid: its node, first row and column, and how
@@ -9150,3 +9343,34 @@ fn box_with_id(src str, width float, want str) List[float]
         "t",
     )
     assert_near(f[2], t[2], 1.0)
+
+@test fn custom_properties_resolve_in_any_order_and_a_cycle_takes_the_fallback()
+    src := "<html><head><style>@layer base \{ :root \{ --page: calc(100dvh - var(--bottom)) } } :root \{ --bottom: 0px } .i \{ --size: var(--size, 20px) }</style></head><body style='margin:0'><div id=p style='min-height:var(--page)'>x</div><div id=v style='height:100dvh'></div><div id=i class=i style='width:var(--size, 30px);height:4px'></div></body></html>"
+    assert_near(box_with_id(src, 1000.0, "p")[3], box_with_id(src, 1000.0, "v")[3], 0.5)
+    assert_near(box_with_id(src, 1000.0, "i")[2], 30.0, 0.5)
+
+@test fn a_border_box_flex_basis_keeps_its_padding_and_a_set_height_is_exact()
+    src := "<body style='margin:0'><div style='display:flex'><div id=a style='box-sizing:border-box;flex:1;padding-left:52px'>x</div><div id=b style='flex:1'>y</div></div><div id=h style='height:24px'><div style='height:56px'>z</div></div><div id=n>n</div></body>"
+    a := box_with_id(src, 1000.0, "a")
+    b := box_with_id(src, 1000.0, "b")
+    assert_near(a[2] - b[2], 52.0, 0.5)
+    h := box_with_id(src, 1000.0, "h")
+    assert_near(h[3], 24.0, 0.5)
+    assert_near(box_with_id(src, 1000.0, "n")[1] - h[1], 24.0, 0.5)
+
+@test fn a_block_level_select_is_one_control_line_tall()
+    src := "<body style='margin:0'><div id=d><select style='display:block'><option>All Regions</option></select></div></body>"
+    assert(box_with_id(src, 1000.0, "d")[3] > 10.0)
+
+@test fn a_generated_box_is_a_flex_item_and_unclaimed_areas_take_auto_placed_items()
+    src := "<html><head><style>#b::after \{ content: ''; width: 20px; height: 20px } #g \{ display: grid; grid-template-areas: 'intro links links' 'socials links links'; grid-template-columns: 100px 100px 100px } #g dl \{ grid-row-end: span 2; margin: 0 }</style></head><body style='margin:0'><div id=b style='display:flex;column-gap:4px'><span id=t>Tab</span></div><div id=g><div id=i style='grid-area: intro'>i</div><dl id=l1><dt>a</dt></dl><dl id=l2><dt>b</dt></dl></div></body></html>"
+    t := box_with_id(src, 1000.0, "t")
+    b := box_with_id(src, 1000.0, "b")
+    assert_near(b[3], 20.0, 0.5)
+    assert(t[2] < 60.0)
+    i := box_with_id(src, 1000.0, "i")
+    l1 := box_with_id(src, 1000.0, "l1")
+    l2 := box_with_id(src, 1000.0, "l2")
+    assert_near(l1[0], 100.0, 0.5)
+    assert_near(l2[0], 200.0, 0.5)
+    assert_near(l1[1], i[1], 0.5)
