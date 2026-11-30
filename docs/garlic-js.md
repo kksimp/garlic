@@ -336,6 +336,21 @@ backtracker (`btregex.ail`). Each pattern is compiled once per engine and
 kept by "flags/source" (`Vm.rx`, up to 2,000), and its matcher is passed by
 `ref`, never copied; `lastIndex` stays on each RegExp object.
 
+The backtracker also runs first on the patterns std.regex can run: a
+std.regex search copies its compiled pattern, DFAs and all, which costs
+more than a short search. It gets a budget of `2000 + 4n` steps for `n`
+code units left; past it the search goes to std.regex, and a pattern that
+passes it four times stays there. It is not tried for the `u` and `v`
+flags, `\p`, or `i` on text beyond ASCII, where its case folding and
+classes differ. It searches the whole subject, so `^`, `$`, `\b` and
+lookbehind see what precedes `lastIndex` and `\r` ends a line under `m`;
+std.regex is given the text from `lastIndex` on and knows only `\n`.
+
+The backtracker keeps an undo trail of capture writes, not copies of the
+captures, at each backtrack point, and tries only the start positions whose
+code unit one of the program's leading instructions takes (`bt_leads`).
+Sticky (`y`) searches are run as global ones.
+
 **A script can't take the browser down.** A prototype cycle is a TypeError
 ("Cyclic __proto__ value"; `Reflect.setPrototypeOf` gives false). Calls in
 progress are limited to 4,000 (`MAX_DEPTH`), a native that calls back into
@@ -442,6 +457,10 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   them as the `value` and `checked` attributes, as its own form input does.
 - Layout isn't known to scripts: sizes and rectangles are 0, and
   `getComputedStyle` reads only the `style` attribute.
+- In Garlic, `getComputedStyle` gives the browser's resolved values
+  (`gfx.Styler`), then the inline style. Custom properties are not named
+  properties of the result, as in Chromium: `getPropertyValue("--x")`
+  asks the browser for that one (`Session.custom_styles`).
 - **Chrome's surface** (`vm/browser.ail`). Pages check that built-ins are
   real by calling them on the wrong object, reading their source, or
   comparing a frame's built-ins with the page's. So the window, document,
