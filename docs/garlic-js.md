@@ -960,6 +960,21 @@ pass so); `testdata/run/lazy-*.js` always run lazily. On the YouTube replay
 41,149 bodies are skipped and 5,883 parsed later; parsing and the
 collection of its trees fell from 9.7 to 6.6 G instructions.
 
+**Smaller trees** (2026-11-30, round 5). A node's position is one int,
+`syntax.Pos`, a distinct type packing line and column (`at`, `line_of`,
+`col_of`), not a struct block; the parser finds a position's offset from
+its lexer's line starts (`Lexer.offset_of`). The lexer keeps one string per
+distinct name (`Lexer.names`), shared by every node that spells it. A
+function's or class's source text and a skipped body are a `SrcText`: the
+script's one `Source` (its text, and its UTF-8 bytes when it is not ASCII)
+with byte offsets, so a function nested n deep no longer holds n copies of
+its text; `toString` slices it when called. The 9.8 MB YouTube bundle
+parsed in full: 2.9M to 1.9M live blocks, 222 to 188 MB, 0.83 to 0.80 s.
+Live heap at the end of the replays: Stack Overflow 751 to 657 MB, BBC
+News 443 to 378 MB. Not done: dropping a compiled function's body freed
+nothing measurable, since its parent's tree and the script cache
+(`Preludes.scripts`, about 30 MB on BBC News) still hold it.
+
 Typed array elements read and written with a number key in compiled code
 skip the key text (`typed_of`, `Vm.view_index_get`, `Vm.view_index_set`);
 a byte-sized element is stored and read through the number cache, and a new
