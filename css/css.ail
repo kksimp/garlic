@@ -101,6 +101,11 @@ pub struct Sheet
     ## (`prefers-color-scheme: dark`); the layout reads it for `light-dark()`
     ## and the canvas (CSS Color Adjust 1).
     pub dark bool
+    ## Shadow root -> the shadow root whose rules it uses. Roots whose
+    ## `<style>` elements are the same (a component's every instance) share
+    ## one parse: the rules are kept once, scoped to the first such root,
+    ## and every other root maps to it here (`document_sheet`).
+    pub shares Map[int, int] = {}
 
 ## Where the parser is: the media queries, layer and enclosing style
 ## rule's selector list ("" at the top level) of the rules it reads.
@@ -571,6 +576,7 @@ fn build(rules List[Rule], layers List[str]) Sheet
         layers,
         need: [],
         dark: false,
+        shares: {},
     )
     add_needs(mut s)
     for k in 0..s.rules.len()
@@ -652,6 +658,8 @@ pub fn append(mut a Sheet, b Sheet)
             layer: if r.layer >= 0 and r.layer < remap.len() then remap[r.layer] else r.layer,
             scope: r.scope,
         ))
+    for root in b.shares.keys()
+        a.shares[root] = b.shares[root]
     add_needs(mut a)
     for k in base..a.rules.len()
         file_rule(mut a, k)
@@ -1915,6 +1923,14 @@ INLINE_NORMAL := 1001000000000000000
 
 INLINE_IMPORTANT := 3003000000000000000
 
+## What a shadow tree's `:host` declaration moves by on its host: below every
+## normal declaration of the host's tree when normal, above every important
+## one (inline included) when important.
+CONTEXT_SHIFT := 2002000000000000000
+
+## Below every weight, so the first declaration of a property always lands.
+NO_WEIGHT := -4000000000000000000
+
 ## The cascaded value of each property Garlic uses on element `id`:
 ## matching rules by importance, layer, specificity and order, then the
 ## element's own `style` attribute (Cascade 5, simplified). Inherited
@@ -1930,8 +1946,8 @@ pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
     mut out := Map[str, str]()
     ## A rule applies in its own tree; a shadow tree's `:host` rules reach
     ## the host too (CSS Scoping 1 §3).
-    mine := d.tree_scope(id)
-    hosted := if d.shadows > 0 then d.nodes[id].shadow else -1
+    mine := scope_rules(sheet, d.tree_scope(id))
+    hosted := scope_rules(sheet, if d.shadows > 0 then d.nodes[id].shadow else -1)
     for k in candidates(d, m, id, sheet)
         if sheet.rules[k].scope != mine
             and not (hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector))
@@ -1947,18 +1963,32 @@ pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
         spec := sheet.rules[k].selector.specificity
         order := sheet.rules[k].order
         layer := sheet.rules[k].layer
+        ## A `:host` rule comes from the shadow tree, a context inside the
+        ## host's own: its normal declarations lose to the host's tree's and
+        ## its important ones win (Cascade 5, 6.1 "Context").
+        inner := sheet.rules[k].scope != mine
         for decl in sheet.rules[k].decls
-            weight := rule_weight(decl.important, layer, spec, order)
-            if weight >= (best.get(decl.name) else -1)
+            mut weight := rule_weight(decl.important, layer, spec, order)
+            if inner
+                weight = if decl.important then weight + CONTEXT_SHIFT else weight - CONTEXT_SHIFT
+            if weight >= (best.get(decl.name) else NO_WEIGHT)
                 best[decl.name] = weight
                 out[decl.name] = decl.value
     if inline := d.attr(id, "style")
         for decl in declarations(inline)
             own := if decl.important then INLINE_IMPORTANT else INLINE_NORMAL
-            if own >= (best.get(decl.name) else -1)
+            if own >= (best.get(decl.name) else NO_WEIGHT)
                 best[decl.name] = own
                 out[decl.name] = decl.value
     out
+
+## The scope whose rules apply in tree `scope` (a shadow root, or -1 for
+## the document): the root that shares its parse (`Sheet.shares`), else
+## itself.
+fn scope_rules(sheet Sheet, scope int) int
+    if scope < 0
+        return scope
+    sheet.shares.get(scope) else scope
 
 ## Whether selector `s` is about the shadow host: its last compound has
 ## `:host`.
@@ -1985,24 +2015,62 @@ fn mix(h int, t str) int
 pub fn document_sheet(d html.Doc) Sheet
     mut rules := List[Rule]()
     mut layers := List[str]()
-    for s in d.all("style")
-        sc := Nest(
-            media: (d.attr(s, "media") else "").trim(),
-            layer: -1,
-            layer_name: "",
-            parent: "",
-            start: 0,
-        )
-        from := rules.len()
-        rules_of(strip_comments(d.text(s)).chars(), sc, mut rules, mut layers)
-        ## Rules a script added with `sheet.insertRule` (js/vm/platform.ail).
-        if added := d.attr(s, "data-garlic-rules")
-            rules_of(added.chars(), sc, mut rules, mut layers)
+    mut shares := Map[int, int]()
+    ## The `<style>` elements of each shadow root, in document order.
+    mut per_root := Map[int, List[int]]()
+    styles := d.all("style")
+    mut scopes := List[int]()
+    for s in styles
         scope := d.tree_scope(s)
+        scopes.push(scope)
         if scope >= 0
+            if not per_root.contains(scope)
+                per_root[scope] = []
+            per_root.push(scope, s)
+    ## A root whose `<style>` elements match an earlier root's (same media,
+    ## text and inserted rules, in order) uses that root's rules: a
+    ## component's thousand instances parse and index its sheet once. The
+    ## rules of the others go where their `<style>` elements are.
+    mut first := Map[str, int]()
+    for n in 0..styles.len()
+        root := scopes[n]
+        if root >= 0 and per_root[root][0] == styles[n]
+            mut key := List[str]()
+            for s in per_root[root]
+                key.push(d.attr(s, "media") else "")
+                key.push(d.text(s))
+                key.push(d.attr(s, "data-garlic-rules") else "")
+            joined := key.join("\u{0}")
+            if had := first.get(joined)
+                shares[root] = had
+            else
+                first[joined] = root
+    for n in 0..styles.len()
+        root := scopes[n]
+        if root >= 0 and shares.contains(root)
+            continue
+        from := rules.len()
+        style_rules(d, styles[n], mut rules, mut layers)
+        if root >= 0
             for k in from..rules.len()
-                rules[k].scope = scope
-    build(rules, layers)
+                rules[k].scope = root
+    mut out := build(rules, layers)
+    out.shares = shares
+    out
+
+## Appends the rules of `<style>` element `s` to `rules`: its text, then the
+## rules a script added with `sheet.insertRule` (js/vm/platform.ail).
+fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
+    sc := Nest(
+        media: (d.attr(s, "media") else "").trim(),
+        layer: -1,
+        layer_name: "",
+        parent: "",
+        start: 0,
+    )
+    rules_of(strip_comments(d.text(s)).chars(), sc, mut rules, mut layers)
+    if added := d.attr(s, "data-garlic-rules")
+        rules_of(added.chars(), sc, mut rules, mut layers)
 
 ## Tests: run with `ail test garlic.ail` (this module's `@test` functions
 ## are picked up with the program's).
@@ -2210,3 +2278,29 @@ pub fn document_sheet(d html.Doc) Sheet
     assert_eq(cascade(d, dark, sheet)["color"], "red")
     assert_eq(cascade(d, h, sheet)["color"], "green")
     assert_eq(cascade(d, h, sheet)["display"], "block")
+
+@test fn css_shadow_roots_with_the_same_styles_share_one_parse()
+    comp := "<template shadowrootmode=open><style>p \{ color: red } :host \{ color: green }</style><p>in</p></template>"
+    other := "<template shadowrootmode=open><style>p \{ color: blue }</style><p>in</p></template>"
+    mut d := html.parse("<div>{comp}</div><div>{comp}</div><div>{other}</div><p>out</p>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    assert_eq(sheet.rules.len(), 3)
+    hosts := d.all("div")
+    for n in 0..2
+        assert_eq(cascade(d, hosts[n], sheet)["color"], "green")
+        inner := d.nodes[d.nodes[hosts[n]].shadow].children[1]
+        assert_eq(cascade(d, inner, sheet)["color"], "red")
+    third := d.nodes[d.nodes[hosts[2]].shadow].children[1]
+    assert_eq(cascade(d, third, sheet)["color"], "blue")
+    assert(cascade(d, hosts[2], sheet).get("color") == none)
+    outside := d.all("p")
+    assert(cascade(d, outside[outside.len() - 1], sheet).get("color") == none)
+
+@test fn css_the_hosts_tree_wins_over_host_rules_unless_they_are_important()
+    mut d := html.parse("<style>#h \{ color: blue; display: inline }</style><div id=h><template shadowrootmode=open><style>:host(#h) \{ color: green; margin: 0 } :host \{ display: flex !important }</style><p>in</p></template></div>")
+    d.declarative_shadows()
+    got := cascade(d, d.first("div")?, document_sheet(d))
+    assert_eq(got["color"], "blue")
+    assert_eq(got["margin-top"], "0")
+    assert_eq(got["display"], "flex")
