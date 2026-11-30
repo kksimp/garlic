@@ -15,6 +15,8 @@ use std.net
 use std.net.jar
 use std.fs
 use std.app
+use std.compress
+use std.hash
 use html
 use page
 use image
@@ -159,11 +161,11 @@ fn add_data_picture(src str, mut sizes Map[str, List[int]], mut bits Map[str, Bi
 ## screen) within the rasteriser's limit.
 fn keep_picture(raw bytes, key str, mut sizes Map[str, List[int]], mut bits Map[str, Bitmap])
     if is_svg(raw)
-        d := html.parse(svg_text(raw))
+        mut d := html.parse(svg_text(raw))
         root := d.first("svg") else
             sizes[key] = [0, 0]
             return
-        size := svg.size_of(d, root)
+        size := file_view(mut d, root)
         sizes[key] = [size[0], size[1], 1]
         area := (size[0] * size[1]).to_float()
         f := (SVG_PIXELS.to_float() / area).sqrt().min(2.0)
@@ -175,8 +177,57 @@ fn keep_picture(raw bytes, key str, mut sizes Map[str, List[int]], mut bits Map[
     size := image.dims(raw)
     sizes[key] = size
     if size[0] * size[1] <= MAX_PIXELS
-        img := image.decode(raw) else return
+        img := image.decode(raw) else image.decode(repaired_png(raw) else b"") else return
         bits[key] = Bitmap(w: img.width, h: img.height, data: img.pixels.base64(), svg: "")
+
+## PNG `raw` rebuilt with its checksums made right, for a picture
+## `image.decode` refuses: every chunk's CRC-32 computed again, and its
+## image data inflated without the zlib check and compressed again, as
+## browsers read it (Chromium draws the fixture's light green square, whose
+## IDAT fails both). None when `raw` is not a PNG or its data does not
+## inflate.
+pub fn repaired_png(raw bytes) bytes?
+    if raw.len() < 8 or raw[0..8] != PNG_SIGNATURE
+        return none
+    mut head := List[(str, bytes)]()
+    mut z := List[u8]()
+    mut pos := 8
+    while pos + 12 <= raw.len()
+        size := raw.u32_be(pos)
+        if size < 0 or pos + 12 + size > raw.len()
+            return none
+        kind := raw[pos + 4..pos + 8].text()
+        body := raw[pos + 8..pos + 8 + size]
+        if kind == "IDAT"
+            z.push_bytes(body)
+        elif kind == "IEND"
+            break
+        elif z.len() == 0
+            head.push((kind, body))
+        pos += 12 + size
+    if z.len() < 6
+        return none
+    ## The two-byte zlib header and the four-byte Adler-32 left out: the
+    ## raw deflate data between them.
+    stream := bytes.from_list(z)
+    pixels := compress.inflate(stream[2..stream.len() - 4]) else return none
+    mut out := List[u8]()
+    out.push_bytes(PNG_SIGNATURE)
+    for c in head
+        put_chunk(mut out, c.0, c.1)
+    put_chunk(mut out, "IDAT", compress.zlib(pixels))
+    put_chunk(mut out, "IEND", bytes.from_list(List[u8]()))
+    bytes.from_list(out)
+
+PNG_SIGNATURE := b"\x89PNG\r\n\x1a\n"
+
+## Adds chunk `kind` with `body` and its CRC-32 to PNG bytes `out`.
+fn put_chunk(mut out List[u8], kind str, body bytes)
+    tag := kind.to_bytes()
+    out.push_u32_be(body.len())
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    out.push_u32_be(hash.crc32(tag + body))
 
 ## The key of the SVG file `at` drawn `w` by `h` pixels (at most
 ## `SVG_PIXELS`, keeping the shape): an SVG `<img>` is drawn at the size it
@@ -230,13 +281,24 @@ fn derive_svg(key str, rest str, mut sizes Map[str, List[int]], mut bits Map[str
     base := bits.get(at) else return false
     if base.svg == ""
         return false
-    d := html.parse(base.svg)
+    mut d := html.parse(base.svg)
     root := d.first("svg") else return false
+    file_view(mut d, root)
     bm := svg_render(d, root, w, h, 0) else return false
     bits[key] = bm
     if size := sizes.get(at)
         sizes[key] = size
     true
+
+## The size of SVG file `d` (root `root`), and its user space set to it
+## when it has no `viewBox`: a picture's drawing scales with the size it
+## is shown at (SVG 2 §8.2; the fixture's `width=100 height=50` file
+## drawn at twice that filled only its top-left quarter).
+fn file_view(mut d html.Doc, root int) List[int]
+    size := svg.size_of(d, root)
+    if d.attr(root, "viewBox") == none and size[0] > 0 and size[1] > 0
+        d.set_attr(root, "viewBox", "0 0 {size[0]} {size[1]}")
+    size
 
 ## RGBA pixels `px` with every colour set to `ink` (`0xRRGGBB`), keeping
 ## their alpha.
@@ -901,6 +963,42 @@ fn feature_matches(f str, viewport float) bool
         assert(false)
         return
     assert_eq([big[0].to_int(), big[3].to_int(), big[39 * 4 + 3].to_int()], [255, 255, 0])
+
+@test fn an_svg_file_with_no_viewbox_scales_to_the_size_it_is_shown()
+    raw := "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='5'><rect width='10' height='5' fill='green'/></svg>".to_bytes()
+    mut sizes := Map[str, List[int]]()
+    mut bits := Map[str, Bitmap]()
+    keep_picture(raw, "g.svg", mut sizes, mut bits)
+    assert_eq(sizes["g.svg"], [10, 5, 1])
+    key := svg_key("g.svg", 20, 10)
+    assert(derive(key, mut sizes, mut bits))
+    px := bytes.from_base64(bits[key].data) else
+        assert(false)
+        return
+    # the far corner is drawn too, not only the top-left quarter
+    assert_eq(px[(9 * 20 + 19) * 4 + 3].to_int(), 255)
+
+@test fn a_png_with_wrong_checksums_is_drawn_as_browsers_do()
+    ## The fixture's 10 x 10 light green square: its IDAT fails its CRC-32
+    ## and its zlib Adler-32.
+    raw := data_image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC") else
+        assert(false)
+        return
+    assert(image.decode(raw) == none)
+    fixed := repaired_png(raw) else
+        assert(false)
+        return
+    img := image.decode(fixed) else
+        assert(false)
+        return
+    assert_eq((img.width, img.height), (10, 10))
+    ## Green at half opacity, every pixel.
+    assert_eq(
+        [img.pixels[0].to_int(), img.pixels[1].to_int(), img.pixels[3].to_int()],
+        [0, 255, 127],
+    )
+    assert_eq(img.pixels[399].to_int(), 127)
+    assert(repaired_png(b"\x89PNG\r\n\x1a\n\x00") == none)
 
 ## A `data:` SVG of `w` by `h`.
 fn sized_svg(w int, h int) str

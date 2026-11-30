@@ -46,6 +46,8 @@ xvfb-run -a -s "-screen 0 ${w}x$((h + chrome_h + 6))x24 -nolisten tcp" bash -c '
   for i in $(seq 1 "${PARITY_WAIT:-40}"); do
     sleep 1
     import -window root "$tmp/s.png" 2>/dev/null || continue
+    # A wholly black screen is no window yet (or none any more), never a page: wait on.
+    [ "$(convert "$tmp/s.png" -format "%[fx:maxima]" info: 2>/dev/null)" = 0 ] && { same=0; prev=""; continue; }
     cur="$(md5sum < "$tmp/s.png")"
     if [ "$cur" = "$prev" ] && { [ "$loaded" = 1 ] || [ "$i" -ge 5 ]; }; then same=$((same + 1)); else same=0; fi
     [ "$same" -ge "$need" ] && break
