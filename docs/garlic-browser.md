@@ -146,8 +146,10 @@ way the editor's screen does (ADR 0181).
   style sheets fetched, its scripts sent to the background fetch, and it is
   laid out with `<noscript>` hidden: this frame is the first paint (the
   first page of a window waits for the host's page size, not laid out
-  first at a guessed one; the pixel window lays the text cells out only in
-  (5)); (2) its scripts come from the background (the step waits for the
+  first at a guessed one, and lays out only the page's top, two windows
+  deep, with the rest laid out at the next update (`gfx.layout_cut`); the
+  pixel window lays the text cells out only in (5)); each sheet is parsed
+  once per load and its `@font-face` rules read once; (2) its scripts come from the background (the step waits for the
   `fetched` event, not blocking the window), its modules are fetched and
   its engine started; (3) its load runs in slices of about 40 ms
   (`SCRIPT_SLICE_MS`); (4) what its scripts asked for (`fetch` and
@@ -484,7 +486,9 @@ module lays the document out in CSS pixels, with no cells:
   CJK). TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
-  side by side (24 at most, once per address) and read from TTF/OTF, WOFF
+  side by side (24 at most, once per address; in the window in the
+  background, so the first frame does not wait: the page is laid out again
+  in them when they arrive) and read from TTF/OTF, WOFF
   (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
