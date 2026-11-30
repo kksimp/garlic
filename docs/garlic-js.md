@@ -110,7 +110,7 @@ budget of 1 s of virtual time, 50,000,000 steps and 10 s of running time
 recorded time when a load is recorded or replayed, `tools/jsbench.sh`). Their changes are replayed into Garlic's tree. A classic script a
 script inserts (`fetch-script`, `Outcome.missing`) is fetched by the browser
 and run with `Session.script`, which fires `load` or `error` on its element;
-up to 64 per round, not counted against the 32 `fetch` replies. Once the
+up to 64 per round, not counted against the 256 `fetch` replies. Once the
 page has loaded, its timers run once a second and the page is laid out
 again only when they changed the tree. A navigation a
 script asks for, or else a `<meta http-equiv=refresh>` outside `<noscript>`,
@@ -355,6 +355,14 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   and make the engine's per-node script objects live in Garlic's types;
   and diffing the trees after scripts ran, which loses order and node
   identity.
+- **`document.all`** is one `HTMLAllCollection` with [[IsHTMLDDA]]
+  (ECMA-262 §B.3.6, an `ObjExtra.dda` flag read by `type_of`, `truthy`
+  and `loose_eq`): `typeof` says `"undefined"`, it is falsy and `== null`,
+  yet it is an object. Its `length`, `item` and `namedItem` read the tree
+  when called; it has no index properties. Polymer-resin's sanitizer keeps
+  a value as it is when `!v && v !== document.all`; with `document.all`
+  undefined, every undefined binding was "sanitized" to `zClosurez`, and
+  YouTube's side-menu icons stayed `hidden`.
 - **Custom elements upgrade.** `customElements.define` upgrades the
   elements of that name already in the page; `createElement` and
   insertion upgrade new ones. An upgrade runs the class constructor with
@@ -397,7 +405,11 @@ arrays yet) are a RangeError, not an out-of-memory trap.
   keeps its bytes (`_bytes`, a Uint8Array; `_text` decodes them as UTF-8), so
   `arrayBuffer`, `slice`, `FileReader` and `Response.blob/arrayBuffer/bytes`
   round-trip any byte. `fetch("data:...")` is answered in the engine
-  (base64 or percent-encoded, RFC 2397) with no host request.
+  (base64 or percent-encoded, RFC 2397) with no host request. A Blob's
+  string, buffer and view parts and a base64 body become bytes in one
+  native call each (`__partsBytes`, `__binBytes`, taken by the preludes
+  and deleted from `window`): YouTube makes Blobs of 34,000 one-character
+  strings, which cost 750,000 steps a load in script.
   `createImageBitmap(blob)` asks `__imageDims` (`image.dims`, the header's
   size) and resolves an `ImageBitmap`; unknown bytes reject
   `InvalidStateError`. It reads sizes only, not pixels: PNG, JPEG, GIF and
