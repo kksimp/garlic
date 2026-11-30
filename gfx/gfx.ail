@@ -1729,6 +1729,8 @@ struct Ctx
     ## out of the flow and widens no shrink-to-fit measure (CSS 2.1
     ## §10.3.5), so a measure lays none out.
     measures int = 0
+    ## The node `extent` measures: its callers add its own right frame.
+    measured int = -1
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -2774,6 +2776,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         if a.kind == WORD or a.kind == SPACE
             mut text := a.text
             mut run_w := a.w
+            ## Up to the end of the run's last word (not its trailing space).
+            mut ink_w := if a.kind == WORD then a.w else 0.0
             mut j := k + 1
             ## With letter or word spacing the host's spacing would be wrong:
             ## each word is drawn at its own place.
@@ -2787,6 +2791,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 and line[j].st.wsp == 0.0
                 text = "{text}{line[j].text}"
                 run_w += line[j].w
+                if line[j].kind == WORD
+                    ink_w = run_w
                 j += 1
             if text.trim() != "" and inks
                 if not a.st.clear
@@ -2811,16 +2817,10 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                         node: -1,
                         anchor: a.st.node,
                     ))
-            elif text.trim() != ""
-                ## Unpainted text (`visibility: hidden`, `opacity: 0`) still
-                ## takes its room: it counts in a shrink-to-fit measure.
-                self.reach = fmax(self.reach, cx + self.tw(
-                    text.trim_end(),
-                    a.size,
-                    a.st.bold,
-                    a.st.italic,
-                    font_of(a.st),
-                ))
+            ## A measure takes the room the line gave the words, painted or
+            ## not (`visibility: hidden`): the sum of the words' widths, which
+            ## the line breaks by, can pass the run's own width.
+            self.reach = fmax(self.reach, cx + ink_w)
             cx += run_w
             k = j
             continue
@@ -4309,7 +4309,10 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     self.floats = []
     self.deferred = []
     self.measures += 1
+    measured0 := self.measured
+    self.measured = id
     self.block(id, st, 0.0, col)
+    self.measured = measured0
     self.measures -= 1
     self.first_base = fb0
     self.last_base = lb0
@@ -4506,6 +4509,16 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         x = spot.0
         w = spot.1
     measuring := w >= SHRINK_W
+    ## In a measure, a box of no set width ends its content's right edge
+    ## past its own right padding and border.
+    framed := self.measures > 0
+        and id != self.measured
+        and bx.width == none
+        and bx.pr + bx.br + bx.mr > 0.0
+    outer_reach := self.reach
+    o_start := self.ops.len()
+    if framed
+        self.reach = 0.0
     mut inner_w := w - bx.ml - bx.mr
     mut left := x + bx.ml
     mut set_w := bx.width
@@ -4848,6 +4861,9 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.ax = saved_ax
             self.ay = saved_ay
             self.aw = saved_aw
+    if framed
+        inner := fmax(self.reach, self.ops_right(o_start))
+        self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -4862,6 +4878,25 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 self.canvas = bg
     if positioned or tf.4
         self.placed(id, cs, bx, tf, left, top, border_w, o_box, h_box, b_box, measuring)
+
+## The right edge of what operations from `o0` on draw, short of the
+## far side of a measuring column (as `Ctx.extent` reads them, without its
+## clips).
+fn Ctx.ops_right(mut self, o0 int) float
+    mut r := 0.0
+    for k in o0..self.ops.len()
+        match self.ops[k]
+            Rect(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, x + w) else r
+            Str(x, _, t, font, size, _, bold, italic, _) => r = if x < SHRINK_W then fmax(
+                r,
+                x
+                    + (if self.sheet.book.on then run_width(self.sheet.book, t, size, bold, italic, font) else text_width(t, size, bold, false)),
+            ) else r
+            Pic(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, x + w) else r
+            Clip(_, _, _, _) => r = r
+            Unclip => r = r
+            Text(_, _, _, _, _, _, _) => r = r
+    r
 
 ## Moves box `id`, laid out at (`left`, `top`) `border_w` wide with its
 ## operations, links and element boxes from `o0`, `h0` and `b0` on, by its
