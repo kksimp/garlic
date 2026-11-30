@@ -1378,16 +1378,20 @@ fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
     for name in ["margin-bottom", "margin-block-end", "margin-block"]
         if v := cs.get(name)
             b.mb = length(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mb)
+    ## An `auto` side margin is 0 until free space is shared out (CSS 2.1
+    ## §10.3.3), not the tag's default (`body`'s 8px).
     for name in ["margin-left", "margin-inline-start", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.ml_auto = true
+                b.ml = 0.0
             else
                 b.ml = length(v, size, avail) else b.ml
     for name in ["margin-right", "margin-inline-end", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.mr_auto = true
+                b.mr = 0.0
             else
                 b.mr = length(v, size, avail) else b.mr
     if v := cs.get("padding")
@@ -1818,6 +1822,12 @@ struct Ctx
     ## of flow, they widen no ancestor (CSS Sizing 3 §5.2).
     measuring int
     outs List[int]
+    ## While measuring, the right edge of what the lines laid out since the
+    ## current block began take, drawn or not (`visibility: hidden` text
+    ## takes its room), and the node `extent` measures: its own right
+    ## margin is its callers' to add.
+    ink_r float
+    measure_root int
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -3008,6 +3018,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     ## it draws nothing.
     if line[line.len() - 1].kind == PAD
         self.reach = fmax(self.reach, cx)
+    if self.measuring > 0 and cx < SHRINK_W
+        self.ink_r = fmax(self.ink_r, cx)
     self.y += asc + desc
     self.pend = 0.0
 
@@ -3928,7 +3940,10 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     self.y = 0.0
     self.pend = 0.0
     self.marker = ""
+    ## Laid out apart: its line takes its width (`emit`).
+    ink0 := self.ink_r
     self.block(id, parent, 0.0, wide)
+    self.ink_r = ink0
     self.settle()
     h := self.y
     mut a := atom_of(BOX, "", wide, h, st)
@@ -4332,9 +4347,11 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             h0 := self.hits.len()
             self.pend = 0.0
             reach0 := self.reach
+            ink0 := self.ink_r
             self.block(c, st, at, wide)
             if self.measuring > 0
                 self.reach = reach0
+                self.ink_r = ink0
                 ## The boxes inside this one are in its range.
                 while self.outs.len() >= 2 and self.outs[self.outs.len() - 2] >= o0
                     self.outs.pop()
@@ -4406,7 +4423,14 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     self.deferred = []
     a0 := self.outs.len()
     self.measuring += 1
+    root0 := self.measure_root
+    ink0 := self.ink_r
+    self.measure_root = id
+    self.ink_r = -1.0e12
     self.block(id, st, 0.0, col)
+    inked_r := self.ink_r
+    self.ink_r = ink0
+    self.measure_root = root0
     self.measuring -= 1
     self.first_base = fb0
     self.last_base = lb0
@@ -4449,6 +4473,11 @@ fn Ctx.extent(mut self, id int, st St, col float) float
             Unclip => if edges.len() > 0
                 edges.pop()
             Text(_, _, _, _, _, _, _) => extent = extent
+    ## The boxes' own right edges, when the layout recorded any (`block`):
+    ## padding that draws nothing and negative margins count, as in the
+    ## outer max-content widths of CSS Sizing 3 §5.1.
+    if inked_r > -1.0e11
+        extent = inked_r
     self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
@@ -4756,6 +4785,10 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     clamps := display.trim().ends_with("-webkit-box") and line_clamp(cs) > 0
     if clamps
         self.clamp = line_clamp(cs)
+    ## While measuring, this box's right edge: its set width, else what its
+    ## lines take plus its right padding, border and margin.
+    ink_out := self.ink_r
+    self.ink_r = -1.0e12
     ## The height this box's children resolve percentages against.
     cb_h0 := self.cb_h
     ## The document's is the viewport's (the initial containing block).
@@ -4775,16 +4808,17 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.table(id, st, content_x, content_w)
     elif FLOW_FLEX.contains(display)
         inner_h := (bx.height else 0.0) - bx.pt - bx.pb - bx.bt - bx.bb
+        ## A single-line row's line is as tall as the container, and a
+        ## column's items share its height; its `min-height` counts (CSS
+        ## Flexbox 1 §9.4 step 8, 15; §9.7).
+        mut line_h := inner_h
+        if bx.height == none and not flex_wraps(cs)
+            if mh := bx.min_height
+                line_h = fmax(line_h, mh - bx.pt - bx.pb - bx.bt - bx.bb)
         if flex_dir(cs).starts_with("row")
-            ## A single-line container's line is as tall as the container,
-            ## whose `min-height` counts (CSS Flexbox 1 §9.4 step 8, 15).
-            mut line_h := inner_h
-            if bx.height == none and not flex_wraps(cs)
-                if mh := bx.min_height
-                    line_h = fmax(line_h, mh - bx.pt - bx.pb - bx.bt - bx.bb)
             self.flex(id, st, cs, content_x, content_w, line_h)
         else
-            self.flex_column(id, st, cs, content_x, content_w, inner_h)
+            self.flex_column(id, st, cs, content_x, content_w, line_h)
     elif display == "grid" or display == "inline-grid"
         self.grid(id, st, cs, content_x, content_w)
     elif column_count(cs) > 1 and content_w < SHRINK_W
@@ -4794,6 +4828,23 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if clamps
         self.clamp = clamp0
     self.cb_h = cb_h0
+    if self.measuring > 0
+        ## The measured node's own right padding, border and margin are its
+        ## callers' to add.
+        root := id == self.measure_root
+        mut r := -1.0e12
+        if set_w != none
+            r = left + border_w + (if root then 0.0 else bx.mr)
+        elif root
+            r = fmax(self.ink_r, content_x)
+        else
+            r = fmax(self.ink_r, content_x) + bx.pr + bx.br + bx.mr
+        if mw := bx.min_width
+            if set_w == none
+                r = fmax(r, left + mw + (if root then 0.0 else bx.mr))
+        self.ink_r = if r < SHRINK_W then fmax(ink_out, r) else ink_out
+    else
+        self.ink_r = ink_out
     self.marker = ""
     self.ax = saved_ax
     self.ay = saved_ay
@@ -5634,13 +5685,13 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             ## `flex-basis` sizes the box `box-sizing` names, as `width` does.
             b := if ib.border_box then b0 - ib.bl - ib.br - ib.pl - ib.pr else b0
             if measuring
-                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0))
+                sizes.push(fmax(b + extra, self.max_content(it, st) + ib.pr + ib.br + ib.mr + 0.5))
             else
                 sizes.push(b + extra)
         elif bw := ib.width
             sizes.push(bw + ib.ml + ib.mr)
         else
-            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr + 4.0)
+            sizes.push(self.max_content(it, st) + ib.pr + ib.br + ib.mr + 0.5)
         mut lo := 0.0
         if mw := ib.min_width
             lo = mw + ib.ml + ib.mr
@@ -5722,6 +5773,11 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             at += widths[j] + between + share * autos[k + j].1.to_float()
         self.flex_row = true
         self.row_aligned(row_items, st, x, widths, offsets, row_aligns, min_h)
+        ## A measured row reaches its items' boxes, not only their ink.
+        if self.measuring > 0 and widths.len() > 0
+            right := x + offsets[widths.len() - 1] + widths[widths.len() - 1]
+            if right < SHRINK_W
+                self.ink_r = fmax(self.ink_r, right)
         if end < items.len()
             self.y += line_gap
         k = end
@@ -7230,18 +7286,34 @@ pub fn layout_kept(
         gens: {},
         measuring: 0,
         outs: [],
+        ink_r: -1.0e12,
+        measure_root: -1,
     )
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
     ## the page is light, whatever the system's scheme. The root's cascade
     ## is kept for the layout that follows.
     mut st := base
+    mut room := width
+    mut lead := 0.0
     if root := d.first("html")
         if c.used_dark(root)
             st.color = DARK_INK
             st.under = DARK_CANVAS
             c.canvas = DARK_CANVAS
-    c.block(0, st, 0.0, width)
+        ## `scrollbar-gutter: stable` on the root keeps the scroll bar's room
+        ## (15 px, Chromium's) even with no bar shown (CSS Overflow 3 §4);
+        ## `both-edges` keeps it on the left too.
+        rcs := c.element_style(root)
+        gut := (rcs.get("scrollbar-gutter") else "").trim()
+        ov := (rcs.get("overflow-y") else (rcs.get("overflow") else "")).trim()
+        if gut.starts_with("stable") and ov != "hidden" and width > 300.0
+            lead = if gut.contains("both-edges") then 15.0 else 0.0
+            room = width - 15.0 - lead
+            c.page_w = room
+            c.aw = room
+            c.col_w = room
+    c.block(0, st, lead, room)
     c.settle()
     kept = Cascades(
         key: key,
