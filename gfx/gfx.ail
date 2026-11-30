@@ -4323,7 +4323,7 @@ fn Ctx.max_content(mut self, id int, st St) float
         return cached
     if self.d.nodes[id].kind == Text
         w := self.tw(
-            html.collapse(self.d.nodes[id].text).trim(),
+            trim_spaces(html.collapse(self.d.nodes[id].text)),
             st.size,
             st.bold,
             st.italic,
@@ -4334,6 +4334,18 @@ fn Ctx.max_content(mut self, id int, st St) float
     extent := self.extent(id, st, 2.0 * SHRINK_W)
     self.contents[id] = extent
     extent
+
+## Collapsed text `t` without the spaces at its ends; a no-break space
+## stays (CSS Text 3 §4.1.2 removes only collapsible spaces).
+fn trim_spaces(t str) str
+    cs := t.chars()
+    mut a := 0
+    mut b := cs.len()
+    while a < b and cs[a] == ' '
+        a += 1
+    while b > a and cs[b - 1] == ' '
+        b -= 1
+    t.slice(a, b)
 
 ## The width node `id` needs when it wraps wherever it can (its widest word,
 ## picture or fixed-width box): laid out in a one-pixel column and measured,
@@ -4544,17 +4556,21 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         ## What text and boxes inside are drawn over; also this box's fill.
         st.under = tint(bg, st)
     if tag == "hr"
+        ## Its top margin collapses with the one above (CSS 2.1 §8.3.1); it
+        ## is its `height` tall, in its background colour when set.
+        self.pend = collapse(self.pend, bx.mt)
         self.settle()
-        self.y += bx.mt
-        if paints
+        rule_h := fmax(bx.height else 1.0, 0.0)
+        if paints and rule_h > 0.0
             self.ops.push(draw.Op.Rect(
                 x: x + bx.ml,
                 y: self.y,
                 w: w - bx.ml - bx.mr,
-                h: 1.0,
-                color: tint(RULE, st),
+                h: rule_h,
+                color: tint(bx.bg else RULE, st),
             ))
-        self.y += 1.0
+        self.boxes.push(Box(node: id, x: x + bx.ml, y: self.y, w: w - bx.ml - bx.mr, h: rule_h, at: self.ops.len()))
+        self.y += rule_h
         self.pend = bx.mb
         return
     ## A box that starts a block formatting context keeps its floats to
@@ -6351,11 +6367,13 @@ fn area_box(rows List[List[str]], name str) List[int]
         return []
     [r0, r1, c0, c1]
 
-## Whether a grid centres its items in their rows (`align-items` or
-## `place-items`).
-fn grid_centred(cs Map[str, str]) bool
-    (cs.get("align-items") else "").trim() == "center"
-        or (cs.get("place-items") else "").trim().starts_with("center")
+## A grid container's `align-items`, or the first word of `place-items`
+## ("" for `normal`, which stretches; CSS Box Alignment 3 §6.3).
+fn grid_align_items(cs Map[str, str]) str
+    if v := cs.get("align-items")
+        return v.trim()
+    ts := tokens(cs.get("place-items") else "")
+    if ts.len() > 0 then ts[0] else ""
 
 fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
     items := self.items(id)
@@ -6386,7 +6404,7 @@ fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
             cols.push([-1, 1])
             rows.push([-1, 1])
     cells := grid_place(cols, rows, ncols)
-    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs))
+    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_align_items(cs))
 
 ## Lays out placed grid items a row at a time: column widths from
 ## `track_sizes`, each item as wide as the tracks and gaps it spans. An item
@@ -6401,7 +6419,7 @@ fn Ctx.grid_rows(
     x float,
     w float,
     gaps List[float],
-    center bool,
+    align_items str,
 )
     gap := gaps[1]
     content := self.track_content(items, cells, tracks, st, w)
@@ -6425,6 +6443,7 @@ fn Ctx.grid_rows(
         mut ws := List[float]()
         mut os := List[float]()
         mut tall := List[int]()
+        mut aligns := List[int]()
         for k in 0..items.len()
             b := cells[k]
             if b[0] == r
@@ -6437,13 +6456,17 @@ fn Ctx.grid_rows(
                     row.push(items[k])
                     ws.push(span)
                     os.push(offsets[b[2]])
+                    ## Each item's `align-self`; `normal` stretches it to
+                    ## the row's height (CSS Grid 1 §10.3).
+                    self_v := if self.d.nodes[items[k]].kind == Element then (self.element_style(items[k]).get("align-self") else "").trim() else ""
+                    aligns.push(align_of(self_v, align_items))
         if row.len() > 0 or tall.len() > 0
             if not first
                 self.y += gaps[0]
             first = false
             self.settle()
             y_row := self.y
-            self.row(row, st, x, ws, os, center, 0.0)
+            self.row_aligned(row, st, x, ws, os, aligns, 0.0)
             after := self.y
             for k in tall
                 tb := cells[k]
@@ -6497,7 +6520,7 @@ fn Ctx.grid_areas(
             extra += 1
         else
             cells.push(b)
-    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_centred(cs))
+    self.grid_rows(items, cells, tracks, st, x, w, gaps, grid_align_items(cs))
 
 ## One cell of a table's grid: its node, first row and column, and how
 ## many rows and columns it spans.
@@ -8228,6 +8251,25 @@ fn box_with_id(src str, width float, want str) List[float]
     ## list item is 270 px, not 90% of that again.
     src := "<body style='margin:0'><div style='width:300px'><span style='display:inline-block;width:16px'></span><a id=a style='display:inline-block;width:90%'>a question title</a></div></body>"
     assert_eq(box_with_id(src, 1000.0, "a")[2], 270.0)
+
+@test fn an_hrs_margins_collapse_and_it_takes_its_height()
+    src := "<body style='margin:0'><p style='margin:0 0 15px'>a</p><hr id=h style='margin:7px 0 16px;height:3px;border:0'><p id=n style='margin:10px 0'>b</p></body>"
+    h := box_with_id(src, 1000.0, "h")
+    n := box_with_id(src, 1000.0, "n")
+    assert_eq(h[3], 3.0)
+    assert_eq(n[1] - h[1], 19.0)
+
+@test fn grid_items_stretch_to_their_rows_height()
+    ## Stack Overflow's vote cell is as tall as the post beside it.
+    src := "<body style='margin:0'><div style='display:grid;grid-template-columns:100px 1fr'><div id=v>v</div><div style='height:400px'>post</div></div><div style='display:grid;align-items:start;grid-template-columns:100px 1fr'><div id=s>v</div><div style='height:400px'>post</div></div></body>"
+    assert_eq(box_with_id(src, 1000.0, "v")[3], 400.0)
+    assert(box_with_id(src, 1000.0, "s")[3] < 30.0)
+
+@test fn a_no_break_space_at_the_end_of_a_flex_items_text_is_measured()
+    ## Stack Overflow's comment author: "–&nbsp;" then the name, on one line.
+    src := "<body style='margin:0'><div id=f style='display:inline-flex;align-items:center'>\n&ndash;&nbsp;\n<a>Simon H</a>\n</div></body>"
+    assert(box_with_id(src, 1000.0, "f")[3] < 25.0)
+    assert_eq(trim_spaces(" a\u{a0} "), "a\u{a0}")
 
 @test fn max_width_caps_a_shrink_to_fit_width()
     src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
