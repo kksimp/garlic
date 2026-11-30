@@ -1,121 +1,163 @@
 #!/usr/bin/env python3
 """Scores Garlic's layout against Chromium's for one site.
 
-  score.py NAME OUTDIR            reads OUTDIR/NAME.chromium.json and OUTDIR/NAME.garlic.txt
-                                  (`garlic --pixels-dump`), writes OUTDIR/NAME.score.json and
-                                  prints one table row. With OUTDIR/NAME.{chromium,garlic}.png it
-                                  also writes OUTDIR/NAME.side.jpg and a coarse picture score.
+  score.py --head                     prints the table head
+  score.py NAME OUTDIR                reads OUTDIR/NAME.chromium.json and OUTDIR/NAME.garlic.txt
+                                      (`garlic --pixels-dump --boxes-dump`), writes OUTDIR/NAME.score.json,
+                                      prints one row. With OUTDIR/NAME.{chromium,garlic}.png it also
+                                      scores the picture and writes OUTDIR/NAME.side.jpg.
+  score.py NAME OUTDIR --as firefox   scores OUTDIR/NAME.firefox.{json,png} (another browser's capture) in
+                                      Garlic's place: the calibration row, what a second real browser reaches.
+  score.py --mean OUTDIR NAME...      the mean row over the named sites that have a valid reference
+  score.py --first-diff NAME OUTDIR [N]  the first N elements, in document order, whose box diverges from
+                                      Chromium's (gap to the previous sibling, height, x or width)
 
-Scores (all of Chromium's visible words in the top PARITY_MAX_Y px, 6000 by default):
-  text    % of Chromium's words Garlic draws anywhere
-  placed  % of Chromium's words Garlic draws within TOL px of the same place (the layout score)
-  y-ok    % within TOL vertically only (line and block flow right, horizontal placement not)
-  flow    % of Chromium's neighbouring word pairs whose offset from each other Garlic keeps
-          (local layout: blind to a shift that built up above, so it separates "one early
-          block is the wrong height" from "this part is laid out wrong")
-  extra   % of Garlic's words Chromium does not show (content that should be hidden)
-  img     % of Chromium's pictures (img, svg, video, canvas) with a Garlic picture overlapping (IoU >= 0.5)
-  h       Garlic's page height over Chromium's
-  look    100 * (1 - mean absolute difference) of the two first-viewport pictures at 64 x 40 grey
-  box     % of Chromium's block-level element boxes (block, list-item, flex, grid, table, flow-root)
-          whose border box Garlic's `--boxes-dump` gives within TOL px on every edge, matched by
-          tag path (html[1]/body[1]/div[2]); blind to fonts inside a line. "-" without box lines.
-Fonts differ between the two, so word positions inside a line drift: TOL grows along a run.
+The score, `parity`, is the mean of four parts, each 0-100 (over Chromium's visible words and boxes in the
+top PARITY_MAX_Y px, 6000 by default):
+  content  F1 of recall (Chromium's words Garlic draws) and precision (Garlic's words Chromium shows)
+  words    % of Chromium's words at the same offset from the first word of their own block (the nearest
+           ancestor that is not inline); a block of one word is measured from the first word of the
+           nearest enclosing block with more. Blind to a shift that built up above, by design.
+  blocks   % of Chromium's block-level boxes Garlic has with the same width and height, the same x offset
+           in the parent, and the same gap to the previous sibling (or offset in the parent): one wrong
+           height is charged to that block once, not to everything below it
+  look     first-viewport pictures at 32 x 20 RGB (40 px cells):
+           100 * max(0, 1 - D(garlic, chromium) / D(blank, chromium)); 0 is no better than an empty page
+           in Chromium's background colour. "-" without pictures (PARITY_SHOTS=0); `parity` is then the
+           mean of the other three.
+Strict secondaries, always printed: `fold` and `placed` (% of Chromium's words at the same absolute place,
+in the first 800 px and on the whole page: the round-1 score), `p24` (`placed` at 24 px both ways, the
+round-1 tolerance) and `flow` (neighbouring words keep their offset).
+Tolerances: vertical half the font size (at least 4 px), horizontal one font size, box edges 8 px. Word x
+and width are Garlic's own (`word` lines of the dump). Boxes are matched by aligning each element's
+children by tag, id and class (a script-inserted element shifts nothing), then by unique id.
+A reference is valid when its final status is 200, it has 20 words or more, and the site is not listed
+in exclude.txt; an invalid row prints why and is left out of the mean.
 """
 import difflib, json, os, re, sys
 
-TOL = float(os.environ.get("PARITY_TOL", "24"))
 MAX_Y = float(os.environ.get("PARITY_MAX_Y", "6000"))
+FOLD = 800.0
+BOX_TOL = 8.0
+HERE = os.path.dirname(os.path.abspath(__file__))
 STR = re.compile(r"^str (-?[\d.]+),(-?[\d.]+) (\S+) ([\d.]+) #([0-9a-f]{6})( bold)? (.*)$")
+WORD = re.compile(r"^word (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+) (.*)$")
 PIC = re.compile(r"^pic (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+)")
 CANVAS = re.compile(r"^canvas #([0-9a-f]{6}) height ([\d.]+)")
-BOX = re.compile(r"^box (\d+) (\S+) (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+) (\S+)$")
+BOX = re.compile(r"^box (\d+) (\S+) (?:invalid|(-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+)) (\S+)(?: #(\S+))?(?: \.(\S+))?$")
 BLOCKISH = {"block", "flow-root", "list-item", "flex", "grid", "table"}
+INLINE = {"inline", "contents"}
 
-def garlic_boxes(path):
-    """Garlic's element boxes by tag path (the first box of each element)."""
-    out = {}
-    for line in open(path, encoding="utf-8", errors="replace"):
-        if m := BOX.match(line.rstrip("\n")):
-            out.setdefault(norm_path(m.group(7)), tuple(float(m.group(k)) for k in range(3, 7)))
-    return out
-
-def norm_path(p):
-    """A tag path without the first `tbody`, which Chromium's parser implies and Garlic's may not."""
-    return p.replace("/tbody[1]/", "/")
-
-def box_score(c, gb):
-    """The `box` score and its parts: Chromium's block-level boxes Garlic has, and within TOL."""
-    cb = [b for b in c.get("boxes", []) if b["d"] in BLOCKISH and b["y"] <= MAX_Y]
-    if not gb or not cb:
-        return None, {}
-    found = ok = xw = yh = 0
-    off = []
-    for b in cb:
-        g = gb.get(norm_path(b["p"]))
-        if g is None:
-            continue
-        found += 1
-        dx, dy, dw, dh = g[0] - b["x"], g[1] - b["y"], g[2] - b["w"], g[3] - b["h"]
-        hx = abs(dx) <= TOL and abs(dw) <= TOL
-        vy = abs(dy) <= TOL and abs(dh) <= TOL
-        xw += hx
-        yh += vy
-        if hx and vy:
-            ok += 1
-        elif len(off) < 40:
-            off.append((b["p"], b["x"], b["y"], b["w"], b["h"], round(dx), round(dy), round(dw), round(dh)))
-    n = len(cb)
-    return round(100.0 * ok / n, 1), {
-        "chromium_boxes": n, "box_found": round(100.0 * found / n, 1),
-        "box_x_w": round(100.0 * xw / n, 1), "box_y_h": round(100.0 * yh / n, 1),
-        "box_off_sample": off,
-    }
 
 def norm(t):
     return t.replace(" ", " ").replace("’", "'").lower()
 
-def garlic_words(path):
-    words, pics, height, bg = [], [], 0.0, ""
+
+def norm_path(p):
+    """A tag path without `tbody` levels, which Chromium's parser implies and Garlic's may not."""
+    return re.sub(r"/tbody\[\d+\]", "", p)
+
+
+def parent(p):
+    return p.rsplit("/", 1)[0] if "/" in p else ""
+
+
+# ---- Reading -------------------------------------------------------------------------------
+
+def read_garlic(path):
+    """Garlic's dump: words (from `word` lines), pictures, height, background, element boxes."""
+    words, pics, boxes, height, bg = [], [], {}, 0.0, ""
+    if not os.path.exists(path):
+        return {"words": words, "pics": pics, "boxes": boxes, "height": height, "bg": bg}
+    order = 0
     for line in open(path, encoding="utf-8", errors="replace"):
         line = line.rstrip("\n")
-        if m := CANVAS.match(line):
+        if line.startswith("word "):
+            if m := WORD.match(line):
+                x, y = float(m.group(1)), float(m.group(2))
+                if y <= MAX_Y:
+                    words.append({"t": m.group(5), "x": x, "y": y, "w": float(m.group(3))})
+        elif line.startswith("str "):
+            if m := STR.match(line):   # the font size of the run's words, which follow it
+                words.append({"run_size": float(m.group(4))})
+        elif line.startswith("box "):
+            if m := BOX.match(line):
+                p = norm_path(m.group(7))
+                if p in boxes:
+                    continue
+                if m.group(3) is None:
+                    boxes[p] = {"n": int(m.group(1)), "t": m.group(2), "bad": 1, "id": m.group(8) or "", "c": m.group(9) or ""}
+                    continue
+                boxes[p] = {"n": int(m.group(1)), "t": m.group(2), "x": float(m.group(3)), "y": float(m.group(4)),
+                            "w": float(m.group(5)), "h": float(m.group(6)), "id": m.group(8) or "", "c": m.group(9) or ""}
+        elif m := CANVAS.match(line):
             bg, height = m.group(1), float(m.group(2))
-        elif m := STR.match(line):
-            x, y, size = float(m.group(1)), float(m.group(2)), float(m.group(4))
-            if y > MAX_Y:
-                continue
-            for w in re.finditer(r"\S+", m.group(7)):
-                # No width in the dump: a word inside a run sits about 0.52 em per character along.
-                off = w.start() * 0.52 * size
-                words.append({"t": w.group(0), "x": x + off, "y": y, "s": size, "off": off})
         elif m := PIC.match(line):
             x, y, w, h = (float(m.group(k)) for k in range(1, 5))
             if y <= MAX_Y and w >= 8 and h >= 8:
                 pics.append((x, y, w, h))
-    return words, pics, height, bg
+    # give each word its run's font size
+    out, size = [], 16.0
+    for w in words:
+        if "run_size" in w:
+            size = w["run_size"]
+        else:
+            w["s"] = size
+            out.append(w)
+    return {"words": out, "pics": pics, "boxes": boxes, "height": height, "bg": bg}
 
-def iou(a, b):
-    ix = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
-    iy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
-    inter = ix * iy
-    union = a[2] * a[3] + b[2] * b[3] - inter
-    return inter / union if union > 0 else 0.0
 
-def score(name, out):
-    c = json.load(open(f"{out}/{name}.chromium.json"))
-    gw, gp, gh, gbg = garlic_words(f"{out}/{name}.garlic.txt")
-    cw = c["words"]
+def read_other(path):
+    """Another browser's capture (chromium.js format) in Garlic's place."""
+    o = json.load(open(path))
+    boxes = {}
+    for b in o.get("boxes", []):
+        boxes.setdefault(norm_path(b["p"]), {"n": b.get("k", 0), "t": b["t"], "x": b["x"], "y": b["y"], "w": b["w"], "h": b["h"],
+                                             "id": b.get("id", "") if b["d"] not in INLINE else "", "c": b.get("c", "") if b["d"] not in INLINE else "",
+                                             "inline": b["d"] in INLINE})
+    words = [{"t": w["t"], "x": w["x"], "y": w["y"], "w": w.get("w", 0), "s": w.get("s", 16)} for w in o["words"] if w["y"] <= MAX_Y]
+    pics = [(m["x"], m["y"], m["w"], m["h"]) for m in o.get("imgs", [])]
+    return {"words": words, "pics": pics, "boxes": boxes, "height": o.get("height", 0), "bg": o.get("bg", ""),
+            "status": o.get("final_status", o.get("status"))}
+
+
+def load_excludes():
+    ex = {}
+    path = os.path.join(HERE, "exclude.txt")
+    if os.path.exists(path):
+        for line in open(path):
+            f = line.split("#")[0].split(None, 1)
+            if len(f) == 2:
+                ex[f[0]] = f[1].strip()
+    return ex
+
+
+def validity(name, c):
+    """Why the reference is not the page, or "" when it is."""
+    ex = load_excludes()
+    if name in ex:
+        return ex[name]
+    if c.get("url", "").startswith("file:"):
+        return ""
+    st = c.get("final_status", c.get("status"))
+    if st != 200:
+        return f"status {st}"
+    if len(c.get("words", [])) < 20:
+        return "under 20 words"
+    return ""
+
+
+# ---- Word pairing --------------------------------------------------------------------------
+
+def pairs(cw, gw):
+    """Chromium word index -> subject word index: same order first, then the nearest same word."""
     ct, gt = [norm(w["t"]) for w in cw], [norm(w["t"]) for w in gw]
-    pair = {}          # chromium index -> garlic index
-    used = set()
-    # 1. words in the same order (both lists are close to document order)
+    pair, used = {}, set()
     sm = difflib.SequenceMatcher(None, ct, gt, autojunk=False)
     for a, b, n in sm.get_matching_blocks():
         for k in range(n):
             pair[a + k] = b + k
             used.add(b + k)
-    # 2. the rest by nearest same word (order differs for flex `order`, absolutes, tables)
     where = {}
     for j, t in enumerate(gt):
         if j not in used:
@@ -133,57 +175,143 @@ def score(name, out):
         if best >= 0:
             pair[i] = best
             used.add(best)
-    placed = y_ok = 0
-    dys = []
-    misplaced = []
-    for i, j in sorted(pair.items()):
-        dx, dy = gw[j]["x"] - cw[i]["x"], gw[j]["y"] - cw[i]["y"]
-        dys.append(dy)
-        tx = TOL + 0.25 * gw[j]["off"]
-        if abs(dy) <= TOL:
-            y_ok += 1
-            if abs(dx) <= tx:
-                placed += 1
-                continue
-        misplaced.append((cw[i]["t"], cw[i]["x"], cw[i]["y"], round(dx), round(dy)))
-    # flow: neighbouring words keep their offset from each other (blind to an accumulated shift)
-    flow = 0
-    order = sorted(pair)
-    for a, b in zip(order, order[1:]):
-        ja, jb = pair[a], pair[b]
-        ddx = (gw[jb]["x"] - gw[ja]["x"]) - (cw[b]["x"] - cw[a]["x"])
-        ddy = (gw[jb]["y"] - gw[ja]["y"]) - (cw[b]["y"] - cw[a]["y"])
-        if abs(ddy) <= TOL / 2 and abs(ddx) <= TOL + 0.25 * max(gw[jb]["off"], gw[ja]["off"]):
-            flow += 1
-    missing = [(cw[i]["t"], cw[i]["x"], cw[i]["y"]) for i in range(len(cw)) if i not in pair]
-    extra = [(gw[j]["t"], round(gw[j]["x"]), round(gw[j]["y"])) for j in range(len(gw)) if j not in used]
-    cimgs = [(m["x"], m["y"], m["w"], m["h"]) for m in c["imgs"]]
-    img_ok = sum(1 for a in cimgs if any(iou(a, b) >= 0.5 for b in gp))
-    dys.sort()
-    n = max(len(cw), 1)
-    res = {
-        "name": name, "url": c["url"], "chromium_status": c.get("status", 0),
-        "chromium_words": len(cw), "garlic_words": len(gw),
-        "text": round(100.0 * len(pair) / n, 1), "placed": round(100.0 * placed / n, 1),
-        "y_ok": round(100.0 * y_ok / n, 1), "flow": round(100.0 * flow / max(n - 1, 1), 1),
-        "extra": round(100.0 * len(extra) / max(len(gw), 1), 1),
-        "img": round(100.0 * img_ok / len(cimgs), 1) if cimgs else None,
-        "chromium_imgs": len(cimgs), "garlic_pics": len(gp),
-        "median_dy": dys[len(dys) // 2] if dys else None,
-        "height_ratio": round(gh / c["height"], 2) if c["height"] else None,
-        "chromium_height": c["height"], "garlic_height": gh,
-        "chromium_bg": c.get("bg", ""), "garlic_bg": gbg,
-        "use": c.get("use", {}), "elements": c.get("elements", 0), "webfonts": c.get("webfonts", []),
-        "missing_sample": missing[:40], "misplaced_sample": misplaced[:40], "extra_sample": extra[:40],
-    }
-    res["look"] = look(name, out)
-    res["box"], parts = box_score(c, garlic_boxes(f"{out}/{name}.garlic.txt"))
-    res.update(parts)
-    json.dump(res, open(f"{out}/{name}.score.json", "w"), indent=1)
-    return res
+    return pair, used
 
-def look(name, out):
-    a, b = f"{out}/{name}.chromium.png", f"{out}/{name}.garlic.png"
+
+def tol(w):
+    s = w.get("s") or 16.0
+    return s, max(4.0, 0.5 * s)
+
+
+# ---- Box matching --------------------------------------------------------------------------
+
+class Tree:
+    """Element paths as a tree, real boxes and the tag-path levels between them, children in document order."""
+
+    def __init__(self, boxes, order_key, token):
+        self.boxes = boxes
+        self.kids = {}
+        self.key = {}
+        for p, b in boxes.items():
+            k = order_key(b)
+            q = p
+            while q:
+                self.key[q] = min(self.key.get(q, k), k)
+                par = parent(q)
+                if par:
+                    self.kids.setdefault(par, set()).add(q)
+                q = par
+        self.kids = {p: sorted(ks, key=lambda q: self.key[q]) for p, ks in self.kids.items()}
+        self.token = token
+
+    def tag(self, p):
+        return re.sub(r"\[\d+\]$", "", p.rsplit("/", 1)[-1])
+
+
+def match_boxes(cb, gb):
+    """Chromium path -> Garlic path. Children of matched parents are aligned by tag#id.class, then what
+    is left by tag[n], then by tag, so an element only one side has shifts nothing when its siblings carry
+    an id or a class; then unmatched ids are matched."""
+    def ctoken(p):
+        b = cb.get(p)
+        if not b or b.get("d") in INLINE:
+            return ct.tag(p)
+        return f"{ct.tag(p)}#{b.get('id', '')}.{b.get('c', '')}"
+
+    def gtoken(p):
+        b = gb.get(p)
+        if not b or b.get("inline"):
+            return gt.tag(p)
+        return f"{gt.tag(p)}#{b.get('id', '')}.{b.get('c', '')}"
+
+    ct = Tree(cb, lambda b: b.get("k", 0), ctoken)
+    gt = Tree(gb, lambda b: b.get("n", 0), gtoken)
+    m = {}
+    stack = []
+    if "html[1]" in ct.key and "html[1]" in gt.key:
+        m["html[1]"] = "html[1]"
+        stack.append(("html[1]", "html[1]"))
+
+    seg = lambda p: p.rsplit("/", 1)[-1]
+    # by tag, id and class; then what is left by tag and place among siblings of that tag; then by tag
+    levels = [(ctoken, gtoken), (seg, seg), (ct.tag, gt.tag)]
+
+    def align(cs, gs, level):
+        keyc, keyg = levels[level]
+        sm = difflib.SequenceMatcher(None, [keyc(p) for p in cs], [keyg(p) for p in gs], autojunk=False)
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                for a, b in zip(cs[i1:i2], gs[j1:j2]):
+                    m[a] = b
+                    stack.append((a, b))
+            elif op == "replace" and level + 1 < len(levels):
+                align(cs[i1:i2], gs[j1:j2], level + 1)
+
+    while stack:
+        a, b = stack.pop()
+        align(ct.kids.get(a, []), gt.kids.get(b, []), 0)
+    # ids: an element Chromium and Garlic both give one unique id is the same element
+    gids = {}
+    for p, b in gb.items():
+        if b.get("id"):
+            gids.setdefault(b["id"], []).append(p)
+    taken = set(m.values())
+    for p, b in cb.items():
+        if p not in m and b.get("id") and len(gids.get(b["id"], [])) == 1:
+            g = gids[b["id"]][0]
+            if g not in taken and ct.tag(p) == gt.tag(g):
+                m[p] = g
+                taken.add(g)
+                stack.append((p, g))
+    while stack:
+        a, b = stack.pop()
+        align(ct.kids.get(a, []), gt.kids.get(b, []), 0)
+    return {a: b for a, b in m.items() if a in cb and b in gb and not gb[b].get("bad")}
+
+
+def blocks_score(c_boxes, cb, gb, match):
+    blk = [b for b in c_boxes if b["d"] in BLOCKISH and b["y"] <= MAX_Y]
+    if not blk:
+        return None, {}
+    kids = {}
+    for b in blk:
+        kids.setdefault(parent(norm_path(b["p"])), []).append(b)
+    ok = found = size_ok = 0
+    for par, ks in kids.items():
+        pp = par
+        while pp and pp not in match:
+            pp = parent(pp)
+        prev = None
+        for b in ks:
+            g = gb.get(match.get(norm_path(b["p"]), ""))
+            if g is None:
+                continue
+            found += 1
+            size = abs(g["w"] - b["w"]) <= BOX_TOL and abs(g["h"] - b["h"]) <= BOX_TOL
+            size_ok += size
+            if pp:
+                gp, cp = gb[match[pp]], cb[pp]
+                ddx = (g["x"] - gp["x"]) - (b["x"] - cp["x"])
+                ddy = (g["y"] - gp["y"]) - (b["y"] - cp["y"])
+            else:
+                ddx, ddy = g["x"] - b["x"], g["y"] - b["y"]
+            if prev is not None:   # the gap to the previous sibling both have, when that explains it
+                pb, pg = prev
+                gap = (g["y"] - (pg["y"] + pg["h"])) - (b["y"] - (pb["y"] + pb["h"]))
+                if abs(gap) < abs(ddy):
+                    ddy = gap
+            if size and abs(ddx) <= BOX_TOL and abs(ddy) <= BOX_TOL:
+                ok += 1
+            prev = (b, g)
+    n = len(blk)
+    return round(100.0 * ok / n, 1), {"chromium_blocks": n, "blocks_found": round(100.0 * found / n, 1),
+                                       "blocks_size": round(100.0 * size_ok / n, 1)}
+
+
+# ---- Pictures ------------------------------------------------------------------------------
+
+def look(name, out, subject):
+    a, b = f"{out}/{name}.chromium.png", f"{out}/{name}.{subject}.png"
     if not (os.path.exists(a) and os.path.exists(b) and os.path.getsize(b) > 0):
         return None
     try:
@@ -191,26 +319,260 @@ def look(name, out):
     except ImportError:
         return None
     ia, ib = Image.open(a).convert("RGB"), Image.open(b).convert("RGB")
-    sa, sb = ia.convert("L").resize((64, 40), Image.BOX), ib.convert("L").resize((64, 40), Image.BOX)
-    diff = sum(abs(p - q) for p, q in zip(sa.tobytes(), sb.tobytes())) / (64 * 40 * 255.0)
-    w, h = ia.size
-    side = Image.new("RGB", (w * 2 + 12, h + 22), (255, 255, 255))
-    d = ImageDraw.Draw(side)
-    d.text((6, 4), f"Chromium  {name}", fill=(0, 0, 0))
-    d.text((w + 18, 4), "Garlic", fill=(0, 0, 0))
-    side.paste(ia, (0, 22))
-    side.paste(ib.resize((w, h)) if ib.size != (w, h) else ib, (w + 12, 22))
-    side.save(f"{out}/{name}.side.jpg", quality=72)
-    return round(100.0 * (1.0 - diff), 1)
+    if ib.size != ia.size:
+        ib = ib.resize(ia.size)
+    ta, tb = ia.resize((32, 20), Image.BOX), ib.resize((32, 20), Image.BOX)
+    bgc = max(ia.resize((320, 200)).getcolors(64000), key=lambda c: c[0])[1]
+    blank = Image.new("RGB", (32, 20), bgc)
+    dist = lambda x, y: sum(abs(p - q) for p, q in zip(x.tobytes(), y.tobytes()))
+    dg, d0 = dist(tb, ta), dist(blank, ta)
+    if subject == "garlic":
+        w, h = ia.size
+        side = Image.new("RGB", (w * 2 + 12, h + 22), (255, 255, 255))
+        d = ImageDraw.Draw(side)
+        d.text((6, 4), f"Chromium  {name}", fill=(0, 0, 0))
+        d.text((w + 18, 4), "Garlic", fill=(0, 0, 0))
+        side.paste(ia, (0, 22))
+        side.paste(ib, (w + 12, 22))
+        side.save(f"{out}/{name}.side.jpg", quality=72)
+    if d0 == 0:
+        return 100.0 if dg == 0 else 0.0
+    return round(100.0 * max(0.0, 1.0 - dg / d0), 1)
 
-HEAD = f"{'site':<14}{'placed':>7}{'y-ok':>6}{'flow':>6}{'text':>6}{'extra':>6}{'img':>5}{'h':>6}{'look':>6}{'box':>6}  words(c/g)"
+
+def iou(a, b):
+    ix = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
+# ---- The score -----------------------------------------------------------------------------
+
+def chromium_boxes(c):
+    cb = {}
+    for b in c.get("boxes", []):
+        cb.setdefault(norm_path(b["p"]), b)
+    return cb
+
+
+def score(name, out, subject="garlic"):
+    c = json.load(open(f"{out}/{name}.chromium.json"))
+    if subject == "garlic":
+        g = read_garlic(f"{out}/{name}.garlic.txt")
+    else:
+        g = read_other(f"{out}/{name}.{subject}.json")
+    cw = [w for w in c["words"] if w["y"] <= MAX_Y]
+    gw = g["words"]
+    pair, used = pairs(cw, gw)
+    n = len(cw)
+    placed = p24 = fold = foldn = 0
+    misplaced = []
+    for i, w in enumerate(cw):
+        infold = w["y"] < FOLD
+        foldn += infold
+        j = pair.get(i)
+        if j is None:
+            continue
+        tx, ty = tol(w)
+        dx, dy = gw[j]["x"] - w["x"], gw[j]["y"] - w["y"]
+        ok = abs(dx) <= tx and abs(dy) <= ty
+        placed += ok
+        fold += ok and infold
+        p24 += abs(dx) <= 24 and abs(dy) <= 24
+        if not ok and len(misplaced) < 40:
+            misplaced.append((w["t"], w["x"], w["y"], round(dx), round(dy)))
+    # words: offsets from the first word of the same block
+    groups, sub = {}, {}
+    for i, w in enumerate(cw):
+        if i not in pair:
+            continue
+        p = norm_path(w.get("bp") or "")
+        groups.setdefault(p, []).append(i)
+        while True:
+            sub.setdefault(p, []).append(i)
+            if not p:
+                break
+            p = parent(p)
+    local = 0
+    for bp, idx in groups.items():
+        a = idx[0]
+        if len(idx) == 1:
+            p = bp
+            while p and len(sub[p]) < 2:
+                p = parent(p)
+            a = sub[p][0]
+        ja = pair[a]
+        for i in idx:
+            j = pair[i]
+            tx, ty = tol(cw[i])
+            ddx = (gw[j]["x"] - gw[ja]["x"]) - (cw[i]["x"] - cw[a]["x"])
+            ddy = (gw[j]["y"] - gw[ja]["y"]) - (cw[i]["y"] - cw[a]["y"])
+            local += abs(ddx) <= tx and abs(ddy) <= ty
+    # flow: neighbouring words keep their offset from each other
+    flow = 0
+    order = sorted(pair)
+    for a, b in zip(order, order[1:]):
+        ja, jb = pair[a], pair[b]
+        tx, ty = tol(cw[b])
+        ddx = (gw[jb]["x"] - gw[ja]["x"]) - (cw[b]["x"] - cw[a]["x"])
+        ddy = (gw[jb]["y"] - gw[ja]["y"]) - (cw[b]["y"] - cw[a]["y"])
+        flow += abs(ddx) <= tx and abs(ddy) <= ty
+    rec = 100.0 * len(pair) / n if n else 0.0
+    prec = 100.0 * len(used) / len(gw) if gw else 0.0
+    f1 = 2 * rec * prec / (rec + prec) if rec + prec > 0 else 0.0
+    cb = chromium_boxes(c)
+    match = match_boxes(cb, g["boxes"]) if g["boxes"] else {}
+    blocks, bparts = blocks_score(c.get("boxes", []), cb, g["boxes"], match) if g["boxes"] else (0.0 if any(b["d"] in BLOCKISH for b in c.get("boxes", [])) else None, {})
+    lk = look(name, out, subject)
+    parts = [f1, 100.0 * local / n if n else 0.0] + ([blocks] if blocks is not None else []) + ([lk] if lk is not None else [])
+    cimgs = [(m["x"], m["y"], m["w"], m["h"]) for m in c.get("imgs", [])]
+    err = ""
+    if subject == "garlic" and os.path.exists(f"{out}/{name}.garlic.err"):
+        e = open(f"{out}/{name}.garlic.err", encoding="utf-8", errors="replace").read()
+        if "trap[" in e:
+            err = "trap"
+    r1 = lambda v: round(v, 1)
+    res = {
+        "name": name, "subject": subject, "url": c.get("url", ""), "valid": validity(name, c),
+        "chromium_status": c.get("final_status", c.get("status", 0)), "statuses": c.get("statuses", []),
+        "engine": c.get("engine", ""), "captured_at": c.get("captured_at", ""),
+        "chromium_words": n, "garlic_words": len(gw),
+        "parity": r1(sum(parts) / len(parts)), "content": r1(f1), "recall": r1(rec), "precision": r1(prec),
+        "words": r1(100.0 * local / n) if n else 0.0, "blocks": blocks, "look": lk,
+        "fold": r1(100.0 * fold / foldn) if foldn else None, "placed": r1(100.0 * placed / n) if n else 0.0,
+        "p24": r1(100.0 * p24 / n) if n else 0.0, "flow": r1(100.0 * flow / max(n - 1, 1)),
+        "img": r1(100.0 * sum(1 for a in cimgs if any(iou(a, b) >= 0.5 for b in g["pics"])) / len(cimgs)) if cimgs else None,
+        "height_ratio": round(g["height"] / c["height"], 2) if c.get("height") else None,
+        "chromium_height": c.get("height"), "garlic_height": g["height"],
+        "garlic_boxes": len(g["boxes"]), "boxes_matched": len(match), "error": err,
+        "use": c.get("use", {}), "webfonts": c.get("webfonts", []),
+        "missing_sample": [(cw[i]["t"], cw[i]["x"], cw[i]["y"]) for i in range(n) if i not in pair][:40],
+        "extra_sample": [(gw[j]["t"], round(gw[j]["x"]), round(gw[j]["y"])) for j in range(len(gw)) if j not in used][:40],
+        "misplaced_sample": misplaced,
+    }
+    res.update(bparts)
+    suffix = "" if subject == "garlic" else "." + subject
+    json.dump(res, open(f"{out}/{name}{suffix}.score.json", "w"), indent=1)
+    return res
+
+
+# ---- First divergence ----------------------------------------------------------------------
+
+def first_diff(name, out, limit=10, T=3.0):
+    """Elements whose own box starts a divergence, in document order (in flow, visible, matched)."""
+    c = json.load(open(f"{out}/{name}.chromium.json"))
+    g = read_garlic(f"{out}/{name}.garlic.txt")
+    cb = chromium_boxes(c)
+    gb = g["boxes"]
+    match = match_boxes(cb, gb)
+    kids = {}
+    for b in c.get("boxes", []):
+        kids.setdefault(parent(norm_path(b["p"])), []).append(b)
+    outflow = set()
+    for b in c.get("boxes", []):   # document order: parents first
+        p = norm_path(b["p"])
+        if b["pos"] in ("absolute", "fixed") or b["hid"] or parent(p) in outflow:
+            outflow.add(p)
+    inflow = lambda b: norm_path(b["p"]) not in outflow and b["d"] not in INLINE and b.get("fl", "none") == "none"
+    found = []
+    have = 0
+    for b in c.get("boxes", []):
+        p = norm_path(b["p"])
+        if p not in match:
+            continue
+        have += 1
+        par = parent(p)
+        if not inflow(b) or par not in match or "/svg[" in p or b["d"] in ("table-row-group", "table-row"):
+            continue
+        g0, cp, gp = gb[match[p]], cb[par], gb[match[par]]
+        why = []
+        sib = [k for k in kids.get(par, []) if inflow(k)]
+        i = next((n for n, k in enumerate(sib) if k is b), -1)
+        prev = next((k for k in reversed(sib[:i]) if norm_path(k["p"]) in match), None) if i > 0 else None
+        if prev is not None:
+            gprev = gb[match[norm_path(prev["p"])]]
+            cgap = b["y"] - (prev["y"] + prev["h"])
+            ggap = g0["y"] - (gprev["y"] + gprev["h"])
+            if abs(b["y"] - prev["y"]) < 2:   # same row (flex, grid): compare tops
+                cgap, ggap = 0, g0["y"] - gprev["y"]
+            if abs(ggap - cgap) > T:
+                why.append(f"gap after previous {ggap - cgap:+.0f}")
+        else:
+            d = (g0["y"] - gp["y"]) - (b["y"] - cp["y"])
+            if abs(d) > T:
+                why.append(f"top in parent {d:+.0f}")
+        dh = g0["h"] - b["h"]
+        if abs(dh) > T:
+            ch = [k for k in kids.get(p, []) if norm_path(k["p"]) in match and inflow(k)]
+            explained = sum(abs(gb[match[norm_path(k["p"])]]["h"] - k["h"]) for k in ch)
+            if explained < abs(dh) / 2:
+                why.append(f"height {dh:+.0f}" + ("" if ch else " (leaf)"))
+        dx = (g0["x"] - gp["x"]) - (b["x"] - cp["x"])
+        if abs(dx) > T:
+            why.append(f"x in parent {dx:+.0f}")
+        dw = g0["w"] - b["w"]
+        if abs(dw) > T and abs(dw - (gp["w"] - cp["w"])) > T:
+            why.append(f"width {dw:+.0f}")
+        if why:
+            found.append((b, g0, why))
+    print(f"# {name}: {len(c.get('boxes', []))} Chromium boxes, {have} matched in Garlic; {len(found)} divergences")
+    for b, g0, why in found[:limit]:
+        tag = b["p"].rsplit("/", 1)[-1] + (f"#{b['id']}" if b.get("id") else "") + (f".{b['c']}" if b.get("c") else "")
+        print(f"{tag[:48]:<48} {'; '.join(why):<40} chromium {b['x']},{b['y']} {b['w']}x{b['h']}  garlic {g0['x']:.0f},{g0['y']:.0f} {g0['w']:.0f}x{g0['h']:.0f}  {b['d']}  {b['p']}")
+
+
+# ---- Rows ----------------------------------------------------------------------------------
+
+COLS = ["parity", "content", "words", "blocks", "look", "fold", "placed", "p24", "flow"]
+HEAD = f"{'site':<16}" + "".join(f"{k:>7}" for k in COLS) + "  words(c/g)  reference"
+
 
 def row(r):
-    f = lambda v: "-" if v is None else f"{v:g}"
-    return f"{r['name']:<14}{r['placed']:>7}{r['y_ok']:>6}{r['flow']:>6}{r['text']:>6}{r['extra']:>6}{f(r['img']):>5}{f(r['height_ratio']):>6}{f(r['look']):>6}{f(r.get('box')):>6}  {r['chromium_words']}/{r['garlic_words']}"
+    f = lambda v: "-" if v is None else f"{v:.1f}"
+    name = r["name"] + ("/" + r["subject"][:2] if r["subject"] != "garlic" else "")
+    ref = r["valid"] or "ok"
+    if r.get("error"):
+        ref += " garlic-" + r["error"]
+    return f"{name:<16}" + "".join(f"{f(r[k]):>7}" for k in COLS) + f"  {r['chromium_words']}/{r['garlic_words']}  {ref}"
+
+
+def mean_row(out, names, suffix=""):
+    rs, left = [], []
+    for n in names:
+        p = f"{out}/{n}{suffix}.score.json"
+        if not os.path.exists(p):
+            left.append(f"{n} (no score)")
+            continue
+        r = json.load(open(p))
+        if r["valid"]:
+            left.append(f"{n} ({r['valid']})")
+        else:
+            rs.append(r)
+    line = f"{'MEAN':<16}"
+    for k in COLS:
+        vs = [r[k] for r in rs if r.get(k) is not None]
+        line += f"{sum(vs) / len(vs):>7.1f}" if vs else f"{'-':>7}"
+    passing = sum(1 for r in rs if r["parity"] >= 95 and all(r.get(k) is None or r[k] >= 90 for k in ("content", "words", "blocks", "look")))
+    print(line + f"  ({len(rs)} of {len(names)} sites; {passing} pass: parity >= 95, no part under 90)")
+    if left:
+        print("  left out: " + ", ".join(left))
+
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--head":
+    a = sys.argv[1:]
+    if a[0] == "--head":
         print(HEAD)
+    elif a[0] == "--mean":
+        suffix = ""
+        if "--as" in a:
+            k = a.index("--as")
+            suffix = "." + a[k + 1]
+            a = a[:k] + a[k + 2:]
+        mean_row(a[1], a[2:], suffix)
+    elif a[0] == "--first-diff":
+        first_diff(a[1], a[2], int(a[3]) if len(a) > 3 else 10)
     else:
-        print(row(score(sys.argv[1], sys.argv[2])))
+        subject = a[a.index("--as") + 1] if "--as" in a else "garlic"
+        print(row(score(a[0], a[1], subject)))

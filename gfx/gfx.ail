@@ -1391,6 +1391,8 @@ struct Atom
     ## (0, 0); `emit` moves them to where the line puts the box.
     sub List[draw.Op]
     sub_hits List[Hit]
+    ## Its element boxes, `at` counted from its first operation.
+    sub_boxes List[Box]
 
 WORD := 0
 SPACE := 1
@@ -1418,6 +1420,7 @@ fn atom_of(kind int, text str, w float, h float, st St) Atom
         ph: h,
         sub: [],
         sub_hits: [],
+        sub_boxes: [],
     )
 
 ## A float's box, which text beside it wraps around.
@@ -2273,6 +2276,16 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         elif a.kind == BOX
             for op in a.sub
                 self.ops.push(moved(op, cx, top))
+            base := self.ops.len() - a.sub.len()
+            for b in a.sub_boxes
+                self.boxes.push(Box(
+                    node: b.node,
+                    x: b.x + cx,
+                    y: b.y + top,
+                    w: b.w,
+                    h: b.h,
+                    at: base + b.at,
+                ))
             for hh in a.sub_hits
                 self.hits.push(Hit(
                     x: hh.x + cx,
@@ -2975,6 +2988,7 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     wide = fmin(wide, avail)
     o0 := self.ops.len()
     h0 := self.hits.len()
+    b0 := self.boxes.len()
     y0 := self.y
     p0 := self.pend
     m0 := self.marker
@@ -2990,9 +3004,12 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     mut a := atom_of(BOX, "", wide, h, st)
     a.sub = self.ops[o0..self.ops.len()]
     a.sub_hits = self.hits[h0..self.hits.len()]
+    for k in b0..self.boxes.len()
+        b := self.boxes[k]
+        a.sub_boxes.push(Box(node: b.node, x: b.x, y: b.y, w: b.w, h: b.h, at: b.at - o0))
     if tag == "button"
         a.node = id
-    self.drop_boxes(o0)
+    self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0
@@ -3226,24 +3243,26 @@ fn Ctx.clip_from(mut self, o0 int, h0 int, cx float, cy float, cw float, ch floa
         self.hits.pop()
     self.hits.extend(kept)
 
-## Moves the element boxes recorded from operation `o0` on down by `dy`.
-fn Ctx.shift_boxes(mut self, o0 int, dy float)
+## Moves the element boxes that end after operation `o0` and by `o1` down
+## by `dy`. A box ending exactly at `o0` ended before the range began.
+fn Ctx.shift_boxes(mut self, o0 int, o1 int, dy float)
     for k in 0..self.boxes.len()
         b := self.boxes[k]
-        if b.at >= o0
+        if b.at > o0 and b.at <= o1
             self.boxes[k] = Box(node: b.node, x: b.x, y: b.y + dy, w: b.w, h: b.h, at: b.at)
 
-## Drops the element boxes recorded from operation `o0` on.
-fn Ctx.drop_boxes(mut self, o0 int)
-    kept := [b for b in self.boxes if b.at < o0]
-    self.boxes = kept
+## Drops the element boxes recorded since there were `b0` (the layers from
+## operation `o0` on go too).
+fn Ctx.drop_boxes(mut self, o0 int, b0 int)
+    while self.boxes.len() > b0
+        self.boxes.pop()
     ## The layers recorded since then lie wholly after `o0`, and last.
     while self.layers.len() > 0 and self.layers[self.layers.len() - 1].o0 >= o0
         self.layers.pop()
 
 ## Moves the operations and hit boxes from `o0` and `h0` on down by `dy`.
 fn Ctx.lower(mut self, o0 int, h0 int, dy float)
-    self.shift_boxes(o0, dy)
+    self.shift_boxes(o0, self.ops.len(), dy)
     for k in o0..self.ops.len()
         self.ops[k] = lowered(self.ops[k], dy)
     for k in h0..self.hits.len()
@@ -3383,9 +3402,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
             Unclip => if edges.len() > 0
                 edges.pop()
             Text(_, _, _, _, _, _, _) => extent = extent
-    self.drop_boxes(o0)
-    while self.boxes.len() > b0
-        self.boxes.pop()
+    self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0
@@ -4016,7 +4033,7 @@ fn Ctx.row_aligned(
         elif aligns[k] == ALIGN_END
             dy = tall - heights[k]
         if dy > 0.5
-            self.shift_boxes(spans[k].0, dy)
+            self.shift_boxes(spans[k].0, spans[k].1, dy)
             for o in spans[k].0..spans[k].1
                 self.ops[o] = shifted(self.ops[o], dy)
             for h in spans[k].2..spans[k].3
@@ -4056,6 +4073,7 @@ fn Ctx.columns(mut self, id int, st St, cs Map[str, str], x float, w float, n in
     for it in items
         o0 := self.ops.len()
         h0 := self.hits.len()
+        b0 := self.boxes.len()
         saved := self.atoms
         self.atoms = []
         self.y = y0
@@ -4063,7 +4081,7 @@ fn Ctx.columns(mut self, id int, st St, cs Map[str, str], x float, w float, n in
         self.lay_item(it, st, x, colw)
         heights.push(self.y + self.pend - y0)
         total += self.y + self.pend - y0
-        self.drop_boxes(o0)
+        self.drop_boxes(o0, b0)
         while self.ops.len() > o0
             self.ops.pop()
         while self.hits.len() > h0
@@ -4385,6 +4403,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
 fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     o0 := self.ops.len()
     h0 := self.hits.len()
+    b0 := self.boxes.len()
     saved := self.atoms
     self.atoms = []
     y0 := self.y
@@ -4393,7 +4412,7 @@ fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     self.lay_item(it, st, x, w)
     self.settle()
     h := self.y - y0
-    self.drop_boxes(o0)
+    self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0

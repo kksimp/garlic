@@ -6195,6 +6195,8 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
     if ops
         for op in s.ops
             print(op_line(op))
+            for w in op_words(op)
+                print(w)
     if boxes
         for bx in s.boxes
             if bx.node > 0
@@ -6207,12 +6209,66 @@ fn pixels_dump(mut b Browser, width float, ops bool, boxes bool)
             == 0 then "failed" else (if b.bits.contains(at) then "decoded" else "too big to decode")
         print("image {at} {dims[0]}x{dims[1]} {state}")
 
-## One element box of `--boxes-dump`: "box ID TAG X,Y WxH PATH", the border
-## box in page pixels and the element's `tag_path`, which the parity harness
-## matches with Chromium's `getBoundingClientRect` (tools/parity/score.py).
+## One element box of `--boxes-dump`: "box ID TAG X,Y WxH PATH [#ID] [.CLASS]",
+## the border box in page pixels, the element's `tag_path`, and its `id` and
+## first class when it has them, which the parity harness matches with Chromium's
+## `getBoundingClientRect` (tools/parity/score.py). A box whose layout gave a
+## value that is not a number prints `invalid` for its place and size.
 fn box_line(d html.Doc, bx gfx.Box) str
     tag := if bx.node >= 0 and bx.node < d.nodes.len() then d.nodes[bx.node].tag else "?"
-    "box {bx.node} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}"
+    id := if bx.node >= 0
+        and bx.node < d.nodes.len() then (d.attr(bx.node, "id") else "").trim() else ""
+    mut anchor := if id == "" or id.contains(" ") then "" else " #{id}"
+    if bx.node >= 0 and bx.node < d.nodes.len()
+        cls := (d.attr(bx.node, "class") else "").trim()
+        if cls != ""
+            anchor = "{anchor} .{cls.split(" ")[0]}"
+    if not (bx.x.is_finite() and bx.y.is_finite() and bx.w.is_finite() and bx.h.is_finite())
+        return "box {bx.node} {tag} invalid {tag_path(d, bx.node)}{anchor}"
+    "box {bx.node} {tag} {bx.x.round().to_int()},{bx.y.round().to_int()} {bx.w.round().to_int()}x{bx.h.round().to_int()} {tag_path(d, bx.node)}{anchor}"
+
+## The `word` lines of operation `op`: none unless it is a `str`.
+fn op_words(op draw.Op) List[str]
+    match op
+        Str(x, y, t, font, size, _, bold, _, _) => word_lines(x, y, t, font, size, bold)
+        _ => List[str]()
+
+## The words of a `str` operation of `--pixels-dump`, one line each:
+## "word X,Y WxH TEXT", where the layout places the word in the run (the run's
+## `x` plus the measured width of the text before it) and its width.
+fn word_lines(x float, y float, t str, font str, size float, bold bool) List[str]
+    mut out := List[str]()
+    cs := t.chars()
+    mono := font == "mono"
+    h := (size * 1.15).round().to_int()
+    mut k := 0
+    while k < cs.len()
+        if is_gap(cs[k].code())
+            k += 1
+            continue
+        mut e := k
+        while e < cs.len() and not is_gap(cs[e].code())
+            e += 1
+        word := t.slice(k, e)
+        wx := x + gfx.text_width(t.slice(0, k), size, bold, mono)
+        ww := gfx.text_width(word, size, bold, mono)
+        out.push("word {tenth(wx)},{tenth(y)} {tenth(ww)}x{h} {word}")
+        k = e
+    out
+
+## Whether character code `c` separates words in a dump line (as `\s` does
+## in the harness).
+fn is_gap(c int) bool
+    c == 32 or c == 9 or c == 10 or c == 13 or c == 160
+
+## `v` to one decimal, as text.
+fn tenth(v float) str
+    if not v.is_finite()
+        return "0"
+    n := (v * 10.0).round().to_int()
+    sign := if n < 0 then "-" else ""
+    m := if n < 0 then -n else n
+    "{sign}{m / 10}.{m % 10}"
 
 ## Where element `id` sits in the tree as tags from the root element down,
 ## each with its place among the siblings of that tag: `html[1]/body[1]/div[2]`.
@@ -8281,6 +8337,36 @@ fn flat(s gfx.Scene) List[str]
     assert(divs.len() > 0)
     assert(divs[0].starts_with("box {page_doc.all("div")[0]} div "))
     assert(divs[0].ends_with(" html[1]/body[1]/div[1]"))
+
+@test fn boxes_dump_keeps_inline_block_and_float_boxes_and_names_ids()
+    ## A block that ends just before a float or an inline block was measured
+    ## used to be dropped with the measuring pass; the inline block's own
+    ## boxes were never kept.
+    src := "<p id=a class='x y'>x</p><div style='float:left'>f</div><p>t <span style='display:inline-block'><i style='display:block'>q</i></span></p>"
+    d := html.parse(src)
+    lines := [box_line(d, bx) for bx in pixels(src, 800.0).boxes if bx.node > 0]
+    paths := [l.split(" ")[5] for l in lines]
+    assert(paths.contains("html[1]/body[1]/p[1]"))
+    assert(paths.contains("html[1]/body[1]/div[1]"))
+    assert(paths.contains("html[1]/body[1]/p[2]/span[1]"))
+    assert(paths.contains("html[1]/body[1]/p[2]/span[1]/i[1]"))
+    mut named := false
+    for l in lines
+        if l.ends_with(" html[1]/body[1]/p[1] #a .x")
+            named = true
+    assert(named)
+
+@test fn word_lines_place_each_word_of_a_run_where_the_layout_measures_it()
+    lines := word_lines(10.0, 20.0, " ab  cd", "sans", 16.0, false)
+    assert_eq(lines.len(), 2)
+    w_ab := gfx.text_width("ab", 16.0, false, false)
+    assert_eq(
+        lines[0],
+        "word {tenth(10.0 + gfx.text_width(" ", 16.0, false, false))},20.0 {tenth(w_ab)}x18 ab",
+    )
+    assert(lines[1].starts_with("word {tenth(10.0 + gfx.text_width(" ab  ", 16.0, false, false))},20.0 "))
+    assert_eq(tenth(-1.26), "-1.3")
+    assert_eq(tenth(0.0 / 0.0), "0")
 
 @test fn trace_net_lines_name_the_status_size_time_and_failure()
     ok := Walked(
