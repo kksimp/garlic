@@ -486,8 +486,10 @@ module lays the document out in CSS pixels, with no cells:
   §5.2 weight and style matching. A run's width is its `hmtx` advances plus
   GPOS `kern` pair adjustments (else the `kern` table), kerning included
   across the gap between a word and the space after it; characters the face
-  lacks come from DejaVu Sans and the CJK faces, else 0.6 em (1 em for
-  CJK). TrueType and CFF (`.otf`) faces and collections are read; widths are
+  lacks come from the faces fontconfig gives Chromium on Linux, in its
+  order (DejaVu Sans, the CJK faces, Loma, FreeSans, FreeSerif, Unifont),
+  else 0.6 em (1 em for CJK); emoji from Noto Color Emoji first, a skin
+  tone or a joined emoji taking no room. TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
   side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
