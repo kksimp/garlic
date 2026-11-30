@@ -970,6 +970,7 @@ pub fn Vm.dom_setup(mut self)
         "domain",
         "implementation",
         "doctype",
+        "all",
     ]
         getter(document_proto, name, "dom.get.{name}")
     # GlobalEventHandlers are on Document too (HTML §8.1.8.2); React tests
@@ -1111,7 +1112,7 @@ pub fn Vm.dom_setup(mut self)
     methods(
         global_obj,
         "dom.window",
-        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1 __adoptSheets:3 __hitsUnder:3",
+        "setTimeout:1 setInterval:1 clearTimeout:1 clearInterval:1 requestAnimationFrame:1 cancelAnimationFrame:1 queueMicrotask:1 requestIdleCallback:1 structuredClone:1 addEventListener:2 removeEventListener:2 dispatchEvent:1 getComputedStyle:1 matchMedia:1 alert:1 confirm:1 prompt:1 scrollTo:2 scrollBy:2 scroll:2 open:1 close:0 focus:0 blur:0 postMessage:1 atob:1 btoa:1 reportError:1 __hostFetch:3 __hostWs:3 __hostClipboard:1 __hostWorker:3 __imageDims:1 __adoptSheets:3 __hitsUnder:3 __partsBytes:1",
     )
     global_obj.props.set("location", Prop(
         value: Undef,
@@ -1789,6 +1790,8 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             == "classList.length" then Value.Num(cls.len().to_float()) else Value.Str(cls.join(" "))
     if lp := p.strip_prefix("location.")
         return Value.Str(url_part(location_href, lp))
+    if p == "all.length"
+        return Value.Num(self.elements_under(0).len().to_float())
     id := node_id(this_val) else return type_error("Illegal invocation")
     n := dom[id]
     if n.kind == 9 and p == "title"
@@ -1967,6 +1970,7 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             e := self.first_tag(id, p)
             if e >= 0 then self.node_value(e) else Null
         "domain" => Value.Str(url_part(location_href, "hostname"))
+        "all" => self.all_collection()
         "implementation" => proto_of("{PRIVATE}implementation")
         "doctype" =>
             for c in n.children
@@ -2506,6 +2510,53 @@ fn style_pairs(text str) List[DomAttr]
 
 ## The property key a CSS name gets on a style object: camelCase, except
 ## custom properties (`--x`), which keep their name.
+## Initial values `getComputedStyle` reports for properties no sheet sets.
+COMPUTED_INITIAL := [
+    ["opacity", "1"],
+    ["z-index", "auto"],
+    ["position", "static"],
+    ["float", "none"],
+    ["transform", "none"],
+    ["top", "auto"],
+    ["right", "auto"],
+    ["bottom", "auto"],
+    ["left", "auto"],
+    ["overflow", "visible"],
+    ["overflow-x", "visible"],
+    ["overflow-y", "visible"],
+    ["box-sizing", "content-box"],
+    ["flex-direction", "row"],
+    ["flex-wrap", "nowrap"],
+    ["flex-grow", "0"],
+    ["flex-shrink", "1"],
+    ["order", "0"],
+    ["pointer-events", "auto"],
+    ["background-color", "rgba(0, 0, 0, 0)"],
+    ["background-image", "none"],
+    ["margin-top", "0px"],
+    ["margin-right", "0px"],
+    ["margin-bottom", "0px"],
+    ["margin-left", "0px"],
+    ["padding-top", "0px"],
+    ["padding-right", "0px"],
+    ["padding-bottom", "0px"],
+    ["padding-left", "0px"],
+    ["border-top-width", "0px"],
+    ["border-right-width", "0px"],
+    ["border-bottom-width", "0px"],
+    ["border-left-width", "0px"],
+    ["font-style", "normal"],
+    ["font-weight", "400"],
+    ["text-transform", "none"],
+    ["white-space", "normal"],
+    ["direction", "ltr"],
+    ["letter-spacing", "normal"],
+    ["line-height", "normal"],
+    ["transition-duration", "0s"],
+    ["animation-name", "none"],
+    ["animation-duration", "0s"],
+]
+
 fn style_key(name str) str
     if name.starts_with("--") then name else css_to_camel(name)
 
@@ -2547,11 +2598,57 @@ pub fn Vm.style_write(mut self, o ref JsObject, key str, v Value) ! Thrown
         for pair in style_pairs(if is_nullish(v) then "" else to_string(v)?)
             o.props.set(style_key(pair.name), data(Str(pair.value)))
     else
-        o.props.set(key, data(Str(if is_nullish(v) then "" else to_string(v)?)))
+        text := if is_nullish(v) then "" else to_string(v)?
+        ## A value that does not parse leaves the declaration as it was
+        ## (CSSOM §6.7.1, `setProperty` step 5): apple's gallery sets
+        ## `zIndex` to the NaN of `parseInt("auto")`.
+        if not_a_number(key, text)
+            return
+        o.props.set(key, data(Str(text)))
     id := int_of(num_of(o.prim) else -1.0)
     if id < 0
         return
     self.sync_style(o, id)
+
+## Whether style value `v` of property `key` (camel case) holds a number
+## JavaScript failed to make (`NaN`, `Infinity`, `undefined`, alone or with
+## a unit): no CSS value has one where a number goes. Properties that take
+## names (fonts, animations, grid lines, custom properties) are not checked.
+fn not_a_number(key str, v str) bool
+    if key.starts_with("--")
+        or key.contains("font")
+        or key.contains("animation")
+        or key.contains("grid")
+        or key.contains("ransition")
+        or key.contains("ounter")
+        or key.contains("Name")
+        or key == "content"
+        or key == "quotes"
+        or key == "willChange"
+        or key.starts_with("listStyle")
+        or v.contains("url(")
+        return false
+    mut word := ""
+    for c in "{v} ".chars()
+        if c.is_alnum() or c == '.' or c == '_' or (c == '-' and word != "")
+            word = "{word}{c}"
+        elif c != '-' or word != ""
+            if word != "" and bad_number(word)
+                return true
+            word = ""
+    false
+
+## Whether `w` is `NaN`, `Infinity` or `undefined`, alone or with a unit.
+fn bad_number(w str) bool
+    for bad in ["NaN", "Infinity", "undefined"]
+        if w.starts_with(bad)
+            mut letters := true
+            for ch in w.slice(bad.chars().len(), w.chars().len()).chars()
+                if not ch.is_alpha() and ch != '%'
+                    letters = false
+            if letters
+                return true
+    false
 
 fn Vm.sync_style(mut self, o ref JsObject, id int)
     text := self.style_text(o)
@@ -3504,6 +3601,13 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 )
             if o.props.get("visibility") == none
                 o.props.set("visibility", data(Str("visible")))
+            ## The initial values of what the sheets leave unset (CSS
+            ## Cascade 4 §7.1), which a script parses: apple's gallery reads
+            ## `parseFloat(opacity)`.
+            for pair in COMPUTED_INITIAL
+                key := style_key(pair[0])
+                if o.props.get(key) == none
+                    o.props.set(key, data(Str(pair[1])))
             Value.Obj(o)
         "matchMedia" =>
             o := plain()
@@ -3634,6 +3738,27 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 text: to_string(arg_at(args, 2))?,
             ))
             Undef
+        "__partsBytes" =>
+            # A Blob's parts (File API §3.1, "process blob parts") as one
+            # Uint8Array when each is a string, an ArrayBuffer or a view;
+            # null for anything else (a Blob), which the prelude handles.
+            # Pages make Blobs of tens of thousands of one-character
+            # strings (YouTube), which cost a step per part in script.
+            src := obj_of(a0) else return Null
+            if src.class != "Array"
+                return Null
+            mut out := List[int]()
+            for p in src.elems
+                match p
+                    Str(t) =>
+                        for b in t.to_bytes()
+                            out.push(b.to_int())
+                    Undef | Null | Bool | Num | Big | Sym => return Null
+                    Obj(po) =>
+                        if po.class != "ArrayBuffer" and po.class != "DataView" and not is_view(po)
+                            return Null
+                        out.extend(self.bytes_of(p)?)
+            return self.new_bytes_array(out)
         "atob" | "btoa" =>
             # Both work on "binary strings": one character per byte (HTML §8.3).
             s := to_string(a0)?
@@ -3837,7 +3962,7 @@ pub fn Vm.resolve_url(self, url str) str
 
 ## Resolve `url` against `base` (URL §4.4, the common cases).
 pub fn resolve_against(base_href str, url str) str
-    u := url.trim()
+    u := special_slashes(url.trim(), base_href)
     if has_scheme(u)
         return if u.contains("://") then without_dots(u) else u
     origin := url_part(base_href, "origin")
