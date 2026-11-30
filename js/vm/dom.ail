@@ -197,7 +197,6 @@ pub fn Vm.dom_reset(mut self)
 pub fn Vm.dom_create(mut self, tag str, kind int, text str) int
     id := dom.len()
     dom.push(DomNode(kind: kind, tag: tag, attrs: [], text: text, parent: -1, children: []))
-    dom_gen += 1
     if recording
         op := match kind
             1 => "create"
@@ -223,10 +222,10 @@ pub fn Vm.dom_detach(mut self, id int)
     if p < 0
         return
     was_connected := recording and dom[id].kind == 1 and self.connected(id)
+    self.ids_leave(id)
     if i := dom[p].children.index_of(id)
         dom[p].children.remove_at(i)
     dom[id].parent = -1
-    dom_gen += 1
     self.dom_log("detach", id, p, -1, "", "")
     if was_connected
         ce_disconnected(id)
@@ -235,7 +234,7 @@ pub fn Vm.dom_append(mut self, parent int, id int)
     self.dom_detach(id)
     dom[parent].children.push(id)
     dom[id].parent = parent
-    dom_gen += 1
+    self.ids_enter(id)
     self.dom_log("append", id, parent, -1, "", "")
     self.after_insert(id)
 
@@ -247,7 +246,7 @@ pub fn Vm.dom_insert_before(mut self, parent int, id int, before int)
     at := dom[parent].children.index_of(before) else dom[parent].children.len()
     dom[parent].children.insert(at, id)
     dom[id].parent = parent
-    dom_gen += 1
+    self.ids_enter(id)
     self.dom_log("insert_before", id, parent, before, "", "")
     self.after_insert(id)
 
@@ -269,15 +268,19 @@ pub fn Vm.set_attr(mut self, id int, name str, value str)
     if name == "style"
         self.refresh_style(id, value)
     if name == "id"
-        dom_gen += 1
+        self.id_leave_one(id)
     for i in 0..dom[id].attrs.len()
         if dom[id].attrs[i].name == name
             dom[id].attrs[i].value = value
+            if name == "id"
+                self.id_enter_one(id)
             self.dom_log("set_attr", id, -1, -1, name, value)
             if recording and name == "src" and dom[id].tag == "img"
                 self.img_settle_later(id, value)
             return
     dom[id].attrs.push(DomAttr(name: name, value: value))
+    if name == "id"
+        self.id_enter_one(id)
     self.dom_log("set_attr", id, -1, -1, name, value)
     if recording and name == "src" and dom[id].tag == "img"
         self.img_settle_later(id, value)
@@ -337,10 +340,10 @@ fn Vm.refresh_style(mut self, id int, text str)
         o.props.set(style_key(pair.name), data(Str(pair.value)))
 
 pub fn Vm.remove_attr(mut self, id int, name str)
-    if name == "id"
-        dom_gen += 1
     for i in 0..dom[id].attrs.len()
         if dom[id].attrs[i].name == name
+            if name == "id"
+                self.id_leave_one(id)
             dom[id].attrs.remove_at(i)
             self.dom_log("remove_attr", id, -1, -1, name, "")
             return
@@ -3068,16 +3071,78 @@ pub fn Vm.named_element(mut self, name str) Value?
     self.node_value(found)
 
 fn Vm.element_by_id(mut self, want str) int
-    if id_gen != dom_gen or id_len != dom.len()
+    if id_gen != dom_gen
         mut index := Map[str, int]()
+        mut count := Map[str, int]()
         for e in self.elements_under(0)
             if v := self.attr_of(e, "id")
-                if v != "" and not index.contains(v)
-                    index[v] = e
+                if v != ""
+                    if not index.contains(v)
+                        index[v] = e
+                    count[v] = (count.get(v) else 0) + 1
         id_index = index
+        id_count = count
         id_gen = dom_gen
-        id_len = dom.len()
     id_index.get(want) else -1
+
+## Whether node `id` is in the document's tree (not a shadow tree): the
+## elements `getElementById` finds.
+fn Vm.in_tree(self, id int) bool
+    mut n := id
+    while n > 0
+        n = dom[n].parent
+    n == 0
+
+## The subtree at `id` came into the tree: its ids join a valid index. One
+## the index already has makes tree order matter, so the index is rebuilt
+## at the next lookup.
+fn Vm.ids_enter(mut self, id int)
+    if id_gen != dom_gen or not self.in_tree(id)
+        return
+    self.id_enter_one(id)
+    for e in self.elements_under(id)
+        self.id_enter_one(e)
+
+## The subtree at `id` is about to leave the tree: its ids leave a valid
+## index.
+fn Vm.ids_leave(mut self, id int)
+    if id_gen != dom_gen or not self.in_tree(id)
+        return
+    self.id_leave_one(id)
+    for e in self.elements_under(id)
+        self.id_leave_one(e)
+
+## Element `e`'s id, as it is now, joins a valid index if `e` is in the
+## tree.
+fn Vm.id_enter_one(mut self, e int)
+    if id_gen != dom_gen or dom[e].kind != 1
+        return
+    v := self.attr_of(e, "id") else return
+    if v == "" or not self.in_tree(e)
+        return
+    n := id_count.get(v) else 0
+    id_count[v] = n + 1
+    if n == 0
+        id_index[v] = e
+    else
+        id_gen = -1
+
+## Element `e`'s id, as it is now, leaves a valid index if `e` is in the
+## tree. When `e` was the first of several, the next is found by a rebuild.
+fn Vm.id_leave_one(mut self, e int)
+    if id_gen != dom_gen or dom[e].kind != 1
+        return
+    v := self.attr_of(e, "id") else return
+    if v == "" or not self.in_tree(e)
+        return
+    n := id_count.get(v) else 0
+    if n <= 1
+        id_count.remove(v)
+        id_index.remove(v)
+    else
+        id_count[v] = n - 1
+        if (id_index.get(v) else -1) == e
+            id_gen = -1
 
 fn Vm.parse_selector(mut self, text str) List[List[Compound]] ! Thrown
     mut groups := List[List[Compound]]()
@@ -3560,6 +3625,7 @@ pub fn Vm.run_microtasks(mut self)
         # The marker `mo_note` queued: observers hear of their changes in
         # the order the jobs were queued (DOM §4.3.3).
         if cb == Value.Str(MO_MARK)
+            mo_marked = false
             mo_deliver()
             n += 1
             continue
