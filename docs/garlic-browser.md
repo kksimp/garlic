@@ -562,6 +562,14 @@ module lays the document out in CSS pixels, with no cells:
   laid out again. A `mask-image` icon is its picture's alpha in the background colour (`images.mask_key`).
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
+- **Widths and lines**: `width: min-content | max-content | fit-content`
+  (`keyword_width`); a root `scrollbar-gutter: stable` keeps 15 px, as
+  Chromium does (`root_gutter`); a measure counts the margin box of nested
+  framed blocks and inline boxes (`ops_right`, `Ctx.measured`) and skips
+  absolutes. Lines break at a space by that space's `white-space`, never
+  after a `/` before a letter or digit (`slash_glued`). `direction: rtl` and
+  the `dir` attribute flip `start`/`end` and order each line's runs
+  (`visual_order`, a simplified UAX #9 at level 1).
 - **Output**: `draw.Op.Str`/`Pic`/`Rect` in page pixels plus a rectangle for
   each link (`Scene.link_at`); the window scrolls by points. An `overflow`
   that hides wraps its content in `Clip` ... `Unclip` (the host cuts at the

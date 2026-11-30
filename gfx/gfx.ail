@@ -825,6 +825,9 @@ struct St
     book ref fonts.Book
     ## `letter-spacing` and `word-spacing` in pixels (CSS Text 3 §8.1,
     ## §8.2): added after each character and to each space.
+    ## `direction: rtl` (or `dir="rtl"`): lines run right to left (CSS
+    ## Writing Modes 3 §2.1).
+    rtl bool = false
     ls float = 0.0
     wsp float = 0.0
     ## `text-indent` (CSS Text 3 §8.3) in pixels plus a percentage of the
@@ -1031,8 +1034,21 @@ fn text_style(tag str, cs Map[str, str], parent St) St
         st.fade = st.fade * fmin(fmax(o, 0.0), 1.0)
     if td := cs.get("text-decoration")
         st.underline = td.contains("underline")
+    if dv := cs.get("direction")
+        dir := dv.trim()
+        if dir == "rtl" or dir == "ltr"
+            st.rtl = dir == "rtl"
+            ## The inherited start side flips with the direction.
+            if st.rtl != parent.rtl
+                and cs.get("text-align") == none
+                and st.align == (if st.rtl then "left" else "right")
+                st.align = if st.rtl then "right" else "left"
     if a := cs.get("text-align")
         st.align = a.trim()
+        if st.align == "start"
+            st.align = if st.rtl then "right" else "left"
+        elif st.align == "end"
+            st.align = if st.rtl then "left" else "right"
     if l := cs.get("line-height")
         line_height(l, mut st)
     if va := cs.get("vertical-align")
@@ -1293,13 +1309,17 @@ fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.ml_auto = true
+                b.ml = 0.0
             else
+                b.ml_auto = false
                 b.ml = length(v, size, avail) else b.ml
     for name in ["margin-right", "margin-inline-end", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
                 b.mr_auto = true
+                b.mr = 0.0
             else
+                b.mr_auto = false
                 b.mr = length(v, size, avail) else b.mr
     if v := cs.get("padding")
         p := sides(v, size, avail)
@@ -1727,6 +1747,14 @@ struct Ctx
     befores css.Sheet
     afters css.Sheet
     gens Map[int, Map[str, str]]
+    ## How many `extent` measures are open: an absolutely positioned box is
+    ## out of the flow and widens no shrink-to-fit measure (CSS 2.1
+    ## §10.3.5), so a measure lays none out.
+    measures int = 0
+    ## Whether the block whose lines are being laid out runs right to left.
+    rtl bool = false
+    ## The node `extent` measures: its callers add its own right frame.
+    measured int = -1
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -2155,6 +2183,10 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
             if v := self.d.attr(id, "bgcolor")
                 hint(mut r, "background-color", attr_color(v))
         _ => r = r
+    if v := self.d.attr(id, "dir")
+        dv := v.trim().to_lower()
+        if dv == "rtl" or dv == "ltr"
+            hint(mut r, "direction", dv)
     match tag
         "table" | "td" | "th" | "col" | "img" | "hr" | "iframe" =>
             if v := self.d.attr(id, "width")
@@ -2322,12 +2354,77 @@ fn Ctx.word_atoms(mut self, cs List[char], plain bool, st St)
     if plain
         self.push_word(self.word_atom(text, st))
         return
-    pieces := page.line_pieces(text)
+    pieces := slash_glued(page.line_pieces(text))
     for k in 0..pieces.len()
         if k == 0
             self.push_word(self.word_atom(pieces[k], st))
         else
             self.atoms.push(self.word_atom(pieces[k], st))
+
+## `pieces` with each piece that ends in `/` joined to the next when that
+## starts with a letter or digit: Chromium's line breaker (ICU) keeps
+## `https://en.wikipedia.org/` and `and/or` whole, where plain UAX #14
+## would break after the slash.
+fn slash_glued(pieces List[str]) List[str]
+    mut out := List[str]()
+    for p in pieces
+        if out.len() > 0 and out[out.len() - 1].ends_with("/")
+            c := p.chars()
+            if c.len() > 0 and c[0].is_alnum()
+                out[out.len() - 1] = "{out[out.len() - 1]}{p}"
+                continue
+        out.push(p)
+    out
+
+## The atoms of a line in a right-to-left paragraph in the order they are
+## drawn, left to right (UAX #9 at paragraph level 1, simplified): words
+## with a right-to-left letter and the neutrals between them are reversed;
+## a run of left-to-right words (Latin, digits) keeps its own order.
+fn visual_order(line List[Atom]) List[Atom]
+    n := line.len()
+    mut strong := List[int]()
+    for a in line
+        strong.push(if a.kind == WORD then bidi_class(a.text) else 0)
+    ## A neutral between two left-to-right atoms is left-to-right.
+    mut ltr := List[bool]()
+    for k in 0..n
+        if strong[k] != 0
+            ltr.push(strong[k] > 0)
+        else
+            mut b := k - 1
+            while b >= 0 and strong[b] == 0
+                b -= 1
+            mut f := k + 1
+            while f < n and strong[f] == 0
+                f += 1
+            ltr.push(b >= 0 and f < n and strong[b] > 0 and strong[f] > 0)
+    mut out := List[Atom]()
+    mut k := n - 1
+    while k >= 0
+        if ltr[k]
+            mut s := k
+            while s > 0 and ltr[s - 1]
+                s -= 1
+            for j in s..k + 1
+                out.push(line[j])
+            k = s - 1
+        else
+            out.push(line[k])
+            k -= 1
+    out
+
+## 1 for text whose first strong letter is left-to-right (or a digit), -1
+## for a right-to-left one (Hebrew, Arabic and their blocks), 0 for none.
+fn bidi_class(t str) int
+    for c in t.chars()
+        k := c.code()
+        if (k >= 0x0590 and k <= 0x08ff)
+            or (k >= 0xfb1d and k <= 0xfdff)
+            or (k >= 0xfe70 and k <= 0xfeff)
+            return -1
+        if c.is_alnum() or (k >= 0x00c0 and k < 0x0590)
+            return 1
+    0
 
 ## Pushes word atom `w`, glued to the word before it when nothing but inline
 ## box edges (`PAD`) come between and UAX #14 allows no break between the
@@ -2481,10 +2578,25 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
             mut unit := a.w
             if not a.glue
                 mut j := i + 1
-                while j < pending.len() and pending[j].glue
-                    unit += pending[j].w
+                ## A `nowrap` space joins its neighbours into the unit.
+                while j < pending.len()
+                    p := pending[j]
+                    q := pending[j - 1]
+                    held := (p.kind == SPACE and p.st.nowrap)
+                        or (q.kind == SPACE and q.st.nowrap and p.kind != BREAK)
+                    if not p.glue and not held
+                        break
+                    unit += p.w
                     j += 1
-            if not a.glue and lw + unit > room + 0.5 and not a.st.nowrap
+            ## A break at a space follows the space's `white-space` (CSS Text
+            ## 3 §4.1.3): a space outside a `nowrap` link before it breaks.
+            mut kept := a.st.nowrap
+            mut b := line.len() - 1
+            while b >= 0 and line[b].kind == PAD
+                b -= 1
+            if b >= 0 and line[b].kind == SPACE
+                kept = line[b].st.nowrap
+            if not a.glue and lw + unit > room + 0.5 and not kept
                 if self.has_content(line)
                     self.emit(line, lx, room, align, 0.0)
                     line = []
@@ -2672,6 +2784,10 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     mut line := atoms_in
     while line.len() > 0 and line[line.len() - 1].kind == SPACE
         line.pop()
+    ## A right-to-left line is drawn in visual order, word by word.
+    turned := self.rtl and line.len() > 1
+    if turned
+        line = visual_order(line)
     if line.len() == 0
         self.settle()
         if self.clamp == 0
@@ -2742,10 +2858,12 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         if a.kind == WORD or a.kind == SPACE
             mut text := a.text
             mut run_w := a.w
+            ## Up to the end of the run's last word (not its trailing space).
+            mut ink_w := if a.kind == WORD then a.w else 0.0
             mut j := k + 1
             ## With letter or word spacing the host's spacing would be wrong:
             ## each word is drawn at its own place.
-            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0
+            spaced := a.st.ls != 0.0 or a.st.wsp != 0.0 or turned
             while not spaced
                 and j < line.len()
                 and (line[j].kind == WORD or line[j].kind == SPACE)
@@ -2755,6 +2873,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 and line[j].st.wsp == 0.0
                 text = "{text}{line[j].text}"
                 run_w += line[j].w
+                if line[j].kind == WORD
+                    ink_w = run_w
                 j += 1
             if text.trim() != "" and inks
                 if not a.st.clear
@@ -2779,6 +2899,10 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                         node: -1,
                         anchor: a.st.node,
                     ))
+            ## A measure takes the room the line gave the words, painted or
+            ## not (`visibility: hidden`): the sum of the words' widths, which
+            ## the line breaks by, can pass the run's own width.
+            self.reach = fmax(self.reach, cx + ink_w)
             cx += run_w
             k = j
             continue
@@ -2859,6 +2983,10 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                 italic: false,
                 underline: false,
             ))
+        ## A picture's or inline box's margin box counts in a measure, painted
+        ## or not: its right margin, border and padding draw nothing.
+        if a.kind == IMAGE or a.kind == BOX or a.kind == CONTROL
+            self.reach = fmax(self.reach, cx + a.w)
         cx += a.w
         k += 1
     ## An inline box's end edge closing the line counts in a measure, though
@@ -4126,6 +4254,8 @@ fn Ctx.lower(mut self, o0 int, h0 int, dy float)
 ## Lays out the absolutely positioned children of `id` against the
 ## positioned ancestor's box, out of the flow.
 fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
+    if self.measures > 0
+        return
     for c in self.d.kids(id)
         if self.d.nodes[c].kind == Element and self.visible(c)
             cs := self.element_style(c)
@@ -4151,10 +4281,11 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             ## measure), at most the room `left` and `right` leave (CSS 2.1
             ## §10.3.7).
             room := ow - (bx.left else 0.0) - (bx.right else 0.0)
-            mut wide := if bw := bx.width then fmin(bw + bx.ml + bx.mr, ow) else fmax(
-                fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room),
-                0.0,
-            )
+            kw := content_keyword(cs.get("width") else "")
+            mut wide := if bw := bx.width then fmin(
+                bw + bx.ml + bx.mr,
+                ow,
+            ) else (if kw != "" then self.keyword_width(c, st, bx, kw, room) + bx.ml + bx.mr else fmax(fmin(self.max_content(c, st) + bx.pr + bx.br + bx.mr + 0.5, room), 0.0))
             ## Both `left` and `right` with no `width` stretch the box between
             ## them.
             if bx.width == none
@@ -4191,6 +4322,27 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
                 self.lower(o0, h0, delta)
             self.y = y0
             self.pend = p0
+
+## `max-content`, `min-content` or `fit-content` for a `width` of that
+## keyword (or its prefixed form), else "".
+fn content_keyword(v str) str
+    t := v.trim().strip_prefix("-webkit-") else (v.trim().strip_prefix("-moz-") else v.trim())
+    if t == "max-content" or t == "min-content" or t == "fit-content"
+        return t
+    ""
+
+## The border-box width keyword `kw` (`content_keyword`) gives block `id`
+## with frame `bx` in a column `room` wide: its max-content or min-content
+## width, or for `fit-content` the max-content width capped at the room but
+## at least the min-content width (CSS Sizing 3 §3.2, §5.1).
+fn Ctx.keyword_width(mut self, id int, st St, bx Bx, kw str, room float) float
+    frame := 0.0 - bx.ml + bx.pr + bx.br + 0.5
+    if kw == "min-content"
+        return fmax(self.min_content(id, st) + frame, 0.0)
+    wide := fmax(self.max_content(id, st) + frame, 0.0)
+    if kw == "fit-content"
+        return fmin(wide, fmax(room, self.min_content(id, st) + frame))
+    wide
 
 ## The width node `id` takes when nothing makes it wrap: laid out once in a
 ## very wide column and measured, then taken back.
@@ -4247,7 +4399,12 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     self.deferred = []
     oof0 := self.out_of_flow.len()
     self.measuring += 1
+    self.measures += 1
+    measured0 := self.measured
+    self.measured = id
     self.block(id, st, 0.0, col)
+    self.measured = measured0
+    self.measures -= 1
     self.measuring -= 1
     self.first_base = fb0
     self.last_base = lb0
@@ -4383,8 +4540,22 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             ## A block picture is no line: no strut.
             strut0 := self.strut
             self.strut = no_strut(st0)
+            o0 := self.ops.len()
             self.flush(x, w, if bx0.ml_auto and bx0.mr_auto then "center" else parent.align)
             self.strut = strut0
+            ## Its element box is the picture's.
+            mut seen := false
+            for k in o0..self.ops.len()
+                match self.ops[k]
+                    Pic(px, py, pw, ph, _) => self.boxes.push(Box(
+                        node: id,
+                        x: px,
+                        y: py,
+                        w: pw,
+                        h: ph,
+                        at: self.ops.len(),
+                    ))
+                    _ => seen = seen
             self.pend = collapse(self.pend, bx0.mb)
         elif parent.alt != ""
             self.add_text(parent.alt, parent)
@@ -4455,9 +4626,27 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         x = spot.0
         w = spot.1
     measuring := w >= SHRINK_W
+    outer_rtl := self.rtl
+    self.rtl = st.rtl
+    ## In a measure, a box of no set width ends its content's right edge
+    ## past its own right padding and border.
+    framed := self.measures > 0
+        and id != self.measured
+        and bx.width == none
+        and bx.pr + bx.br + bx.mr > 0.0
+    outer_reach := self.reach
+    o_start := self.ops.len()
+    if framed
+        self.reach = 0.0
     mut inner_w := w - bx.ml - bx.mr
     mut left := x + bx.ml
     mut set_w := bx.width
+    ## Not while this very box is being measured (`min_content` lays it out
+    ## in a one-pixel column): its keyword width is what is measured.
+    if set_w == none and not measuring and forced_w < 0.0 and id != self.measured
+        kw := content_keyword(cs.get("width") else "")
+        if kw != ""
+            set_w = self.keyword_width(id, parent, bx, kw, inner_w)
     if m := bx.max_width
         if set_w == none
             if m < inner_w and not measuring
@@ -4782,6 +4971,21 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             top = self.first_y
         if outer_first >= 0.0
             self.first_y = outer_first
+        if positioned
+            ## A relative or sticky box with no frame still holds the
+            ## absolute boxes placed by `bottom` or a percentage `top`
+            ## (a menu's `top: 100%`).
+            self.ax = left
+            self.ay = top
+            self.aw = border_w
+            self.absolutes(id, st, true, fmax(self.y - top, 0.0))
+            self.ax = saved_ax
+            self.ay = saved_ay
+            self.aw = saved_aw
+    self.rtl = outer_rtl
+    if framed
+        inner := fmax(self.reach, self.ops_right(o_start))
+        self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -4796,6 +5000,26 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 self.canvas = bg
     if positioned or tf.4
         self.placed(id, cs, bx, tf, left, top, border_w, o_box, h_box, b_box, measuring)
+
+## The right edge of the text and pictures operations from `o0` on draw,
+## short of the far side of a measuring column (as `Ctx.extent` reads them,
+## without its clips). Rectangles are left out: a box's own background and
+## border end at its frame, and a box inside counts by `reach`.
+fn Ctx.ops_right(mut self, o0 int) float
+    mut r := 0.0
+    for k in o0..self.ops.len()
+        match self.ops[k]
+            Rect(_, _, _, _, _) => r = r
+            Str(x, _, t, font, size, _, bold, italic, _) => r = if x < SHRINK_W then fmax(
+                r,
+                x
+                    + (if self.sheet.book.on then run_width(self.sheet.book, t, size, bold, italic, font) else text_width(t, size, bold, false)),
+            ) else r
+            Pic(x, _, w, _, _) => r = if x + w < SHRINK_W then fmax(r, x + w) else r
+            Clip(_, _, _, _) => r = r
+            Unclip => r = r
+            Text(_, _, _, _, _, _, _) => r = r
+    r
 
 ## Moves box `id`, laid out at (`left`, `top`) `border_w` wide with its
 ## operations, links and element boxes from `o0`, `h0` and `b0` on, by its
@@ -5301,12 +5525,12 @@ fn Ctx.item_width(mut self, it int, st St, w float) float
     self.max_content(it, st) + ib.pr + ib.br + ib.mr
 
 ## A flex item's max-content width with its right padding, border and
-## margin, plus 4 px of slack against a text measure that rounds short; an
+## margin, plus 0.5 px of slack against a text measure that rounds short; an
 ## item with no content in flow (empty, or only out-of-flow boxes) is none
 ## wide (CSS Flexbox 1 §9.2).
 fn Ctx.item_content(mut self, it int, st St, ib Bx) float
     mc := self.max_content(it, st)
-    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 then 4.0 else 0.0)
+    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 then 0.5 else 0.0)
 
 ## A row flex container (CSS Flexbox 1 §9, one pass): each item's base size
 ## is its `flex-basis`, else its width, else its content; lines break when
@@ -5403,6 +5627,10 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
                 break
             used += need
             end += 1
+        if measuring
+            ## A measured row needs its items' sizes and gaps, though their
+            ## content may draw short of them.
+            self.reach = fmax(self.reach, x + used)
         mut row_items := List[int]()
         mut row_aligns := List[int]()
         for j in k..end
@@ -6954,7 +7182,17 @@ pub fn layout_kept(
             st.color = DARK_INK
             st.under = DARK_CANVAS
             c.canvas = DARK_CANVAS
-    c.block(0, st, 0.0, width)
+    ## A root with `scrollbar-gutter: stable` keeps room for a classic
+    ## scrollbar on the right whether the page scrolls or not (CSS Overflow 4
+    ## §3.1): Chromium's 15 px on Linux and Windows. The viewport units keep
+    ## the whole window (`view_w`).
+    mut col := width
+    if root := d.first("html")
+        col -= root_gutter(c.cascaded(root))
+    c.aw = col
+    c.page_w = col
+    c.col_w = col
+    c.block(0, st, 0.0, col)
     c.settle()
     kept = Cascades(key: key, fps: fps, cascades: c.cascades, styles: c.styles, calls: c.calls)
     Scene(
@@ -6967,6 +7205,18 @@ pub fn layout_kept(
         bits: c.svgs,
         wants: c.wants,
     )
+
+## The room `scrollbar-gutter` on the root `cs` keeps for a scrollbar:
+## 15 px for `stable` unless the root's overflow is hidden or visible-only
+## (a gutter is kept only where a scrollbar can be), else 0.
+fn root_gutter(cs Map[str, str]) float
+    v := cs.get("scrollbar-gutter") else return 0.0
+    if not v.contains("stable")
+        return 0.0
+    o := cs.get("overflow-y") else (cs.get("overflow") else "visible")
+    if o.contains("hidden") or o.contains("clip")
+        return 0.0
+    15.0
 
 ## Display list `ops` in paint order (CSS 2.1 Appendix E, simplified):
 ## in each stacking context its own operations, with the layers of
