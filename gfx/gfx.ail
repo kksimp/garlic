@@ -361,6 +361,42 @@ pub fn viewport_px(v str, vw float, vh float) str
         i = k
     out.join("")
 
+## `v` with each `env()` (CSS Environment Variables 1) replaced: the
+## `safe-area-inset-*` and `keyboard-inset-*` values are 0 px in a desktop
+## window; any other name takes its fallback. x.com placed its fixed QR
+## card at `bottom: max(3vw, env(safe-area-inset-bottom, 0px))`.
+fn env_values(v str) str
+    if not v.contains("env(")
+        return v
+    mut out := v
+    mut guard := 0
+    while guard < 16
+        guard += 1
+        at := out.find("env(") else break
+        cs := out.chars()
+        mut depth := 1
+        mut k := at + 4
+        mut comma := -1
+        while k < cs.len() and depth > 0
+            if cs[k] == '('
+                depth += 1
+            elif cs[k] == ')'
+                depth -= 1
+            elif cs[k] == ',' and depth == 1 and comma < 0
+                comma = k
+            k += 1
+        if depth != 0
+            break
+        close := k - 1
+        name := out.slice(at + 4, if comma >= 0 then comma else close).trim()
+        known := name.starts_with("safe-area-inset-") or name.starts_with("keyboard-inset-")
+        val := if known then "0px" elif comma >= 0 then out.slice(
+            comma + 1,
+            close,
+        ).trim() else "0px"
+        out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
+    out
+
 ## The root element's font size in pixels (CSS Values 4 §6.1.1: what `rem`
 ## is): its own `font-size` against the initial 16 px. YouTube sets
 ## `<html style="font-size: 62.5%">`, so `2.4rem` is 24 px there.
@@ -1982,6 +2018,9 @@ struct Ctx
     ## A height the next `block` call must take (a grown column flex item),
     ## or -1.
     force_h float
+    ## The height a single-line flex row's stretched items take
+    ## (`Ctx.row_aligned`), 0 when the row's height is not definite.
+    stretch_to float
     ## The outer width the next `block` call must take (a flex item's), or -1.
     force_w float
     ## Whether the items `row_aligned` lays out are flex items, whose
@@ -2372,7 +2411,7 @@ INVALID_VAR := "@@invalid-var@@"
 ## value that names one without a fallback.
 fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
     if not v.contains("var(")
-        return v
+        return env_values(v)
     mut out := v
     mut guard := 0
     while guard < 16
@@ -2406,7 +2445,7 @@ fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
     if out.contains(INVALID_VAR)
         return INVALID_VAR
-    out
+    env_values(out)
 
 fn Ctx.is_block(mut self, id int, cs Map[str, str]) bool
     tag := self.d.nodes[id].tag
@@ -3778,6 +3817,53 @@ fn Ctx.control_atom(mut self, id int, st St) Atom?
     a.node = id
     a
 
+## The paint the page's style sheets give the elements inside `<svg>`
+## `id`, by node: only those with one of `SVG_PAINT` set.
+fn Ctx.svg_styles(mut self, id int) Map[int, Map[str, str]]
+    mut out := Map[int, Map[str, str]]()
+    mut queue := [c for c in self.d.nodes[id].children]
+    mut i := 0
+    while i < queue.len() and i < 20000
+        n := queue[i]
+        i += 1
+        if self.d.nodes[n].kind != Element
+            continue
+        cs := self.element_style(n)
+        mut mine := Map[str, str]()
+        for k in SVG_PAINT
+            if v := cs.get(k)
+                mine[k] = v
+        if mine.len() > 0
+            out[n] = mine
+        for c in self.d.nodes[n].children
+            queue.push(c)
+    out
+
+## The properties `svg_styles` passes to the SVG painter.
+SVG_PAINT := [
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "opacity",
+    "display",
+    "visibility",
+    "color",
+]
+
+## The percentage height `v` of element `id` against its parent's set
+## height in pixels; none when the parent's height is not a length.
+fn Ctx.svg_pct_height(mut self, id int, v str, st St) float?
+    p := self.d.nodes[id].parent
+    if p <= 0 or self.d.nodes[p].kind != Element
+        return none
+    ph := (self.element_style(p).get("height")?).trim()
+    if ph.contains("%") or ph == "auto"
+        return none
+    base := length(ph, st.size, 0.0)?
+    length(v, st.size, base)
+
 ## An inline `<svg>` as a picture atom: its size from `width`/`height` (the
 ## attribute or the style), else its `viewBox`, else 24 points; none when
 ## it draws nothing.
@@ -3787,7 +3873,13 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
     if v := cs.get("width")
         w = length(v, st.size, avail) else w
     if v := cs.get("height")
-        h = length(v, st.size, avail) else h
+        if v.contains("%")
+            ## A percentage of the parent's height when that is a set length
+            ## (CSS 2.1 §10.5), else `auto` (ddg's logo: `height: 100%` in a
+            ## 54 px span was taken of the width and stood 195 px high).
+            h = self.svg_pct_height(id, v, st) else h
+        else
+            h = length(v, st.size, avail) else h
     if w <= 0.0 or h <= 0.0
         vb := self.d.attr(id, "viewBox") else ""
         parts := [p for p in vb.replace(",", " ").split(" ") if p != ""]
@@ -3807,12 +3899,13 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
         h = 0.0
     key := "svg:{id}:{w.round().to_int()}x{h.round().to_int()}:{st.color.to_hex()}"
     if not self.svgs.contains(key)
-        bm := images.svg_render(
+        bm := images.svg_render_styled(
             self.d,
             id,
             w.round().to_int().max(1),
             h.round().to_int().max(1),
             st.color,
+            self.svg_styles(id),
         ) else
             return none
         self.svgs[key] = bm
@@ -4526,10 +4619,14 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             ## once its box ends: such a box waits for the late pass, as one
             ## anchored by `bottom` does.
             top_pc := (cs.get("top") else "").contains("%") and not pos.starts_with("f")
-            anchored := (bx.bottom != none and bx.top == none) or top_pc
+            fixed := pos == "fixed"
+            ## A fixed box anchored by `bottom` is placed against the window,
+            ## whose height is known now (x.com's QR card went missing: its
+            ## parent is not positioned, so no late pass came for it).
+            from_bottom := bx.bottom != none and bx.top == none
+            anchored := (from_bottom and not fixed) or top_pc
             if anchored != late
                 continue
-            fixed := pos == "fixed"
             ox := if fixed then 0.0 else self.ax
             oy := if fixed then 0.0 else self.ay
             ow := if fixed then self.page_w else self.aw
@@ -4570,6 +4667,10 @@ fn Ctx.absolutes(mut self, id int, st St, late bool, boxh float)
             if late and not top_pc
                 bb := bx.bottom else 0.0
                 delta := oy + boxh - bb - (self.y + self.pend - start) - start
+                self.lower(o0, h0, delta)
+            elif fixed and from_bottom
+                bb := bx.bottom else 0.0
+                delta := self.view_h - bb - (self.y + self.pend - start) - start
                 self.lower(o0, h0, delta)
             self.y = y0
             self.pend = p0
@@ -4973,7 +5074,10 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     elif tag == "table"
         self.table(id, st, content_x, content_w)
     elif FLOW_FLEX.contains(display)
-        inner_h := (bx.height else 0.0) - bx.pt - bx.pb - bx.bt - bx.bb
+        ## The definite height its items share or stretch to: `height`, else
+        ## `min-height` (x.com: a `min-height: 100dvh` column whose
+        ## `flex: 1` row fills the window).
+        inner_h := (bx.height else (bx.min_height else 0.0)) - bx.pt - bx.pb - bx.bt - bx.bb
         if flex_dir(cs).starts_with("row")
             self.flex(id, st, cs, content_x, content_w, inner_h)
         else
@@ -5400,7 +5504,8 @@ fn Ctx.items(mut self, id int) List[int]
 ALIGN_START := 0
 ALIGN_CENTER := 1
 ALIGN_END := 2
-## Only for a column flex item: as wide as the column.
+## A column flex item: as wide as the column; a row flex item with an
+## `auto` height: as tall as its line (`Ctx.stretch_paint`).
 ALIGN_STRETCH := 3
 
 ## Lays out `items` side by side in columns of `widths` starting at `x`
@@ -5433,6 +5538,8 @@ fn Ctx.row_aligned(
 )
     flexed := self.flex_row
     self.flex_row = false
+    stretch_to := self.stretch_to
+    self.stretch_to = 0.0
     self.settle()
     y0 := self.y
     mut heights := List[float]()
@@ -5447,13 +5554,24 @@ fn Ctx.row_aligned(
             self.flush(x + offsets[k], widths[k], parent.align)
         else
             self.force_w = if flexed then widths[k] else -1.0
+            if aligns[k] == ALIGN_STRETCH and stretch_to > 0.0
+                ## A single line of a container of definite height: the
+                ## item is laid out that tall, so what it centres is centred.
+                tag := self.d.nodes[items[k]].tag
+                ics := self.element_style(items[k])
+                ib := box_of(tag, ics, text_style(tag, ics, parent), widths[k])
+                self.force_h = fmax(stretch_to - ib.mt - ib.mb, 0.0)
             self.block(items[k], parent, x + offsets[k], widths[k])
             self.force_w = -1.0
+            self.force_h = -1.0
         heights.push(self.y + self.pend - y0)
         spans.push((o0, self.ops.len(), h0, self.hits.len()))
     mut tall := min_h
     for h in heights
         tall = fmax(tall, h)
+    for k in 0..items.len()
+        if aligns[k] == ALIGN_STRETCH and tall - heights[k] > 0.5
+            self.stretch_paint(items[k], spans[k].0, spans[k].1, tall - heights[k])
     for k in 0..items.len()
         mut dy := 0.0
         if aligns[k] == ALIGN_CENTER
@@ -5476,6 +5594,36 @@ fn Ctx.row_aligned(
                 )
     self.y = y0 + tall
     self.pend = 0.0
+
+## Makes the box of flex item `node`, drawn by operations `o0` to `o1`,
+## `dh` taller (`align-items: stretch`, CSS Flexbox 1 §9.4 step 11): its
+## background and side borders reach the line's bottom and its bottom edge
+## (border, rounded corners) moves there. Its content is not laid out again
+## (a second layout per nested row would grow without bound), so what it
+## centres inside stays where it was.
+fn Ctx.stretch_paint(mut self, node int, o0 int, o1 int, dh float)
+    mut bi := -1
+    for j in 0..self.boxes.len()
+        b := self.boxes[j]
+        if b.node == node and b.at > o0 and b.at <= o1
+            bi = j
+    if bi < 0
+        return
+    b := self.boxes[bi]
+    bottom := b.y + b.h
+    band := fmin(32.0, b.h / 2.0)
+    self.boxes[bi] = Box(node: b.node, x: b.x, y: b.y, w: b.w, h: b.h + dh, at: b.at)
+    for o in o0..o1
+        match self.ops[o]
+            Rect(rx, ry, rw, rh, c) =>
+                if rx < b.x - 0.5 or rx + rw > b.x + b.w + 0.5 or rh <= 0.0
+                    continue
+                low := ry + rh
+                if (low - bottom).abs() < 0.75 and ry <= b.y + band + 0.5
+                    self.ops[o] = draw.Op.Rect(x: rx, y: ry, w: rw, h: rh + dh, color: c)
+                elif ry >= bottom - band - 0.5 and low <= bottom + 0.5 and rw >= b.w - 2.0 * band
+                    self.ops[o] = draw.Op.Rect(x: rx, y: ry + dh, w: rw, h: rh, color: c)
+            _ => continue
 
 ## `column-count` (or the count in `columns`): 1 when absent or not a number.
 fn column_count(cs Map[str, str]) int
@@ -5726,6 +5874,9 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
     mut los := List[float]()
     mut his := List[float]()
     mut aligns := List[int]()
+    ## Whether `align-items: stretch` makes each item as tall as its line:
+    ## an element whose `height` is `auto`.
+    mut stretchy := List[bool]()
     ## How many `auto` margins each item has before and after it.
     mut autos := List[(int, int)]()
     for it in items
@@ -5736,6 +5887,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             grows.push(0.0)
             shrinks.push(1.0)
             aligns.push(align_of("", align_items))
+            stretchy.push(false)
             autos.push((0, 0))
             continue
         tag := self.d.nodes[it].tag
@@ -5750,6 +5902,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         grows.push(if measuring then 0.0 else fx.grow)
         shrinks.push(fx.shrink)
         aligns.push(align_of((ics.get("align-self") else "").trim(), align_items))
+        stretchy.push(ib.height == none)
         mut basis := none
         if fx.basis != "auto"
             and fx.basis != "content"
@@ -5801,7 +5954,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         mut row_aligns := List[int]()
         for j in k..end
             row_items.push(items[j])
-            row_aligns.push(if aligns[j] == ALIGN_STRETCH then ALIGN_START else aligns[j])
+            row_aligns.push(if aligns[j] == ALIGN_STRETCH and not stretchy[j] then ALIGN_START else aligns[j])
         widths := flex_line(
             sizes[k..end],
             hyps[k..end],
@@ -5846,6 +5999,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             offsets.push(at)
             at += widths[j] + between + share * autos[k + j].1.to_float()
         self.flex_row = true
+        self.stretch_to = if k == 0 and end == items.len() and not measuring then min_h else 0.0
         self.row_aligned(row_items, st, x, widths, offsets, row_aligns, min_h)
         if end < items.len()
             self.y += line_gap
@@ -7297,6 +7451,7 @@ pub fn layout_kept(
         var_owner: {},
         var_vals: {},
         force_h: -1.0,
+        stretch_to: 0.0,
         force_w: -1.0,
         flex_row: false,
         contents: {},
@@ -7832,6 +7987,44 @@ fn rect_colors(s Scene) List[int]
     assert(greys[greys.len() - 1] < greys[0])
     inset := "<style>body \{ margin: 0 } div \{ height: 40px; background: #ffffff; box-shadow: inset 0 0 4px #000 }</style><div></div>"
     assert([c for c in rect_colors(test_scene(inset, 200.0)) if c != 0xffffff].len() == 0)
+
+@test fn an_inline_svg_takes_the_page_css_of_its_paths()
+    ## Tailwind's `hidden` on a path hides it; a class paints another.
+    src := "<style>body \{ margin: 0 } .hidden \{ display: none } .red \{ fill: #ff0000 }</style><svg width=10 height=10 viewBox='0 0 10 10'><path class=red d='M0 0H10V10H0Z'/><path class=hidden fill='#0000ff' d='M0 0H10V10H0Z'/></svg>"
+    s := test_scene(src, 100.0)
+    mut found := false
+    for k in s.bits.keys()
+        if k.starts_with("svg:")
+            data := s.bits[k].data
+            found = data != ""
+    assert(found)
+
+@test fn env_safe_area_insets_are_zero()
+    assert_eq(env_values("max(3vw, env(safe-area-inset-bottom, 9px))"), "max(3vw, 0px)")
+    assert_eq(env_values("env(titlebar-area-x, 4px) 1px"), "4px 1px")
+
+@test fn a_row_flex_item_is_painted_as_tall_as_its_line()
+    src := "<style>body \{ margin: 0 } .r \{ display: flex } .a \{ height: 300px; width: 100px; background: #ff0000 } .b \{ flex: 1; background: #00ff00; border-bottom: 2px solid #0000ff } .c \{ align-self: start; width: 20px; background: #ffff00 }</style><div class=r><div class=a></div><div class=b>x</div><div class=c>y</div></div>"
+    s := test_scene(src, 600.0)
+    g := rect_in(s, 0x00ff00)
+    assert_near(g[3], 300.0, 0.5)
+    assert_near(rect_in(s, 0x0000ff)[1], 298.0, 0.5)
+    assert(rect_in(s, 0xffff00)[3] < 30.0)
+
+@test fn a_fixed_box_anchored_by_bottom_sits_on_the_windows_bottom()
+    src := "<style>body \{ margin: 0 } .f \{ position: fixed; right: 10px; bottom: max(3vw, env(safe-area-inset-bottom, 0px)); width: 50px; height: 20px; background: #ff0000 }</style><p>hello</p><div class=f></div>"
+    d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), 400.0, 600.0, false)
+    s := layout_env(d, "file:///t.html", 400.0, 600.0, all, {}, {}, -1)
+    r := rect_in(s, 0xff0000)
+    assert_near(r[0], 340.0, 0.5)
+    assert_near(r[1], 600.0 - 12.0 - 20.0, 0.5)
+
+@test fn a_min_height_column_grows_its_row_and_the_row_centres_in_its_items()
+    src := "<style>body \{ margin: 0 } .p \{ display: flex; flex-direction: column; min-height: 400px } .r \{ display: flex; flex: 1 } .b \{ flex: 1; display: flex; align-items: center; background: #00ff00 } .c \{ width: 50px; height: 50px; background: #0000ff } .f \{ height: 40px }</style><div class=p><div class=r><div class=b><div class=c></div></div></div><div class=f>foot</div></div>"
+    s := test_scene(src, 400.0)
+    assert_near(rect_in(s, 0x00ff00)[3], 360.0, 0.5)
+    assert_near(rect_in(s, 0x0000ff)[1], 155.0, 0.5)
 
 @test fn display_inherit_takes_the_parents_display()
     src := """
