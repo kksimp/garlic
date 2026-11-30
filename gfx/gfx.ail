@@ -3174,6 +3174,7 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
         ) + bx.mr
     wide = fmin(wide, avail)
     o0 := self.ops.len()
+    b0 := self.boxes.len()
     h0 := self.hits.len()
     y0 := self.y
     p0 := self.pend
@@ -3197,7 +3198,7 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     a.sub_hits = self.hits[h0..self.hits.len()]
     if tag == "button"
         a.node = id
-    self.drop_boxes(o0)
+    self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0
@@ -3475,10 +3476,13 @@ fn Ctx.shift_boxes(mut self, o0 int, dy float)
         if b.at >= o0
             self.boxes[k] = Box(node: b.node, x: b.x, y: b.y + dy, w: b.w, h: b.h, at: b.at)
 
-## Drops the element boxes recorded from operation `o0` on.
-fn Ctx.drop_boxes(mut self, o0 int)
-    kept := [b for b in self.boxes if b.at < o0]
-    self.boxes = kept
+## Drops the element boxes recorded since there were `b0` and the layers
+## from operation `o0` on.
+fn Ctx.drop_boxes(mut self, o0 int, b0 int)
+    ## The boxes recorded since then are the last ones (a box recorded just
+    ## before, with nothing drawn since, has `at` equal to `o0` and stays).
+    while self.boxes.len() > b0
+        self.boxes.pop()
     ## The layers recorded since then lie wholly after `o0`, and last.
     while self.layers.len() > 0 and self.layers[self.layers.len() - 1].o0 >= o0
         self.layers.pop()
@@ -3637,7 +3641,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
             Unclip => if edges.len() > 0
                 edges.pop()
             Text(_, _, _, _, _, _, _) => extent = extent
-    self.drop_boxes(o0)
+    self.drop_boxes(o0, b0)
     while self.boxes.len() > b0
         self.boxes.pop()
     while self.ops.len() > o0
@@ -4425,6 +4429,7 @@ fn Ctx.columns(mut self, id int, st St, cs Map[str, str], x float, w float, n in
     mut total := 0.0
     for it in items
         o0 := self.ops.len()
+        b0 := self.boxes.len()
         h0 := self.hits.len()
         saved := self.atoms
         self.atoms = []
@@ -4433,7 +4438,7 @@ fn Ctx.columns(mut self, id int, st St, cs Map[str, str], x float, w float, n in
         self.lay_item(it, st, x, colw)
         heights.push(self.y + self.pend - y0)
         total += self.y + self.pend - y0
-        self.drop_boxes(o0)
+        self.drop_boxes(o0, b0)
         while self.ops.len() > o0
             self.ops.pop()
         while self.hits.len() > h0
@@ -4851,6 +4856,7 @@ fn flex_line(
 ## margins, and takes it all back.
 fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     o0 := self.ops.len()
+    b0 := self.boxes.len()
     h0 := self.hits.len()
     saved := self.atoms
     self.atoms = []
@@ -4860,7 +4866,7 @@ fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     self.lay_item(it, st, x, w)
     self.settle()
     h := self.y - y0
-    self.drop_boxes(o0)
+    self.drop_boxes(o0, b0)
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0
@@ -7230,3 +7236,81 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
         400.0,
     )
     assert(text_at(s, "x").len() > 0)
+
+## The border box [x, y, w, h] of the element with `id="want"` in `src`,
+## laid out `width` wide, or [].
+fn box_with_id(src str, width float, want str) List[float]
+    d := html.parse(src)
+    s := layout(d, "file:///t.html", width, css.parse("", 0))
+    for b in s.boxes
+        if (d.attr(b.node, "id") else "") == want
+            return [b.x, b.y, b.w, b.h]
+    []
+
+@test fn min_width_is_a_floor_on_a_shrink_to_fit_width()
+    src := "<body style='margin:0'><div id=f style='float:left;min-width:100px'>a caption of several words that is wider than a hundred pixels</div></body>"
+    b := box_with_id(src, 1000.0, "f")
+    ## Its text on one line, not wrapped to the 100 px floor.
+    assert(b[2] > 300.0)
+    assert(b[3] < 30.0)
+
+@test fn max_width_caps_a_shrink_to_fit_width()
+    src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
+    b := box_with_id(src, 1000.0, "f")
+    assert_eq(b[2], 150.0)
+
+@test fn a_css_table_is_as_wide_as_its_content_beside_its_caption()
+    src := "<body style='margin:0'><div id=fig style='float:right;display:table'><div style='width:200px;height:10px'></div><div style='display:table-caption'>a long caption that would make the figure much wider than its picture</div></div></body>"
+    b := box_with_id(src, 1000.0, "fig")
+    assert_eq(b[2], 200.0)
+    assert_eq(b[0], 800.0)
+
+@test fn minmax_length_tracks_grow_before_fr_tracks_and_give_way()
+    src := "<body style='margin:0'><div style='display:grid;grid-template-columns:minmax(10px,1fr) minmax(0,500px) minmax(10px,1fr)'><div id=a>a</div><div id=b>b</div><div id=c>c</div></div></body>"
+    assert_eq(box_with_id(src, 600.0, "b")[2], 500.0)
+    assert_eq(box_with_id(src, 600.0, "a")[2], 50.0)
+    ## Too narrow for the length: the track shrinks, the `fr` ones keep their least.
+    assert_eq(box_with_id(src, 400.0, "b")[2], 380.0)
+    assert_eq(box_with_id(src, 400.0, "c")[2], 10.0)
+
+@test fn relative_positioning_does_not_stop_margin_collapsing()
+    src := "<body style='margin:0'><div id=d style='position:relative;margin-top:10px'><div id=i style='margin-top:30px'>x</div></div></body>"
+    assert_eq(box_with_id(src, 400.0, "i")[1], 30.0)
+    assert_eq(box_with_id(src, 400.0, "d")[1], 30.0)
+
+@test fn floats_stay_in_their_formatting_context()
+    src := "<body style='margin:0'><div style='display:flex'><div style='width:200px'><div style='float:left;width:150px;height:100px'></div></div><div style='width:300px'>beside</div></div></body>"
+    s := test_scene(src, 800.0)
+    assert_eq(text_at(s, "beside")[0], 200.0)
+
+@test fn same_side_floats_stack_side_by_side()
+    src := "<body style='margin:0'><div id=a style='float:left;width:100px;height:20px'></div><div id=b style='float:left;width:100px;height:20px'></div><div id=c style='float:right;width:100px;height:20px'></div></body>"
+    assert_eq(box_with_id(src, 400.0, "b")[0], 100.0)
+    assert_eq(box_with_id(src, 400.0, "c")[0], 300.0)
+
+@test fn a_word_that_does_not_fit_beside_a_float_goes_below_it()
+    src := "<body style='margin:0'><div style='width:200px'><div style='float:left;width:180px;height:50px'></div>abcdefghij</div></body>"
+    s := test_scene(src, 800.0)
+    t := text_at(s, "abcdefghij")
+    assert_eq(t[0], 0.0)
+    assert(t[1] >= 50.0)
+
+@test fn a_new_formatting_context_goes_beside_floats()
+    src := "<body style='margin:0'><div style='float:left;width:100px;height:50px'></div><div id=o style='overflow:hidden'>x</div></body>"
+    b := box_with_id(src, 400.0, "o")
+    assert_eq(b[0], 100.0)
+    assert_eq(b[2], 300.0)
+
+@test fn a_float_in_an_open_margin_goes_below_the_collapsed_margin()
+    src := "<body style='margin:0'><div style='height:10px'></div><div style='margin-top:20px'><div id=f style='float:left;width:50px;height:20px'></div><div style='margin-top:60px'>y</div></div></body>"
+    assert_eq(box_with_id(src, 400.0, "f")[1], 70.0)
+
+@test fn clearance_puts_the_border_edge_below_the_float()
+    src := "<body style='margin:0'><div style='float:left;width:50px;height:100px'></div><div id=c style='clear:left;margin-top:20px'>x</div></body>"
+    assert_eq(box_with_id(src, 400.0, "c")[1], 100.0)
+
+@test fn flex_lines_break_on_sizes_within_min_width()
+    src := "<body style='margin:0'><div style='display:flex;flex-wrap:wrap'><div id=a style='flex:1 0 25%;min-width:320px'>a</div><div id=b style='flex:1 0 25%;min-width:320px'>b</div><div id=c style='flex:1 0 25%;min-width:320px'>c</div></div></body>"
+    assert_eq(box_with_id(src, 900.0, "b")[0], 450.0)
+    assert_eq(box_with_id(src, 900.0, "b")[2], 450.0)
+    assert_eq(box_with_id(src, 900.0, "c")[2], 900.0)
