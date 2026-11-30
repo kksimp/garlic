@@ -13,8 +13,19 @@ const fs = require('fs');
   const page = await ctx.newPage();
   const css = {};
   page.on('response', async (r) => { try { if ((r.headers()['content-type'] || '').includes('css')) css[r.url()] = await r.text(); } catch (e) {} });
-  let status = 0;
-  try { const r = await page.goto(url, { waitUntil: 'load', timeout: 45000 }); status = r ? r.status() : 0; } catch (e) { console.error(`freeze: ${name}: ${String(e).split('\n')[0]}`); }
+  let status = 0; const statuses = [];
+  page.on('response', (r) => { try { if (r.frame() === page.mainFrame() && r.request().isNavigationRequest()) statuses.push(r.status()); } catch (e) {} });
+  try { const r = await page.goto(url, { waitUntil: 'load', timeout: 45000 }); status = r ? r.status() : 0; } catch (e) { console.error(`freeze: ${name}: ${String(e).split('\n')[0]}`); if (statuses.length) status = statuses[statuses.length - 1]; }
+  // A first answer that is not 200 (a JS check such as stackoverflow's) gets up to 20 s for the
+  // page's own redirect to a 200, as in chromium.js (PARITY_SO_WAIT=0 turns it off); freezing
+  // during that navigation fails with "Execution context was destroyed".
+  if (status !== 200 && status !== 304 && !/^file:/.test(url) && process.env.PARITY_SO_WAIT !== '0') {
+    for (let k = 0; k < 20; k++) {
+      await page.waitForTimeout(1000);
+      if (statuses.length && statuses[statuses.length - 1] === 200) break;
+    }
+    if (statuses.length) status = statuses[statuses.length - 1];
+  }
   try { await page.waitForLoadState('networkidle', { timeout: 8000 }); } catch (e) {}
   try { await page.evaluate(() => document.fonts.ready.then(() => 1)); } catch (e) {}
   await page.waitForTimeout(1000);

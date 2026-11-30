@@ -312,7 +312,10 @@ content="0;url=/httpservice/retry/enablejs?...">` inside `<noscript>`, so
 Garlic follows a meta refresh at once when its delay is at most 5 s (up to
 5 hops; longer delays stay, as the page asks to be read). A script's
 `location.reload()` is such a hop too (`jsdom.Outcome.reload`): a bot check
-such as AWS WAF sets its cookie and reloads, and the page comes back. Once scripts run,
+such as AWS WAF sets its cookie and reloads, and the page comes back.
+Cloudflare's check (stackoverflow: 403 "Just a moment...") runs its script,
+posts its results, then submits its own form; the answer redirects to the
+question, as in Chromium (about 3 s live, 2026-11-30; nothing is faked). Once scripts run,
 `<noscript>` content must be skipped (HTML parses it as raw text when
 scripting is on), or this refresh would fire on every search. Captures of
 Google's pages, taken with Garlic's headers, are in the project files for
@@ -535,8 +538,7 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
-  stretch to the line, `min-height` sets a line's least height, and an
-  intrinsic width is the ink and boxes laid out, with absolutes left out), grid
+  stretch to the line and `min-height` sets a line's least height), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
   `min-content`/`max-content` tracks do not stretch), shrink-to-fit widths
@@ -561,6 +563,14 @@ module lays the document out in CSS pixels, with no cells:
   laid out again. A `mask-image` icon is its picture's alpha in the background colour (`images.mask_key`).
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
+- **Widths and lines**: `width: min-content | max-content | fit-content`
+  (`keyword_width`); a root `scrollbar-gutter: stable` keeps 15 px, as
+  Chromium does (`root_gutter`); a measure counts the margin box of nested
+  framed blocks and inline boxes (`ops_right`, `Ctx.measured`) and skips
+  absolutes. Lines break at a space by that space's `white-space`, never
+  after a `/` before a letter or digit (`slash_glued`). `direction: rtl` and
+  the `dir` attribute flip `start`/`end` and order each line's runs
+  (`visual_order`, a simplified UAX #9 at level 1).
 - **Output**: `draw.Op.Str`/`Pic`/`Rect` in page pixels plus a rectangle for
   each link (`Scene.link_at`); the window scrolls by points. An `overflow`
   that hides wraps its content in `Clip` ... `Unclip` (the host cuts at the
@@ -575,8 +585,7 @@ module lays the document out in CSS pixels, with no cells:
   built (`gfx.stacked`, a patch the box tree's paint walk will replace);
   `auto` margins on flex items take the free space. A fixed box anchored
   by `bottom` sits that far above the viewport's foot; a percentage `height`
-  (also on `<svg>`) is of the containing block's set height; the root's
-  `scrollbar-gutter: stable` keeps a 15 px gutter. `position: relative`
+  (also on `<svg>`) is of the containing block's set height. `position: relative`
   and `sticky` do not stop margins collapsing.
 - **Not yet**: relative offsets on inline boxes,
   interactive form controls in pixel mode, page-model boxes with pixel
