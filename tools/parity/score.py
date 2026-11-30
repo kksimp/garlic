@@ -179,7 +179,64 @@ def pairs(cw, gw):
         if best >= 0:
             pair[i] = best
             used.add(best)
+    settle_repeats(cw, gw, ct, gt, pair)
     return pair, used
+
+
+def settle_repeats(cw, gw, ct, gt, pair, near=300.0):
+    """Repeated words ("Share", "days ago") re-paired by place, symmetrically.
+
+    The order match pairs a repeated word with the wrong copy when the two engines list a part of the
+    page in another order (a positioned layer drawn last). A pair of a word that occurs more than once
+    on either side is out of place when its vertical offset is over 4 font sizes (the larger of the two words') from the offset of the
+    words around it, on both sides: the median offset of the pairs of words that occur once on each side
+    within `near` px down the page, around the Chromium word and around the subject's word. The
+    out-of-place pairs of one word swap their subject words when the swap puts at least one of them in
+    place and lowers their summed distance from those medians (vertical, plus a tenth of the
+    horizontal). The step treats the two engines alike: every test reads both sides the same way.
+    Pairs that are in place are never moved, so it can only undo a wrong copy, not invent one."""
+    import statistics
+    from collections import Counter
+    cc, gc = Counter(ct), Counter(gt)
+    uniq = [(i, j) for i, j in pair.items() if cc[ct[i]] == 1 and gc[gt[j]] == 1]
+    if not uniq:
+        return
+    def offs(i, j):
+        return gw[j]["x"] - cw[i]["x"], gw[j]["y"] - cw[i]["y"]
+    def shift(side, y):
+        ds = [offs(i, j) for i, j in uniq if abs((cw[i] if side == 0 else gw[j])["y"] - y) <= near]
+        if not ds:
+            ds = [offs(i, j) for i, j in uniq]
+        return statistics.median(d[0] for d in ds), statistics.median(d[1] for d in ds)
+    groups = {}
+    for i, j in pair.items():
+        if cc[ct[i]] > 1 or gc[gt[j]] > 1:
+            groups.setdefault(ct[i], []).append((i, j))
+    for ps0 in groups.values():
+        if len(ps0) < 2:
+            continue
+        ci = {i: shift(0, cw[i]["y"]) for i, _ in ps0}
+        gj = {j: shift(1, gw[j]["y"]) for _, j in ps0}
+        # a pair within a few font sizes of the words around it stays as it is
+        def off(i, j):
+            dx, dy = offs(i, j)
+            return sum(abs(dy - s[1]) + 0.1 * abs(dx - s[0]) for s in (ci[i], gj[j]))
+        thr = lambda i, j: 8.0 * max(cw[i].get("s") or 16.0, gw[j].get("s") or 16.0)
+        ps = [[i, j] for i, j in ps0 if off(i, j) > thr(i, j)]
+        # swap two out-of-place pairs when that puts one in place and costs less in all
+        for x in sorted(ps, key=lambda q: off(q[0], q[1]), reverse=True):
+            best, bc = None, off(x[0], x[1])
+            for y in ps:
+                if y is x:
+                    continue
+                if off(x[0], y[1]) > thr(x[0], y[1]) and off(y[0], x[1]) > thr(y[0], x[1]):
+                    continue
+                c = off(x[0], y[1]) + off(y[0], x[1]) - off(y[0], y[1])
+                if c < bc:
+                    best, bc = y, c
+            if best is not None:
+                x[1], best[1] = best[1], x[1]
+                pair[x[0]], pair[best[0]] = x[1], best[1]
 
 
 def tol(w):

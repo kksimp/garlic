@@ -62,6 +62,17 @@ Strict secondaries, always printed: `fold` and `placed` (% of words at the same 
 800 px and whole page; `placed` is the round-1 score with tight tolerances), `p24` (`placed` at 24 px both
 ways, the round-1 tolerance, now with Garlic's real word x) and `flow` (neighbouring words keep their offset).
 
+Word pairing: Chromium's words are paired with Garlic's in order (`difflib`), what is left with the
+nearest same word. A repeated word ("Share", "days ago", a menu shown in the header and the footer) can
+then pair with the wrong copy when the engines list part of the page in another order (Garlic lists a
+positioned layer where it paints it). `settle_repeats` fixes that, the same way for both engines: a pair
+of a word that occurs more than once on either side is out of place when its vertical offset is more
+than 4 font sizes (the larger word's) from the median offset of the once-only words within 300 px of it,
+around both the Chromium word and Garlic's; two out-of-place pairs of the same word swap partners when
+that puts one of them in place and lowers their summed distance. A pair in place never moves. On the
+frozen pages (2026-11-30) `words` went from 93.1 to 98.0 on reddit, 91.9 to 94.8 on ddg, 96.0 to 96.6 on
+bbc and 99.1 to 99.8 on stackoverflow; the other sites did not change.
+
 Tolerances: vertical half the font size (at least 4 px), horizontal one font size, box edges 8 px. Garlic's
 word x and width come from its `word` dump lines (the layout's own measure), not an estimate.
 
