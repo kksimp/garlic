@@ -3684,6 +3684,12 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
                     h: a.ph,
                     src: a.src,
                 ))
+                for op in a.sub
+                    self.ops.push(moved(
+                        op,
+                        cx + a.ox + (a.cw - a.pw) / 2.0,
+                        py + a.oy + (a.ch - a.ph) / 2.0,
+                    ))
             elif a.text != ""
                 self.alt_in_box(a, cx, py)
             if a.st.href != ""
@@ -4014,7 +4020,11 @@ fn background_url(cs Map[str, str]) str
         return css_url(v)
     css_url(cs.get("background") else "")
 
-## The address inside the first `url(...)` of `v`, unquoted; "" for none.
+## The address inside the first `url(...)` of `v`, unquoted; "" for none
+## and for a bad url: an unquoted one holding a quote, `(` or a space
+## before its `)` (CSS Syntax 3 §4.3.6; the fixture's unquoted
+## `url(data:image/svg+xml;utf8,<svg xmlns='...'>)` draws nothing in
+## Chromium).
 pub fn css_url(v str) str
     at := v.find("url(") else return ""
     cs := v.chars()
@@ -4029,6 +4039,17 @@ pub fn css_url(v str) str
         return cs[i + 1..j].join("")
     mut j := i
     while j < cs.len() and cs[j] != ')'
+        c := cs[j]
+        if c == '"' or c == '\'' or c == '('
+            return ""
+        if c == '\\'
+            j += 1
+        elif c.is_space()
+            mut k := j
+            while k < cs.len() and cs[k].is_space()
+                k += 1
+            if k < cs.len() and cs[k] != ')'
+                return ""
         j += 1
     cs[i..j].join("").trim()
 
@@ -4389,7 +4410,97 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float) Atom?
         self.svgs[key] = bm
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
+    a.sub = self.svg_texts(id, w, h, st)
     a
+
+## The `<text>` elements of inline `<svg>` `id`, drawn `w` by `h`, as text
+## operations from its top left (SVG 2 §11.4): each at its `x` and
+## baseline `y` through the `viewBox` (centred, `meet`), in its
+## `font-size` and `fill`, placed by `text-anchor`. The rasteriser draws
+## no text (`svg.SKIPPED`), so a chart's labels or a logo's word were lost.
+fn Ctx.svg_texts(mut self, id int, w float, h float, st St) List[draw.Op]
+    mut out := List[draw.Op]()
+    if not has_tag_below(self.d, id, "text")
+        return out
+    mut vw := w
+    mut vh := h
+    mut vx := 0.0
+    mut vy := 0.0
+    nums := svg_numbers(self.d.attr(id, "viewBox") else "")
+    if nums.len() == 4 and nums[2] > 0.0 and nums[3] > 0.0
+        vx = nums[0]
+        vy = nums[1]
+        vw = nums[2]
+        vh = nums[3]
+    sc := fmin(w / vw, h / vh)
+    ox := (w - vw * sc) / 2.0 - vx * sc
+    oy := (h - vh * sc) / 2.0 - vy * sc
+    mut queue := [id]
+    mut i := 0
+    while i < queue.len()
+        n := queue[i]
+        i += 1
+        for c in self.d.nodes[n].children
+            if self.d.nodes[c].kind != Element
+                continue
+            tag := self.d.nodes[c].tag
+            if tag == "defs"
+                or tag == "symbol"
+                or tag == "clippath"
+                or tag == "mask"
+                or tag == "pattern"
+                continue
+            cs := self.element_style(c)
+            if (cs.get("display") else "").trim() == "none" or hidden_box(cs)
+                continue
+            if tag != "text"
+                queue.push(c)
+                continue
+            text := self.d.text(c).trim()
+            if text == ""
+                continue
+            xs := svg_numbers(self.d.attr(c, "x") else "0")
+            ys := svg_numbers(self.d.attr(c, "y") else "0")
+            tx := if xs.len() > 0 then xs[0] else 0.0
+            ty := if ys.len() > 0 then ys[0] else 0.0
+            fs := cs.get("font-size") else (self.d.attr(c, "font-size") else "")
+            size := (length(fs, st.size, st.size) else st.size) * sc
+            fill := (cs.get("fill") else (self.d.attr(c, "fill") else "black")).trim()
+            if fill == "none" or size <= 0.0
+                continue
+            ink := if fill.to_lower()
+                == "currentcolor" then st.color else (color_over(fill, st.under) else 0)
+            bold := (cs.get("font-weight") else (self.d.attr(c, "font-weight") else "")).trim()
+            heavy := bold == "bold" or bold == "bolder" or (bold.to_int() else 400) >= 600
+            wide := self.tw(text, size, heavy, false, "sans")
+            anchor := (cs.get("text-anchor") else (self.d.attr(c, "text-anchor") else "start")).trim()
+            mut x := ox + tx * sc
+            if anchor == "middle"
+                x -= wide / 2.0
+            elif anchor == "end"
+                x -= wide
+            out.push(draw.Op.Str(
+                x,
+                y: oy + ty * sc - (size * 0.905).round(),
+                text,
+                font: "sans",
+                size,
+                fg: tint(ink, st),
+                bold: heavy,
+                italic: false,
+                underline: false,
+            ))
+    out
+
+## The numbers of an SVG list attribute (`viewBox`, `x`), split at spaces
+## and commas.
+fn svg_numbers(v str) List[float]
+    mut out := List[float]()
+    for part in v.replace(",", " ").split(" ")
+        if part.trim() != ""
+            if x := css_float(part.trim())
+                out.push(x)
+    out
 
 ## Whether an element `tag` is below node `id`.
 fn has_tag_below(d html.Doc, id int, tag str) bool
@@ -8990,6 +9101,15 @@ fn rect_colors(s Scene) List[int]
     inset := "<style>body \{ margin: 0 } div \{ height: 40px; background: #ffffff; box-shadow: inset 0 0 4px #000 }</style><div></div>"
     assert([c for c in rect_colors(test_scene(inset, 200.0)) if c != 0xffffff].len() == 0)
 
+@test fn an_inline_svgs_text_is_drawn_at_its_baseline_through_the_viewbox()
+    src := "<body style='margin: 0'><svg width=240 height=80 viewBox='0 0 120 40'><circle cx=20 cy=20 r=18 fill='blue'/><text x=45 y=25>svg text</text><text x=60 y=10 text-anchor=end fill=none>gone</text></svg></body>"
+    s := test_scene(src, 400.0)
+    at := text_at(s, "svg text")
+    ## x 45 and baseline 25 at twice the scale; 32 px text, its ascent 29.
+    assert_eq(at[0], 90.0)
+    assert_eq(at[1], 50.0 - 29.0)
+    assert_eq(text_at(s, "gone").len(), 0)
+
 @test fn an_inline_svg_takes_the_page_css_of_its_paths()
     ## Tailwind's `hidden` on a path hides it; a class paints another.
     src := "<style>body \{ margin: 0 } .hidden \{ display: none } .red \{ fill: #ff0000 }</style><svg width=10 height=10 viewBox='0 0 10 10'><path class=red d='M0 0H10V10H0Z'/><path class=hidden fill='#0000ff' d='M0 0H10V10H0Z'/></svg>"
@@ -9526,6 +9646,9 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     assert_eq(pics[11], [0.0, 120.0, 100.0, 50.0])
     assert_eq(s.wants, ["file:///new.png"])
     assert_eq(css_url("url( \"a b.png\" ) no-repeat"), "a b.png")
+    assert_eq(css_url("url( a.png )"), "a.png")
+    assert_eq(css_url("url(data:image/svg+xml;utf8,<svg x='1'/>)"), "")
+    assert_eq(css_url("url(a b.png)"), "")
 
 @test fn mask_icons_take_their_colour_and_svg_pictures_their_shown_size()
     src := "<style>body \{ margin: 0; color: #ff0000 } i \{ display: block; width: 16px; height: 16px; background-color: currentColor; -webkit-mask: url(i.svg) no-repeat center / contain }</style><i></i><img src=a.svg width=40 height=20>"
