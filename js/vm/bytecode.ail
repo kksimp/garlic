@@ -765,9 +765,7 @@ fn stmt_native(s syntax.Stmt) bool
             match left
                 LeftDecl(d) => d.decls.len() == 1 and d.decls[0].init == none
                 LeftPat(p) => pat_is_id(p)
-        Try(_, param, _, finalizer, _) =>
-            if finalizer != none
-                return false
+        Try(_, param, _, _, _) =>
             if p := param
                 return pat_is_id(p)
             true
@@ -981,6 +979,23 @@ struct CScope
     memo ref SChain?
     memo_n int
 
+## A `try` with a `finally` being compiled: a `return`, `break` or
+## `continue` inside goes to its `finally` first, through register `kind`
+## (0 normal, 1 throw, 2 return, 3+i route i) and `val`.
+struct FinCtx
+    kind int
+    val int
+    handlers int
+    menv int
+    jumps int
+    exits List[int]
+    routes List[FinRoute]
+
+struct FinRoute
+    label str
+    has_label bool
+    is_break bool
+
 ## Where a `break` or `continue` goes.
 struct Jumps
     labels List[str]
@@ -1024,6 +1039,7 @@ struct Gen
     bound List[int]
     ## The jumps out of the optional chain being compiled (to `undefined`).
     chain_exits List[int]
+    fins List[FinCtx]
     chain ref SChain?
     strict bool
     is_arrow bool
@@ -1052,6 +1068,7 @@ fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured
         captured: captured,
         bound: [],
         chain_exits: [],
+        fins: [],
         chain: chain,
         strict: strict,
         is_arrow: is_arrow,
@@ -2023,6 +2040,9 @@ fn Gen.tick(mut self, s syntax.Stmt)
 fn Gen.stmt(mut self, s syntax.Stmt) ! Refused
     mark := self.top
     if not stmt_native(s)
+        if self.fins.len() > 0
+            # Its `return` would skip the `finally`.
+            return refuse("fallback statement in try-finally")
         self.pending = []
         self.stmts.push(s)
         self.emit1(BC_EXECSTMT, self.stmts.len() - 1)
@@ -2047,19 +2067,7 @@ fn Gen.stmt(mut self, s syntax.Stmt) ! Refused
                 self.expr(v, t)?
             else
                 self.emit1(BC_LOADUNDEF, t)
-            mut iters := false
-            for j in self.jumps
-                if j.iter >= 0
-                    iters = true
-            if iters
-                for _ in 0..self.handlers
-                    self.ops.push(BC_TRYPOP)
-                mut i := self.jumps.len() - 1
-                while i >= 0
-                    if self.jumps[i].iter >= 0
-                        self.emit1(BC_ITERCLOSE, self.jumps[i].iter)
-                    i -= 1
-            self.emit1(BC_RET, t)
+            self.return_reg(t)
         If(test, yes, no, _) =>
             at := self.jump_false(test)?
             self.stmt(yes)?
@@ -2094,7 +2102,11 @@ fn Gen.stmt(mut self, s syntax.Stmt) ! Refused
         Break(label, _) => self.jump_out(label, true)?
         Continue(label, _) => self.jump_out(label, false)?
         Throw(value, _) => self.emit1(BC_THROW, self.operand(value)?)
-        Try(block, param, handler, _, _) => self.try_stmt(block, param, handler)?
+        Try(block, param, handler, finalizer, _) =>
+            if fin := finalizer
+                self.try_finally(block, param, handler, fin)?
+            else
+                self.try_stmt(block, param, handler)?
         Switch(disc, cases, _) => self.switch_stmt(disc, cases)?
         Labeled(label, body, _) =>
             if labeled_loop(body)
@@ -2162,6 +2174,13 @@ fn Gen.jump_out(mut self, label str?, is_break bool) ! Refused
         i -= 1
     if t < 0
         return refuse("jump target")
+    if self.fins.len() > 0
+        fk := self.fins.len() - 1
+        if t < self.fins[fk].jumps
+            idx := self.fins[fk].routes.len()
+            self.fins[fk].routes.push(FinRoute(label: label else "", has_label: label != none, is_break: is_break))
+            self.to_finally(3 + idx)
+            return
     target_handlers := if is_break then self.jumps[t].handlers else self.jumps[t].cont_handlers
     target_menv := if is_break then self.jumps[t].menv else self.jumps[t].cont_menv
     for _ in target_handlers..self.handlers
@@ -2477,6 +2496,122 @@ fn Gen.try_stmt(
     self.body(h)?
     self.leave_block(pushed)
     self.land(out)
+
+## `return` of register `t`: through the innermost `finally`, or closing
+## the open iterators first.
+fn Gen.return_reg(mut self, t int)
+    if self.fins.len() > 0
+        fk := self.fins.len() - 1
+        self.emit2(BC_MOVE, self.fins[fk].val, t)
+        self.to_finally(2)
+        return
+    mut iters := false
+    for j in self.jumps
+        if j.iter >= 0
+            iters = true
+    if iters
+        for _ in 0..self.handlers
+            self.ops.push(BC_TRYPOP)
+        mut i := self.jumps.len() - 1
+        while i >= 0
+            if self.jumps[i].iter >= 0
+                self.emit1(BC_ITERCLOSE, self.jumps[i].iter)
+            i -= 1
+    self.emit1(BC_RET, t)
+
+## Leave the innermost `try`-`finally`'s region for its `finally` with
+## completion `kind`: its handlers, scopes and loops inside are left.
+fn Gen.to_finally(mut self, kind int)
+    fk := self.fins.len() - 1
+    self.emit2(BC_LOADK, self.fins[fk].kind, self.konst(Value.Num(kind.to_float())))
+    for _ in self.fins[fk].handlers..self.handlers
+        self.ops.push(BC_TRYPOP)
+    for _ in self.fins[fk].menv..self.menv
+        self.ops.push(BC_POPSCOPE)
+    mut j := self.jumps.len() - 1
+    while j >= self.fins[fk].jumps
+        if self.jumps[j].iter >= 0
+            self.emit1(BC_ITERCLOSE, self.jumps[j].iter)
+        j -= 1
+    self.emit1(BC_JMP, -1)
+    self.fins[fk].exits.push(self.here() - 1)
+
+## `try` ... `finally` (§14.15.3): the `finally` runs after the block (and
+## the `catch`) however they end, then that ending goes on.
+fn Gen.try_finally(
+    mut self,
+    block List[syntax.Stmt],
+    param syntax.Pat?,
+    handler List[syntax.Stmt]?,
+    fin List[syntax.Stmt],
+) ! Refused
+    mark := self.top
+    kind := self.temp()
+    val := self.temp()
+    self.emit2(BC_TRYPUSH, -1, val)
+    at := self.here() - 2
+    self.fins.push(FinCtx(
+        kind: kind,
+        val: val,
+        handlers: self.handlers,
+        menv: self.menv,
+        jumps: self.jumps.len(),
+        exits: [],
+        routes: [],
+    ))
+    self.handlers += 1
+    self.pending = []
+    if h := handler
+        self.try_stmt(block, param, h)?
+    else
+        self.body(block)?
+    self.handlers -= 1
+    self.ops.push(BC_TRYPOP)
+    self.emit2(BC_LOADK, kind, self.konst(Value.Num(0.0)))
+    ctx := self.fins.pop() else return refuse("finally")
+    # A throw lands here with the exception in `val`.
+    self.emit1(BC_JMP, -1)
+    normal := self.here() - 1
+    self.ops[at] = self.here()
+    self.emit2(BC_LOADK, kind, self.konst(Value.Num(1.0)))
+    self.land(normal)
+    for x in ctx.exits
+        self.land(x)
+    self.body(fin)?
+    c := self.temp()
+    # 1: throw again.
+    self.emit3(BC_SEQ, c, kind, self.konst_reg(1.0))
+    self.emit2(BC_JF, c, -1)
+    skip := self.here() - 1
+    self.emit1(BC_THROW, val)
+    self.land(skip)
+    if self.returns_to(ctx)
+        self.emit3(BC_SEQ, c, kind, self.konst_reg(2.0))
+        self.emit2(BC_JF, c, -1)
+        s2 := self.here() - 1
+        self.return_reg(val)
+        self.land(s2)
+    for i in 0..ctx.routes.len()
+        r := ctx.routes[i]
+        self.emit3(BC_SEQ, c, kind, self.konst_reg((3 + i).to_float()))
+        self.emit2(BC_JF, c, -1)
+        s3 := self.here() - 1
+        if r.has_label
+            self.jump_out(r.label, r.is_break)?
+        else
+            self.jump_out(none, r.is_break)?
+        self.land(s3)
+    self.top = mark
+
+## Whether code inside `ctx` returned through it (it set kind 2).
+fn Gen.returns_to(self, ctx FinCtx) bool
+    ctx.exits.len() > ctx.routes.len()
+
+## A register holding the number `x`, loaded here.
+fn Gen.konst_reg(mut self, x float) int
+    r := self.temp()
+    self.emit2(BC_LOADK, r, self.konst(Value.Num(x)))
+    r
 
 fn Gen.switch_stmt(mut self, disc syntax.Expr, cases List[syntax.Case]) ! Refused
     mark := self.top
