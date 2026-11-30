@@ -3,7 +3,7 @@
 #   tools/loadbench.sh                every site of tools/parity/sites.txt
 #   tools/loadbench.sh hn wiki-main   only these (names from that file, or name=URL)
 # Prints, per site, the medians of first paint and load complete for both and Garlic over
-# Chromium, then the geometric means. Garlic runs in the std.app window under Xvfb with
+# Chromium, Garlic's peak RSS (VmHWM, MB), then the geometric means. Garlic runs in the std.app window under Xvfb with
 # --timings: first paint is `first.frame.ms`, load complete is `load.complete.ms` (the load
 # done and the pictures near the window in), else `nav.total`. Chromium (Playwright) gives
 # first-contentful-paint and the load event. A row whose Chromium status is 400 or more is a
@@ -52,8 +52,14 @@ garlic_run() {
     local f="$1" url="$2" done_at=0 i
     AIL_APP_HOST="$host" setsid timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --noisy --timings "$url" > "$f" 2>&1 < /dev/null &
     local pid=$!
+    local hwm=0 g h
     for i in $(seq 1 $((cap * 10))); do
         sleep 0.1
+        # Peak RSS of the browser process (VmHWM), sampled every tick until it is stopped.
+        for g in $(pgrep -s "$pid" -x "$(basename "$bin" | cut -c1-15)" 2>/dev/null); do
+            h="$(awk '/^VmHWM:/ { print $2 }' "/proc/$g/status" 2>/dev/null)"
+            [ -n "$h" ] && [ "$h" -gt "$hwm" ] && hwm=$h
+        done
         grep -aq "load.complete.ms" "$f" 2>/dev/null && break
         if [ "$done_at" = 0 ] && grep -aq "nav.total" "$f" 2>/dev/null; then done_at=$i; fi
         [ "$done_at" != 0 ] && [ $((i - done_at)) -ge 50 ] && break
@@ -61,13 +67,14 @@ garlic_run() {
     done
     kill -TERM -- "-$pid" 2>/dev/null; sleep 0.2; kill -KILL -- "-$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    [ "$hwm" -gt 0 ] && echo "timings: peak.rss.mb $((hwm / 1024))" >> "$f"
 }
 : > "$out/garlic.txt"
 while read -r name url; do
     for r in $(seq 1 "$rounds"); do
         f="$out/runs/$name.$r.txt"
         garlic_run "$f" "$url"
-        for k in first.frame.ms nav.total first.picture.ms load.complete.ms; do
+        for k in first.frame.ms nav.total first.picture.ms load.complete.ms peak.rss.mb; do
             v="$(grep -a "^timings: $k " "$f" | head -1 | awk '{ print $3 }')"
             [ -n "$v" ] && echo "$name $r $k $v" >> "$out/garlic.txt"
         done
