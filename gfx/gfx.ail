@@ -8602,6 +8602,7 @@ fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
         grid_align_items(cs),
         n_rows,
         (cs.get("justify-content") else "").trim(),
+        cs.get("align-content") else "",
     )
 
 ## Lays out placed grid items a row at a time: column widths from
@@ -8622,6 +8623,7 @@ fn Ctx.grid_rows(
     align_items str,
     explicit int,
     justify str,
+    align_content str,
 )
     gap := gaps[1]
     content := self.track_content(items, cells, tracks, st, w)
@@ -8650,6 +8652,92 @@ fn Ctx.grid_rows(
         last = last.max(b[1])
     if last >= 0
         last = last.max(explicit - 1)
+    ## The row tracks are `auto`. While they are sized, an item's
+    ## percentage height (and least height) is `auto`: the area it is of
+    ## depends on the item (CSS Grid 1 §11.5, CSS Sizing 3 §5.2.1). Then
+    ## the rows stretch to fill a definite container height when
+    ## `align-content` is `normal` or `stretch` (CSS Grid 1 §11.8, "stretch
+    ## auto tracks"), and the items are laid out again in their areas,
+    ## their percentages of the areas' heights: apple's gallery tiles are as
+    ## tall as their square pictures, not as their 523 px container.
+    cb0 := self.cb_h
+    self.settle()
+    y_start := self.y
+    o0 := self.ops.len()
+    h0 := self.hits.len()
+    b0 := self.boxes.len()
+    mut pct := false
+    for it in items
+        if it >= 0 and self.d.nodes[it].kind == Element
+            ics := self.element_style(it)
+            if (ics.get("height") else "").contains("%")
+                or (ics.get("min-height") else "").contains("%")
+                pct = true
+    mut fixed := List[float]()
+    mut pass := 0
+    while pass < 2
+        self.cb_h = -1.0
+        heights := self.grid_pass(
+            items,
+            cells,
+            widths,
+            offsets,
+            st,
+            x,
+            gaps,
+            align_items,
+            explicit,
+            last,
+            fixed,
+        )
+        if pass == 1 or self.measuring > 0
+            break
+        mut used := 0.0
+        mut n := 0
+        for r in 0..heights.len()
+            if heights[r] >= 0.0
+                if n > 0
+                    used += gaps[0]
+                used += heights[r]
+                n += 1
+        ac := align_content.trim()
+        mut extra := 0.0
+        if cb0 >= 0.0 and n > 0 and (ac == "" or ac == "normal" or ac == "stretch")
+            extra = fmax(cb0 - used, 0.0) / n.to_float()
+        if not pct and extra < 0.5
+            break
+        for h in heights
+            fixed.push(if h >= 0.0 then h + extra else h)
+        self.drop_boxes(o0, b0)
+        while self.ops.len() > o0
+            self.ops.pop()
+        while self.hits.len() > h0
+            self.hits.pop()
+        self.y = y_start
+        self.pend = 0.0
+        pass += 1
+    self.cb_h = cb0
+
+## One layout of the grid's rows from `self.y`; returns each row's height,
+## -1 for a row that takes no room. With `fixed` row heights (a second
+## pass), each row is that tall and its items' percentages are of its
+## height (of the rows and gaps an item spans).
+fn Ctx.grid_pass(
+    mut self,
+    items List[int],
+    cells List[List[int]],
+    widths List[float],
+    offsets List[float],
+    st St,
+    x float,
+    gaps List[float],
+    align_items str,
+    explicit int,
+    last int,
+    fixed List[float],
+) List[float]
+    gap := gaps[1]
+    mut out := List[float]()
     ## Where each item spanning several rows ends, and the row it ends in:
     ## the rows it spans are laid out without it, then the grid grows to
     ## hold it if it is taller than they are together.
@@ -8680,36 +8768,52 @@ fn Ctx.grid_rows(
                     if self.d.nodes[items[k]].kind == Element
                         self_v = (self.element_style(items[k]).get("align-self") else "").trim()
                     aligns.push(align_of(self_v, align_items))
+        mut row_h := -1.0
         if row.len() == 0 and tall.len() == 0
             ## An empty template row: no height yet, but its gutter.
             if r < explicit
                 if not first
                     self.y += gaps[0]
                 first = false
+                row_h = 0.0
         else
             if not first
                 self.y += gaps[0]
             first = false
             self.settle()
             y_row := self.y
-            self.row_aligned(row, st, x, ws, os, aligns, 0.0)
-            after := self.y
+            has := r < fixed.len() and fixed[r] >= 0.0
+            if has
+                self.cb_h = fixed[r]
+            self.row_aligned(row, st, x, ws, os, aligns, if has then fixed[r] else 0.0)
+            after := if has then y_row + fixed[r] else self.y
             for k in tall
                 tb := cells[k]
                 mut tspan := gap * (tb[3] - tb[2]).to_float()
                 for c in tb[2]..tb[3] + 1
                     tspan += widths[c]
+                if has
+                    mut area := gaps[0] * (tb[1] - tb[0]).to_float()
+                    for rr in tb[0]..tb[1] + 1
+                        if rr < fixed.len()
+                            area += fmax(fixed[rr], 0.0)
+                    self.cb_h = area
                 self.y = y_row
                 self.pend = 0.0
                 self.lay_item(items[k], st, x + offsets[tb[2]], tspan)
                 self.settle()
                 tall_end.push(self.y)
                 tall_row.push(tb[1])
+            self.cb_h = -1.0
             self.y = after
             self.pend = 0.0
+            row_h = after - y_row
         for k in 0..tall_row.len()
-            if tall_row[k] == r
+            if tall_row[k] == r and (r >= fixed.len() or fixed[r] < 0.0)
+                row_h = fmax(row_h, 0.0) + fmax(tall_end[k] - self.y, 0.0)
                 self.y = fmax(self.y, tall_end[k])
+        out.push(row_h)
+    out
 
 ## A grid with `grid-template-areas`: each item goes in the cells its
 ## `grid-area` names; items with no area follow, full width, a row each.
@@ -8766,6 +8870,7 @@ fn Ctx.grid_areas(
         grid_align_items(cs),
         areas.len(),
         (cs.get("justify-content") else "").trim(),
+        cs.get("align-content") else "",
     )
 
 ## One cell of a table's grid: its node, first row and column, and how
@@ -10046,6 +10151,23 @@ fn run_with(s Scene, word str) str
     )
     assert_near(text_at(fill, "q")[0], 112.5, 1.0)
     assert(text_at(fill, "t")[1] > text_at(fill, "p")[1])
+
+## Apple's gallery: a grid item's `height: 100%` is `auto` while its
+## `auto` row is sized, then of the row (CSS Grid 1 §11.5); rows stretch to
+## fill a definite container height (§11.8).
+@test fn grid_percent_heights_are_of_the_sized_rows()
+    src := """
+        <style>body \{ margin: 0 } .g \{ display: grid; height: 80px } .g > div \{ height: 100%; background: #ff0000 } .t \{ height: 120px } .h \{ display: grid; height: 300px; gap: 10px } .h > div \{ height: 100% } .a \{ background: #00ff00 } .b \{ background: #0000ff }</style>
+        <div class=g><div><div class=t>tall</div></div></div>
+        <div class=h><div class=a>one</div><div class=b>two</div></div>
+        """
+    s := test_scene(src, 400.0)
+    assert_near(rect_in(s, 0xff0000)[3], 120.0, 0.5)
+    a := rect_in(s, 0x00ff00)
+    b := rect_in(s, 0x0000ff)
+    assert_near(a[3], 145.0, 0.5)
+    assert_near(b[3], 145.0, 0.5)
+    assert_near(b[1], a[1] + 155.0, 0.5)
 
 @test fn display_contents_hands_its_children_to_the_grid_and_the_flow()
     src := """
