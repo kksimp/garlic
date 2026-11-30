@@ -2025,24 +2025,31 @@ fn Ctx.var_owner_of(mut self, id int) int
         mut own := Map[str, str]()
         mut later := false
         for k in r.keys()
-            if k.starts_with("--")
+            ## `inherit`, `unset` and `revert` keep the inherited value.
+            if k.starts_with("--") and not INHERITING.contains(r[k].trim())
                 if r[k].contains("var(")
                     later = true
-                own[k] = self.subst_at(r[k], own, up)
+                own[k] = self.subst_custom(r[k], own, up)
         ## A value may name one declared after it in the element's style
         ## (Stack Overflow's `--_ta-pl: var(--_ta-px)` before `--_ta-px`):
         ## once more with all of them (CSS Variables 1 §3).
         if later
             prev := own
             for k in r.keys()
-                if k.starts_with("--")
-                    own[k] = self.subst_at(r[k], prev, up)
+                if k.starts_with("--") and not INHERITING.contains(r[k].trim())
+                    own[k] = self.subst_custom(r[k], prev, up)
         if own.len() > 0
             for k in own.keys()
                 self.var_vals[var_key(id, k)] = own[k]
             owner = id
     self.var_owner[id] = owner
     owner
+
+## The CSS-wide keywords that make a custom property its parent's.
+INHERITING := {"inherit", "unset", "revert", "revert-layer"}
+
+## A custom property's value that is invalid at computed-value time.
+INVALID_VAR := "\u{1}invalid"
 
 ## Custom property `name` in the scope whose nearest declaring element is
 ## `owner`: that element's value, else its ancestors'.
@@ -2051,7 +2058,7 @@ fn Ctx.var_value(mut self, owner int, name str) str?
         return none
     key := var_key(owner, name)
     if v := self.var_vals.get(key)
-        return v
+        return if v == INVALID_VAR then none else v
     if self.var_none.contains(key)
         return none
     mut o := if owner == 0 then -1 else self.var_owner_of(self.d.nodes[owner].parent)
@@ -2063,7 +2070,7 @@ fn Ctx.var_value(mut self, owner int, name str) str?
             ## (Stack Overflow's hundreds of root variables, read through
             ## dozens of declaring ancestors).
             self.var_vals[key] = v
-            return v
+            return if v == INVALID_VAR then none else v
         o = if o == 0 then -1 else self.var_owner_of(self.d.nodes[o].parent)
     self.var_none.add(key)
     none
@@ -2072,8 +2079,24 @@ fn Ctx.var_value(mut self, owner int, name str) str?
 ## first (the element's own earlier declarations), then from the scope of
 ## declaring element `owner`.
 fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
+    self.subst_found(v, own, owner).0
+
+## A custom property's value `v` with its `var()`s replaced, or
+## `INVALID_VAR` when one names a property with no value and has no
+## fallback: the property is then invalid at computed-value time, and a
+## `var()` naming it takes its fallback (CSS Variables 1 §2.2, §3).
+fn Ctx.subst_custom(mut self, v str, own Map[str, str], owner int) str
+    ## `initial` is the guaranteed-invalid value (CSS Variables 1 §2.2).
+    if v.trim() == "initial"
+        return INVALID_VAR
+    r := self.subst_found(v, own, owner)
+    if r.1 then r.0 else INVALID_VAR
+
+## `subst_at`, and whether every `var()` had a value or a fallback.
+fn Ctx.subst_found(mut self, v str, own Map[str, str], owner int) (str, bool)
     if not v.contains("var(")
-        return v
+        return (v, true)
+    mut ok := true
     mut out := v
     mut guard := 0
     while guard < 16
@@ -2098,12 +2121,18 @@ fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
         name := out.slice(at + 4, stop).trim()
         fallback := if comma >= 0 then out.slice(comma + 1, close).trim() else ""
         mut val := fallback
+        mut got := false
         if mine := own.get(name)
-            val = mine
+            if mine != INVALID_VAR
+                val = mine
+                got = true
         elif found := self.var_value(owner, name)
             val = found
+            got = true
+        if not got and comma < 0
+            ok = false
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
-    out
+    (out, ok)
 
 fn Ctx.is_block(mut self, id int, cs Map[str, str]) bool
     tag := self.d.nodes[id].tag
@@ -8313,6 +8342,13 @@ fn box_with_id(src str, width float, want str) List[float]
                     bullets += 1
             Rect | Text | Pic | Clip | Unclip => continue
     assert_eq(bullets, 1)
+
+@test fn a_custom_property_set_to_initial_or_a_missing_var_takes_the_fallback()
+    ## Stack Overflow's filled buttons: `--theme-button-primary-background-color:
+    ## initial` and an `hsl()` of undefined parts both fall back to blue.
+    src := "<style>:root\{--c:initial;--d:hsl(var(--nope), 50%, 50%);--e:inherit}.t\{width:var(--c, 40px)}.u\{width:var(--d, 60px)}</style><body style='margin:0'><div id=t class=t>a</div><div id=u class=u>b</div></body>"
+    assert_eq(box_with_id(src, 1000.0, "t")[2], 40.0)
+    assert_eq(box_with_id(src, 1000.0, "u")[2], 60.0)
 
 @test fn max_width_caps_a_shrink_to_fit_width()
     src := "<body style='margin:0'><div id=f style='float:left'><div style='max-width:150px'>a caption of several words that is wider than its maximum</div></div></body>"
