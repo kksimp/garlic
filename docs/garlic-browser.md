@@ -457,7 +457,9 @@ module lays the document out in CSS pixels, with no cells:
   canvas color from `body`/`html`. `width`, `height` and their limits size
   the content box unless `box-sizing: border-box` (buttons and selects are
   border-box by default).
-- **Text**: proportional, sized by `font-size`, `line-height`, `text-align`,
+- **Text**: proportional, sized by `font-size`, `line-height`, `text-align`
+  (`justify` widens the spaces of every line but the last and those a
+  forced break ends),
   weight, style, color, underline; every word is drawn at its own x (so
   drift between fonts never accumulates). Widths come from the font files
   (see "Fonts" below); without one, from a Helvetica advance-width table.
@@ -467,8 +469,18 @@ module lays the document out in CSS pixels, with no cells:
   inherited as pixels; text sits half its leading below the line top.
   `sup`, `sub` and `vertical-align: super | sub | <length>` shift the
   baseline. An `a` without `href` is plain text. The `font` shorthand sets
-  size, weight, line height and family. `letter-spacing` and `word-spacing`
-  widen words and spaces (a spaced word is drawn at its own x);
+  size, weight, line height and family; `rem` is the root element's font
+  size. The generic `monospace` alone takes Chromium's fixed size where the
+  size comes from a keyword (13 px for `medium`, its own keyword table, 13/16
+  of a size relative to a keyword), never under a length; `smaller` and
+  `larger` divide and multiply by 1.2. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
+  word is drawn at its own x, as one string, and its spacing counts in
+  shrink-to-fit widths); the words of two text nodes with nothing between
+  are two strings;
+  `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
+  than its line between characters, `word-break: break-all` cuts any word
+  that overflows, `anywhere` and `break-all` also in min-content; a soft
+  hyphen takes no room;
   `text-indent` moves the first line of a block (lengths and percentages).
 - **Fonts** (`fonts/`, a metrics-only OpenType reader): the command-line
   browser builds a `fonts.Book` of the system's font directories
@@ -483,11 +495,13 @@ module lays the document out in CSS pixels, with no cells:
   §5.2 weight and style matching. A run's width is its `hmtx` advances plus
   GPOS `kern` pair adjustments (else the `kern` table), kerning included
   across the gap between a word and the space after it; characters the face
-  lacks come from DejaVu Sans and the CJK faces, else 0.6 em (1 em for
-  CJK). TrueType and CFF (`.otf`) faces and collections are read; widths are
+  lacks come from the faces fontconfig gives Chromium on Linux, in its
+  order (DejaVu Sans, the CJK faces, Loma, FreeSans, FreeSerif, Unifont),
+  else 0.6 em (1 em for CJK); emoji from Noto Color Emoji first, a skin
+  tone or a joined emoji taking no room. TrueType and CFF (`.otf`) faces and collections are read; widths are
   cached per face. Web fonts: the `@font-face` rules of the linked sheets and
   `<style>` elements whose `unicode-range` holds Latin letters are fetched
-  side by side (24 at most, once per address) and read from TTF/OTF, WOFF
+  side by side (24 at most, once per address; first the faces of families the sheets use, in the weights they name, upright unless something is italic) and read from TTF/OTF, WOFF
   (zlib) or WOFF2 (Brotli; a transformed `hmtx` keeps its advances).
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
