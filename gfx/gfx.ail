@@ -361,6 +361,66 @@ pub fn viewport_px(v str, vw float, vh float) str
         i = k
     out.join("")
 
+## The root element's font size in pixels (CSS Values 4 §6.1.1: what `rem`
+## is): its own `font-size` against the initial 16 px. YouTube sets
+## `<html style="font-size: 62.5%">`, so `2.4rem` is 24 px there.
+fn Ctx.root_rem(mut self) float
+    if self.rem > 0.0
+        return self.rem
+    self.rem = 16.0
+    for c in self.d.nodes[0].children
+        if self.d.nodes[c].kind == Element and self.d.nodes[c].tag == "html"
+            if raw := self.cascaded(c).get("font-size")
+                v := viewport_px(
+                    self.subst_at(raw, Map[str, str](), self.var_owner_of(c)),
+                    self.view_w,
+                    self.view_h,
+                )
+                if x := length(v, 16.0, 16.0)
+                    if x > 0.0
+                        self.rem = x
+                elif k := size_keyword(v.trim())
+                    self.rem = k
+    self.rem
+
+## `v` with every `rem` length written as pixels of the root font size
+## (`Ctx.root_rem`), so `length` reads them as plain lengths; as it is when
+## that size is the initial 16 px, which `length` assumes.
+fn Ctx.rem_px(mut self, v str) str
+    if not v.contains("rem")
+        return v
+    rem := self.root_rem()
+    if rem == 16.0
+        return v
+    cs := v.chars()
+    n := cs.len()
+    mut out := List[str]()
+    mut i := 0
+    while i < n
+        c := cs[i]
+        lead := c.is_digit() or (c == '.' and i + 1 < n and cs[i + 1].is_digit())
+        glued := i > 0
+            and (cs[i - 1].is_alnum() or cs[i - 1] == '#' or cs[i - 1] == '_' or cs[i - 1] == '-' and i > 1 and cs[i - 2].is_alnum())
+        if not lead or glued
+            out.push([c].join(""))
+            i += 1
+            continue
+        mut j := i
+        while j < n and (cs[j].is_digit() or cs[j] == '.')
+            j += 1
+        mut k := j
+        while k < n and cs[k].is_alpha()
+            k += 1
+        unit := cs[j..k].join("").to_lower()
+        if unit == "rem"
+            if x := css_float(cs[i..j].join(""))
+                out.push("{x * rem}px")
+                i = k
+                continue
+        out.push(cs[i..k].join(""))
+        i = k
+    out.join("")
+
 ## A unitless number, plain or as a `calc()` of numbers only (CSS Values 4
 ## §10.9): `calc(1.5 / 1)`, a Tailwind line height, is the number 1.5 and not
 ## a length. `none` once a unit or `%` appears.
@@ -1516,6 +1576,78 @@ fn overflow_clips(cs Map[str, str]) bool
 
 # ---- Layout ---------------------------------------------------------------
 
+## The channels of colour `c` and its opacity, 0 to 1 (`[r, g, b, a]`):
+## from the colour over black (its premultiplied channels) and over white.
+## All zero for a transparent or unknown colour.
+fn rgba_of(c str) List[float]
+    on_black := color_over(c, 0) else return [0.0, 0.0, 0.0, 0.0]
+    on_white := color_over(c, 0xffffff) else on_black
+    gap := (on_white / 65536 - on_black / 65536)
+        + (on_white / 256 % 256 - on_black / 256 % 256)
+        + (on_white % 256 - on_black % 256)
+    a := fmax(0.0, fmin(1.0, 1.0 - gap.to_float() / 765.0))
+    if a <= 0.0
+        return [0.0, 0.0, 0.0, 0.0]
+    [
+        (on_black / 65536).to_float() / a,
+        (on_black / 256 % 256).to_float() / a,
+        (on_black % 256).to_float() / a,
+        a,
+    ]
+
+## The most rectangles one blurred shadow is drawn in.
+SHADOW_STEPS := 4
+
+## The first outer `box-shadow` of a box at (`x`, `y`, `w`, `h`) with corner
+## radius `r`, over `under`, drawn before its background (CSS Backgrounds 3
+## §7.1): rectangles from the blur's outer edge in, each a share of the
+## shadow's opacity, since the host has no blur. An `inset` shadow draws
+## nothing here.
+fn shadow_ops(v str, x float, y float, w float, h float, r float, under int, st St) List[draw.Op]
+    first := top_commas(v)[0]
+    if first.contains("inset") or first.trim() == "none"
+        return []
+    mut lens := List[float]()
+    mut ink := List[str]()
+    for t in tokens(first)
+        if lens.len() < 4
+            if x0 := length(t, st.size, 0.0)
+                if t.chars()[0].is_digit() or t.starts_with("-") or t.starts_with(".")
+                    lens.push(x0)
+                    continue
+        ink.push(t)
+    if lens.len() < 2
+        return []
+    blur := if lens.len() > 2 then fmax(lens[2], 0.0) else 0.0
+    spread := if lens.len() > 3 then lens[3] else 0.0
+    c := rgba_of(with_current(if ink.len() > 0 then ink.join(" ") else "currentcolor", st.color))
+    a := c[3] * fmin(st.fade, 1.0)
+    if a < 0.01
+        return []
+    steps := if blur < 1.0 then 1 else SHADOW_STEPS
+    share := 1.0 - (1.0 - a).pow(1.0 / steps.to_float())
+    mut out := List[draw.Op]()
+    mut below := under
+    for i in 0..steps
+        ## From half the blur outside the spread edge to half inside.
+        reach := if steps
+            == 1 then spread else spread + blur * (0.5 - i.to_float() / (steps - 1).to_float())
+        col := mix(
+            c[0].round().to_int(),
+            c[1].round().to_int(),
+            c[2].round().to_int(),
+            share,
+            below,
+        ) else below
+        below = col
+        rx := x + lens[0] - reach
+        ry := y + lens[1] - reach
+        rw := w + 2.0 * reach
+        rh := h + 2.0 * reach
+        if rw > 0.0 and rh > 0.0
+            out.extend(rounded(rx, ry, rw, rh, fmax(r + reach, 0.0), col))
+    out
+
 ## A colour stop of a linear gradient: its place on the gradient line in
 ## pixels (negative until placed) and its premultiplied channels, 0 to 255,
 ## with its opacity, 0 to 1.
@@ -1886,6 +2018,9 @@ struct Ctx
     ## The window, for viewport units (`viewport_px`).
     view_w float
     view_h float
+    ## The root element's font size, what `rem` is (`Ctx.root_rem`); 0
+    ## until known.
+    rem float
     ## Whether each element is drawn at all (`Ctx.shows`), by node.
     shown Map[int, bool]
     ## Narrowest-layout widths of nodes (`min_content`), by node.
@@ -2079,7 +2214,11 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
             continue
         if k.starts_with("border-")
             bordered = true
-        mut v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+        mut v := self.rem_px(viewport_px(
+            self.subst_at(r[k], none_own, owner),
+            self.view_w,
+            self.view_h,
+        ))
         if v == INVALID_VAR
             continue
         if css.is_pending(v)
@@ -3817,7 +3956,11 @@ fn Ctx.generated(mut self, id int, which int, st St)
         r := css.cascade_rules(self.d, id, sheet, self.prep)
         for k in r.keys()
             if not k.starts_with("--")
-                v := viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h)
+                v := self.rem_px(viewport_px(
+                    self.subst_at(r[k], none_own, owner),
+                    self.view_w,
+                    self.view_h,
+                ))
                 if v != INVALID_VAR
                     pcs[k] = v
         self.gens[key] = pcs
@@ -5017,6 +5160,21 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                         h: bottom - top,
                         color: ink,
                     ))
+        if slot >= 0 and paints and not bare and bx.bg != none
+            if v := cs.get("box-shadow")
+                shadow := shadow_ops(
+                    v,
+                    left,
+                    top,
+                    border_w,
+                    bottom - top,
+                    radius,
+                    bx.grad_under,
+                    st,
+                )
+                for k in 0..shadow.len()
+                    self.ops.insert(slot + k, shadow[k])
+                self.layers_moved(slot, shadow.len())
         self.pend = bx.mb
     else
         self.pend = collapse(self.pend, bx.mb)
@@ -7158,6 +7316,7 @@ pub fn layout_kept(
         reach: 0.0,
         view_w: width,
         view_h: height,
+        rem: 0.0,
         shown: {},
         mins: {},
         naturals: {},
@@ -7656,6 +7815,23 @@ fn rect_colors(s Scene) List[int]
     ## Declared after the one that names it, on the same element.
     later := "<style>:root \{ --text: var(--toggle, var(--black)); --toggle: var(--off) #ffffff; --off: initial; --black: #0000ff } body \{ margin: 0 } div \{ height: 10px; background: var(--text) }</style><div></div>"
     assert(rect_colors(test_scene(later, 100.0)).contains(0x0000ff))
+
+@test fn rem_is_the_root_elements_font_size()
+    src := "<html style='font-size: 62.5%'><body style='margin: 0'><div style='width: 20rem; height: 1rem; background: #ff0000'></div><p style='font-size: 2.4rem; margin: 0'>big</p></body></html>"
+    s := test_scene(src, 400.0)
+    r := rect_in(s, 0xff0000)
+    assert_near(r[2], 200.0, 0.5)
+    assert_near(r[3], 10.0, 0.5)
+
+@test fn a_box_shadow_is_drawn_under_the_box_and_fades_out()
+    src := "<style>body \{ margin: 0 } div \{ margin: 20px; height: 40px; background: #ffffff; box-shadow: 0 4px 8px rgba(0, 0, 0, .5) }</style><div></div>"
+    cs := rect_colors(test_scene(src, 200.0))
+    greys := [c for c in cs if c != 0xffffff and c / 65536 == c % 256]
+    assert(greys.len() >= 3)
+    ## The darkest share is under the box, the lightest at the blur's edge.
+    assert(greys[greys.len() - 1] < greys[0])
+    inset := "<style>body \{ margin: 0 } div \{ height: 40px; background: #ffffff; box-shadow: inset 0 0 4px #000 }</style><div></div>"
+    assert([c for c in rect_colors(test_scene(inset, 200.0)) if c != 0xffffff].len() == 0)
 
 @test fn display_inherit_takes_the_parents_display()
     src := """
