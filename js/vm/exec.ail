@@ -45,21 +45,41 @@ pub fn Vm.bc_slot_of(mut self, f syntax.Func) ref FnSlot
     self.bc.slots.push(s)
     s
 
-## A frame waiting for the call it made to return.
-struct SavedFrame
-    code ref BCode
-    pc int
-    base int
-    env ref Env
-    this_v Value
-    fobj ref JsObject?
-    ## The caller's register for the result.
-    dst int
-    ## `new`: the result is `this` unless the function returns an object.
-    construct bool
-    depth int
-    url str
-    stmt syntax.Stmt
+## A frame's ints in `Vm.lv_fi`: where it goes on, its base, the register
+## for the result, whether it is a `new` (the result is `this` unless the
+## function returns an object), the call depth, and its code's meta row.
+FI := 7
+FI_PC := 0
+FI_BASE := 1
+FI_DST := 2
+FI_NEW := 3
+FI_DEPTH := 4
+FI_META := 5
+## 1 when the frame has a function object (`lv_fo`).
+FI_FO := 6
+
+## A code's row in `Vm.bc_meta`: where its parts start in the Vm's stores,
+## its sizes and flags, read through `self` (a read through a `ref` is
+## checked; one through `self` is not).
+META := 8
+M_START := 0
+M_KSTART := 1
+M_NSTART := 2
+M_ICSTART := 3
+M_SSTART := 4
+M_NREGS := 5
+M_NPARAMS := 6
+M_FLAGS := 7
+MF_ARGS := 1
+MF_ENV := 2
+MF_STRICT := 4
+
+## Row 0: the empty code the loop starts with.
+pub fn empty_meta() List[int]
+    mut xs := List[int]()
+    for _ in 0..META
+        xs.push(0)
+    xs
 
 ## A `catch` in force: where it goes, the register for the exception, and
 ## the scope to go back to.
@@ -81,14 +101,21 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                 return slot.code
             if slot.state == SLOT_REFUSED
                 return none
-            if info != none
-                slot.state = SLOT_REFUSED
-                return none
+            mut derived := false
+            if i := info
+                # A derived class with no `constructor` passes its arguments
+                # to `super` (interp.ail `construct`).
+                if i.implicit and i.derived
+                    slot.state = SLOT_REFUSED
+                    return none
+                derived = i.derived
             t0 := if self.bc.debug then time.now_ms() else 0
-            if code := compile_function(fun, slot.chain)
+            if code := compile_function(fun, slot.chain, derived)
                 if self.bc.debug and time.now_ms() - t0 > 20
                     io.eprint("bytecode: compiled {fun.name else "<anonymous>"} at {fun.pos.line}:{fun.pos.col} in {time.now_ms() - t0} ms, {code.ops.len()} ops")
                 self.bc_install(code)
+                if info != none
+                    code.slow_call = true
                 slot.code = code
                 slot.state = SLOT_READY
                 self.bc.compiled += 1
@@ -111,6 +138,22 @@ pub fn Vm.bc_install(mut self, code ref BCode)
     code.nstart = self.bc_names.len()
     code.icstart = self.bc_ic_kind.len()
     code.sstart = self.bc_stmts.len()
+    code.id = self.bc_meta.len() / META
+    self.bc_meta.push(code.start)
+    self.bc_meta.push(code.kstart)
+    self.bc_meta.push(code.nstart)
+    self.bc_meta.push(code.icstart)
+    self.bc_meta.push(code.sstart)
+    self.bc_meta.push(code.nregs)
+    self.bc_meta.push(code.nparams)
+    mut flags := 0
+    if code.needs_args
+        flags += MF_ARGS
+    if code.needs_env
+        flags += MF_ENV
+    if code.strict
+        flags += MF_STRICT
+    self.bc_meta.push(flags)
     self.bc_ops.extend(code.ops)
     self.bc_consts.extend(code.consts)
     self.bc_names.extend(code.names)
@@ -171,7 +214,7 @@ fn Vm.bc_this(self, code ref BCode, this_val Value) Value
     if code.strict
         return this_val
     match this_val
-        Undef | Null => Obj(global_obj)
+        Undef | Null => self.v_global
         Bool | Num | Str | Big | Sym | Obj => this_val
 
 ## Call compiled code from outside the loop ([[Call]], or [[Construct]]
@@ -219,6 +262,35 @@ pub fn Vm.bc_call(
         return err
     self.end_traced(outer_url, outer_stmt, saved)
     r
+
+## [[Construct]] of a derived class's compiled constructor (§10.2.2): its
+## `this` is bound by `super()`, in its scope.
+pub fn Vm.bc_construct_derived(
+    mut self,
+    fobj ref JsObject,
+    code ref BCode,
+    scope ref Env,
+    home Value,
+    args List[Value],
+    new_target Value,
+) Value ! Thrown
+    saved := self.call_depth
+    if saved >= self.max_depth
+        return self.range_error("Maximum call stack size exceeded")
+    self.call_depth += 1
+    env := self.bc_env(code, scope, fobj, Undef, home, new_target)
+    set_env_this_ready(env, false)
+    result := self.bc_run(code, env, Undef, fobj, args) else err
+        self.call_depth = saved
+        return err
+    self.call_depth = saved
+    if is_obj(result)
+        return result
+    if result != Value.Undef
+        return self.type_error("Derived constructors may only return object or undefined")
+    if not env_this_ready(env)
+        return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+    env.this_val
 
 ## Run a script's compiled statements (its declarations are made already).
 pub fn Vm.bc_program(mut self, code ref BCode) Value ! Thrown
@@ -533,18 +605,13 @@ fn Vm.bc_run(
     np := code.nparams
     for i in 0..code.nregs
         self.lv_regs.push(if i < np and i < args.len() then args[i] else Value.Undef)
-    self.lv_code = code
-    self.lv_cs = code.start
-    self.lv_ks = code.kstart
-    self.lv_ns = code.nstart
-    self.lv_ics = code.icstart
-    self.lv_ss = code.sstart
+    self.bc_set_code(code)
     self.lv_env = env
     self.lv_this = this_v
     self.lv_fobj = fobj
     if code.needs_args
         self.lv_args = args
-    r := self.bc_loop(base, self.lv_frames.len(), self.lv_hs.len()) else err
+    r := self.bc_loop(base, self.lv_nf, self.lv_hs.len(), self.lv_cs) else err
         self.bc_leave(base, s_code, s_env, s_this, s_fobj)
         return err
     self.bc_leave(base, s_code, s_env, s_this, s_fobj)
@@ -554,12 +621,7 @@ fn Vm.bc_run(
 fn Vm.bc_leave(mut self, base int, code ref BCode, env ref Env, this_v Value, fobj ref JsObject?)
     while self.lv_regs.len() > base
         self.lv_regs.pop()
-    self.lv_code = code
-    self.lv_cs = code.start
-    self.lv_ks = code.kstart
-    self.lv_ns = code.nstart
-    self.lv_ics = code.icstart
-    self.lv_ss = code.sstart
+    self.bc_set_code(code)
     self.lv_env = env
     self.lv_this = this_v
     self.lv_fobj = fobj
@@ -581,38 +643,64 @@ fn Vm.bc_enter(
     dst int,
     construct bool,
 ) int
-    nb := base + self.lv_code.nregs
-    nregs := nc.nregs
+    m := nc.id * META
+    nb := base + self.bc_meta[self.lv_mi + M_NREGS]
+    nregs := self.bc_meta[m + M_NREGS]
+    flags := self.bc_meta[m + M_FLAGS]
     need := nb + nregs
     while self.lv_regs.len() < need
         self.lv_regs.push(Undef)
-    np := nc.nparams
+    np := self.bc_meta[m + M_NPARAMS]
     for i in 0..np
         self.lv_regs[nb + i] = if i < argc then self.lv_regs[f + 2 + i] else Value.Undef
     for i in np..nregs
         self.lv_regs[nb + i] = Undef
-    if nc.needs_args
+    if flags.bit_and(MF_ARGS) != 0
         self.lv_args = arg_list(self.lv_regs, f + 2, argc)
-    new_this := if construct then this_arg else self.bc_this(nc, this_arg)
-    self.lv_frames.push(SavedFrame(
-        code: self.lv_code,
-        pc: ret_pc,
-        base: base,
-        env: self.lv_env,
-        this_v: self.lv_this,
-        fobj: self.lv_fobj,
-        dst: dst,
-        construct: construct,
-        depth: self.call_depth,
-        url: self.cur_url,
-        stmt: self.cur_stmt,
-    ))
+    mut new_this := this_arg
+    if not construct and flags.bit_and(MF_STRICT) == 0
+        match this_arg
+            Undef | Null => new_this = self.v_global
+            Bool | Num | Str | Big | Sym | Obj => new_this = this_arg
+    # The caller's frame: stored over a stale entry when there is one.
+    n := self.lv_nf
+    fi := n * FI
+    if n < self.lv_fc.len()
+        self.lv_fi[fi + FI_PC] = ret_pc
+        self.lv_fi[fi + FI_BASE] = base
+        self.lv_fi[fi + FI_DST] = dst
+        self.lv_fi[fi + FI_NEW] = if construct then 1 else 0
+        self.lv_fi[fi + FI_DEPTH] = self.call_depth
+        self.lv_fi[fi + FI_META] = self.lv_mi
+        self.lv_fc[n] = self.lv_code
+        self.lv_fe[n] = self.lv_env
+        self.lv_ft[n] = self.lv_this
+        if fo := self.lv_fobj
+            self.lv_fi[fi + FI_FO] = 1
+            self.lv_fo[n] = fo
+        else
+            self.lv_fi[fi + FI_FO] = 0
+    else
+        self.lv_fi.push(ret_pc)
+        self.lv_fi.push(base)
+        self.lv_fi.push(dst)
+        self.lv_fi.push(if construct then 1 else 0)
+        self.lv_fi.push(self.call_depth)
+        self.lv_fi.push(self.lv_mi)
+        self.lv_fi.push(if self.lv_fobj != none then 1 else 0)
+        self.lv_fc.push(self.lv_code)
+        self.lv_fe.push(self.lv_env)
+        self.lv_ft.push(self.lv_this)
+        self.lv_fo.push(self.lv_fobj else self.global_obj)
+    self.lv_nf = n + 1
     self.call_depth += 1
     if self.trace
+        self.lv_furl.push(self.cur_url)
+        self.lv_fst.push(self.cur_stmt)
         self.bc_trace_enter(nc, cobj)
     self.lv_this = new_this
     self.lv_fobj = cobj
-    self.lv_env = if nc.needs_env then self.bc_env(
+    self.lv_env = if flags.bit_and(MF_ENV) != 0 then self.bc_env(
         nc,
         cscope,
         cobj,
@@ -621,12 +709,300 @@ fn Vm.bc_enter(
         if construct then self.lv_regs[f] else Value.Undef,
     ) else cscope
     self.lv_code = nc
-    self.lv_cs = nc.start
-    self.lv_ks = nc.kstart
-    self.lv_ns = nc.nstart
-    self.lv_ics = nc.icstart
-    self.lv_ss = nc.sstart
+    self.lv_mi = m
+    self.lv_cs = self.bc_meta[m + M_START]
+    self.lv_ks = self.bc_meta[m + M_KSTART]
+    self.lv_ns = self.bc_meta[m + M_NSTART]
+    self.lv_ics = self.bc_meta[m + M_ICSTART]
+    self.lv_ss = self.bc_meta[m + M_SSTART]
     nb
+
+## Make `code` the running code: its places from its meta row.
+fn Vm.bc_set_code(mut self, code ref BCode)
+    m := code.id * META
+    self.lv_code = code
+    self.lv_mi = m
+    self.lv_cs = self.bc_meta[m + M_START]
+    self.lv_ks = self.bc_meta[m + M_KSTART]
+    self.lv_ns = self.bc_meta[m + M_NSTART]
+    self.lv_ics = self.bc_meta[m + M_ICSTART]
+    self.lv_ss = self.bc_meta[m + M_SSTART]
+
+## Give the loop back frame `lv_nf - 1` (a return or a throw out of the
+## running one); its pc and base are read by the caller.
+fn Vm.bc_pop_frame(mut self)
+    n := self.lv_nf - 1
+    fi := n * FI
+    self.lv_nf = n
+    if self.trace
+        self.calls.pop()
+        self.cur_url = self.lv_furl.pop() else self.cur_url
+        self.cur_stmt = self.lv_fst.pop() else self.cur_stmt
+    self.call_depth = self.lv_fi[fi + FI_DEPTH]
+    m := self.lv_fi[fi + FI_META]
+    self.lv_code = self.lv_fc[n]
+    self.lv_mi = m
+    self.lv_cs = self.bc_meta[m + M_START]
+    self.lv_ks = self.bc_meta[m + M_KSTART]
+    self.lv_ns = self.bc_meta[m + M_NSTART]
+    self.lv_ics = self.bc_meta[m + M_ICSTART]
+    self.lv_ss = self.bc_meta[m + M_SSTART]
+    self.lv_env = self.lv_fe[n]
+    self.lv_this = self.lv_ft[n]
+    self.lv_fobj = if self.lv_fi[fi + FI_FO] == 1 then self.lv_fo[n] else none
+
+# ------------------------------------------------- generators and async
+
+## A compiled generator's or async function's frame while it is suspended
+## (or not started): its registers, where it goes on, and the `catch`es in
+## force there (their registers relative to the frame). gen.ail's `Frame`
+## holds it, so `next`, `await` and the async queues treat both alike.
+pub struct BcGen
+    code ref BCode
+    regs List[Value]
+    ## An index into the Vm's instructions: the YIELD or AWAIT it stopped
+    ## at, or where it starts.
+    pc int
+    env ref Env
+    this_v Value
+    fobj ref JsObject?
+    args List[Value]
+    hs List[BHandler]
+
+## Call compiled generator or async `code` (§27.5.3.1, §27.6.3.1, §27.7.5.1):
+## a generator binds its parameters now and stops (BC_GENSTART); an async
+## function runs to its first `await`.
+pub fn Vm.bc_start_resumable(
+    mut self,
+    fobj ref JsObject,
+    fun syntax.Func,
+    code ref BCode,
+    scope ref Env,
+    home Value,
+    this_val Value,
+    args List[Value],
+) Value ! Thrown
+    this_v := self.bc_this(code, this_val)
+    env := if code.needs_env then self.bc_env(code, scope, fobj, this_v, home, Undef) else scope
+    np := code.nparams
+    mut regs := List[Value]()
+    for i in 0..code.nregs
+        regs.push(if i < np and i < args.len() then args[i] else Value.Undef)
+    g := ref BcGen(
+        code: code,
+        regs: regs,
+        pc: code.start,
+        env: env,
+        this_v: this_v,
+        fobj: fobj,
+        args: args,
+        hs: [],
+    )
+    mut f := Frame(
+        code: -1,
+        pc: 0,
+        stack: [],
+        env: env,
+        scopes: [],
+        handlers: [],
+        completions: [],
+        state: "start",
+        promise: Undef,
+        bc: g,
+    )
+    if fun.is_async and not fun.is_gen
+        promise := Value.Obj(new_promise())
+        f.promise = promise
+        frame_seq += 1
+        frames[frame_seq] = f
+        self.step_async(frame_seq, Completion(kind: "normal", value: Undef, target: -1))
+        return promise
+    # The parameters: a throw here is the call's.
+    self.bc_gen_run(g, "start", Undef)?
+    self.lv_susp = 0
+    frame_seq += 1
+    frames[frame_seq] = f
+    kind := if fun.is_async then "AsyncGenerator" else "Generator"
+    if fun.is_async
+        agen_queues[frame_seq] = []
+    proto := get(Obj(fobj), "prototype")?
+    o := object(kind, if is_obj(proto) then proto else proto_of(kind))
+    o.prim = Num(frame_seq.to_float())
+    Value.Obj(o)
+
+## gen.ail `run_frame` for a compiled frame: run it from where it stopped
+## with `resume` until it yields, awaits or ends.
+fn Vm.bc_resume(mut self, mut f Frame, g ref BcGen, resume Completion) Stop ! Thrown
+    mut mode := resume.kind
+    if f.state == "start"
+        if resume.kind != "normal"
+            f.state = "done"
+            if resume.kind == "throw"
+                return thrown(resume.value)
+            return Stop(kind: "return", value: resume.value)
+        mode = "start"
+    f.state = "running"
+    v := self.bc_gen_run(g, mode, resume.value) else err
+        self.lv_susp = 0
+        f.state = "done"
+        return err
+    susp := self.lv_susp
+    self.lv_susp = 0
+    if susp == 1
+        f.state = "suspended"
+        return Stop(kind: "yield", value: v)
+    if susp == 2
+        f.state = "suspended"
+        return Stop(kind: "await", value: v)
+    f.state = "done"
+    Stop(kind: "return", value: v)
+
+## Run frame `g` in the loop: "start" from its place, "normal" or
+## "return" with the value sent to its YIELD or AWAIT, "throw" throwing it
+## there. `lv_susp` says why it stopped.
+fn Vm.bc_gen_run(mut self, g ref BcGen, mode str, value Value) Value ! Thrown
+    saved := self.call_depth
+    if saved >= self.max_depth
+        return self.range_error("Maximum call stack size exceeded")
+    self.call_depth += 1
+    s_code := self.lv_code
+    s_env := self.lv_env
+    s_this := self.lv_this
+    s_fobj := self.lv_fobj
+    s_gen := self.lv_gen
+    base := self.lv_regs.len()
+    self.lv_regs.extend(g.regs)
+    code := g.code
+    self.bc_set_code(code)
+    self.lv_env = g.env
+    self.lv_this = g.this_v
+    self.lv_fobj = g.fobj
+    if code.needs_args
+        self.lv_args = g.args
+    ffloor := self.lv_nf
+    hfloor := self.lv_hs.len()
+    for h in g.hs
+        self.lv_hs.push(BHandler(frame: ffloor, pc: h.pc, reg: base + h.reg, env: h.env))
+    g.hs = []
+    self.lv_gen = g
+    self.lv_susp = 0
+    mut pc := g.pc
+    if mode == "throw"
+        self.lv_pending = self.thrown(value)
+        pc = code.start + code.rethrow
+    elif mode != "start"
+        op := self.bc_ops[pc]
+        if op == BC_YIELD
+            self.lv_regs[base + self.bc_ops[pc + 1]] = value
+            pc = if mode == "normal" then code.start + self.bc_ops[pc + 3] else pc + 4
+        elif op == BC_AWAIT
+            self.lv_regs[base + self.bc_ops[pc + 1]] = value
+            pc += 3
+    r := self.bc_loop(base, ffloor, hfloor, pc) else err
+        self.bc_leave(base, s_code, s_env, s_this, s_fobj)
+        self.lv_gen = s_gen
+        self.call_depth = saved
+        return err
+    self.bc_leave(base, s_code, s_env, s_this, s_fobj)
+    self.lv_gen = s_gen
+    self.call_depth = saved
+    r
+
+## Keep the running frame's registers, place and `catch`es in its `BcGen`
+## at a YIELD, AWAIT or GENSTART (`kind`: 1, 2, 3); the loop then returns.
+fn Vm.bc_suspend(mut self, base int, pc int, hfloor int, kind int)
+    g := self.lv_gen else return
+    n := g.code.nregs
+    mut regs := List[Value]()
+    for i in 0..n
+        regs.push(self.lv_regs[base + i])
+    g.regs = regs
+    g.pc = pc
+    g.env = self.lv_env
+    mut hs := List[BHandler]()
+    for i in hfloor..self.lv_hs.len()
+        h := self.lv_hs[i]
+        hs.push(BHandler(frame: 0, pc: h.pc, reg: h.reg - base, env: h.env))
+    while self.lv_hs.len() > hfloor
+        self.lv_hs.pop()
+    g.hs = hs
+    self.lv_susp = kind
+
+## One step of `yield*`: the inner iterator's next result for `sent`, its
+## value into register `yv` (absolute); whether it is done.
+fn Vm.bc_delegate(mut self, it Value, sent Value, yv int) bool ! Thrown
+    r := self.call(self.get(it, "next")?, it, [sent])?
+    if not is_obj(r)
+        return self.type_error("Iterator result {describe(r)} is not an object")
+    done := truthy(self.get(r, "done")?)
+    self.lv_regs[yv] = self.get(r, "value")?
+    done
+
+# ------------------------------------------------------------ ropes
+
+## The internal kind of a rope: only compiled code's registers hold one
+## (BC_APPEND makes it, BC_FLATTEN reads it), so no script sees it.
+ROPE_CLASS := "\u{0}rope"
+## A `+=` makes a rope once the string is this long (in UTF-8 bytes).
+ROPE_MIN := 2048
+
+## `a += b` for BC_APPEND: a long string gets a rope of its pieces (`elems`;
+## `id` its length so far, in UTF-8 bytes) and later pieces go on its end.
+fn Vm.bc_append(mut self, a Value, b Value) Value ! Thrown
+    match a
+        Obj(o) =>
+            if o.class != ROPE_CLASS
+                return self.bc_add(a, b)
+            match b
+                Str(t) =>
+                    if o.id + t.byte_len() > MAX_STRING
+                        return self.range_error("Invalid string length")
+                    o.id += t.byte_len()
+                    o.elems.push(b)
+                Num(x) =>
+                    t := syntax.number_to_string(x)
+                    o.id += t.byte_len()
+                    o.elems.push(Str(t))
+                Undef | Null | Bool | Big | Sym | Obj => return self.bc_add(Str(rope_text(o)), b)
+            a
+        Str(x) =>
+            match b
+                Str(y) =>
+                    n := x.byte_len() + y.byte_len()
+                    if n < ROPE_MIN
+                        return self.concat(x, y)
+                    if n > MAX_STRING
+                        return self.range_error("Invalid string length")
+                    rope := ref JsObject(
+                        class: ROPE_CLASS,
+                        proto: Null,
+                        props: no_props(),
+                        elems: [a, b],
+                        call: none,
+                        prim: Undef,
+                        id: n,
+                        extra: none,
+                        lazy_proto: false,
+                    )
+                    Value.Obj(rope)
+                Undef | Null | Bool | Num | Big | Sym | Obj => self.bc_add(a, b)
+        Undef | Null | Bool | Num | Big | Sym => self.bc_add(a, b)
+
+## `super[k]` for SUPERGET.
+fn Vm.bc_super_get(mut self, k Value) Value ! Thrown
+    key := self.to_key(k)?
+    self.get_super(key, self.lv_env)
+
+## A rope's string; it keeps it as its only piece.
+fn rope_text(o ref JsObject) str
+    if o.elems.len() == 1
+        return str_of(o.elems[0]) else ""
+    mut parts := List[str]()
+    for v in o.elems
+        parts.push(str_of(v) else "")
+    t := parts.join("")
+    o.elems = [Value.Str(t)]
+    t
 
 ## `this` for `new f()`: an object whose prototype is `f.prototype`.
 fn Vm.bc_new_this(mut self, fv Value) Value ! Thrown
@@ -635,9 +1011,9 @@ fn Vm.bc_new_this(mut self, fv Value) Value ! Thrown
 
 ## The loop over the frames in the Vm's `lv_` fields. `ffloor` and
 ## `hfloor` are the frame and handler counts below this run.
-fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
+fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thrown
     mut base := base0
-    mut pc := self.lv_cs
+    mut pc := pc0
     mut throwing := false
     mut returning := false
     while true
@@ -881,7 +1257,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                     Num(x) =>
                         match b
                             Num(y) =>
-                                self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(x + y)
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = self.num(x + y)
                                 done = true
                             Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
@@ -904,10 +1280,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                         match b
                             Num(y) =>
                                 self.lv_regs[base + self.bc_ops[pc + 1]] = match op
-                                    21 => Value.Num(x - y)
-                                    22 => Value.Num(x * y)
+                                    21 => self.num(x - y)
+                                    22 => self.num(x * y)
                                     23 => Value.Num(x / y)
-                                    24 => num_mod(x, y)
+                                    24 => self.num(num_mod(x, y))
                                     25 => if x < y then self.v_true else self.v_false
                                     26 => if x > y then self.v_true else self.v_false
                                     27 => if x <= y then self.v_true else self.v_false
@@ -935,7 +1311,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                     Num(x) =>
                         match b
                             Num(y) =>
-                                self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(bit_op(
+                                self.lv_regs[base + self.bc_ops[pc + 1]] = self.num(bit_op(
                                     op,
                                     x,
                                     y,
@@ -954,12 +1330,16 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                         throwing = true
             # SEQ, SNE d a b
             29 =>
-                self.lv_regs[base + self.bc_ops[pc + 1]] = if self.lv_regs[base + self.bc_ops[pc + 2]]
-                    == self.lv_regs[base + self.bc_ops[pc + 3]] then self.v_true else self.v_false
+                self.lv_regs[base + self.bc_ops[pc + 1]] = if strict_eq(
+                    self.lv_regs[base + self.bc_ops[pc + 2]],
+                    self.lv_regs[base + self.bc_ops[pc + 3]],
+                ) then self.v_true else self.v_false
                 pc += 4
             30 =>
-                self.lv_regs[base + self.bc_ops[pc + 1]] = if self.lv_regs[base + self.bc_ops[pc + 2]]
-                    != self.lv_regs[base + self.bc_ops[pc + 3]] then self.v_true else self.v_false
+                self.lv_regs[base + self.bc_ops[pc + 1]] = if strict_eq(
+                    self.lv_regs[base + self.bc_ops[pc + 2]],
+                    self.lv_regs[base + self.bc_ops[pc + 3]],
+                ) then self.v_false else self.v_true
                 pc += 4
             # BINOP d a b n
             33 =>
@@ -1017,7 +1397,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                 mut done := false
                 match v
                     Num(x) =>
-                        self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(if op == 39 then x + 1.0 else x - 1.0)
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = self.num(if op == 39 then x + 1.0 else x - 1.0)
                         done = true
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                 if done
@@ -1067,6 +1447,9 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                                 chome = home
                                 cobj = fo
                             Native | Bound => callee = none
+                if nc := callee
+                    if nc.slow_call
+                        callee = none
                 if nc := callee
                     if self.call_depth >= self.max_depth
                         self.lv_pending = self.range_error("Maximum call stack size exceeded")
@@ -1295,6 +1678,9 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                 pc += 3
             # EVALEXPR d x
             61 =>
+                if self.bc.debug
+                    fe := self.lv_code.exprs[self.bc_ops[pc + 2]]
+                    io.eprint("bcfallback {syntax.expr_kind(fe)} {syntax.expr_pos(fe).line}:{syntax.expr_pos(fe).col} {self.lv_code.name}")
                 if v := self.eval(self.lv_code.exprs[self.bc_ops[pc + 2]], self.lv_env)
                     self.lv_regs[base + self.bc_ops[pc + 1]] = v
                     pc += 3
@@ -1303,6 +1689,8 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                     throwing = true
             # EXECSTMT x
             62 =>
+                if self.bc.debug
+                    io.eprint("bcfallback stmt {self.lv_code.name}")
                 if flow := self.exec(self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]], self.lv_env)
                     match flow
                         Ret(v) =>
@@ -1338,7 +1726,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
             # TRYPUSH catch exc
             65 =>
                 self.lv_hs.push(BHandler(
-                    frame: self.lv_frames.len(),
+                    frame: self.lv_nf,
                     pc: self.lv_cs + self.bc_ops[pc + 1],
                     reg: base + self.bc_ops[pc + 2],
                     env: self.lv_env,
@@ -1507,10 +1895,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                 match bv
                     Obj(o) =>
                         if is_array_like(o)
-                            self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(o.elems.len().to_float())
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = self.int_num(o.elems.len())
                             done = true
                     Str(s) =>
-                        self.lv_regs[base + self.bc_ops[pc + 1]] = Value.Num(self.unit_count(s).to_float())
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = self.int_num(self.unit_count(s))
                         done = true
                     Undef | Null | Bool | Num | Big | Sym => done = false
                 if done
@@ -1537,8 +1925,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                             self.lv_pending = err
                             throwing = true
             # CASEJ v t to
-            85 => pc = if self.lv_regs[base + self.bc_ops[pc + 1]]
-                == self.lv_regs[base + self.bc_ops[pc + 2]] then self.lv_cs + self.bc_ops[pc + 3] else pc + 4
+            85 => pc = if strict_eq(
+                self.lv_regs[base + self.bc_ops[pc + 1]],
+                self.lv_regs[base + self.bc_ops[pc + 2]],
+            ) then self.lv_cs + self.bc_ops[pc + 3] else pc + 4
             # TOKEY d s
             86 =>
                 if v := self.bc_tokey(self.lv_regs[base + self.bc_ops[pc + 2]])
@@ -1606,70 +1996,119 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int) Value ! Thrown
                     pc += 5
                 elif res == 2
                     pc = self.lv_cs + self.bc_ops[pc + 4]
+            # YIELD d s cont, AWAIT d s: suspend; only a resumable frame
+            # at this run's floor has them.
+            99 | 100 =>
+                v := self.lv_regs[base + self.bc_ops[pc + 2]]
+                self.bc_suspend(base, pc, hfloor, if op == 99 then 1 else 2)
+                return v
+            # GENSTART
+            101 =>
+                self.bc_suspend(base, pc + 1, hfloor, 3)
+                return Undef
+            # GETITER d s
+            102 =>
+                if it := self.open_iterator(self.lv_regs[base + self.bc_ops[pc + 2]])
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = it
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # DELEGATE d it sent yv to
+            103 =>
+                if done := self.bc_delegate(
+                    self.lv_regs[base + self.bc_ops[pc + 2]],
+                    self.lv_regs[base + self.bc_ops[pc + 3]],
+                    base + self.bc_ops[pc + 4],
+                )
+                    if done
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = self.lv_regs[base + self.bc_ops[pc + 4]]
+                        pc = self.lv_cs + self.bc_ops[pc + 5]
+                    else
+                        pc += 6
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # RETHROW
+            104 => throwing = true
+            # APPEND r s
+            105 =>
+                r := base + self.bc_ops[pc + 1]
+                if v := self.bc_append(self.lv_regs[r], self.lv_regs[base + self.bc_ops[pc + 2]])
+                    self.lv_regs[r] = v
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # SUPERCALL d f argc n, SUPERCALLSPREAD d f n
+            107 | 108 =>
+                f := base + self.bc_ops[pc + 2]
+                args := if op == 107 then arg_list(
+                    self.lv_regs,
+                    f + 2,
+                    self.bc_ops[pc + 3],
+                ) else spread_list(self.lv_regs[f + 2])
+                if v := self.super_construct(this_scope(self.lv_env), args)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += if op == 107 then 5 else 4
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # SUPERGET d k
+            109 =>
+                if v := self.bc_super_get(self.lv_regs[base + self.bc_ops[pc + 2]])
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
+            # FLATTEN r
+            106 =>
+                r := base + self.bc_ops[pc + 1]
+                match self.lv_regs[r]
+                    Obj(o) =>
+                        if o.class == ROPE_CLASS
+                            self.lv_regs[r] = Str(rope_text(o))
+                    Undef | Null | Bool | Num | Str | Big | Sym => _ := 0
+                pc += 2
             _ =>
                 self.lv_pending = self.syntax_error("bad bytecode {op}")
                 throwing = true
         if returning
             returning = false
-            while self.lv_hs.len() > hfloor
-                and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_frames.len()
+            while self.lv_hs.len() > hfloor and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_nf
                 self.lv_hs.pop()
-            if self.lv_frames.len() == ffloor
+            if self.lv_nf == ffloor
                 return self.lv_ret
-            fr := self.lv_frames.pop() else return self.lv_ret
-            result := if fr.construct and not is_obj(self.lv_ret) then self.lv_this else self.lv_ret
-            if self.trace
-                self.calls.pop()
-                self.cur_url = fr.url
-                self.cur_stmt = fr.stmt
-            self.call_depth = fr.depth
-            self.lv_code = fr.code
-            self.lv_cs = self.lv_code.start
-            self.lv_ks = self.lv_code.kstart
-            self.lv_ns = self.lv_code.nstart
-            self.lv_ics = self.lv_code.icstart
-            self.lv_ss = self.lv_code.sstart
-            pc = fr.pc
-            base = fr.base
-            self.lv_env = fr.env
-            self.lv_this = fr.this_v
-            self.lv_fobj = fr.fobj
-            self.lv_regs[base + fr.dst] = result
+            fi := (self.lv_nf - 1) * FI
+            result := if self.lv_fi[fi + FI_NEW] == 1
+                and not is_obj(self.lv_ret) then self.lv_this else self.lv_ret
+            self.bc_pop_frame()
+            pc = self.lv_fi[fi + FI_PC]
+            base = self.lv_fi[fi + FI_BASE]
+            self.lv_regs[base + self.lv_fi[fi + FI_DST]] = result
         elif throwing
             throwing = false
             # Find the innermost `catch` of this run; a run limit passes them all.
             while true
                 if not self.lv_pending.limit
                     and self.lv_hs.len() > hfloor
-                    and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_frames.len()
+                    and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_nf
                     h := self.lv_hs.pop() else break
                     self.lv_env = h.env
                     self.lv_regs[h.reg] = self.lv_pending.value
                     pc = h.pc
                     break
                 while self.lv_hs.len() > hfloor
-                    and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_frames.len()
+                    and self.lv_hs[self.lv_hs.len() - 1].frame == self.lv_nf
                     self.lv_hs.pop()
-                if self.lv_frames.len() == ffloor
+                if self.lv_nf == ffloor
                     e := self.lv_pending
                     return e
-                fr := self.lv_frames.pop() else break
-                if self.trace
-                    self.calls.pop()
-                    self.cur_url = fr.url
-                    self.cur_stmt = fr.stmt
-                self.call_depth = fr.depth
-                self.lv_code = fr.code
-                self.lv_cs = self.lv_code.start
-                self.lv_ks = self.lv_code.kstart
-                self.lv_ns = self.lv_code.nstart
-                self.lv_ics = self.lv_code.icstart
-                self.lv_ss = self.lv_code.sstart
-                pc = fr.pc
-                base = fr.base
-                self.lv_env = fr.env
-                self.lv_this = fr.this_v
-                self.lv_fobj = fr.fobj
+                fi := (self.lv_nf - 1) * FI
+                self.bc_pop_frame()
+                pc = self.lv_fi[fi + FI_PC]
+                base = self.lv_fi[fi + FI_BASE]
     Undef
 
 ## Trace a compiled call that the loop makes itself (as `run_traced`).
@@ -1700,15 +2139,39 @@ fn spread_list(v Value) List[Value]
     []
 
 ## `x % y` (§6.1.6.1.6), integers without the float remainder.
-fn num_mod(x float, y float) Value
+fn num_mod(x float, y float) float
     if x >= 0.0
         and y > 0.0
         and x < 9007199254740992.0
         and y < 9007199254740992.0
         and x.floor() == x
         and y.floor() == y
-        return Value.Num((x.to_int() % y.to_int()).to_float())
-    Value.Num(fmod(x, y))
+        return (x.to_int() % y.to_int()).to_float()
+    fmod(x, y)
+
+## How many small whole numbers are boxed once (`Vm.bc_nums`): a `Num` is
+## a heap object, and loops make the same small ones over and over.
+pub NUM_CACHE := 1024
+
+pub fn num_cache() List[Value]
+    mut xs := List[Value]()
+    for i in 0..NUM_CACHE
+        xs.push(Value.Num(i.to_float()))
+    xs
+
+## `Num(x)`, shared when x is a small whole number (never -0).
+fn Vm.num(self, x float) Value
+    if x >= 0.0 and x < 1024.0
+        i := x.to_int()
+        if i.to_float() == x and (i != 0 or 1.0 / x > 0.0)
+            return self.bc_nums[i]
+    Value.Num(x)
+
+## `Num(n)` for a count, shared when small.
+fn Vm.int_num(self, n int) Value
+    if n >= 0 and n < NUM_CACHE
+        return self.bc_nums[n]
+    Value.Num(n.to_float())
 
 fn jcmp_text(kind int) str
     match kind
