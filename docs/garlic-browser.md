@@ -475,8 +475,10 @@ module lays the document out in CSS pixels, with no cells:
   of a size relative to a keyword), never under a length; `smaller` and
   `larger` divide and multiply by 1.2. `letter-spacing` and `word-spacing` widen words and spaces (a spaced
   word is drawn at its own x, as one string, and its spacing counts in
-  shrink-to-fit widths); the words of two text nodes with nothing between
-  are two strings;
+  shrink-to-fit widths, negative spacing too); the words of two text nodes
+  with nothing between are two strings; a line takes words up to its width
+  with only float noise over (`FIT_SLACK`, as Chromium's 1/64 px units); a
+  list in a list has no block margins;
   `overflow-wrap: anywhere | break-word` (and `word-wrap`) cut a word wider
   than its line between characters, `word-break: break-all` cuts any word
   that overflows, `anywhere` and `break-all` also in min-content; a soft
@@ -552,7 +554,9 @@ module lays the document out in CSS pixels, with no cells:
   flexbox rows (`gap`, `flex-grow`, `justify-content`, `flex-wrap`; lines
   break on sizes within `min-width` (`auto`: the content's narrowest layout)
   and `max-width`, and grow and shrink with the §9.7 freeze loop; items
-  stretch to the line and `min-height` sets a line's least height), grid
+  stretch to the line and `min-height` sets a line's least height; a
+  column's centred or end-aligned item is as wide as its width or content
+  within its `max-width` and `min-width`), grid
   tracks (`repeat`, `fr`, `minmax`: a `minmax(lo, length)` track starts at
   `lo` and grows before `fr` tracks, which keep their own least width;
   `min-content`/`max-content` tracks do not stretch; an empty template row keeps its gutter), shrink-to-fit widths
