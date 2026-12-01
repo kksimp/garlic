@@ -4690,6 +4690,24 @@ fn mask_color(cs Map[str, str], st St) int?
             return k
     none
 
+## A masked `::before` or `::after` (`mask-image: url(...)` over its
+## background colour, mdn's menu chevrons and toolbar icons) as pictures
+## at `x`, `y`, `w` by `h`; none for one with no mask, colour or size.
+fn Ctx.pseudo_mask(
+    mut self,
+    pcs Map[str, str],
+    pst St,
+    x float,
+    y float,
+    w float,
+    h float,
+) List[draw.Op]
+    masked := mask_url(pcs)
+    if masked == "" or not inked(pst) or w < 1.0 or h < 1.0 or w >= SHRINK_W or self.measures > 0
+        return []
+    ink := mask_color(pcs, pst) else return []
+    self.background_pics(masked, mask_layer(pcs), pst, x, y, w, h, [0.0, 0.0, 0.0, 0.0], ink)
+
 ## `background-size`, else the size after the `/` in the `background`
 ## shorthand, lowercase; `auto` when neither gives one.
 fn background_size(cs Map[str, str]) str
@@ -5262,7 +5280,17 @@ fn Ctx.generated(mut self, id int, which int, st St)
             if (w > 0.0 or h > 0.0) and w < 1.0e6 and h < 1.0e6
                 mut a := atom_of(BOX, "", w, h, pst)
                 a.va = (pcs.get("vertical-align") else "").trim()
-                if bg := bx.bg
+                icon := self.pseudo_mask(
+                    pcs,
+                    pst,
+                    bx.ml,
+                    bx.mt,
+                    bx.width else 0.0,
+                    bx.height else 0.0,
+                )
+                if icon.len() > 0
+                    a.inner = ref Inner(ops: icon, hits: [], boxes: [])
+                elif bg := bx.bg
                     if inked(pst)
                         a.inner = ref Inner(
                             ops: [draw.Op.Rect(
@@ -5321,8 +5349,8 @@ fn Ctx.generated(mut self, id int, which int, st St)
 
 ## An empty block `::before` or `::after` with a set height (`hh`): a box
 ## of its own in the column, as tall as that and as wide as its `width`
-## (else the column), its background drawn unless it is a masked icon,
-## which the paint pass draws (mdn's footer social icons: 24 by 24).
+## (else the column), its background drawn, or for a masked icon its mask
+## picture (mdn's footer social icons: 24 by 24).
 fn Ctx.generated_box(mut self, bx Bx, pst St, pcs Map[str, str], st St, hh float)
     frame_h := if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb
     frame_w := if bx.border_box then 0.0 else bx.pl + bx.pr + bx.bl + bx.br
@@ -5337,6 +5365,8 @@ fn Ctx.generated_box(mut self, bx Bx, pst St, pcs Map[str, str], st St, hh float
         wide = bw + frame_w
         self.reach = fmax(self.reach, self.col_x + bx.ml + wide + bx.mr)
     masked := pcs.contains("mask-image") or pcs.contains("-webkit-mask-image")
+    if masked and wide < SHRINK_W
+        self.ops.extend(self.pseudo_mask(pcs, pst, self.col_x + bx.ml, self.y, wide, tall))
     if bg := bx.bg
         if inked(pst) and not masked and wide < SHRINK_W
             self.ops.push(draw.Op.Rect(
@@ -5475,8 +5505,13 @@ fn Ctx.pseudo_block(mut self, it int, parent St, x float, w float, h float)
         tall = h - bx.mt - bx.mb
     if mh := bx.min_height
         tall = fmax(tall, mh)
-    ## A masked one is an icon, drawn by the paint pass, not a filled box.
+    ## A masked one is an icon: its mask picture in its background colour,
+    ## not a filled box.
     masked := pcs.contains("mask-image") or pcs.contains("-webkit-mask-image")
+    if masked and tall > 0.0
+        icon := self.pseudo_mask(pcs, pst, x + bx.ml, top, fmax(w - bx.ml - bx.mr, 0.0), tall)
+        for k in 0..icon.len()
+            self.ops.insert(o_text + k, icon[k])
     if bg := bx.bg
         if inked(pst) and tall > 0.0 and not masked
             self.ops.insert(o_text, draw.Op.Rect(
@@ -6253,9 +6288,10 @@ fn Ctx.passes_out_of_flow(mut self, id int, cs Map[str, str]) bool
 ## out-of-flow box inside one is out of the line, CSS 2.1 §9.3.1).
 fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
     if self.unseen_box(c)
-        ## Hidden from the eye (`hidden_box`) but laid out: it keeps its
-        ## box, with nothing drawn and nothing in it (a screen reader's 1 by
-        ## 1 text, the box `getBoundingClientRect` reports).
+        ## Hidden from the eye (`hidden_box`) but laid out: it and what is
+        ## in it keep their boxes, with nothing drawn (a screen reader's 1 by
+        ## 1 text, YouTube's skip link 1000 px above the page: the boxes
+        ## `getBoundingClientRect` reports).
         o0 := self.ops.len()
         h0 := self.hits.len()
         b0 := self.boxes.len()
@@ -6266,8 +6302,7 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         mut own := List[Box]()
         for k in b0..self.boxes.len()
             b := self.boxes[k]
-            if b.node == c
-                own.push(Box(node: c, x: b.x, y: b.y, w: b.w, h: b.h, at: o0))
+            own.push(Box(node: b.node, x: b.x, y: b.y, w: b.w, h: b.h, at: o0))
         self.drop_boxes(o0, b0)
         while self.ops.len() > o0
             self.ops.pop()
@@ -9525,6 +9560,17 @@ fn Ctx.justified(mut self, it int, st St, span float, justify_items str) List[fl
     v0 := (self.element_style(it).get("justify-self") else "").trim()
     v := if v0 == "" or v0 == "auto" then justify_items.trim() else v0
     if justify_shift(v, span, span) < 0.0
+        ## Auto margins take the free space before alignment does, so the
+        ## item fits its content (CSS Grid 1 §11.2): mdn's top banner's
+        ## `margin-right: auto` button is 118 px, not its 545 px column.
+        cs := self.element_style(it)
+        bx := box_of(self.d.nodes[it].tag, cs, st, span)
+        if (bx.ml_auto or bx.mr_auto) and bx.width == none
+            fit := fmin(self.item_width(it, st, span), span)
+            free := fmax(span - fit, 0.0)
+            at := if bx.ml_auto
+                and bx.mr_auto then free / 2.0 else (if bx.ml_auto then free else 0.0)
+            return [at, fit]
         return [0.0, span]
     fit := fmin(self.item_width(it, st, span), span)
     [fmax(justify_shift(v, span, fit), 0.0), fit]
@@ -9611,22 +9657,46 @@ fn Ctx.grid_pass(
                     tspan += widths[c]
                 tfit := self.justified(items[k], st, tspan, justify_items)
                 mut want := -1.0
+                mut tarea := -1.0
+                mut talign := ALIGN_START
                 if has
                     mut area := gaps[0] * (tb[1] - tb[0]).to_float()
                     for rr in tb[0]..tb[1] + 1
                         if rr < fixed.len()
                             area += fmax(fixed[rr], 0.0)
                     self.cb_h = area
+                    tarea = area
                     if self.d.nodes[items[k]].kind == Element and self.measuring == 0
                         sv := (self.element_style(items[k]).get("align-self") else "").trim()
-                        if align_of(sv, align_items) == ALIGN_STRETCH
+                        talign = align_of(sv, align_items)
+                        if talign == ALIGN_STRETCH
                             want = self.stretch_to(items[k], st, tfit[1], area)
                 self.y = y_row
                 self.pend = 0.0
                 self.force_h = want
+                o0 := self.ops.len()
+                h0 := self.hits.len()
+                b0 := self.boxes.len()
                 self.lay_item(items[k], st, x + offsets[tb[2]] + tfit[0], tfit[1])
                 self.force_h = -1.0
                 self.settle()
+                ## `center` and `end` place an item spanning rows in its
+                ## area as in one row (CSS Grid 1 §11.4): mdn's top banner
+                ## button sits in the middle of its two rows.
+                if tarea >= 0.0 and (talign == ALIGN_CENTER or talign == ALIGN_END)
+                    room := tarea - (self.y - y_row)
+                    if room > 0.0
+                        dy := if talign == ALIGN_CENTER then room / 2.0 else room
+                        self.shift_ranges(
+                            o0,
+                            self.ops.len(),
+                            h0,
+                            self.hits.len(),
+                            b0,
+                            self.boxes.len(),
+                            dy,
+                        )
+                        self.y += dy
                 tall_end.push(self.y)
                 tall_row.push(tb[1])
             self.cb_h = -1.0
@@ -11047,6 +11117,37 @@ fn rect_index(s Scene, want int) int
     ## its border centre a 25.6 px line.)
     assert_near(text_at(s, "Mid")[1], 56.0, 1.5)
 
+@test fn masked_pseudo_elements_draw_their_icons()
+    ## mdn's menu chevrons: an `::after` of a flex button, a 24 px picture
+    ## at `mask-size: cover` in a 20 px box; and an inline-block `::before`.
+    src := "<style>body \{ margin: 0; color: #ff0000 } b \{ display: flex } b::after \{ content: ''; background-color: currentcolor; width: 20px; height: 20px; mask-image: url(i.svg); mask-size: cover } i::before \{ content: ''; display: inline-block; background-color: #0000ff; width: 20px; height: 20px; mask-image: url(i.svg); mask-size: cover }</style><b>Menu</b><i>x</i>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///i.svg"] = [24, 24, 1]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut pics := List[str]()
+    mut sides := List[float]()
+    for op in s.ops
+        match op
+            Pic(_, _, w, h, at) =>
+                pics.push(at)
+                sides.push(w)
+                sides.push(h)
+            _ => continue
+    assert_eq(pics, [
+        images.mask_key("file:///i.svg", 0xff0000),
+        images.mask_key("file:///i.svg", 0x0000ff),
+    ])
+    assert_eq(sides, [20.0, 20.0, 20.0, 20.0])
+
+@test fn a_grid_items_auto_margins_and_centring_over_two_rows()
+    ## mdn's top banner: a `margin-right: auto` button fits its content,
+    ## and an item spanning both rows is centred in them.
+    src := "<style>body \{ margin: 0 } .g \{ display: grid; grid-template-areas: 'a b c' 'a b d'; grid-template-columns: 100px 200px 50px; align-items: center } .b \{ grid-area: b; margin-right: auto; background: #ff0000; height: 20px } .c \{ grid-area: c; height: 30px } .d \{ grid-area: d; height: 30px }</style><div class=g><div class=b>Go</div><div class=c></div><div class=d></div></div>"
+    r := rect_in(test_scene(src, 400.0), 0xff0000)
+    assert_eq(r[0], 100.0)
+    assert(r[2] < 100.0)
+    assert_near(r[1], 20.0, 0.5)
+
 @test fn z_index_and_order_take_a_calc()
     ## `calc(var(--eb, 100) + 1)` is 101, over the form's 100 (DuckDuckGo).
     src := "<body style='margin:0;--eb:100'><div style='position:relative;height:60px'><div style='position:absolute;z-index:calc(var(--eb, 100) + 1);background:#ff0000;width:50px;height:50px'></div><div style='position:absolute;z-index:var(--eb, 100);background:#00ff00;width:50px;height:50px'></div></div></body>"
@@ -12043,6 +12144,14 @@ fn box_with_id(src str, width float, want str) List[float]
         if (d.attr(b.node, "id") else "") == want
             return [b.x, b.y, b.w, b.h]
     []
+
+@test fn what_is_in_a_box_hidden_off_the_page_keeps_its_box()
+    ## YouTube's skip link: Chromium's `getBoundingClientRect` gives the
+    ## button in the box 1000 px above the page its place too.
+    src := "<body style='margin:0'><div style='position:absolute;top:-1000px;left:16px'><b id=want style='display:flex;width:128px;height:40px'><i>Skip</i></b></div><p>next</p></body>"
+    assert_eq(box_with_id(src, 400.0, "want"), [16.0, -1000.0, 128.0, 40.0])
+    s := test_scene(src, 400.0)
+    assert_eq(text_at(s, "Skip").len(), 0)
 
 @test fn a_css_number_is_finite()
     assert(css_float("nan") == none)
