@@ -11,11 +11,14 @@
 # browsers from them, nothing from the network: the same bytes, each answer after LOADBENCH_DELAY
 # ms (40) plus its bytes at LOADBENCH_MBPS megabits a second (0: none), the page clock of the
 # recording and seeded random numbers; a request never recorded fails as a refused connection
-# in both (counted, `miss C/G`). Both run at LOADBENCH_NICE (-10 when root: other jobs on the
+# in both (counted, `miss C/G`); one whose address differs from a recorded one only in runs of
+# letters and digits that hold a digit (times, random numbers, fresh ids in beacons) gets the
+# first such answer, in both (counted, `near C/G` in the notes). Both run at LOADBENCH_NICE (-10 when root: other jobs on the
 # box move the numbers less), Chromium headless. The network itself (connections, TLS, the
 # proxy: ail's std.net) is left out; the live mode keeps it. Recordings: LOADBENCH_REC
 # (/mnt/project-files/garlic/loadbench when /mnt/project-files/garlic exists, else
-# ~/.cache/garlic/loadbench), DIR/NAME/{clock.txt,net/}.
+# ~/.cache/garlic/loadbench), DIR/NAME/{clock.txt,net/}. A site whose recording is a bot check
+# page is listed in tools/loadbench/no-replay.txt and left out of `--replay`.
 # Prints, per site, the medians for both and Garlic over Chromium of three pairs, Garlic's peak
 # RSS (VmHWM, MB), then the geometric means. Garlic runs in the std.app window under Xvfb with
 # --timings; every time is ms from the start of the load.
@@ -87,9 +90,12 @@ else
 fi
 if [ "$bench" = replay ]; then
     # The sites with a recording, copied where reading them costs the same every run.
+    # Not the ones in tools/loadbench/no-replay.txt: their recording is a bot check page.
     rm -rf "$out/rec"; mkdir -p "$out/rec"
     while read -r name url; do
-        if [ -d "$rec/$name/net" ]; then cp -r "$rec/$name" "$out/rec/$name"
+        why="$(awk -v n="$name" '$1 == n { $1 = ""; print substr($0, 2) }' "$here/loadbench/no-replay.txt")"
+        if [ -n "$why" ]; then echo "loadbench: $name left out of the replay: $why" >&2
+        elif [ -d "$rec/$name/net" ]; then cp -r "$rec/$name" "$out/rec/$name"
         else echo "loadbench: no recording of $name in $rec (tools/loadbench.sh record $name)" >&2; fi
     done < "$sites"
     awk -v d="$out/rec" '{ if (system("test -d " d "/" $1) == 0) print }' "$sites" > "$sites.rec"; mv "$sites.rec" "$sites"
@@ -207,6 +213,7 @@ while read -r name url; do
             done
             if [ "$bench" = replay ]; then
                 echo "$name $r replay.miss $(grep -ao 'replay: [0-9]* miss ' "$f" | wc -l)" >> "$out/garlic.txt"
+                echo "$name $r replay.near $(grep -ao 'replay: [0-9]* near ' "$f" | wc -l)" >> "$out/garlic.txt"
             fi
             fault="$(grep -a -m1 -o 'trap\[[^]]*\]\|Segmentation fault\|out of memory' "$f")"
             [ -n "$fault" ] && echo "$name $r fault ${fault// /_}" >> "$out/garlic.txt"
