@@ -100,7 +100,10 @@ way the editor's screen does (ADR 0181).
   from outside can be read against it), then the
   phases that ran, in milliseconds, in load order (`fetch.document`,
   `html.parse`, `paint.first` (the first frame's sheets and layout, window
-  only), `fetch.scripts`, `fetch.modules`, `script.run`, `fetch.replies`,
+  only), `fetch.scripts`, `fetch.modules`, `script.run`, `script.parse`
+  and `script.compile` (the page engine's parsing of scripts and lazy
+  function bodies, and its bytecode compiles: parts of `script.run`, summed
+  per document from `time.mono_ns`), `fetch.replies`,
   `fetch.sheets`, `css.parse` of linked sheets, `sheet.build` (joining the
   linked sheets and the `<style>` rules, inside a layout), `layout.cells`,
   `fetch.images` with their decoding, `layout.pixels` with the display list,
@@ -130,7 +133,9 @@ way the editor's screen does (ADR 0181).
   and to the last batch of pictures the window took before the load's end,
   and to the step that found the load done and no picture near the window
   missing; these come after the other lines, each on its own line, the
-  last `pictures.in.ms` standing). Chromium's `load` event is nearest to
+  last `pictures.in.ms` standing), and before the load's end one
+  `timings: picture.in MS URL` line per picture of each batch the window
+  took (`tools/loadbench.sh` matches them against Chromium's requests). Chromium's `load` event is nearest to
   the later of `scripts.in.ms` and `pictures.in.ms`; `load.complete.ms`
   also waits for what the scripts fetch, their timers and the last layout
   (`tools/loadbench.sh` prints both against Chromium). The window asks for
@@ -232,7 +237,12 @@ way the editor's screen does (ADR 0181).
   answer in `DIR/net/` (by a hash of method, address and body; the first
   answer wins) and the page clock in `DIR/clock.txt`; `GARLIC_REPLAY=DIR`
   answers from there, and a request that was not recorded fails as a refused
-  connection, as do WebSockets. Both fix the page clock to the recorded one
+  connection, as do WebSockets. `GARLIC_REPLAY_DELAY=MS` and
+  `GARLIC_REPLAY_MBPS=N` hold each answer back by a latency plus its bytes
+  at a rate, and `GARLIC_REPLAY_LOG=1` prints `replay: MS METHOD STATUS
+  BYTES URL` (`replay: MS miss METHOD URL` for one not recorded) as each is
+  handed over: `tools/loadbench.sh --replay` gives Chromium the same
+  answers after the same delays (README, "Load benchmark"). Both fix the page clock to the recorded one
   and `crypto.getRandomValues` and `Math.random` to fixed sequences, so a replayed load runs the same
   statements every time. Otherwise each load seeds `Math.random` from the clock (`jsdom.random_seed`):
   a page that samples (Wikipedia's fundraising banner shows on about a quarter of loads) samples as

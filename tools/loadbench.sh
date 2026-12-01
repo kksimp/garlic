@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 # Page-load benchmark: Garlic's window against Chromium, per site (plan-speed W8).
-#   tools/loadbench.sh                every site of tools/parity/sites.txt
+#   tools/loadbench.sh                every site of tools/parity/sites.txt, live network
 #   tools/loadbench.sh hn wiki-main   only these (names from that file, or name=URL)
+#   tools/loadbench.sh record [NAME...]    record the sites' network (live, both browsers)
+#   tools/loadbench.sh --replay [NAME...]  both browsers answered from the recordings
+# Recorded network (`record`, `--replay`): `record` loads each site live in Garlic's window with
+# GARLIC_RECORD (images/replay.ail: every request and its answer, the page clock), then in
+# Chromium, which gets Garlic's answers and adds what it asked for that Garlic did not (far
+# pictures, fonts, frames). `--replay` copies the recordings under LOADBENCH_OUT and answers both
+# browsers from them, nothing from the network: the same bytes, each answer after LOADBENCH_DELAY
+# ms (40) plus its bytes at LOADBENCH_MBPS megabits a second (0: none), the page clock of the
+# recording and seeded random numbers; a request never recorded fails as a refused connection
+# in both (counted, `miss C/G`). Both run at LOADBENCH_NICE (-10 when root: other jobs on the
+# box move the numbers less), Chromium headless. The network itself (connections, TLS, the
+# proxy: ail's std.net) is left out; the live mode keeps it. Recordings: LOADBENCH_REC
+# (/mnt/project-files/garlic/loadbench when /mnt/project-files/garlic exists, else
+# ~/.cache/garlic/loadbench), DIR/NAME/{clock.txt,net/}.
 # Prints, per site, the medians for both and Garlic over Chromium of three pairs, Garlic's peak
 # RSS (VmHWM, MB), then the geometric means. Garlic runs in the std.app window under Xvfb with
 # --timings; every time is ms from the start of the load.
@@ -26,7 +40,8 @@
 # turn, round by round, after one plain request for the page (LOADBENCH_PRIME=0: none).
 # Environment: AIL_DIR (../ail), LOADBENCH_OUT (/tmp/loadbench), GARLIC (a built binary),
 # AIL_APP_HOST (a built GTK host), LOADBENCH_ROUNDS (3), LOADBENCH_TIMEOUT (25 s a run; a
-# site that times out is not run again).
+# site that times out is not run again). The table is also written as LOADBENCH_OUT/summary.json;
+# tools/loadbench/spread.py OUT1 OUT2 ... prints the run-to-run spread of several runs.
 # LOADBENCH_OUT must be where files can be made executable. Needs xvfb-run, GTK 3 headers (or
 # AIL_APP_HOST), node with playwright and python3. About 12 minutes for the 16 reference sites.
 set -u
@@ -36,11 +51,20 @@ ail_dir="${AIL_DIR:-$root/../ail}"
 out="${LOADBENCH_OUT:-/tmp/loadbench}"
 rounds="${LOADBENCH_ROUNDS:-3}"
 cap="${LOADBENCH_TIMEOUT:-25}"
-mkdir -p "$out/runs"
+bench=live
+case "${1:-}" in record) bench=record; shift ;; --replay) bench=replay; shift ;; esac
+if [ -n "${LOADBENCH_REC:-}" ]; then rec="$LOADBENCH_REC"
+elif [ -d /mnt/project-files/garlic ]; then rec=/mnt/project-files/garlic/loadbench
+else rec="$HOME/.cache/garlic/loadbench"; fi
+delay="${LOADBENCH_DELAY:-40}"
+mbps="${LOADBENCH_MBPS:-0}"
+nice_by="${LOADBENCH_NICE:-}"
+[ -z "$nice_by" ] && { if [ "$bench" = replay ] && [ "$(id -u)" = 0 ]; then nice_by=-10; else nice_by=0; fi; }
+rm -rf "$out/runs"; mkdir -p "$out/runs"
 bin="${GARLIC:-}"
 if [ -z "$bin" ]; then
     bin="$out/garlic"
-    (cd "$root" && "$ail_dir/ail" build garlic.ail -o "$bin") >&2 || { echo "loadbench: the build failed" >&2; exit 1; }
+    (cd "$root" && AIL_FIX=0 "$ail_dir/ail" build garlic.ail -o "$bin") >&2 || { echo "loadbench: the build failed" >&2; exit 1; }
 fi
 host="${AIL_APP_HOST:-$out/ail-app-host}"
 if [ ! -x "$host" ]; then
@@ -61,21 +85,34 @@ else
         esac
     done
 fi
+if [ "$bench" = replay ]; then
+    # The sites with a recording, copied where reading them costs the same every run.
+    rm -rf "$out/rec"; mkdir -p "$out/rec"
+    while read -r name url; do
+        if [ -d "$rec/$name/net" ]; then cp -r "$rec/$name" "$out/rec/$name"
+        else echo "loadbench: no recording of $name in $rec (tools/loadbench.sh record $name)" >&2; fi
+    done < "$sites"
+    awk -v d="$out/rec" '{ if (system("test -d " d "/" $1) == 0) print }' "$sites" > "$sites.rec"; mv "$sites.rec" "$sites"
+fi
 t_start=$(date +%s)
-mkdir -p "$out/chromium" "$out/chromium-headful"
+rm -rf "$out/chromium"; mkdir -p "$out/chromium" "$out/chromium-headful"
 : > "$out/chromium.jsonl"; : > "$out/chromium-headful.jsonl"
 # One Chromium run (a process of its own, as Garlic's is): chrome_run NAME URL ROUND MODE,
 # MODE headless or headful (under Xvfb). Prints the status it got.
 chrome_run() {
     local name="$1" url="$2" r="$3" mode="$4" one="$out/one.txt" row
     echo "$name $url" > "$one"
-    if [ "$mode" = headful ]; then
+    if [ "$bench" = replay ] || [ "$bench" = record ]; then
+        local how=LOADBENCH_REPLAY where="$out/rec"
+        [ "$bench" = record ] && { how=LOADBENCH_RECORD; where="$rec"; }
+        row="$(env "$how=$where" LOADBENCH_ROUND="$r" LOADBENCH_DELAY="$delay" LOADBENCH_MBPS="$mbps" LOADBENCH_TIMEOUT="$cap" nice -n "$nice_by" timeout $((cap + 40)) node "$here/loadbench/chrome.js" "$one" 1 "$out/chromium" 2>> "$out/errors.log" | tail -1)"
+        echo "$row" >> "$out/chromium.jsonl"
+    elif [ "$mode" = headful ]; then
         row="$(LOADBENCH_HEADLESS=0 LOADBENCH_TIMEOUT="$cap" xvfb-run -a -s "-screen 0 1280x900x24" node "$here/loadbench/chrome.js" "$one" 1 2>> "$out/errors.log" | tail -1)"
         echo "$row" >> "$out/chromium-headful.jsonl"
     else
-        row="$(LOADBENCH_HEADLESS=1 LOADBENCH_TIMEOUT="$cap" node "$here/loadbench/chrome.js" "$one" 1 "$out/chromium" 2>> "$out/errors.log" | tail -1)"
+        row="$(LOADBENCH_HEADLESS=1 LOADBENCH_ROUND="$r" LOADBENCH_TIMEOUT="$cap" node "$here/loadbench/chrome.js" "$one" 1 "$out/chromium" 2>> "$out/errors.log" | tail -1)"
         echo "$row" >> "$out/chromium.jsonl"
-        [ "$r" != 1 ] && [ -f "$out/chromium/$name.1.requests.json" ] && mv "$out/chromium/$name.1.requests.json" "$out/chromium/$name.$r.requests.json"
     fi
     echo "$row" | sed -n 's/.*"status":\([0-9]*\).*/\1/p'
 }
@@ -88,7 +125,12 @@ garlic_run() {
 for line in open(sys.argv[1]):
     sys.stdout.write("%d %s" % (time.time() * 1000, line)); sys.stdout.flush()' "$out/host.fifo" > "$f.host" 2>/dev/null &
     local stamper=$!
-    AIL_HOST_DEBUG="$out/host.fifo" AIL_APP_HOST="$host" setsid timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --noisy --timings "$url" > "$f" 2>&1 < /dev/null &
+    local genv=()
+    case "$bench" in
+        replay) genv=(GARLIC_REPLAY="$out/rec/$3" GARLIC_REPLAY_DELAY="$delay" GARLIC_REPLAY_MBPS="$mbps" GARLIC_REPLAY_LOG=1) ;;
+        record) genv=(GARLIC_RECORD="$rec/$3") ;;
+    esac
+    env "${genv[@]}" AIL_HOST_DEBUG="$out/host.fifo" AIL_APP_HOST="$host" setsid nice -n "$nice_by" timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --noisy --timings "$url" > "$f" 2>&1 < /dev/null &
     local pid=$!
     local hwm=0 g h
     for i in $(seq 1 $((cap * 10))); do
@@ -119,16 +161,28 @@ for line in open(sys.argv[1]):
     fi
 }
 : > "$out/garlic.txt"
+if [ "$bench" = record ]; then
+    # Garlic first (its answers are the recording), then Chromium, which adds what it lacks.
+    while read -r name url; do
+        rm -rf "${rec:?}/$name"; mkdir -p "$rec/$name"
+        garlic_run "$out/runs/$name.rec.txt" "$url" "$name"
+        g_n=$(find "$rec/$name/net" -name '*.meta' 2>/dev/null | wc -l)
+        chrome_run "$name" "$url" 1 headless > /dev/null
+        c_n=$(find "$rec/$name/net" -name '*.meta' 2>/dev/null | wc -l)
+        echo "loadbench: recorded $name: $g_n answers from Garlic, $((c_n - g_n)) more from Chromium ($(( $(date +%s) - t_start )) s)"
+    done < "$sites"
+    exit 0
+fi
 # The runs of one site: the two browsers in turn, round by round, the first of a round
 # changing each round and each site, after one plain request for the page, so both find the
 # proxy's own connection to the site open (it stays open a few seconds, and the browser that
-# went second was up to 150 ms ahead on every new connection).
+# went second was up to 150 ms ahead on every new connection). Replayed, nothing is primed.
 site_no=0
 while read -r name url; do
     site_no=$((site_no + 1))
     mode=headless; garlic_out=0
     for r in $(seq 1 "$rounds"); do
-        [ "${LOADBENCH_PRIME:-1}" = 1 ] && curl -s -o /dev/null -m 10 "$url" 2>/dev/null
+        [ "$bench" = live ] && [ "${LOADBENCH_PRIME:-1}" = 1 ] && curl -s -o /dev/null -m 10 "$url" 2>/dev/null
         for turn in 0 1; do
             if [ $(( (r + site_no + turn) % 2 )) = 0 ]; then
                 st="$(chrome_run "$name" "$url" "$r" "$mode")"
@@ -141,11 +195,14 @@ while read -r name url; do
             fi
             [ "$garlic_out" = 1 ] && continue
             f="$out/runs/$name.$r.txt"
-            garlic_run "$f" "$url"
-            for k in first.frame.ms first.drawn.ms nav.total first.picture.ms scripts.in.ms pictures.in.ms load.complete.ms hops js.stopped peak.rss.mb; do
+            garlic_run "$f" "$url" "$name"
+            for k in first.frame.ms first.drawn.ms nav.total first.picture.ms scripts.in.ms pictures.in.ms load.complete.ms hops js.stopped peak.rss.mb js.steps script.run script.parse script.compile layout.pixels; do
                 v="$(grep -a "^timings: $k " "$f" | tail -1 | awk '{ print $3 }')"
                 [ -n "$v" ] && echo "$name $r $k $v" >> "$out/garlic.txt"
             done
+            if [ "$bench" = replay ]; then
+                echo "$name $r replay.miss $(grep -ac '^replay: [0-9]* miss ' "$f")" >> "$out/garlic.txt"
+            fi
             fault="$(grep -a -m1 -o 'trap\[[^]]*\]\|Segmentation fault\|out of memory' "$f")"
             [ -n "$fault" ] && echo "$name $r fault ${fault// /_}" >> "$out/garlic.txt"
             grep -aq "nav.total" "$f" || { echo "$name $r timeout $cap" >> "$out/garlic.txt"; garlic_out=1; }
@@ -153,5 +210,7 @@ while read -r name url; do
     done
     echo "loadbench: $name done ($(( $(date +%s) - t_start )) s)" >&2
 done < "$sites"
-python3 "$here/loadbench/table.py" "$out/chromium.jsonl" "$out/garlic.txt" "$sites" "$out/chromium-headful.jsonl" "$root/tools/parity/exclude.txt"
+
+echo "loadbench: $bench network, $(date -u +%Y-%m-%dT%H:%MZ), garlic $(git -C "$root" rev-parse --short HEAD 2>/dev/null), load average $(cut -d' ' -f1-3 /proc/loadavg)$([ "$bench" = replay ] && echo ", delay $delay ms, $mbps Mbit/s (0: no limit), nice $nice_by")"
+python3 "$here/loadbench/table.py" "$out/chromium.jsonl" "$out/garlic.txt" "$sites" "$out/chromium-headful.jsonl" "$root/tools/parity/exclude.txt" "$out"
 echo "($(( $(date +%s) - t_start )) s; runs in $out/runs)"
