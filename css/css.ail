@@ -89,7 +89,11 @@ pub struct Selector
 ## the media queries it sits in, one per line, all of which must match;
 ## "" for none. `layer` indexes its sheet's `layers` (-1: unlayered).
 pub struct Rule
-    pub selector Selector
+    ## Shared, not copied, by the copies of a sheet (a window keeps several:
+    ## the page's, the cells', each size's): it does not change once parsed
+    ## but for the bits `add_needs` sets, the same in every copy. Copying it
+    ## was 0.8 G instructions of a GitHub load.
+    pub selector ref Selector
     pub decls List[Decl]
     pub order int
     pub media str
@@ -659,7 +663,7 @@ fn rule_body(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut l
             ## The selector goes into the rule as it comes: binding it to a
             ## name would copy it.
             rules.push(Rule(
-                selector: selector(text) else continue,
+                selector: ref (selector(text) else continue),
                 decls,
                 order: sc.start + rules.len(),
                 media: sc.media,
@@ -733,11 +737,11 @@ fn file_all(mut s Sheet, from int)
 ## Fills `s.need` for the rules that have no entry yet.
 fn add_needs(mut s Sheet)
     for k in s.need.len() / 2..s.rules.len()
-        bits := need_bits(s.rules[k].selector)
+        bits := s.rules[k].selector.need()
         s.need.push(bits[0])
         s.need.push(bits[1])
         for j in 0..s.rules[k].selector.parts.len()
-            own := own_bits(s.rules[k].selector.parts[j])
+            own := s.rules[k].selector.own(j)
             s.rules[k].selector.parts[j].lo = own[0]
             s.rules[k].selector.parts[j].hi = own[1]
 
@@ -745,8 +749,7 @@ fn add_needs(mut s Sheet)
 ## type, or else under the keys of its first `:is()`/`:where()` list
 ## (`alt_keys`); a rule with none is general.
 fn file_rule(mut s Sheet, k int)
-    last := s.rules[k].selector.parts.len() - 1
-    keys := index_keys(s.rules[k].selector.parts[last])
+    keys := s.rules[k].selector.last_keys()
     scope := s.rules[k].scope
     mut at := 0
     if scope >= 0
@@ -2656,19 +2659,13 @@ fn matched(d html.Doc, id int, sheet Sheet, m Matcher) List[int]
     for k in candidates(d, m, id, sheet, scopes)
         if sheet.rules[k].scope == mine
             if d.shadows > 0
-                and (host_rule(sheet.rules[k].selector) or slotted_rule(sheet.rules[k].selector) or part_rule(sheet.rules[k].selector))
+                and (sheet.rules[k].selector.host() or sheet.rules[k].selector.slotted() or sheet.rules[k].selector.part())
                 continue
-        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector)) or (slotted >= 0 and sheet.rules[k].scope == slotted and slotted_rule(sheet.rules[k].selector)) or (sheet.rules[k].scope == parted and part_rule(sheet.rules[k].selector)))
+        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and sheet.rules[k].selector.host()) or (slotted >= 0 and sheet.rules[k].scope == slotted and sheet.rules[k].selector.slotted()) or (sheet.rules[k].scope == parted and sheet.rules[k].selector.part()))
             continue
-        if not matches_from(
-            d,
-            m,
-            id,
-            sheet.rules[k].selector,
-            sheet.rules[k].selector.parts.len() - 1,
-        )
+        if not sheet.rules[k].selector.matches_at(d, m, id)
             continue
-        outer := sheet.rules[k].scope != mine and part_rule(sheet.rules[k].selector)
+        outer := sheet.rules[k].scope != mine and sheet.rules[k].selector.part()
         inner := sheet.rules[k].scope != mine and not outer
         hits.push(4 * k + (if inner then 1 elif outer then 2 else 0))
     hits
@@ -2723,12 +2720,13 @@ pub fn pseudo_sheet(s Sheet, which str) Sheet
     for k in 0..s.rules.len()
         last := s.rules[k].selector.parts.len() - 1
         if filed[k] and last >= 0 and s.rules[k].selector.parts[last].pseudos.contains(which)
-            mut sel := s.rules[k].selector
+            ## A copy: the rule's own selector is shared with `s`.
+            mut sel := selector_value(s.rules[k].selector)
             mut part := sel.parts[last]
             part.pseudos = [p for p in part.pseudos if p != which]
             sel.parts[last] = part
             out.rules.push(Rule(
-                selector: sel,
+                selector: ref sel,
                 decls: s.rules[k].decls,
                 order: s.rules[k].order,
                 media: s.rules[k].media,
@@ -2737,6 +2735,41 @@ pub fn pseudo_sheet(s Sheet, which str) Sheet
             ))
     file_all(mut out, 0)
     out
+
+# A rule's selector is shared (`Rule.selector`, a `ref`): passing it to a
+# function that takes a `Selector` would copy it, so what the sheet asks of
+# it goes through these methods, which read it where it is.
+
+## `need_bits` of the selector.
+fn Selector.need(self) List[int]
+    need_bits(self)
+
+## `own_bits` of compound `j`.
+fn Selector.own(self, j int) List[int]
+    own_bits(self.parts[j])
+
+## `index_keys` of the rightmost compound.
+fn Selector.last_keys(self) List[(int, str)]
+    index_keys(self.parts[self.parts.len() - 1])
+
+## `host_rule`, `slotted_rule` and `part_rule` of the selector.
+fn Selector.host(self) bool
+    host_rule(self)
+
+fn Selector.slotted(self) bool
+    slotted_rule(self)
+
+fn Selector.part(self) bool
+    part_rule(self)
+
+## Whether the selector matches element `id` (`matches_from` from its
+## rightmost compound).
+fn Selector.matches_at(self, d html.Doc, m Matcher, id int) bool
+    matches_from(d, m, id, self, self.parts.len() - 1)
+
+## The value of a rule's shared selector, to change apart from it.
+fn selector_value(s Selector) Selector
+    s
 
 ## The scope whose rules apply in tree `scope` (a shadow root, or -1 for
 ## the document): the root that shares its parse (`Sheet.shares`), else
