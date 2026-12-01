@@ -229,7 +229,22 @@ pub fn css_float(v str) float?
 ## Viewport units are pixels by now (`viewport_px`). `none` for `auto`,
 ## keywords and anything else.
 pub fn length(v str, size float, rel float) float?
-    t := v.trim().to_lower()
+    ## The common forms first, without lowering the text: a number reads
+    ## the same in either case, so a lower-case `px`, `em` or `%` after one
+    ## gives what the general path below gives.
+    t0 := v.trim()
+    if t0 == "auto"
+        return none
+    if r := t0.strip_suffix("px")
+        if x := css_float(r)
+            return x
+    elif r := t0.strip_suffix("%")
+        if x := css_float(r)
+            return x * (rel / 100.0)
+    elif r := t0.strip_suffix("em")
+        if x := css_float(r)
+            return x * size
+    t := t0.to_lower()
     if inner := t.strip_prefix("calc(")
         return calc_sum(inner.slice(0, inner.chars().len() - 1), size, rel)
     if inner := t.strip_prefix("min(")
@@ -290,16 +305,18 @@ LH_KEYS := [
     "max-height",
 ]
 
-## `cs` with each `lh` length of the `LH_KEYS` in pixels of text style
-## `st`'s line height (CSS Values 4 §6.1.1); `cs` itself when none has one.
-fn with_lh(cs Map[str, str], st St) Map[str, str]
-    mut hit := false
+## Whether a value of `cs` that `with_lh` rewrites has an `lh` unit.
+fn needs_lh(cs Map[str, str]) bool
     for k in LH_KEYS
         if v := cs.get(k)
             if v.contains("lh")
-                hit = true
-                break
-    if not hit
+                return true
+    false
+
+## `cs` with each `lh` length of the `LH_KEYS` in pixels of text style
+## `st`'s line height (CSS Values 4 §6.1.1); `cs` itself when none has one.
+fn with_lh(cs Map[str, str], st St) Map[str, str]
+    if not needs_lh(cs)
         return cs
     px := line_px(st)
     mut out := cs
@@ -1530,8 +1547,15 @@ struct BxMemo
     bx Bx
     next int
 
-fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
-    cs := with_lh(cs0, st)
+fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
+    ## The values are borrowed unless an `lh` unit needs them rewritten:
+    ## `with_lh` returning them unchanged would copy them.
+    if needs_lh(cs)
+        return box_in(tag, with_lh(cs, st), st, avail)
+    box_in(tag, cs, st, avail)
+
+## `box_of` with the `lh` units of `cs` already in pixels.
+fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
     mut b := Bx(
         bg: none,
         mt: 0.0,
@@ -2273,12 +2297,10 @@ struct Atom
     ## A picture's drawn size inside its box (`object-fit`), else the box's.
     pw float
     ph float
-    ## An inline box's (`BOX`) operations and hit boxes, laid out from
-    ## (0, 0); `emit` moves them to where the line puts the box.
-    sub List[draw.Op]
-    sub_hits List[Hit]
-    ## Its element boxes, `at` counted from its first operation.
-    sub_boxes List[Box]
+    ## What an inline box (`BOX`) or a picture draws itself, laid out from
+    ## (0, 0); `emit` moves it to where the line puts the box. None for the
+    ## rest, so a word holds no lists (a copy would copy them).
+    inner ref Inner?
     ## No line break before this atom: it continues the text before it with
     ## no break opportunity between (UAX #14 across inline box edges, CSS
     ## Text 3 §5.1), or it is an inline box's end edge.
@@ -2301,6 +2323,14 @@ struct Atom
 ## A list of atoms, held in a `ref` cell by `Ctx.atoms`.
 struct Atoms
     xs List[Atom]
+
+## An `Atom`'s own drawing: its operations and hit boxes, and its element
+## boxes with `at` counted from its first operation. Made whole, then only
+## read, so atoms may share it.
+struct Inner
+    ops List[draw.Op]
+    hits List[Hit]
+    boxes List[Box]
 
 WORD := 0
 SPACE := 1
@@ -2329,9 +2359,7 @@ fn atom_of(kind int, text str, w float, h float, st St) Atom
         node: -1,
         pw: w,
         ph: h,
-        sub: [],
-        sub_hits: [],
-        sub_boxes: [],
+        inner: none,
         glue: false,
         base: -1.0,
         ox: 0.0,
@@ -3607,9 +3635,7 @@ fn word_atom_of(text str, w float, st St, run int) Atom
         node: -1,
         pw: w,
         ph: h,
-        sub: [],
-        sub_hits: [],
-        sub_boxes: [],
+        inner: none,
         glue: false,
         base,
         ox: 0.0,
@@ -4174,12 +4200,13 @@ fn Ctx.emit_line(
                     h: a.ph,
                     src: a.src,
                 ))
-                for op in a.sub
-                    self.ops.push(moved(
-                        op,
-                        cx + a.ox + (a.cw - a.pw) / 2.0,
-                        py + a.oy + (a.ch - a.ph) / 2.0,
-                    ))
+                if inner := a.inner
+                    for op in inner.ops
+                        self.ops.push(moved(
+                            op,
+                            cx + a.ox + (a.cw - a.pw) / 2.0,
+                            py + a.oy + (a.ch - a.ph) / 2.0,
+                        ))
             elif a.text != ""
                 self.alt_in_box(a, cx, py)
             if a.st.href != ""
@@ -4202,28 +4229,29 @@ fn Ctx.emit_line(
                 at: self.ops.len(),
             ))
         elif a.kind == BOX
-            for op in a.sub
-                self.ops.push(moved(op, cx, top))
-            base := self.ops.len() - a.sub.len()
-            for b in a.sub_boxes
-                self.boxes.push(Box(
-                    node: b.node,
-                    x: b.x + cx,
-                    y: b.y + top,
-                    w: b.w,
-                    h: b.h,
-                    at: base + b.at,
-                ))
-            for hh in a.sub_hits
-                self.hits.push(Hit(
-                    x: hh.x + cx,
-                    y: hh.y + top,
-                    w: hh.w,
-                    h: hh.h,
-                    href: hh.href,
-                    node: hh.node,
-                    anchor: hh.anchor,
-                ))
+            if inner := a.inner
+                for op in inner.ops
+                    self.ops.push(moved(op, cx, top))
+                base := self.ops.len() - inner.ops.len()
+                for b in inner.boxes
+                    self.boxes.push(Box(
+                        node: b.node,
+                        x: b.x + cx,
+                        y: b.y + top,
+                        w: b.w,
+                        h: b.h,
+                        at: base + b.at,
+                    ))
+                for hh in inner.hits
+                    self.hits.push(Hit(
+                        x: hh.x + cx,
+                        y: hh.y + top,
+                        w: hh.w,
+                        h: hh.h,
+                        href: hh.href,
+                        node: hh.node,
+                        anchor: hh.anchor,
+                    ))
             if a.node >= 0 and inks
                 self.hits.push(Hit(
                     x: cx,
@@ -4968,7 +4996,7 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
         self.svgs[key] = bm
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
-    a.sub = self.svg_texts(id, w, h, st)
+    a.inner = ref Inner(ops: self.svg_texts(id, w, h, st), hits: [], boxes: [])
     if not edges
         return a
     ## Inline, its `vertical-align`, margins, borders and padding, as an
@@ -5239,13 +5267,17 @@ fn Ctx.generated(mut self, id int, which int, st St)
                 a.va = (pcs.get("vertical-align") else "").trim()
                 if bg := bx.bg
                     if inked(pst)
-                        a.sub = [draw.Op.Rect(
-                            x: bx.ml,
-                            y: bx.mt,
-                            w: bx.width else 0.0,
-                            h: bx.height else 0.0,
-                            color: tint(bg, pst),
-                        )]
+                        a.inner = ref Inner(
+                            ops: [draw.Op.Rect(
+                                x: bx.ml,
+                                y: bx.mt,
+                                w: bx.width else 0.0,
+                                h: bx.height else 0.0,
+                                color: tint(bg, pst),
+                            )],
+                            hits: [],
+                            boxes: [],
+                        )
                 self.atoms.xs.push(a)
             return
     elif display != "inline" and display != "contents"
@@ -5671,11 +5703,15 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     self.first_base = fb0
     self.last_base = lb0
     self.clamp = c0
-    a.sub = self.ops[o0..self.ops.len()]
-    a.sub_hits = self.hits[h0..self.hits.len()]
+    mut sub_boxes := List[Box]()
     for k in b0..self.boxes.len()
         b := self.boxes[k]
-        a.sub_boxes.push(Box(node: b.node, x: b.x, y: b.y, w: b.w, h: b.h, at: b.at - o0))
+        sub_boxes.push(Box(node: b.node, x: b.x, y: b.y, w: b.w, h: b.h, at: b.at - o0))
+    a.inner = ref Inner(
+        ops: self.ops[o0..self.ops.len()],
+        hits: self.hits[h0..self.hits.len()],
+        boxes: sub_boxes,
+    )
     if tag == "button"
         a.node = id
     self.drop_boxes(o0, b0)
