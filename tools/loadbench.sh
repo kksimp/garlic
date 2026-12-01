@@ -45,7 +45,7 @@ fi
 host="${AIL_APP_HOST:-$out/ail-app-host}"
 if [ ! -x "$host" ]; then
     # shellcheck disable=SC2046
-    gcc -O2 -w -o "$host" "$ail_dir/tools/app-host/linux/host.c" $(pkg-config --cflags --libs gtk+-3.0 fontconfig) -lm >&2 ||
+    gcc -O2 -w -o "$host" "$ail_dir/tools/app-host/linux/host.c" $(pkg-config --cflags --libs gtk+-3.0 fontconfig pangoft2) -lm >&2 ||
         { echo "loadbench: cannot build the GTK host (apt-get install libgtk-3-dev, or set AIL_APP_HOST)" >&2; exit 1; }
 fi
 sites="$out/sites.txt"; : > "$sites"
