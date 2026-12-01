@@ -2762,6 +2762,9 @@ struct Ctx
     ## The widths `contents` (0), `mins` (1) and `naturals` (2) took, in
     ## order: a kept width puts back those its measure worked out.
     measure_log List[(int, int, float)] = []
+    ## What each min-content, max-content or natural width this layout
+    ## cached read (`WidthReads`), by `3 * id + kind`.
+    width_reads Map[int, WidthReads] = {}
     ## `GARLIC_SEGWHY` is set: say why each block was laid out afresh.
     seg_debug bool = false
     ## The keys of `spaced_w` in the order they were set, for `seg_capture`.
@@ -6979,7 +6982,9 @@ fn Ctx.keyword_width(mut self, id int, st St, bx Bx, kw str, room float) float
 ## very wide column and measured, then taken back.
 fn Ctx.max_content(mut self, id int, st St) float
     if cached := self.contents.get(id)
+        self.read_again(3 * id)
         return cached
+    r0 := self.reads_from()
     if self.d.nodes[id].kind == Text
         w := self.tw(
             trim_spaces(html.collapse(self.d.nodes[id].text)),
@@ -6990,11 +6995,66 @@ fn Ctx.max_content(mut self, id int, st St) float
         )
         self.contents[id] = w
         self.measure_log.push((0, id, w))
+        self.reads_kept(3 * id, r0)
         return w
     extent := self.kept_extent(id, st, 2.0 * SHRINK_W)
     self.contents[id] = extent
     self.measure_log.push((0, id, extent))
+    self.reads_kept(3 * id, r0)
     extent
+
+## What a cached width read while it was measured: the estimated runs and
+## the faces noted (ranges of `ests` and `font_log`, which only grow
+## during a layout), and whether it read a picture's size or missed a
+## measured run. A block kept around a later use of the width depends on
+## them as if it had measured it (X's sign-in button: a flex container
+## measured its label from an estimate before the block began).
+struct WidthReads
+    e0 int
+    e1 int
+    f0 int
+    f1 int
+    pics bool
+    meas bool
+
+## Where `reads_kept` starts counting: the lengths of `ests` and
+## `font_log` (less the face noted last, which its first text may take),
+## and the picture and measure counters.
+fn Ctx.reads_from(self)(int, int, int, int)
+    (self.ests.len(), (self.font_log.len() - 1).max(0), self.pic_reads, self.meas_misses)
+
+## Keeps what the width cached as `key` read since `r0` (`reads_from`),
+## when it read anything a kept block checks.
+fn Ctx.reads_kept(mut self, key int, r0 (int, int, int, int))
+    if not self.segs_on
+        return
+    pics := self.pic_reads > r0.2
+    meas := self.meas_misses > r0.3
+    if self.ests.len() == r0.0 and self.font_log.len() <= r0.1 + 1 and not pics and not meas
+        return
+    self.width_reads[key] = WidthReads(
+        e0: r0.0,
+        e1: self.ests.len(),
+        f0: r0.1,
+        f1: self.font_log.len(),
+        pics,
+        meas,
+    )
+
+## A cached width used again: what it read is read again.
+fn Ctx.read_again(mut self, key int)
+    if not self.segs_on
+        return
+    r := self.width_reads.get(key) else return
+    for k in r.e0..r.e1
+        self.ests.push(self.ests[k])
+    for k in r.f0..r.f1
+        self.font_log.push(self.font_log[k])
+    self.font_face = -2
+    if r.pics
+        self.pic_reads += 1
+    if r.meas
+        self.meas_misses += 1
 
 ## Collapsed text `t` without the spaces at its ends; a no-break space
 ## stays (CSS Text 3 §4.1.2 removes only collapsible spaces).
@@ -7013,10 +7073,13 @@ fn trim_spaces(t str) str
 ## then taken back (CSS Sizing 3 §5.1, min-content).
 fn Ctx.min_content(mut self, id int, st St) float
     if cached := self.mins.get(id)
+        self.read_again(3 * id + 1)
         return cached
+    r0 := self.reads_from()
     extent := self.kept_extent(id, st, 1.0)
     self.mins[id] = extent
     self.measure_log.push((1, id, extent))
+    self.reads_kept(3 * id + 1, r0)
     extent
 
 ## What a layout kept of a min-content or max-content width
@@ -7060,6 +7123,7 @@ fn Ctx.kept_extent(mut self, id int, st St, col float) float
     if kept := self.memo.intrinsics.get(id)
         for k in kept
             if k.col == col and self.intrinsic_fits(k, id, st, item) == ""
+                r0 := self.reads_from()
                 for pr in k.ests
                     key := self.key_of(pr.text, pr.size, pr.bold, pr.italic, pr.font)
                     if not self.probed.contains(key)
@@ -7073,14 +7137,21 @@ fn Ctx.kept_extent(mut self, id int, st St, col float) float
                 for f in k.fonts
                     self.note_font(f.family, f.weight, f.italic, f.icon, f.face)
                 self.font_face = -2
+                ## The widths it measured inside read what it read, at most.
+                mut nested := List[int]()
                 for e in k.widths
                     if e.0 == 0 and not self.contents.contains(e.1)
                         self.contents[e.1] = e.2
+                        nested.push(3 * e.1)
                     elif e.0 == 1 and not self.mins.contains(e.1)
                         self.mins[e.1] = e.2
+                        nested.push(3 * e.1 + 1)
                     elif e.0 == 2 and not self.naturals.contains(e.1)
                         self.naturals[e.1] = e.2
+                        nested.push(3 * e.1 + 2)
                     self.measure_log.push(e)
+                for key in nested
+                    self.reads_kept(key, r0)
                 for want in k.wants
                     if self.wants.len() < MAX_WANTS and not self.wants.contains(want)
                         self.wants.push(want)
@@ -7322,14 +7393,17 @@ fn Ctx.extent(mut self, id int, st St, col float) float
 ## by node; `Ctx.block` caps a shrink-to-fit width with it.
 fn Ctx.natural_width(mut self, id int, st St, col float) float
     if cached := self.naturals.get(id)
+        self.read_again(3 * id + 2)
         return cached
     if self.capping.contains(id)
         return 0.0
+    r0 := self.reads_from()
     self.capping.add(id)
     w := self.extent(id, st, col)
     self.capping.remove(id)
     self.naturals[id] = w
     self.measure_log.push((2, id, w))
+    self.reads_kept(3 * id + 2, r0)
     w
 
 ## The width of a `display: table` element's children other than its
@@ -12269,7 +12343,12 @@ fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
                         io.eprint("  new {j} {full.ops[j]}")
                 break
     if inc.hits != full.hits
-        bad.push("hits")
+        mut first := ""
+        for k in 0..inc.hits.len().min(full.hits.len())
+            if inc.hits[k] != full.hits[k]
+                first = " {k}: {inc.hits[k]} against {full.hits[k]}"
+                break
+        bad.push("hits {inc.hits.len()} {full.hits.len()}{first}")
     if inc.probes.len() != full.probes.len()
         bad.push("probes {inc.probes.len()} {full.probes.len()}")
     if inc.wants.len() != full.wants.len()
@@ -13750,6 +13829,37 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     assert_eq(s.ops.len(), f.ops.len())
     for k in 0..s.ops.len()
         assert(op_near(s.ops[k], f.ops[k]))
+
+@test fn a_relayout_lays_out_again_what_read_a_width_measured_before_it()
+    ## Each flex item's least width measures its centred box; the item
+    ## then sizes the box from that cached width (X's sign-in button). The
+    ## host's measures arriving lay the items out again.
+    mut src := "<style>body \{ margin: 0 } .f \{ display: flex } .f > div \{ flex: 1 1 0 } .b \{ display: inline-flex; justify-content: center }</style>"
+    for k in 0..10
+        src = "{src}<div class=f><div><span class=b>Continue with Google {k}</span></div><div>side</div></div>"
+    d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    mut kept := no_cascades()
+    first := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    ## The words measured, the whole runs (the boxes' widths) not yet.
+    mut words := Map[str, float]()
+    mut runs := Map[str, float]()
+    for p in first.probes
+        key := probe_key(p.text, p.size, p.bold, p.italic, p.font)
+        runs[key] = tw_estimate(p) + 3.0
+        if not p.text.trim().contains(" ")
+            words[key] = tw_estimate(p) + 3.0
+    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, words, -1, mut kept)
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, runs, -1, mut kept)
+    mut fresh := no_cascades()
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, runs, -1, mut fresh)
+    assert_eq(s.ops.len(), f.ops.len())
+    for k in 0..s.ops.len()
+        assert(op_near(s.ops[k], f.ops[k]))
+
+## The estimate of probe `p` with no fonts.
+fn tw_estimate(p Probe) float
+    text_width(p.text, p.size, p.bold, p.font == "mono")
 
 @test fn a_relayout_replays_the_blocks_a_change_leaves_alone()
     mut src := "<style>body \{ margin: 0 } .f \{ display: flex } .f > b \{ flex: 1 }</style>"
