@@ -26,7 +26,8 @@
 #          page canvas with something on it (`first.drawn.ms`, read from the host's AIL_HOST_DEBUG
 #          log; `first.frame.ms`, when Garlic's update returned, is about 20 ms earlier).
 #   load   Chromium's load event against the later of `scripts.in.ms` (the document's scripts and
-#          load handlers ran and no script or module they inserted waits) and `pictures.in.ms`
+#          load handlers ran and no script or module script they inserted waits; `import()` targets
+#          don't hold it, as they don't hold Chromium's) and `pictures.in.ms`
 #          (the last batch of pictures near the window came): what the load event waits for. Not the same
 #          in two ways, one each way: Chromium also waits for pictures far below the window that
 #          are not `loading=lazy`, for frames and for fonts in use; Garlic's own `load` handlers

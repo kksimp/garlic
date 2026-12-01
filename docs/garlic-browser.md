@@ -130,7 +130,8 @@ way the editor's screen does (ADR 0181).
   fetch), `hops` (documents the page went on to by itself; the first
   frame, script and picture marks are the last document's), `scripts.in.ms`
   (the document's scripts and `load` handlers ran and no script or module
-  they inserted waits), `first.picture.ms`, `pictures.in.ms` and
+  script they inserted waits; a module only `import()` asked for does
+  not hold it, as it does not hold Chromium's `load`), `first.picture.ms`, `pictures.in.ms` and
   `load.complete.ms` (window only: from the start of the load to the first
   and to the last batch of pictures the window took before the load's end,
   and to the step that found the load done and no picture near the window

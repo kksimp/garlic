@@ -654,7 +654,10 @@ fn run_text_lanes(
 
 ## One text lane (a task): takes the next want's index from `queue`, sends
 ## it, and stores what came back at that index of `out`, until `queue` is
-## empty.
+## empty. While the window's first frame is made (`gate_open`) the lane
+## goes on fetching and parses what it got afterwards, as Chromium's
+## requests go on while it lays out: parsing first held GitHub's 58
+## module requests behind the first frame, 16 at a time.
 fn text_lane(
     wants List[Want],
     queue Channel[int],
@@ -663,6 +666,8 @@ fn text_lane(
     nt images.NetTally,
 )
     mut own := cj
+    mut later := List[int]()
+    mut kept := List[Walked]()
     for i in queue
         w := wants[i]
         mut got := not_fetched(w.url)
@@ -684,11 +689,17 @@ fn text_lane(
                 nt,
             )
             trace_net(w.method, w.url, got, t0)
-            parsed_in_lane(w, got)
+            if gate_open(w.gate)
+                parsed_in_lane(w, got)
+            else
+                later.push(i)
+                kept.push(got)
         else
             got = file_walk(w.url)
         with out as mut results
             results[i] = got
+    for k in 0..later.len()
+        parsed_in_lane(wants[later[k]], kept[k])
 
 ## Parses the script `w` asked for from what it got, `got`, into the
 ## process's parsed scripts (`vm.Preludes.script`), as Chromium parses a
@@ -702,6 +713,11 @@ fn parsed_in_lane(w Want, got Walked)
         return
     wait_gate(w.gate)
     _ := p.script(got.text, w.module) else return
+
+## Whether the window's first frame is made (`wait_gate`), or there is no gate.
+fn gate_open(gate Gate?) bool
+    g := gate else return true
+    g.cell.load() != 0
 
 ## Waits while `gate` is 0: the window's first frame of a load is being
 ## made (`Browser.gate`), at most `GATE_MS`. A parse allocates, and every
@@ -2457,6 +2473,9 @@ struct Serving
     ## Whether the timers ran since the scripts last asked for something
     ## (`Serving.turn`).
     timed bool = false
+    ## The static imports of the modules `load` waits for (`holds_load`)
+    ## that came, by engine address: `load` waits for them too.
+    held Set[str] = Set[str]()
     done bool
 
 ## The answering of what `first` reported.
@@ -2479,6 +2498,27 @@ fn serving(first jsdom.Outcome) Serving
         worked: false,
         done: false,
     )
+
+## Whether one of `mods`, the modules the engine still waits for, holds
+## the `load` event: the `src` of a `<script type=module>` in `d` (a script
+## element delays `load`, HTML §4.12.1.1), or a static import of one
+## (`held`). A module only `import()` asked for does not: Chromium's
+## `load` fires while GitHub's `import()` chunks are on their way.
+fn holds_load(mods List[str], d html.Doc, at str, held Set[str]) bool
+    for u in mods
+        if held.contains(u) or element_module(d, at, u)
+            return true
+    false
+
+## Whether engine address `u` is the `src` of a `<script type=module>` in `d`.
+fn element_module(d html.Doc, at str, u str) bool
+    for s in d.all("script")
+        if (d.attr(s, "type") else "").to_lower().trim() != "module"
+            continue
+        src := d.attr(s, "src") else continue
+        if script_url(page.resolve(page.base_of(d, at), src)) == u
+            return true
+    false
 
 ## One turn of `serve_page`: the next inserted script, module, request,
 ## socket operation, socket poll or worker poll, with what it reported
@@ -2562,6 +2602,9 @@ fn Serving.turn(
         spent(perf, "fetch.modules", t0)
         self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
+        if self.held.contains(want) or element_module(d, at, want)
+            for dep in jsdom.module_deps(src else "", want)
+                self.held.add(dep)
         t1 := time.now_ms()
         more = live.module(mut d, want, src else "", src != none, self.late_budget())
         spent(perf, "script.run", t1)
@@ -4235,12 +4278,15 @@ fn Browser.load_slice(mut self, mut live jsdom.Session)
     ## Once the document's scripts ran (`load_some` stops at the `load`
     ## event): with scripts the page inserted still to come, `load` waits
     ## for them (`load_waits`) and serving runs them first; with modules to
-    ## come, they also come before the load's timers (`skip_load_timers`);
-    ## with neither, the scripts are in, whatever its timers do next.
+    ## come, they also come before the load's timers (`skip_load_timers`).
+    ## The scripts are in unless inserted scripts or module scripts hold
+    ## `load` (`holds_load`); `import()` targets and timers come after it.
     if live.scripts_ran()
         if live.load_waits() or self.ld.out.mods.len() > 0
             live.skip_load_timers()
-        else
+        if not self.perf.counts.contains("scripts.in.ms")
+            and not live.load_waits()
+            and not holds_load(self.ld.out.mods, self.ld.d, self.ld.at, Set[str]())
             note_late(self.perf, "scripts.in.ms")
     ## Its IntersectionObserver reports are timers: the load runs them, or,
     ## when it has none left, `idle` does, unless inserted scripts wait
@@ -4258,9 +4304,12 @@ fn Browser.serve_slice(mut self, mut live jsdom.Session)
     live.limit_time(self.ld.script_deadline())
     while not self.ld.serving.done
         ## The document's scripts and `load` handlers ran, and no script or
-        ## module they inserted waits: what Chromium's `load` event waits
-        ## for of a page's scripts (requests and timers go on after it).
-        if self.ld.serving.wanted.len() == 0 and self.ld.serving.mods.len() == 0
+        ## module script they inserted waits: what Chromium's `load` event
+        ## waits for of a page's scripts (requests, `import()` and timers
+        ## go on after it).
+        if not self.perf.counts.contains("scripts.in.ms")
+            and self.ld.serving.wanted.len() == 0
+            and not holds_load(self.ld.serving.mods, self.ld.d, at, self.ld.serving.held)
             note_late(self.perf, "scripts.in.ms")
         self.ld.serving.turn(
             mut live,
@@ -4461,6 +4510,21 @@ MAX_SELF_HOPS := 1
 ## the fragment.
 fn same_document(a str, b str) bool
     a.split("#")[0] == b.split("#")[0]
+
+@test fn only_module_scripts_and_their_imports_hold_the_load()
+    d := html.parse("<script type=module src=/app.js></script><script src=/classic.js></script>")
+    at := "https://a.test/page"
+    assert(holds_load(["https://a.test/app.js"], d, at, Set[str]()))
+    ## An `import()` target, and a classic script's address, do not.
+    assert(not holds_load(
+        ["https://a.test/chunk.js", "https://a.test/classic.js"],
+        d,
+        at,
+        Set[str](),
+    ))
+    mut held := Set[str]()
+    held.add("https://a.test/dep.js")
+    assert(holds_load(["https://a.test/dep.js"], d, at, held))
 
 @test fn same_document_ignores_the_fragment()
     assert(same_document("https://a.test/p#x", "https://a.test/p"))
