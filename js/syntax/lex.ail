@@ -88,6 +88,9 @@ pub struct Lexer
     pub t Token
     ## The last name `name` read used `\u` escapes.
     name_escaped bool
+    ## Where the comment `skip_space` found unterminated opens.
+    open_line int
+    open_col int
 
 pub fn new_lexer(source str) Lexer
     src := source.chars()
@@ -145,6 +148,8 @@ pub fn new_lexer(source str) Lexer
             prec: 0,
         ),
         name_escaped: false,
+        open_line: 0,
+        open_col: 0,
     )
 
 ## Line terminators (§12.3): LF, CR, LS, PS.
@@ -264,9 +269,11 @@ pub fn set_token(mut to Token, from Token)
     to.nl_before = from.nl_before
     to.prec = from.prec
 
-## Skip white space and comments (§12.2-12.4); whether a line terminator
-## was crossed. A `/* */` comment holding one counts as one (§12.4).
-fn Lexer.skip_space(mut self) bool ! JsError
+## Skip white space and comments (§12.2-12.4): 1 if a line terminator
+## was crossed, else 0; -1 for an unterminated `/*` (at `open_line` and
+## `open_col`). A `/* */` comment holding one counts as one (§12.4). It
+## cannot fail, so the scan of each token does not check for an error.
+fn Lexer.skip_space(mut self) int
     mut nl := false
     # No token yet: the script's start counts as a line's start.
     at_start := self.pos == 0
@@ -288,15 +295,12 @@ fn Lexer.skip_space(mut self) bool ! JsError
             while not self.done() and not is_line_term(self.cur())
                 self.pos += 1
         elif c == '/' and self.at(self.pos + 1) == '*'
-            open := JsError(
-                msg: "Unterminated comment",
-                line: self.line,
-                col: self.pos - self.line_start + 1,
-            )
+            self.open_line = self.line
+            self.open_col = self.pos - self.line_start + 1
             self.pos += 2
             while true
                 if self.done()
-                    return open
+                    return -1
                 if self.cur() == '*' and self.at(self.pos + 1) == '/'
                     self.pos += 2
                     break
@@ -307,7 +311,7 @@ fn Lexer.skip_space(mut self) bool ! JsError
                     self.pos += 1
         else
             break
-    nl
+    if nl then 1 else 0
 
 ## `<!--`, or `-->` with no token before it on its line (Annex B.1.1).
 fn Lexer.html_comment(self, line_start_seen bool) bool
@@ -326,7 +330,10 @@ pub fn Lexer.next(mut self, regex bool) Token ! JsError
 ## Read the next token into `t`. `regex` is the goal: a `/` starts a
 ## regular expression (InputElementRegExp) instead of being a division.
 pub fn Lexer.scan(mut self, regex bool) ! JsError
-    nl := self.skip_space()?
+    sp := self.skip_space()
+    if sp < 0
+        return JsError(msg: "Unterminated comment", line: self.open_line, col: self.open_col)
+    nl := sp == 1
     start := self.pos
     line_no := self.line
     col := self.pos - self.line_start + 1
@@ -335,7 +342,9 @@ pub fn Lexer.scan(mut self, regex bool) ! JsError
         return
     c := self.cur()
     if id_start(c) or c == '\\'
-        word := self.name()?
+        mut word := self.plain_name()
+        if word == ""
+            word = self.name()?
         self.emit(Name, word, start, line_no, col, nl)
         self.t.escaped = self.name_escaped
         return
@@ -500,6 +509,37 @@ fn Lexer.byte_offset(self, i int) int
         else
             hi = mid
     if lo == 0 then i else i + self.wide_extra[lo - 1]
+
+## An IdentifierName (§12.7) with no escapes, kept once in `names`; ""
+## with `pos` unchanged when one follows (then `name` reads it). It cannot
+## fail, so most names skip the error check.
+fn Lexer.plain_name(mut self) str
+    begin := self.pos
+    n := self.src.len()
+    mut k := self.pos
+    while k < n
+        c := self.src[k]
+        code := c.code()
+        if code >= 97 and code <= 122
+            or code >= 65 and code <= 90
+            or code >= 48 and code <= 57
+            or c == '$'
+            or c == '_'
+            k += 1
+        elif code >= 128 and id_part(c)
+            k += 1
+        else
+            break
+    if k < n and self.src[k] == '\\'
+        return ""
+    self.pos = k
+    self.name_escaped = false
+    # One string per distinct name, shared by every node that spells it.
+    w := self.text_of(begin, k)
+    if v := self.names.get(w)
+        return v
+    self.names[w] = w
+    w
 
 ## IdentifierName (§12.7), with `\uXXXX` and `\u{X}` escapes.
 fn Lexer.name(mut self) str ! JsError
