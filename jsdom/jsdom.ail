@@ -135,7 +135,9 @@ pub fn start(
     pool Pool,
 )(Session, Outcome)
     mut s := begin(d, url, scripts, cookies, now_ms, zone, budget_ms, max_steps, pool)
-    out := s.load_some(mut d, 0, 0)
+    mut out := s.load_some(mut d, 0, 0)
+    while s.loading()
+        out.absorb(s.load_some(mut d, 0, 0))
     (s, out)
 
 ## The seed of a page's `Math.random` (ECMA-262 §21.3.2.27): a new one for
@@ -225,10 +227,30 @@ pub fn Session.loading(self) bool
 pub fn Session.scripts_ran(self) bool
     self.phase == PHASE_TIMERS or self.phase == PHASE_DONE
 
+## Ends the load's timers (`PHASE_TIMERS`) before they are due: the
+## scripts the page inserted are fetched and run first, as a browser runs
+## each when it arrives while timers wait their turn, and the timers run
+## later (`run_timers`). The load event has fired by then.
+pub fn Session.skip_load_timers(mut self)
+    if self.phase == PHASE_TIMERS
+        self.phase = PHASE_DONE
+
+## Whether a timer is due within `budget_ms` of the page's clock, and
+## before the page's requests may answer (`Vm.net_hold`).
+pub fn Session.timers_waiting(self, budget_ms float) bool
+    self.machine.timer_due(self.machine.net_hold(self.machine.now_ms() + budget_ms))
+
+## Runs the timers and microtasks due within `budget_ms` of the page's
+## clock and before its requests may answer, and replays what they changed.
+pub fn Session.run_timers(mut self, mut d html.Doc, budget_ms float) Outcome
+    self.machine.run_event_loop(self.machine.net_hold(self.machine.now_ms() + budget_ms), 10000)
+    self.collect(mut d)
+
 ## Runs the next pieces of the page's load (`begin`) and replays what they
 ## changed into `d`: at least one piece, then more until `slice_ms` of wall
-## time has passed or `max_pieces` have run (0 for no limit on either). A
-## piece is one script, the end of parsing, the end of the load, or one
+## time has passed or `max_pieces` have run (0 for no limit on either), and
+## not past the end of the load (the `load` event): the caller sees it
+## before the load's timers run (`skip_load_timers`). A piece is one script, the end of parsing, the end of the load, or one
 ## timer task with its microtasks; a single script is never cut, since the
 ## interpreter walks its syntax tree and keeps no resumable state.
 pub fn Session.load_some(mut self, mut d html.Doc, slice_ms int, max_pieces int) Outcome
@@ -239,8 +261,12 @@ pub fn Session.load_some(mut self, mut d html.Doc, slice_ms int, max_pieces int)
             break
         if max_pieces > 0 and pieces >= max_pieces
             break
+        was := self.phase
         self.load_piece()
         pieces += 1
+        ## The caller hears of the `load` event before any timer runs.
+        if was == PHASE_HELD and self.phase == PHASE_TIMERS
+            break
     self.collect(mut d)
 
 ## One piece of the load, in `Vm.load_page`'s order.
@@ -425,7 +451,7 @@ pub fn Session.reply(mut self, mut d html.Doc, id int, json str, budget_ms float
 ## load's stopped to wait for answers, on to the load's goal; none due
 ## after the next request still waiting may answer (`Vm.net_hold`).
 fn Session.answered_timers(mut self, budget_ms float)
-    mut to := self.machine.clock_ms + budget_ms
+    mut to := self.machine.now_ms() + budget_ms
     if self.waited > to
         to = self.waited
     self.machine.run_event_loop(self.machine.net_hold(to), 10000)
@@ -679,8 +705,9 @@ pub fn Session.idle(mut self, mut d html.Doc, budget_ms float) Outcome
     until := self.machine.clock_ms + budget_ms
     self.machine.run_event_loop(until, 10000)
     ## The clock only moves to timers that ran; a quiet second still passes.
+    self.machine.sync_clock()
     if self.machine.clock_ms < until
-        self.machine.clock_ms = until
+        self.machine.set_clock(until)
     self.collect(mut d)
 
 ## Hands the page's scripts the browser's layout: each box is a node id
@@ -1191,6 +1218,22 @@ fn ascii_of(s str) List[int]
 ## timeout set after a request fires after its answer, as a browser's
 ## network answers before a 15 s timer, and the timers the wait held back
 ## run once the answer came.
+## Each message on a port is a task of its own (HTML 9.4.4): microtasks
+## run between two, and one a handler posts waits for the next task, as
+## React's scheduler expects when it yields (Chromium: "m1 p1 m2 p2 m3 p3").
+@test fn a_port_delivers_one_message_a_task()
+    page := [
+        "<script>",
+        "const log = []; const ch = new MessageChannel();",
+        "ch.port1.onmessage = e => \{ log.push('m' + e.data); Promise.resolve().then(() => log.push('p' + e.data));",
+        " if (e.data === 2) ch.port2.postMessage(3); if (e.data === 3) setTimeout(() => console.log(log.join(' ')), 0); };",
+        "ch.port2.postMessage(1); ch.port2.postMessage(2);",
+        "</script>",
+    ].join("")
+    mut d := html.parse(page)
+    s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s.1.console, ["m1 p1 m2 p2 m3 p3"])
+
 @test fn timers_wait_for_the_answers_to_the_pages_requests()
     page := [
         "<script>",
