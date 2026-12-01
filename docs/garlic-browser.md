@@ -109,6 +109,9 @@ way the editor's screen does (ADR 0181).
   `fetch.images` with their decoding, `layout.pixels` with the display list,
   `fetch.favicon`), then counters: `first.frame.ms` (from the start of the
   load to the update after which its first frame goes out, window only),
+  `first.contentful.ms` (the same for the first frame with text or a
+  picture that came, as Chromium's first-contentful-paint counts content;
+  `tools/loadbench.sh` times paint from it),
   `requests`, `bytes` (as received, before decompression),
   `requests.failed`, `fetch.batches` (side-by-side batches),
   `net.retries` (requests sent again after a reset), and at
