@@ -2748,11 +2748,25 @@ struct Ctx
     ests List[Probe] = []
     segs_used int = 0
     segs_made int = 0
-    oof_kids int = 0
+    ## The holder (`Ctx.holder`, -2 for the window) of each absolute or
+    ## fixed box placed, in order (`seg_capture`).
+    oof_holders List[int] = []
+    ## How many absolute boxes a late pass is laying out around the block:
+    ## what is in one is laid afresh (`seg_why`).
+    oof_depth int = 0
     ## `GARLIC_SEGWHY` is set: say why each block was laid out afresh.
     seg_debug bool = false
     ## The keys of `spaced_w` in the order they were set, for `seg_capture`.
     spaced_log List[int] = []
+    ## The faces the layout's text took (`Ctx.note_font`): each distinct
+    ## use once, its index logged as text takes it, and the last one noted.
+    font_uses List[FontUse] = []
+    font_keys Map[str, int] = {}
+    font_log List[int] = []
+    font_fam str = ""
+    font_w int = 0
+    font_it bool = false
+    font_face int = -2
     sub_prints Map[int, int] = {}
 
 CONTROLS := {"button", "input", "select", "textarea"}
@@ -3514,6 +3528,8 @@ fn Ctx.add_text(mut self, raw str, st0 St)
     ## first family with the glyph draws it).
     if st.book.on and has_private_use(raw)
         k := st.book.icon_face(st.family, st.weight, st.italic, raw)
+        if self.segs_on
+            self.note_font(st.family, st.weight, st.italic, raw, k)
         if k >= 0
             st.face = k
     if st.upper
@@ -3820,7 +3836,7 @@ fn Ctx.word_atom(mut self, text str, st St) Atom
 ## the atom before it to it (`kern_before`).
 fn Ctx.word_w(mut self, text str, st St) float
     self.kern_before(text, st)
-    mut w := self.tw(text, st.size, st.bold, st.italic, font_of(st))
+    mut w := self.tw(text, st.size, st.bold, st.italic, self.font_name(st))
     if st.ls != 0.0
         w += st.ls * text.chars().len().to_float()
     w
@@ -3867,7 +3883,7 @@ fn word_atom_of(text str, w float, st St, run int) Atom
 ## Pushes a space atom in `st`.
 fn Ctx.push_space(mut self, st St)
     self.kern_before(" ", st)
-    w := self.tw(" ", st.size, st.bold, st.italic, font_of(st)) + st.ls + st.wsp
+    w := self.tw(" ", st.size, st.bold, st.italic, self.font_name(st)) + st.ls + st.wsp
     self.atoms.xs.push(atom_of(SPACE, " ", w, line_px(st), st))
 
 ## Shaping kerns across the gaps between atoms too (`A` before a space is
@@ -4030,7 +4046,13 @@ fn wrap_of(st St) int
 
 ## The width of piece `text` of a word in `st`, with its letter spacing.
 fn Ctx.piece_w(mut self, text str, st St) float
-    self.tw(text, st.size, st.bold, st.italic, font_of(st)) + st.ls * text.chars().len().to_float()
+    self.tw(
+        text,
+        st.size,
+        st.bold,
+        st.italic,
+        self.font_name(st),
+    ) + st.ls * text.chars().len().to_float()
 
 ## Word atom `a` cut in two: the longest head no wider than `room` (one
 ## character at least) and the rest; [] when it is one character.
@@ -4109,6 +4131,46 @@ fn font_of(st St) str
     if st.mono
         return "mono"
     if st.serif then "serif" else "sans"
+
+## `font_of(st)`, noting for incremental relayout which face the book gave
+## the style's family (`Seg.fonts`): a web font that arrives later changes
+## it.
+fn Ctx.font_name(mut self, st St) str
+    if self.segs_on
+        and st.book.on
+        and (st.face != self.font_face or st.weight != self.font_w or st.italic != self.font_it or st.family != self.font_fam)
+        self.note_font(st.family, st.weight, st.italic, "", st.face)
+    font_of(st)
+
+## Notes that `family` at `weight` and `italic` gave face `face` (for
+## private-use text `icon`, its icon face) in `font_log`.
+fn Ctx.note_font(mut self, family str, weight int, italic bool, icon str, face int)
+    key := "{family}|{weight}|{italic}|{icon}"
+    mut at := self.font_keys.get(key) else -1
+    if at < 0
+        at = self.font_uses.len()
+        self.font_keys[key] = at
+        self.font_uses.push(FontUse(family, weight, italic, icon, face))
+    self.font_log.push(at)
+    self.font_fam = family
+    self.font_w = weight
+    self.font_it = italic
+    self.font_face = if icon == "" then face else -2
+
+## Whether styles `a` and `b` are the same but perhaps for their face.
+fn same_but_face(a St, b St) bool
+    mut c := a
+    c.face = b.face
+    c == b
+
+## A face the book gave a style's `family`, `weight` and `italic`, or the
+## icon face it gave private-use text `icon` (`Ctx.note_font`).
+struct FontUse
+    family str
+    weight int
+    italic bool
+    icon str
+    face int
 
 ## Faces and generics that decide a `font-family` list.
 SANS_FACES := [
@@ -4384,7 +4446,7 @@ fn Ctx.emit_line(
                         x: cx,
                         y: top + text_drop(a),
                         text: text.trim_end(),
-                        font: font_of(a.st),
+                        font: self.font_name(a.st),
                         size: a.size,
                         fg: tint(a.st.color, a.st),
                         bold: a.st.bold,
@@ -6745,7 +6807,7 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         fixed := pos == "fixed"
         ## Placed against its containing block or the window, perhaps again
         ## by a late pass from outside the block it is in (`seg_capture`).
-        self.oof_kids += 1
+        self.oof_holders.push(if fixed then -2 else self.holder)
         ## A fixed box's containing block is the viewport, known from the
         ## start: it is laid out in the first pass, a `bottom` against the
         ## window's height (CSS 2.1 §10.1).
@@ -6861,7 +6923,13 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             ## Its width is settled here, its limits against the containing
             ## block; `block` would take them of the box's own width.
             self.force_w = wide
+        ## A late pass lays the box out again (a modal dialog with a
+        ## percentage `top`): what is in it is laid afresh then.
+        if late
+            self.oof_depth += 1
         self.block(c, st, at, wide)
+        if late
+            self.oof_depth -= 1
         self.abs_cb_h = -1.0
         self.force_h = -1.0
         if self.measuring > 0
@@ -6910,7 +6978,7 @@ fn Ctx.max_content(mut self, id int, st St) float
             st.size,
             st.bold,
             st.italic,
-            font_of(st),
+            self.font_name(st),
         )
         self.contents[id] = w
         return w
@@ -6945,6 +7013,7 @@ fn Ctx.min_content(mut self, id int, st St) float
 ## layout is taken back.
 fn Ctx.extent(mut self, id int, st St, col float) float
     o0 := self.ops.len()
+    l0 := self.layers.len()
     h0 := self.hits.len()
     b0 := self.boxes.len()
     y0 := self.y
@@ -7032,6 +7101,10 @@ fn Ctx.extent(mut self, id int, st St, col float) float
                 edges.pop()
             Text(_, _, _, _, _, _, _) => extent = extent
     self.drop_boxes(o0, b0)
+    ## Every layer the measure made, wherever it begins: a box laid out
+    ## after a positioned one that drew nothing begins before it.
+    while self.layers.len() > l0
+        self.layers.pop()
     while self.ops.len() > o0
         self.ops.pop()
     while self.hits.len() > h0
@@ -7115,7 +7188,7 @@ fn Ctx.in_flex_or_grid(mut self, id int) bool
 ## The width of the text in `id` on one line, for shrink-to-fit items.
 fn Ctx.intrinsic(mut self, id int, st St) float
     text := self.d.visible_text(id).trim()
-    self.tw(html.collapse(text), st.size, st.bold, st.italic, font_of(st))
+    self.tw(html.collapse(text), st.size, st.bold, st.italic, self.font_name(st))
 
 ## Lays out block `id` inside a column from `x`, `w` wide, with the
 ## parent's text style `parent`: again from what the last layout kept of
@@ -7951,12 +8024,14 @@ fn Ctx.block_laid(mut self, id int, parent St, x0 float, w0 float)
 # A window lays a page out many times while it loads (scripts, pictures,
 # measured text): 15 to 22 times on YouTube and BBC News. Most blocks are
 # the same each time. A block that `seg_ok` allows is kept as it was laid
-# out (`Seg`: its operations, links, element boxes, floats, and what it left
-# of the flow), and the next layout replays it, moved down to where it now
-# starts, when nothing it read has changed: its subtree (`lay_prints`), the
-# state of the flow where it starts, the pictures' sizes when it drew one,
-# the measured text widths when it estimated one (Chromium's NeedsLayout
-# bits, found by comparing instead of marking). `GARLIC_RELAYOUT=check`
+# out (`Seg`: its operations, links, element boxes, floats, stacking layers,
+# and what it left of the flow), and the next layout replays it, moved down
+# to where it now starts, when nothing it read has changed: its subtree
+# (`lay_prints`), the state of the flow where it starts, the faces its text
+# took, the pictures' sizes when it drew one, the measured text widths when
+# it estimated one (Chromium's NeedsLayout bits, found by comparing instead
+# of marking). A layout from unchanged inputs (`inputs_print`) is the last
+# one again. `GARLIC_RELAYOUT=check`
 # lays every page out both ways and reports a difference; `off` lays every
 # block afresh.
 
@@ -8011,6 +8086,10 @@ struct Seg
     sizes_n int
     meas bool
     meas_n int
+    ## Its positioned boxes' stacking layers, operation indexes from 0.
+    layers List[Layer]
+    ## The faces its text took, each once.
+    fonts List[FontUse]
 
 ## The displays of the blocks `seg_ok` allows ("": the caller found a block).
 SEG_DISPLAYS := {"", "block", "flow-root", "flex", "grid"}
@@ -8054,6 +8133,8 @@ fn Ctx.seg_why(mut self, id int, w0 float) str
         return "measured"
     if self.abs_cb_h >= 0.0 or self.clear_y >= 0.0
         return "forced"
+    if self.oof_depth > 0
+        return "out of flow"
     if self.bare or self.clamp > 0 or self.indent != 0.0 or self.marker != ""
         return "bare"
     if self.atoms.xs.len() > 0
@@ -8071,7 +8152,7 @@ fn Ctx.seg_why(mut self, id int, w0 float) str
     if not SEG_DISPLAYS.contains(display)
         return "display {display}"
     pos := (cs.get("position") else "").trim()
-    if pos != "" and pos != "static"
+    if pos != "" and pos != "static" and pos != "relative"
         return "pos"
     fl := (cs.get("float") else "").trim()
     if fl != "" and fl != "none"
@@ -8184,8 +8265,24 @@ fn Ctx.seg_fits(mut self, at int, id int, parent St, x0 float, w0 float) str
                 m.segs[at].ests[k].font,
             ))
                 return "measured"
-    if m.segs[at].parent != parent or m.segs[at].strut != self.strut
+    ## A face that changed is the font check's, below.
+    if not same_but_face(m.segs[at].parent, parent) or not same_but_face(
+        m.segs[at].strut,
+        self.strut,
+    )
         return "style"
+    ## A web font that arrived since gives its family another face.
+    if parent.book.on
+        for f in m.segs[at].fonts
+            now := if f.icon
+                == "" then parent.book.face_for(f.family, f.weight, f.italic) else parent.book.icon_face(
+                    f.family,
+                    f.weight,
+                    f.italic,
+                    f.icon,
+                )
+            if now != f.face
+                return "fonts"
     ""
 
 ## Lays block `id` out again from what the last layout kept of it, when
@@ -8222,6 +8319,8 @@ fn Ctx.seg_replay(mut self, id int, parent St, x0 float, w0 float) bool
         mut h := m.segs[at].hits[k]
         h.y += dy
         self.hits.push(h)
+    for l in m.segs[at].layers
+        self.layers.push(Layer(o0: l.o0 + o_new, o1: l.o1 + o_new, z: l.z, ctx: l.ctx))
     for k in 0..m.segs[at].boxes.len()
         mut b := m.segs[at].boxes[k]
         b.y += dy
@@ -8261,14 +8360,18 @@ fn Ctx.seg_replay(mut self, id int, parent St, x0 float, w0 float) bool
     if self.first_y < 0.0 and m.segs[at].first_out >= 0.0
         self.first_y = m.segs[at].first_out + dy
     self.y = m.segs[at].y_out + dy
+    for f in m.segs[at].fonts
+        self.note_font(f.family, f.weight, f.italic, f.icon, f.face)
+    self.font_face = -2
     self.segs_used += 1
     true
 
 ## Lays block `id` afresh and keeps it for the next layout, unless it
-## reached outside itself: a positioned box (`layers`, stacked with the
-## page's), an absolute or fixed one (placed against an outer block or the
-## window, and again by a late pass from outside), a float waiting on a
-## margin, a stop at `layout_cut`'s line.
+## reached outside itself: an absolute box held by a block outside it or a
+## fixed one (placed against that block or the window, and again by its
+## late pass), a stacking layer begun before it, a float waiting on a
+## margin, a stop at `layout_cut`'s line. Its own positioned boxes'
+## layers are kept with it.
 fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
     y0 := self.y
     pend := self.pend
@@ -8290,11 +8393,26 @@ fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
     meas0 := self.meas_misses
     l0 := self.layers.len()
     sp0 := self.spaced_log.len()
-    fx0 := self.oof_kids
+    ## The face noted last may be the one its first text takes.
+    f0 := (self.font_log.len() - 1).max(0)
+    fx0 := self.oof_holders.len()
+    holder := self.holder
     item := self.in_flex_or_grid(id)
     self.block_laid(id, parent, x0, w0)
-    if self.oof_kids != fx0
-        or self.layers.len() != l0
+    ## An absolute box placed against a holder outside it (or a fixed one,
+    ## against the window) is placed again by that holder's late pass.
+    mut outside := false
+    for j in fx0..self.oof_holders.len()
+        if self.oof_holders[j] == holder or self.oof_holders[j] == -2
+            outside = true
+    ## A layer begun before it that starts where it does (a positioned box
+    ## that drew nothing, laid out by an earlier pass) would be left out.
+    mut layers_in := self.layers.len() >= l0 and (l0 == 0 or self.layers[l0 - 1].o0 < o0)
+    for j in l0..self.layers.len()
+        if self.layers[j].o0 < o0
+            layers_in = false
+    if outside
+        or not layers_in
         or (first >= 0.0 and self.first_y != first)
         or self.stopped
         or self.deferred.len() > 0
@@ -8326,6 +8444,38 @@ fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
                         svg_keys.push(src)
                         svgs.push(bm)
             Rect | Text | Str | Clip | Unclip => continue
+    mut layers := self.layers.slice(l0, self.layers.len())
+    for k in 0..layers.len()
+        layers[k] = Layer(
+            o0: layers[k].o0 - o0,
+            o1: layers[k].o1 - o0,
+            z: layers[k].z,
+            ctx: layers[k].ctx,
+        )
+    ## The faces of the style it started in and of its strut, which set
+    ## line heights, as the faces its text took.
+    mut fonts := List[FontUse]()
+    if parent.book.on
+        fonts.push(FontUse(
+            family: parent.family,
+            weight: parent.weight,
+            italic: parent.italic,
+            icon: "",
+            face: parent.face,
+        ))
+        fonts.push(FontUse(
+            family: strut.family,
+            weight: strut.weight,
+            italic: strut.italic,
+            icon: "",
+            face: strut.face,
+        ))
+    mut font_seen := Set[int]()
+    for j in f0..self.font_log.len()
+        k := self.font_log[j]
+        if not font_seen.contains(k)
+            font_seen.add(k)
+            fonts.push(self.font_uses[k])
     seg := Seg(
         node: id,
         lp: self.sub_print(id),
@@ -8368,6 +8518,8 @@ fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
         sizes_n: self.pics.len(),
         meas: self.meas_misses > meas0,
         meas_n: self.meas.len(),
+        fonts,
+        layers,
     )
     ## Two kept per flex or grid item: a grid lays its items out twice, the
     ## second time in their rows' heights. Other blocks keep one: what is
@@ -9281,7 +9433,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             if bw := pb.width
                 size = bw + pb.ml + pb.mr
             elif text != ""
-                size += self.tw(text, pst.size, pst.bold, pst.italic, font_of(pst)) + 0.5
+                size += self.tw(text, pst.size, pst.bold, pst.italic, self.font_name(pst)) + 0.5
             pfx := flex_of(pcs)
             sizes.push(size)
             los.push(if pb.width != none then size else 0.0)
@@ -11461,6 +11613,10 @@ struct Memo
     ## with the `Ctx.sub_print` of the `<svg>` they were drawn from.
     svg_bms Map[str, images.Bitmap] = {}
     svg_ps Map[str, int] = {}
+    ## The last layout and `inputs_print` of what it was laid out from: a
+    ## layout from the same inputs is that one again.
+    last Scene? = none
+    last_in int = 0
 
 ## Drops the element boxes no node reaches any more (`bx_head`).
 fn Memo.bxs_compact(mut self)
@@ -11631,13 +11787,40 @@ pub fn layout_shared(
     mode := env.get("GARLIC_RELAYOUT") else ""
     segs := key != "" and mode != "off" and editing < 0
     lps := if segs then lay_prints(d) else List[int]()
-    doc := if segs then doc_print(d, url, all) else 0
+    doc := if segs then doc_print(d, url) else 0
+    inputs := if segs then inputs_print(
+        d,
+        key,
+        width,
+        height,
+        cut,
+        lps,
+        doc,
+        sizes,
+        meas,
+        all,
+    ) else 0
     t0 := time.now_ms()
+    ## Nothing the layout reads changed (a script's change to a `<script>`
+    ## or a hidden attribute, a repaint with nothing new): the last one.
+    if segs and inputs == m.last_in and mode != "check"
+        if last := m.last
+            m.key = key
+            m.fps = fps
+            m.subs = subs
+            kept = Cascades(memo: m, calls: 0)
+            return last
     mut scene := lay_page(d, url, width, height, all, sizes, meas, editing, m, cut, segs, lps, doc)
     if segs and mode == "check"
         t1 := time.now_ms()
         full := lay_page(d, url, width, height, all, sizes, meas, editing, m, cut, false, lps, doc)
         relayout_check(scene, full, t1 - t0, time.now_ms() - t1)
+        if inputs == m.last_in
+            if last := m.last
+                io.eprint("relayout: unchanged inputs")
+                relayout_check(last, full, 0, 0)
+    m.last = if segs then scene else none
+    m.last_in = inputs
     m.key = key
     m.fps = fps
     m.subs = subs
@@ -11765,22 +11948,41 @@ fn lay_prints(d html.Doc) List[int]
     lp
 
 ## The document's own state a layout reads besides its nodes and their
-## styles: its address, quirks, the picture density and the web fonts
-## loaded.
-fn doc_print(d html.Doc, url str, all ref css.Sheet) int
+## styles: its address, quirks and the picture density.
+fn doc_print(d html.Doc, url str) int
     ## Links and pictures resolve against the address.
     mut h := fold(fold(0, url), d.doctype)
     h = h.wrapping_mul(31) ^ (if d.quirks then 1 else 0)
     h = fold(h, "{d.density}")
-    ## The web fonts loaded; the book also takes faces from disk, and
-    ## weights of a variable web font (`web:f3@700`), as text asks for
-    ## them, which changes no width.
-    mut web := 0
-    for k in 0..all.book.faces.len()
-        name := all.book.faces[k].name
-        if name.starts_with("web:") and not name.contains("@")
-            web += 1
-    h.wrapping_mul(31) ^ web
+    ## The web fonts loaded are not in it: a kept block checks the faces
+    ## its own text took (`Seg.fonts`).
+    h
+
+## A number for everything a layout reads (`layout_shared`): the sheet's
+## key, the window, the first frame's cut, the document's nodes (`lps`) and
+## own state (`doc`), focus, custom elements and shadow roots, the
+## pictures' sizes, the measured widths and the web fonts.
+fn inputs_print(
+    d html.Doc,
+    key str,
+    width float,
+    height float,
+    cut float,
+    lps List[int],
+    doc int,
+    sizes Map[str, List[int]],
+    meas Map[str, float],
+    all ref css.Sheet,
+) int
+    mut h := fold(0, "{key}:{width}:{height}:{cut}")
+    h = h.wrapping_mul(1099511628211) ^ (if lps.len() > 0 then lps[0] else 0)
+    h = h.wrapping_mul(1099511628211) ^ doc
+    h = fold(h, "{d.focused}:{d.defined.len()}:{d.shadows}:{meas.len()}:{all.book.faces.len()}")
+    for k in sizes.keys()
+        h = fold(h, k)
+        for v in sizes[k]
+            h = h.wrapping_mul(31) + v
+    if h == 0 then 1 else h
 
 ## The top of operation `op` (0 for `Unclip`).
 fn op_y(op draw.Op) float
@@ -13309,8 +13511,14 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     ## reference.
     all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
     mut kept := no_cascades()
-    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
-    ## The same layout again replays every block.
+    first := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    ## Nothing changed: the same layout, laid out from nothing.
+    again := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    assert_eq(again.ops, first.ops)
+    assert_eq(kept.calls, 0)
+    ## A change to the last paragraph replays every block before it.
+    last := d.nodes[d.all("p")[59]].children[0]
+    d.set_text(last, "the last one")
     same := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
     assert(same.reused > 50)
     ## A longer text in one paragraph moves every block after it; the

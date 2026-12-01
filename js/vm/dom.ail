@@ -1698,7 +1698,7 @@ pub fn Vm.dom_native(
             Undef
         11 =>
             if p == "now"
-                return Value.Num(clock_ms - page_start_ms)
+                return Value.Num(self.now_ms() - page_start_ms)
             if p.starts_with("getEntries")
                 ## The navigation entry is the only one kept (weak.ail).
                 kind := to_string(arg_at(args, 0))?
@@ -3690,14 +3690,15 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
             extra := if args.len() > 2
                 and m != "requestAnimationFrame" then args[2..] else List[Value]()
             cb := if is_callable(a0) then a0 else function_constructor([Value.Str(to_string(a0)?)])?
+            now := self.now_ms()
             call_args := if m
-                == "requestAnimationFrame" then [Value.Num(clock_ms + delay - page_start_ms)] else extra
+                == "requestAnimationFrame" then [Value.Num(now + delay - page_start_ms)] else extra
             level := timer_level + 1
             if level > 6 and delay < 4.0 and m != "requestAnimationFrame"
                 delay = 4.0
             timers.push(Timer(
                 id: timer_seq,
-                due: clock_ms + delay,
+                due: now + delay,
                 seq: timer_seq,
                 callback: cb,
                 args: call_args,
@@ -3795,7 +3796,7 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                 node: id,
                 text: to_string(arg_at(args, 2))?,
             ))
-            net_sent[id] = clock_ms
+            net_sent[id] = self.now_ms()
             Num(id.to_float())
         "__hitsUnder" =>
             # The elements under a0, in tree order, whose border box holds
@@ -3936,6 +3937,7 @@ pub fn Vm.run_event_loop(mut self, until_ms float, max_tasks int)
     mut ran := 0
     self.run_microtasks()
     while timers.len() > 0 and ran < max_tasks and not stopped
+        self.sync_clock()
         # The earliest due, then the first made; no Timer is copied per step.
         mut best := 0
         mut best_due := timers[0].due
@@ -3950,7 +3952,7 @@ pub fn Vm.run_event_loop(mut self, until_ms float, max_tasks int)
         if t.due > until_ms
             break
         if t.due > clock_ms
-            clock_ms = t.due
+            self.set_clock(t.due)
         if t.every > 0.0
             timer_seq += 1
             timers[best] = Timer(
@@ -3974,6 +3976,27 @@ pub fn Vm.run_event_loop(mut self, until_ms float, max_tasks int)
         timer_level = 0
         self.run_microtasks()
         ran += 1
+
+## How many statements stand for a millisecond of the page's clock: the
+## clock moves on as scripts run, about as a browser's does, so a scheduler
+## that works in time slices (React's 5 ms, `requestIdleCallback`'s
+## deadline) yields between them instead of running all its work in one
+## task. Counted in statements, not wall time, so a run repeats exactly.
+STEPS_PER_MS := 200000.0
+
+## The page's clock now: `clock_ms` moved on by the statements run since it
+## was set.
+pub fn Vm.now_ms(self) float
+    clock_ms + (self.step_count - clock_steps).to_float() / STEPS_PER_MS
+
+## Sets the clock to `now_ms`.
+pub fn Vm.sync_clock(mut self)
+    self.set_clock(self.now_ms())
+
+## Sets the clock to `t`, from this statement on.
+pub fn Vm.set_clock(mut self, t float)
+    clock_ms = t
+    clock_steps = self.step_count
 
 ## Whether `run_event_loop(until_ms, 1)` would run a timer now: one is
 ## waiting, due by `until_ms`, and the scripts are not stopped. The browser
