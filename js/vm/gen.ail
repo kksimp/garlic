@@ -136,6 +136,9 @@ struct Compiler
     depth int
     ## In an async generator, `yield` awaits its value first (§27.6.3.8).
     async_gen bool
+    ## The jumps to the end of the optional chain being compiled, taken
+    ## when a `?.` finds null or undefined (`nullish_exit`).
+    chain_exits List[int]
 
 ## Compile a generator's or async function's body.
 pub fn compile_body(f syntax.Func) Code ! Thrown
@@ -149,6 +152,7 @@ pub fn compile_body(f syntax.Func) Code ! Thrown
         handlers: 0,
         depth: 0,
         async_gen: f.is_gen and f.is_async,
+        chain_exits: [],
     )
     if e := f.expr
         c.expr(e)?
@@ -628,9 +632,11 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
             self.emit(Unary(op), 0)
         Assign(op, target, value, _) => self.assign(op, target, value)?
         Call(callee, args, optional, _) =>
-            if optional or syntax.expr_kind(callee) == "Super"
+            if syntax.expr_kind(callee) == "Super"
                 return unsupported("This call")
             self.callee_and_this(callee)?
+            if optional
+                self.nullish_exit(2)
             self.arguments(args)?
             self.emit(Call(callee), -2)
         New(callee, args, _) =>
@@ -638,9 +644,11 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
             self.arguments(args)?
             self.emit(Construct(callee), -1)
         Member(object, prop, computed, optional, _) =>
-            if optional or syntax.expr_kind(object) == "Super"
+            if syntax.expr_kind(object) == "Super"
                 return unsupported("This member expression")
             self.expr(object)?
+            if optional
+                self.nullish_exit(1)
             if computed
                 self.expr(prop)?
                 self.emit(GetElem, -1)
@@ -669,7 +677,17 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
             self.emit(Concat([q.cooked else "" for q in quasis]), 1 - exprs.len())
         Num | Str | Big | Regex | Bool | Null | Ident | This | Super | NewTarget | PrivName | Function | Arrow =>
             self.emit(Eval(e), 1)
-        Tagged | ClassExpr | Update | Spread | Chain | Import => return unsupported("This expression")
+        Chain(inner, _) =>
+            # An optional chain (§13.3.9): a `?.` that finds null or
+            # undefined ends the whole chain with undefined.
+            outer := self.chain_exits
+            self.chain_exits = []
+            self.expr(inner)?
+            end := self.here()
+            for j in self.chain_exits
+                self.patch(j, end)
+            self.chain_exits = outer
+        Tagged | ClassExpr | Update | Spread | Import => return unsupported("This expression")
 
 fn prop_name(prop syntax.Expr) str
     match prop
@@ -688,9 +706,11 @@ fn spread_arg(e syntax.Expr) syntax.Expr?
 fn Compiler.callee_and_this(mut self, callee syntax.Expr) ! Thrown
     match callee
         Member(object, prop, computed, optional, _) =>
-            if optional or syntax.expr_kind(object) == "Super"
+            if syntax.expr_kind(object) == "Super"
                 return unsupported("This call")
             self.expr(object)?
+            if optional
+                self.nullish_exit(1)
             self.emit(Dup, 1)
             if computed
                 self.expr(prop)?
@@ -701,6 +721,20 @@ fn Compiler.callee_and_this(mut self, callee syntax.Expr) ! Thrown
         Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
             self.emit(Push(Undef), 1)
             self.expr(callee)?
+
+## A `?.` link of an optional chain: when the value on top is null or
+## undefined, drop the `n` values of the chain so far and end the chain
+## with undefined; else go on with them.
+fn Compiler.nullish_exit(mut self, n int)
+    self.emit(Dup, 1)
+    go_on := self.jump("notnullish")
+    for _ in 0..n
+        self.emit(Pop, -1)
+    self.emit(Push(Undef), 1)
+    self.chain_exits.push(self.jump(""))
+    # The path that goes on still holds the `n` values.
+    self.depth += n - 1
+    self.patch(go_on, self.here())
 
 fn Compiler.arguments(mut self, args List[syntax.Expr]) ! Thrown
     self.emit(NewList, 1)
