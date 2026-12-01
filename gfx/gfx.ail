@@ -75,12 +75,12 @@ pub struct Probe
 
 ## The key of a run in the measured table.
 pub fn probe_key(text str, size float, bold bool, italic bool, font str) str
-    sized_key(text, "{size}", bold, italic, font)
+    "{key_head(size, bold, italic, font)}{text}"
 
-## `probe_key` with the size already written as text (`Ctx.size_text`).
-fn sized_key(text str, size str, bold bool, italic bool, font str) str
+## The part of `probe_key` before the text.
+fn key_head(size float, bold bool, italic bool, font str) str
     face := (if bold then 1 else 0) + (if italic then 2 else 0)
-    "{size}|{face}|{font}|{text}"
+    "{size}|{face}|{font}|"
 
 ## Advance widths of ASCII 32 to 126 in a 1000-unit em.
 WIDTHS := [
@@ -885,6 +885,15 @@ fn mix(r int, g int, b int, alpha float, under int) int?
 
 ## Splits `v` at spaces that are not inside parentheses.
 fn tokens(v str) List[str]
+    if not v.contains("(") and not v.contains(")")
+        ## No parentheses: the words between the spaces, without walking
+        ## the characters.
+        parts := v.split(" ")
+        mut words := List[str]()
+        for k in 0..parts.len()
+            if parts[k] != ""
+                words.push(parts[k])
+        return words
     mut out := List[str]()
     mut cur := List[char]()
     mut depth := 0
@@ -2054,7 +2063,7 @@ fn gradient_bands(v str, under int, x float, y float, w float, h float, st St) L
                         h: rh,
                         color: rc,
                     ) else draw.Op.Rect(x: rx, y: ry, w: rw, h: rh + size, color: rc)
-                _ => out = out
+                _ => last = last
         else
             mut ink := c
             if st.fade < 0.98
@@ -2536,9 +2545,12 @@ struct Ctx
     ## and per slot the parent style it was for and the style it gave. A
     ## node is styled again each time it is measured or laid out.
     styled_slot Map[int, int] = {}
-    ## The last size `Ctx.size_text` wrote, and its text.
+    ## The last font `Ctx.key_of` was asked for, and its key's head.
     key_size float = -1.0
-    key_size_text str = "-1.0"
+    key_bold bool = false
+    key_italic bool = false
+    key_font str = ""
+    key_text str = "-1.0|0||"
     styled_parent List[St] = []
     styled_out List[St] = []
 
@@ -3131,6 +3143,12 @@ fn Ctx.table_of(mut self, id int) int
         p = self.d.nodes[p].parent
     -1
 
+## The elements whose `bgcolor`, `width` and `height` attributes are
+## presentational hints (`Ctx.hints`).
+BGCOLOR_TAGS := {"table", "td", "th", "tr", "thead", "tbody", "tfoot", "body", "col"}
+WIDTH_TAGS := {"table", "td", "th", "col", "img", "hr", "iframe"}
+HEIGHT_TAGS := {"table", "td", "th", "tr", "img"}
+
 ## The presentational hints of element `id`'s attributes (HTML §15.3:
 ## `width`, `bgcolor`, `align`, `valign`, `cellpadding`, `cellspacing`,
 ## `border`, `nowrap`, `<center>`, `<font>`), added to its cascade `r`.
@@ -3138,29 +3156,25 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
     tag := self.d.nodes[id].tag
     if self.d.nodes[id].attrs.len() == 0 and tag != "center" and tag != "td" and tag != "th"
         return
-    match tag
-        "table" | "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "body" | "col" =>
-            if v := self.d.attr(id, "bgcolor")
-                hint(mut r, "background-color", attr_color(v))
-        _ => r = r
+    ## (`if`, not a `match` whose other arm assigns `r` to itself: that
+    ## copies the map.)
+    if BGCOLOR_TAGS.contains(tag)
+        if v := self.d.attr(id, "bgcolor")
+            hint(mut r, "background-color", attr_color(v))
     if v := self.d.attr(id, "dir")
         dv := v.trim().to_lower()
         if dv == "rtl" or dv == "ltr"
             hint(mut r, "direction", dv)
-    match tag
-        "table" | "td" | "th" | "col" | "img" | "hr" | "iframe" =>
-            if v := self.d.attr(id, "width")
-                if l := attr_length(v)
-                    hint(mut r, "width", l)
-        _ => r = r
+    if WIDTH_TAGS.contains(tag)
+        if v := self.d.attr(id, "width")
+            if l := attr_length(v)
+                hint(mut r, "width", l)
     ## `<img width height>` map to both sides (HTML 15.4.1), so a picture
     ## whose own shape differs keeps the size the page asked for.
-    match tag
-        "table" | "td" | "th" | "tr" | "img" =>
-            if v := self.d.attr(id, "height")
-                if l := attr_length(v)
-                    hint(mut r, "height", l)
-        _ => r = r
+    if HEIGHT_TAGS.contains(tag)
+        if v := self.d.attr(id, "height")
+            if l := attr_length(v)
+                hint(mut r, "height", l)
     match tag
         "table" =>
             if v := self.d.attr(id, "align")
@@ -3227,7 +3241,7 @@ fn Ctx.hints(mut self, id int, mut r Map[str, str])
                 if t.starts_with("+") or t.starts_with("-")
                     k = 3 + (t.replace("+", "").to_int() else 0)
                 hint(mut r, "font-size", FONT_SIZES[(k.max(1).min(7)) - 1])
-        _ => r = r
+        _ => return
 
 ## The text style of element `id` (`tag`) with cascade `cs` under `parent`:
 ## a link's also takes its resolved target, node and label (`aria-label`,
@@ -3501,19 +3515,25 @@ fn no_break(prev str, next str) bool
         at += p.chars().len()
     true
 
-## `size` as `probe_key` writes it, kept for the next call: words in a row
-## are mostly in one size, and formatting a float costs more than the rest
-## of the key.
-fn Ctx.size_text(mut self, size float) str
+## `probe_key` of `text` in the font given, its head (`key_head`) kept for
+## the next call: words in a row are mostly in one font, and formatting
+## the size costs more than the rest of the key.
+fn Ctx.key_of(mut self, text str, size float, bold bool, italic bool, font str) str
     if size != self.key_size
+        or bold != self.key_bold
+        or italic != self.key_italic
+        or font != self.key_font
         self.key_size = size
-        self.key_size_text = "{size}"
-    self.key_size_text
+        self.key_bold = bold
+        self.key_italic = italic
+        self.key_font = font
+        self.key_text = key_head(size, bold, italic, font)
+    "{self.key_text}{text}"
 
 ## The width of a run: the host's measure when there is one, else the
 ## estimate, which is then noted so the host can be asked.
 fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) float
-    key := sized_key(text, self.size_text(size), bold, italic, font)
+    key := self.key_of(text, size, bold, italic, font)
     if w := self.meas.get(key)
         return w
     if w := self.widths.get(key)
@@ -3621,9 +3641,9 @@ fn Ctx.kern_before(mut self, text str, st St)
         or self.atoms.xs[n - 1].text == ""
         return
     prev_text := self.atoms.xs[n - 1].text
-    if self.meas.len() > 0 and self.meas.contains(sized_key(
+    if self.meas.len() > 0 and self.meas.contains(self.key_of(
         prev_text,
-        self.size_text(self.atoms.xs[n - 1].size),
+        self.atoms.xs[n - 1].size,
         self.atoms.xs[n - 1].st.bold,
         self.atoms.xs[n - 1].st.italic,
         font_of(self.atoms.xs[n - 1].st),
@@ -10686,19 +10706,23 @@ fn prints(d html.Doc) List[int]
     while stack.len() > 0
         p := stack.pop() else break
         mut types := fp[p]
-        for c in d.nodes[p].children
+        ## By index: a `for` over the node's list copies it first.
+        kids := d.nodes[p].children.len()
+        for j in 0..kids
+            c := d.nodes[p].children[j]
             if c >= 0 and c < n and d.nodes[c].kind == Element
                 types = fold(types, d.nodes[c].tag)
         mut prev := 0
         mut pos := 0
-        for c in d.nodes[p].children
+        for j in 0..kids
+            c := d.nodes[p].children[j]
             if c < 0 or c >= n or seen[c] or d.nodes[c].kind != Element
                 continue
             seen[c] = true
             pos += 1
             mut h := fold(types, d.nodes[c].tag).wrapping_mul(31) ^ prev
-            for a in d.nodes[c].attrs
-                h = fold(fold(h, a.name), a.value)
+            for k in 0..d.nodes[c].attrs.len()
+                h = fold(fold(h, d.nodes[c].attrs[k].name), d.nodes[c].attrs[k].value)
             h = h.wrapping_mul(1099511628211) ^ pos
             h = h.wrapping_mul(1099511628211) ^ fill_of(d, c)
             fp[c] = if h == 0 then 1 else h
@@ -10720,7 +10744,8 @@ fn subtree_prints(d html.Doc, fps List[int]) List[int]
     while stack.len() > 0
         p := stack.pop() else break
         order.push(p)
-        for c in d.nodes[p].children
+        for j in 0..d.nodes[p].children.len()
+            c := d.nodes[p].children[j]
             if c >= 0 and c < n and not seen[c]
                 seen[c] = true
                 stack.push(c)
@@ -10728,7 +10753,8 @@ fn subtree_prints(d html.Doc, fps List[int]) List[int]
     while k >= 0
         p := order[k]
         mut h := if p < fps.len() then fps[p] else 0
-        for c in d.nodes[p].children
+        for j in 0..d.nodes[p].children.len()
+            c := d.nodes[p].children[j]
             if c >= 0 and c < n
                 h = h.wrapping_mul(1099511628211) ^ sub[c]
         sub[p] = if h == 0 then 1 else h
