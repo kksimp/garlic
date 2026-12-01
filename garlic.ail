@@ -180,9 +180,10 @@ struct Browser
     ## yet (`send_early_pictures`), by address.
     raws Map[str, bytes] = {}
     ## The web fonts on their way in the background (`web_fonts`): the
-    ## job's serial (0 for none) and the `@font-face` rules that name them.
+    ## job's serial (0 for none), the addresses not in yet (each face comes
+    ## on its own, `got_fonts`) and the `@font-face` rules that name them.
     font_serial int = 0
-    font_urls List[str] = []
+    font_urls Set[str] = Set[str]()
     font_faces List[css.FontFace] = []
     font_users Map[str, List[int]] = {}
     ## 0 while the window makes a load's first frame, else 1: lanes parse
@@ -848,6 +849,9 @@ fn fetcher(jobs Channel[BgJob], done Mutex[List[Fetched]], inbox app.Inbox)
         if job.kind == 1 and job.urls.len() > 1
             picture_lanes(job, done, inbox)
             continue
+        if job.kind == 2 and job.urls.len() > 1
+            font_lanes(job, done, inbox)
+            continue
         got := run_job(job)
         cell := done
         with cell as mut v
@@ -868,6 +872,70 @@ fn picture_lanes(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox)
     for _ in 0..n.min(images.LANES)
         g.add(spawn picture_lane(job, queue, done, inbox))
     g.wait_all() else return
+
+## A batch of web fonts (`job`, `kind` 2) fetched side by side and handed
+## to the window as they come (the faces in by then in one `Fetched` and
+## `fetched` event), as a browser swaps each face in when it has loaded
+## (CSS Fonts 4 §4.9): a DuckDuckGo face its server held for 10 s kept the
+## others back. They are read (`fonts.web_tables`, WOFF2's Brotli) here, one
+## after another as before: read side by side, Apple's 24 faces took the
+## cores its first frame and scripts wanted.
+fn font_lanes(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox)
+    n := job.urls.len()
+    queue := Channel[int](n)
+    for k in 0..n
+        queue.send(k)
+    queue.close()
+    got := Channel[FontGot](n)
+    g := TaskGroup()
+    for _ in 0..n.min(images.LANES)
+        g.add(spawn font_lane(job, queue, got))
+    mut left := n
+    while left > 0
+        ## The faces that come within `FONT_BURST_MS` of each other go
+        ## together: one layout for a burst of them, not one a face.
+        first := got.recv() else break
+        mut come := [first]
+        while come.len() < left
+            more := got.recv_for(FONT_BURST_MS) else break
+            come.push(more)
+        left -= come.len()
+        mut one := Fetched(
+            serial: job.serial,
+            kind: 2,
+            walked: [],
+            urls: [],
+            sizes: {},
+            bits: {},
+            retries: 0,
+            fonts: [],
+            font_tables: {},
+        )
+        for r in come
+            if r.f.ok
+                if t := fonts.web_tables(r.f.data)
+                    one.font_tables[one.urls.len()] = t
+            one.urls.push(job.urls[r.i])
+            one.fonts.push(r.f)
+        cell := done
+        with cell as mut v
+            v.push(one)
+        inbox.post(app.external("fetched", ""))
+    g.wait_all() else return
+
+## How long `font_lanes` waits for the next face of a burst (ms).
+FONT_BURST_MS := 20
+
+## A face `font_lane` fetched: its index in the batch and its bytes.
+struct FontGot
+    i int
+    f images.Fetched
+
+## One lane of `font_lanes` (a task): fetches the faces it takes from `queue`.
+fn font_lane(job BgJob, queue Channel[int], got Channel[FontGot])
+    for i in queue
+        f := images.fetch_bytes([job.urls[i]], job.from, job.cj, font_options())
+        got.send(FontGot(i, f: f[0]))
 
 ## One lane of `picture_lanes` (a task).
 fn picture_lane(job BgJob, queue Channel[int], done Mutex[List[Fetched]], inbox app.Inbox)
@@ -1485,6 +1553,7 @@ fn Browser.web_fonts(mut self)
     ## The rules that name each address (one file may serve several
     ## families).
     mut users := Map[str, List[int]]()
+    mut had := Set[str]()
     for i in face_order(faces, texts)
         f := faces[i]
         if not css.in_range(f.range, 0x61)
@@ -1499,11 +1568,15 @@ fn Browser.web_fonts(mut self)
                 break
         if src == ""
             continue
+        ## The faces read already count against the page's `MAX_WEB_FONTS`:
+        ## counted per call, the end of Apple's load fetched 24 faces more
+        ## than its first frame had.
         if k := self.book.known(src)
             self.book.reuse(k, f.family)
+            had.add(src)
             continue
         if not users.contains(src)
-            if urls.len() >= MAX_WEB_FONTS
+            if urls.len() + had.len() >= MAX_WEB_FONTS
                 continue
             urls.push(src)
         users.push(src, i)
@@ -1513,11 +1586,16 @@ fn Browser.web_fonts(mut self)
         ## The window draws the page in its fallback faces meanwhile, and
         ## lays it out again when they come (`got_fonts`), as a browser
         ## swaps a web font in: the first frame does not wait for them.
-        ## Fonts already on their way are not asked for again.
-        if self.font_serial != 0 and self.font_urls == urls
+        ## Fonts already on their way are not asked for again: those that
+        ## came are known by now, and the rest are taken under these rules.
+        if self.font_serial != 0 and all_in(urls, self.font_urls)
+            self.font_faces = faces
+            self.font_users = users
             return
         self.font_serial = self.bg.next()
-        self.font_urls = urls
+        self.font_urls = Set[str]()
+        for u in urls
+            self.font_urls.add(u)
         self.font_faces = faces
         self.font_users = users
         self.bg.pictures.send(BgJob(
@@ -1535,6 +1613,13 @@ fn Browser.web_fonts(mut self)
     spent(self.perf, "fetch.fonts", t0)
     tally(self.perf, "fonts", urls.len())
     self.add_fonts(urls, got, {}, faces, users)
+
+## Whether every one of `urls` is in `wait`.
+fn all_in(urls List[str], wait Set[str]) bool
+    for u in urls
+        if not wait.contains(u)
+            return false
+    true
 
 ## Adds the web fonts `got` at `urls` to the book: the `@font-face` rules
 ## `faces` that name each address (`users`) take the face it gives.
@@ -2199,6 +2284,10 @@ struct Loading
     lays int = 0
     last_lay int = 0
     lay_ms int = 0
+    ## The load's serial and module keys for `early_lane` (`Wire.early_load`),
+    ## taken over by its serving.
+    early_serial int = 0
+    early_sent List[Mutex[Set[str]]] = []
 
 ## `Loading.stage`: no load; fetch and parse a hop; fetch the parsed page's
 ## scripts and start its engine; run its load in slices; answer what its
@@ -2461,6 +2550,9 @@ struct Serving
     ## The inserted scripts and modules sent to the lanes, by `ahead_key`,
     ## and the process's parsed scripts their lanes parse them into.
     keys_sent Set[str] = Set[str]()
+    ## The modules asked for while the load ran (`early_lane`), shared with
+    ## the lane: `send_asks` does not ask for them again.
+    early_sent List[Mutex[Set[str]]] = []
     parse vm.Preludes? = none
     flying int = 0
     serial int = 0
@@ -2735,6 +2827,24 @@ struct Wire
     jobs Channel[WireJob]
     done Channel[WireDone]
     serials Mutex[List[int]]
+    ## The modules a page's engine asks for while its script runs on
+    ## (`vm.Vm.early_asks`), sent by `early_lane` with what each load
+    ## gave `early_load`: its serial, page, jar and the keys sent.
+    early Channel[vm.EarlyAsk]
+    loads Mutex[Map[int, EarlyLoad]]
+
+## What `early_lane` needs of a load to ask for its modules.
+struct EarlyLoad
+    from str
+    cj jar.Jar
+    parse vm.Preludes?
+    ## The `ahead_key`s sent so far, by the lane or by `Serving.send_asks`,
+    ## whichever asks first.
+    sent Mutex[Set[str]]
+
+## `WireJob.id` of a module `early_lane` asked for: its reply is not one of
+## the serving's `flying`.
+EARLY_ID := -7
 
 struct WireJob
     serial int
@@ -2757,7 +2867,70 @@ WIRE_LANES := 16
 WIRE_WAIT_MS := 50
 
 fn new_wire() Wire
-    Wire(jobs: Channel[WireJob](1024), done: Channel[WireDone](1024), serials: Mutex([0]))
+    Wire(
+        jobs: Channel[WireJob](1024),
+        done: Channel[WireDone](1024),
+        serials: Mutex([0]),
+        early: Channel[vm.EarlyAsk](256),
+        loads: Mutex(Map[int, EarlyLoad]()),
+    )
+
+## Registers a load at page `from` with jar `cj` for `early_lane` and gives
+## its serial; the load registered before goes (one load runs at a time).
+fn Wire.early_load(self, from str, cj jar.Jar, parse vm.Preludes?)(int, Mutex[Set[str]])
+    serial := self.next()
+    sent := Mutex(Set[str]())
+    cell := self.loads
+    with cell as mut m
+        m = {}
+        m[serial] = EarlyLoad(from, cj, parse, sent)
+    (serial, sent)
+
+## Says whether `key` was not sent yet for a load, and marks it sent.
+fn first_send(sent Mutex[Set[str]], key str) bool
+    mut fresh := false
+    cell := sent
+    with cell as mut s
+        if not s.contains(key)
+            s.add(key)
+            fresh = true
+    fresh
+
+## Sends each module a page's engine asks for (`Wire.early`) to the lanes
+## at once, until `early` closes: Chromium starts a dynamic import's fetch
+## when `import()` runs, while Garlic's page thread reads its engine's
+## requests only when the script returns (MDN's 23 chunks waited 300 ms
+## for the rest of index.js).
+fn early_lane(wire Wire)
+    for a in wire.early
+        mut ld := none
+        cell := wire.loads
+        with cell as mut m
+            ld = m.get(a.tag)
+        l := ld else continue
+        u := local_url(a.url)
+        key := "m {a.url}"
+        if not web_url(u) or not first_send(l.sent, key)
+            continue
+        wire.jobs.send(WireJob(
+            serial: a.tag,
+            id: EARLY_ID,
+            want: module_want(l.from, u, l.parse),
+            cj: l.cj,
+            key,
+        ))
+
+## The request for module `u` of page `at`.
+fn module_want(at str, u str, parse vm.Preludes?) Want
+    Want(
+        url: u,
+        from: at,
+        cond: cors_headers(at, u),
+        creds: origin_of(at) == origin_of(u),
+        meta: "cors script",
+        parse,
+        module: true,
+    )
 
 fn Wire.next(self) int
     cell := self.serials
@@ -2814,20 +2987,11 @@ fn Serving.send_asks(mut self, at str, cj jar.Jar, cache Map[str, Cached])
         key := "m {m}"
         if self.keys_sent.contains(key) or self.ahead.contains(key) or not web_url(u)
             continue
-        self.send_keyed(
-            wire,
-            key,
-            Want(
-                url: u,
-                from: at,
-                cond: cors_headers(at, u),
-                creds: origin_of(at) == origin_of(u),
-                meta: "cors script",
-                parse: self.parse,
-                module: true,
-            ),
-            cj,
-        )
+        ## Asked for already while the script ran (`early_lane`).
+        if self.early_sent.len() > 0 and not first_send(self.early_sent[0], key)
+            self.keys_sent.add(key)
+            continue
+        self.send_keyed(wire, key, module_want(at, u, self.parse), cj)
     for ask in self.asks
         if self.sent.contains(ask.id) or not web_url(ask.url)
             continue
@@ -2864,7 +3028,8 @@ fn Serving.keep(mut self, got WireDone)
         self.ahead[got.key] = got.walked
     else
         self.arrived[got.id] = got.walked
-    self.flying -= 1
+    if got.id != EARLY_ID
+        self.flying -= 1
 
 ## Waits up to `WIRE_WAIT_MS` for a reply; the wait moves the scripts'
 ## deadline on, as network waiting does.
@@ -3688,7 +3853,7 @@ fn Browser.load(mut self, target str, method str, body str)
     self.drop_load()
     ## The fonts the last page waited for are not this one's.
     self.font_serial = 0
-    self.font_urls = []
+    self.font_urls = Set[str]()
     self.ld.stage = LOAD_FETCH
     self.ld.at = target
     self.ld.method = method
@@ -4003,16 +4168,20 @@ fn Browser.collect(mut self)
 
 ## Takes the web fonts of `f` when they are the ones on their way, and
 ## says whether they were: the page is laid out again in them (during a
-## load with the next repaint, `paint_progress`).
+## load with the next repaint, `paint_progress`). Each face comes on its
+## own (`font_lanes`), not when the slowest of them has.
 fn Browser.got_fonts(mut self, f Fetched) bool
-    if f.kind != 2 or f.serial != self.font_serial
+    if f.kind != 2 or f.serial != self.font_serial or f.serial == 0
         return false
-    self.font_serial = 0
-    self.font_urls = []
     self.add_fonts(f.urls, f.fonts, f.font_tables, self.font_faces, self.font_users)
-    self.font_faces = []
-    self.font_users = {}
-    note_late(self.perf, "fonts.ms")
+    for u in f.urls
+        self.font_urls.remove(u)
+    note_late(self.perf, "font.first.ms")
+    if self.font_urls.len() == 0
+        self.font_serial = 0
+        self.font_faces = []
+        self.font_users = {}
+        note_late(self.perf, "fonts.ms")
     if self.loading()
         self.ld.changed = true
     else
@@ -4140,6 +4309,11 @@ fn Browser.script_step(mut self)
         self.workers,
     )
     live.scheme(self.dark)
+    if wire := self.wire
+        serial, sent := wire.early_load(at, self.cj, self.workers.preludes)
+        live.ask_early(wire.early, serial)
+        self.ld.early_serial = serial
+        self.ld.early_sent = [sent]
     ## The scripts' `getComputedStyle` reads the page's sheets: the ones the
     ## first frame fetched, else fetched now (the finished page reads them
     ## again from `ld.sheets`). The window is the engine's headless one.
@@ -4225,6 +4399,9 @@ fn Browser.load_run_step(mut self)
         self.ld.serving = serving(self.ld.out)
         self.ld.serving.wire = self.wire
         self.ld.serving.parse = self.workers.preludes
+        ## The modules `early_lane` asked for come back under this serial.
+        self.ld.serving.serial = self.ld.early_serial
+        self.ld.serving.early_sent = self.ld.early_sent
         ## Preloaded scripts the page may insert: those that came, and
         ## those still on their way, which `turn` waits for rather than
         ## asking for them again.
@@ -8547,8 +8724,10 @@ fn main() !
     lanes := TaskGroup()
     for _ in 0..WIRE_LANES
         lanes.add(spawn wire_lane(wire.jobs, wire.done))
+    lanes.add(spawn early_lane(wire))
     run_cli(args, width, height, pool, inbox, wire) else err
         print("garlic: {err}")
+    wire.early.close()
     wire.jobs.close()
     lanes.cancel()
     lanes.wait_all() else
@@ -11833,6 +12012,68 @@ fn echo_fetch_meta(req net.Request) net.Response
     assert(got.contains("url(\"https://cdn.test/b.svg\" )"))
     assert(got.contains("url(data:image/png;base64,AA)"))
     assert(got.contains("url('https://x.test/m.svg')"))
+
+@needs(fs) @test fn each_web_face_is_taken_as_it_comes() !
+    ## The first face is in the book before the second comes, and the
+    ## batch ends with the last.
+    ag := fs.read_bytes("fonts/testdata/ag.woff2")?
+    face := css.FontFace(
+        family: "Ag",
+        urls: [],
+        formats: ["woff2"],
+        weight_lo: 400,
+        weight_hi: 400,
+        italic: false,
+        range: "",
+    )
+    mut b := Browser.empty("https://a.test/p", 100, 32)
+    urls := ["https://a.test/1.woff2", "https://a.test/2.woff2"]
+    b.font_serial = 7
+    for u in urls
+        b.font_urls.add(u)
+    b.font_faces = [face, face]
+    b.font_users = {urls[0]: [0], urls[1]: [1]}
+    one := |u str, serial int| Fetched(
+        serial,
+        kind: 2,
+        walked: [],
+        urls: [u],
+        sizes: {},
+        bits: {},
+        retries: 0,
+        fonts: [images.Fetched(at: u, ok: true, data: ag)],
+    )
+    ## Another batch's face is not this one's.
+    assert(not b.got_fonts(one(urls[1], 6)))
+    assert(b.got_fonts(one(urls[1], 7)))
+    assert(b.book.known(urls[1]) != none)
+    assert(b.book.known(urls[0]) == none)
+    assert_eq(b.font_serial, 7)
+    assert(not b.perf.counts.contains("fonts.ms"))
+    assert(b.got_fonts(one(urls[0], 7)))
+    assert(b.book.known(urls[0]) != none)
+    assert_eq(b.font_serial, 0)
+    assert(b.perf.counts.contains("fonts.ms"))
+
+@needs(fs) @test fn a_page_fetches_its_web_font_cap_once_not_per_call()
+    ## The first frame and the end of the load both read the faces: the
+    ## second takes none beyond `MAX_WEB_FONTS` for the page.
+    mut rules := List[str]()
+    for i in 0..MAX_WEB_FONTS + 6
+        rules.push("@font-face \{ font-family: F{i}; src: url(file:///nonexistent/f{i}.woff2) format('woff2') }")
+    mut b := Browser.empty("file:///p.html", 100, 32)
+    b.book = ref fonts.system()
+    b.book.on = true
+    b.doc = html.parse("<style>{rules.join("\n")}</style><p>a")
+    b.url = "file:///p.html"
+    asked := || [
+        i
+        for i in 0..MAX_WEB_FONTS + 6 if b.book.known("file:///nonexistent/f{i}.woff2") != none
+    ].len()
+    b.web_fonts()
+    assert_eq(asked(), MAX_WEB_FONTS)
+    b.web_fonts()
+    assert_eq(asked(), MAX_WEB_FONTS)
 
 @test fn web_fonts_the_text_uses_are_fetched_first()
     mut faces := List[css.FontFace]()
