@@ -277,11 +277,135 @@ fn keep_sized(
         if bm := svg_render(d, root, bw, bh, 0)
             bits[key] = Bitmap(w: bm.w, h: bm.h, data: bm.data, svg: svg_text(raw))
         return
+    if is_ico(raw)
+        ## A `.ico` (DuckDuckGo's result icons): std.image reads none, so
+        ## the entry is decoded here, its size from it.
+        bm := ico(raw) else
+            sizes[key] = [0, 0]
+            return
+        sizes[key] = [bm.w, bm.h]
+        if decode
+            bits[key] = bm
+        return
     size := image.dims(raw)
     sizes[key] = size
     if decode and size[0] * size[1] <= MAX_PIXELS
         img := image.decode(raw) else return
         bits[key] = Bitmap(w: img.width, h: img.height, data: img.pixels.base64(), svg: "")
+
+## Whether `raw` is an ICO file (a Windows icon directory).
+pub fn is_ico(raw bytes) bool
+    raw.len() >= 6 and raw.starts_with(b"\x00\x00\x01\x00")
+
+fn le16(d bytes, at int) int
+    d.u16_le(at)
+
+fn le32(d bytes, at int) int
+    d.u32_le(at)
+
+## An ICO file: the directory entry nearest 32 pixels wide, as PNG or as a
+## Windows DIB (1, 4, 8, 24 or 32 bits a pixel, bottom-up, with the 1-bit
+## AND mask when the pixels carry no alpha).
+pub fn ico(d bytes) Bitmap?
+    n := le16(d, 4)
+    mut best := -1
+    mut best_w := 0
+    for k in 0..n
+        at := 6 + k * 16
+        if at + 16 > d.len()
+            break
+        w := if d[at] == 0 then 256 else d[at].to_int()
+        if best < 0 or (w - 32).abs() < (best_w - 32).abs()
+            best = k
+            best_w = w
+    if best < 0
+        return none
+    e := 6 + best * 16
+    size := le32(d, e + 8)
+    off := le32(d, e + 12)
+    if off + size > d.len() or size < 40
+        return none
+    data := d[off..off + size]
+    if image.is_picture(data)
+        img := image.decode(data)?
+        return Bitmap(w: img.width, h: img.height, data: img.pixels.base64(), svg: "")
+    dib(data)
+
+## Palette entry `i`, black when the palette is short.
+fn color_at(pal List[int], i int) int
+    if i < pal.len() then pal[i] else 0
+
+## A DIB with a BITMAPINFOHEADER, as ICO entries carry it: height counts
+## the XOR and AND masks together.
+fn dib(d bytes) Bitmap?
+    hdr := le32(d, 0)
+    if hdr < 40
+        return none
+    w := le32(d, 4)
+    h := le32(d, 8) / 2
+    bpp := le16(d, 14)
+    if le32(d, 16) != 0 or w <= 0 or h <= 0 or w > 256 or h > 256
+        return none
+    mut colors := le32(d, 32)
+    if bpp <= 8 and colors == 0
+        colors = 1.shl(bpp)
+    mut pal := List[int]()
+    mut at := hdr
+    if bpp <= 8
+        for _ in 0..colors
+            if at + 4 > d.len()
+                return none
+            pal.push(rgb_at(d, at))
+            at += 4
+    row := ((w * bpp + 31) / 32) * 4
+    mask_row := ((w + 31) / 32) * 4
+    xor := at
+    mask := xor + row * h
+    if mask + mask_row * h > d.len() and bpp != 32
+        return none
+    mut px := [0 for _ in 0..w * h]
+    mut any_alpha := false
+    for y in 0..h
+        r := xor + (h - 1 - y) * row
+        for x in 0..w
+            mut c := 0
+            if bpp == 32
+                i := r + x * 4
+                a := d[i + 3].to_int()
+                if a != 0
+                    any_alpha = true
+                c = a.shl(24).bit_or(rgb_at(d, i))
+            elif bpp == 24
+                c = 0xff000000 + rgb_at(d, r + x * 3)
+            elif bpp == 8
+                c = 0xff000000 + color_at(pal, d[r + x].to_int())
+            elif bpp == 4
+                v := d[r + x / 2].to_int()
+                idx := if x % 2 == 0 then v.shr(4) else v.bit_and(15)
+                c = 0xff000000 + color_at(pal, idx)
+            elif bpp == 1
+                v := d[r + x / 8].to_int()
+                idx := v.shr(7 - x % 8).bit_and(1)
+                c = 0xff000000 + color_at(pal, idx)
+            else
+                return none
+            px[y * w + x] = c
+    ## The AND mask makes pixels transparent, unless 32-bit pixels brought
+    ## their own alpha.
+    if not (bpp == 32 and any_alpha) and mask + mask_row * h <= d.len()
+        for y in 0..h
+            r := mask + (h - 1 - y) * mask_row
+            for x in 0..w
+                if d[r + x / 8].to_int().shr(7 - x % 8).bit_and(1) == 1
+                    px[y * w + x] = px[y * w + x].bit_and(0xffffff)
+    mut out := List[u8]()
+    for c in px
+        out.push_u32_be(c.shl(8).bit_and(0xffffff00).bit_or(c.shr(24)))
+    Bitmap(w: w, h: h, data: bytes.from_list(out).base64(), svg: "")
+
+## The `0xRRGGBB` of the blue, green, red bytes at `i`.
+fn rgb_at(d bytes, i int) int
+    d[i + 2].to_int().shl(16).bit_or(d[i + 1].to_int().shl(8)).bit_or(d[i].to_int())
 
 ## The key of the SVG file `at` drawn `w` by `h` pixels (at most
 ## `SVG_PIXELS`, keeping the shape): an SVG `<img>` is drawn at the size it
@@ -1262,3 +1386,19 @@ fn fixture(name str, ext str) bytes ! fs.IoError
     assert(near_lazy(0.0, 2000.0, 10.0, 10.0, 1280.0, 800.0))
     assert(not near_lazy(0.0, 2100.0, 10.0, 10.0, 1280.0, 800.0))
     assert(not near_lazy(2600.0, 0.0, 10.0, 10.0, 1280.0, 800.0))
+
+@test fn an_ico_picture_is_decoded_with_its_size()
+    ## DuckDuckGo's result icons are `.ico` files of 32-bit DIBs.
+    mut d := [0, 0, 1, 0, 1, 0]
+    d.extend([2, 1, 0, 0, 1, 0, 32, 0])
+    d.extend([52, 0, 0, 0, 22, 0, 0, 0])
+    d.extend([40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32, 0])
+    d.extend([0 for _ in 0..24])
+    d.extend([0, 0, 255, 255, 0, 0, 0, 0])
+    d.extend([0, 0, 0, 0])
+    raw := bytes.from_list([v.to_u8() for v in d])
+    mut sizes := Map[str, List[int]]()
+    mut bits := Map[str, Bitmap]()
+    keep_picture(raw, "a.ico", mut sizes, mut bits)
+    assert_eq(sizes["a.ico"], [2, 1])
+    assert_eq(bits["a.ico"].w, 2)
