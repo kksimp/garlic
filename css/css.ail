@@ -2422,13 +2422,54 @@ pub fn cascade(d html.Doc, id int, sheet Sheet) Map[str, str]
 pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
     mut best := Map[str, int]()
     mut out := cascade_into(d, id, sheet, m, mut best)
+    with_inline(d, id, mut out, mut best)
+    out
+
+## Cascades shared between elements that match the same rules (as
+## Chromium's matched-properties cache): the rules' values depend on
+## nothing else. One `Shared` serves one sheet.
+pub struct Shared
+    at Map[str, int]
+    outs List[Map[str, str]]
+    bests List[Map[str, int]]
+
+## The most rule sets a `Shared` keeps before it starts again.
+SHARED_KEPT := 20000
+
+pub fn no_shared() ref Shared
+    ref Shared(at: {}, outs: [], bests: [])
+
+## `cascade_with` for a sheet held in a `ref`, its rules' values shared
+## through `sh` with the other elements that match the same rules.
+pub fn Sheet.cascade_shared(self, d html.Doc, id int, m Matcher, sh ref Shared) Map[str, str]
+    hits := matched(d, id, self, m)
+    key := hits.map(|h| h.to_str()).join(",")
+    mut best := Map[str, int]()
+    mut out := Map[str, str]()
+    if at := sh.at.get(key)
+        best = sh.bests[at]
+        out = sh.outs[at]
+    else
+        out = applied(self, hits, mut best)
+        if sh.outs.len() >= SHARED_KEPT
+            sh.at = {}
+            sh.outs = []
+            sh.bests = []
+        sh.at[key] = sh.outs.len()
+        sh.outs.push(out)
+        sh.bests.push(best)
+    with_inline(d, id, mut out, mut best)
+    out
+
+## The element's own `style` attribute over the sheet's values `out`
+## (`cascade_with`).
+fn with_inline(d html.Doc, id int, mut out Map[str, str], mut best Map[str, int])
     if inline := d.attr(id, "style")
         for decl in declarations(inline)
             own := if decl.important then INLINE_IMPORTANT else INLINE_NORMAL
             if own >= (best.get(decl.name) else NO_WEIGHT)
                 best[decl.name] = own
                 out[decl.name] = decl.value
-    out
 
 ## `cascade_with` as a method, so a sheet held in a `ref` is read in its
 ## cell: passing a `ref Sheet`'s contents as a `Sheet` would copy them.
@@ -2459,7 +2500,14 @@ pub fn cascade_rules(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
 
 ## The sheet rules of `cascade_with`, weights into `best`.
 fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, int]) Map[str, str]
-    mut out := Map[str, str]()
+    applied(sheet, matched(d, id, sheet, m), mut best)
+
+## The rules of `sheet` that match element `id`, in the order
+## `cascade_into` applies them: each as `4 * rule`, plus 1 for a rule from a
+## context inside the element's own (a `:host` rule) or 2 for one from
+## outside it (a `::part()` rule).
+fn matched(d html.Doc, id int, sheet Sheet, m Matcher) List[int]
+    mut hits := List[int]()
     ## A rule applies in its own tree; a shadow tree's `:host` rules reach
     ## the host, and only it: never an element of the tree itself, nor of
     ## the document, though that be another tree's host (CSS Scoping 1 §3).
@@ -2495,6 +2543,16 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
             sheet.rules[k].selector.parts.len() - 1,
         )
             continue
+        outer := sheet.rules[k].scope != mine and part_rule(sheet.rules[k].selector)
+        inner := sheet.rules[k].scope != mine and not outer
+        hits.push(4 * k + (if inner then 1 elif outer then 2 else 0))
+    hits
+
+## The values of the matched rules `hits` (`matched`), weights into `best`.
+fn applied(sheet Sheet, hits List[int], mut best Map[str, int]) Map[str, str]
+    mut out := Map[str, str]()
+    for hit in hits
+        k := hit / 4
         spec := sheet.rules[k].selector.specificity
         order := sheet.rules[k].order
         layer := sheet.rules[k].layer
@@ -2503,8 +2561,8 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
         ## its important ones win (Cascade 5, 6.1 "Context").
         ## A `::part()` rule comes from the context outside the element's
         ## tree, so its normal declarations win and its important ones lose.
-        outer := sheet.rules[k].scope != mine and part_rule(sheet.rules[k].selector)
-        inner := sheet.rules[k].scope != mine and not outer
+        inner := hit % 4 == 1
+        outer := hit % 4 == 2
         for decl in sheet.rules[k].decls
             mut weight := rule_weight(decl.important, layer, spec, order)
             if inner
