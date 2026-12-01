@@ -900,15 +900,16 @@ fn run_job(job BgJob) Fetched
     elif job.early
         ## Sizes only: a picture is decoded once the layout puts it near
         ## the window, as Chromium decodes only what it paints.
-        nt := images.new_tally()
+        ## Fetched side by side, as the layout's batches are: one after
+        ## another, Apple's two hero pictures came 40 ms apart replayed.
         mut raws := Map[str, bytes]()
-        for at in job.urls
-            raw := images.fetch_raw(at, image_options(), job.from, job.cj, nt) else
-                sizes[at] = [0, 0]
+        for f in images.fetch_bytes(job.urls, job.from, job.cj, image_options())
+            if not f.ok
+                sizes[f.at] = [0, 0]
                 continue
-            images.take_raw(raw, at, false, mut sizes, mut bits)
-            if (sizes.get(at) else [0, 0])[0] > 0
-                raws[at] = raw
+            images.take_raw(f.data, f.at, false, mut sizes, mut bits)
+            if (sizes.get(f.at) else [0, 0])[0] > 0
+                raws[f.at] = f.data
         return Fetched(
             serial: job.serial,
             kind: 1,
@@ -916,7 +917,7 @@ fn run_job(job BgJob) Fetched
             urls: job.urls,
             sizes,
             bits,
-            retries: nt.retries(),
+            retries,
             raws,
         )
     else
@@ -2171,8 +2172,6 @@ struct Loading
     ## The page's `<link rel=preload as=script>` batch (`send_preloads`):
     ## its serial, the addresses still on their way and what came.
     preload_serial int = 0
-    ## The first pictures wait for the first frame (`Garlic.update`).
-    early_due bool = false
     preload_wait Set[str] = Set[str]()
     preloaded Map[str, Walked] = {}
     ## `--pixels-dump`: the page's linked sheets the layouts during the load
@@ -3885,9 +3884,12 @@ fn Browser.send_preloads(mut self, sent Set[str], now int)
 ## Sends the first `PICTURE_LIST` pictures of the parsed page to the
 ## background as it is parsed, as Chromium's preload scanner asks for them:
 ## the `<img>` elements in document order whose source is chosen as the
-## layout chooses it (`images.picture_key`), not `loading=lazy`, not inside
+## layout chooses it (`images.picture_key`: `<picture>` sources by `media`
+## and type, `srcset` by `sizes`), not `loading=lazy`, not inside
 ## `<noscript>` (markup for browsers without scripts) or `<template>`, and
-## not known already. The rest wait for the layout (`Gui.send_pictures`).
+## not known already; then the `<link rel=preload as=image>` addresses
+## (`images.preload_source`). The rest wait for the layout
+## (`Gui.send_pictures`).
 fn Browser.send_early_pictures(mut self)
     if not self.bg.on or not self.lazy_pics
         return
@@ -3901,6 +3903,22 @@ fn Browser.send_early_pictures(mut self)
         if images.lazy_img(d, id) or inert(d, id)
             continue
         at := images.picture_key(d, id, base, self.sizes) else continue
+        if not web_url(at)
+            or self.sizes.contains(at)
+            or self.pic_flying.contains(at)
+            or not seen.add(at)
+            continue
+        urls.push(at)
+    for id in d.all("link")
+        if urls.len() >= PICTURE_LIST
+            break
+        rel := (d.attr(id, "rel") else "").to_lower().split(" ")
+        if not rel.contains("preload")
+            or (d.attr(id, "as") else "").to_lower().trim() != "image"
+            or inert(d, id)
+            continue
+        src := images.preload_source(d, id) else continue
+        at := page.resolve(base, src)
         if not web_url(at)
             or self.sizes.contains(at)
             or self.pic_flying.contains(at)
@@ -4544,8 +4562,11 @@ fn Browser.first_paint(mut self)
     self.url = self.ld.at
     self.doc = shown
     ## Everything the document names is asked for before the first layout,
-    ## as Chromium's preload scanner does: the render-blocking sheets first,
-    ## then the scripts and the first pictures, which go to the background.
+    ## as Chromium's preload scanner does: the first pictures go to the
+    ## background at once, their lanes side by side (Apple's hero 50 ms
+    ## after the document replayed, against 300 ms when they waited for the
+    ## first frame), then the render-blocking sheets, then the scripts.
+    self.send_early_pictures()
     self.sheets_first()
     self.sheet = linked_sheets(
         self.doc,
@@ -4562,11 +4583,8 @@ fn Browser.first_paint(mut self)
     ## Chromium puts sheets first: asked beside them, their lanes held the
     ## threads the sheets' requests waited for, and their allocations
     ## stopped the window's thread for the GC while it parsed the sheets
-    ## (Apple's first frame 444 against 383 ms replayed). The first
-    ## pictures follow the first frame (`early_due`): fetched and sized
-    ## during its layout, they delayed it too (BBC 183 against 132 ms).
+    ## (Apple's first frame 444 against 383 ms replayed).
     self.send_scripts()
-    self.ld.early_due = true
     self.sheet_gen += 1
     if self.cells
         t_cells := time.now_ms()
@@ -7691,9 +7709,6 @@ impl app.App for Garlic
         )
         if self.g.b.perf.framed or not self.g.b.loading()
             self.g.b.gate.cell.store(1)
-            if self.g.b.ld.early_due
-                self.g.b.ld.early_due = false
-                self.g.b.send_early_pictures()
         if self.g.pics_early and self.g.b.perf.framed
             self.g.pics_early = false
             note_late(self.g.b.perf, "first.picture.ms")
