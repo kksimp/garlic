@@ -2019,6 +2019,11 @@ struct Loading
     pre_since int
     pre_got bool
     pre Map[str, Walked]
+    ## The page's `<link rel=preload as=script>` batch (`send_preloads`):
+    ## its serial, the addresses still on their way and what came.
+    preload_serial int = 0
+    preload_wait Set[str] = Set[str]()
+    preloaded Map[str, Walked] = {}
     ## `--pixels-dump`: the page's linked sheets the layouts during the load
     ## use (`Browser.lay_for_scripts`), how many there were, when the last
     ## ended and what it cost (ms); the sheet sized for the dump and the
@@ -2371,6 +2376,7 @@ fn Serving.turn(
         if w := self.ahead.get("s {u}")
             pre[u] = w
             self.ahead.remove("s {u}")
+        self.keys_sent.remove("s {u}")
         src := if u.starts_with("data:") then data_text(u) else script_got(
             u,
             at,
@@ -2399,6 +2405,7 @@ fn Serving.turn(
             perf,
         ) else module_source(want, at, mut cj, perf)
         self.ahead.remove("m {want}")
+        self.keys_sent.remove("m {want}")
         spent(perf, "fetch.modules", t0)
         self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
@@ -3494,6 +3501,7 @@ fn Browser.send_scripts(mut self)
             parse: self.workers.preludes,
             module: modules.contains(u),
         ))
+    self.send_preloads(seen, now)
     if wants.len() == 0
         return
     self.ld.serial = self.bg.next()
@@ -3507,6 +3515,46 @@ fn Browser.send_scripts(mut self)
         from: at,
         cj: self.cj,
     ))
+
+## Sends the page's `<link rel=preload as=script>` addresses that are not
+## its parser's scripts (`sent`) to the background as their own batch, so
+## the parser's scripts do not wait for them, as Chromium's preload scanner
+## asks for them; a script the page inserts later takes its answer
+## (`Loading.preloaded`). A preload with `crossorigin` is left out: its
+## answer is for a CORS request, which an inserted classic script is not.
+fn Browser.send_preloads(mut self, sent Set[str], now int)
+    d := self.ld.d
+    base := page.base_of(d, self.ld.at)
+    mut wants := List[Want]()
+    mut seen := sent
+    for l in d.all("link")
+        rel := (d.attr(l, "rel") else "").to_lower().split(" ")
+        if not rel.contains("preload") or (d.attr(l, "as") else "").to_lower().trim() != "script"
+            continue
+        if d.attr(l, "crossorigin") != none or inert(d, l)
+            continue
+        href := d.attr(l, "href") else continue
+        u := page.resolve(base, href)
+        if not web_url(u) or not seen.add(u)
+            continue
+        if h := self.cache.get(u)
+            if h.fresh_until > now
+                continue
+        wants.push(Want(url: u, from: self.ld.at, cond: {}, parse: self.workers.preludes))
+    if wants.len() == 0
+        return
+    self.ld.preload_serial = self.bg.next()
+    for w in wants
+        self.ld.preload_wait.add(w.url)
+    self.bg.scripts.send(BgJob(
+        serial: self.ld.preload_serial,
+        kind: 0,
+        wants,
+        urls: [w.url for w in wants],
+        from: self.ld.at,
+        cj: self.cj,
+    ))
+    tally(self.perf, "preloads", wants.len())
 
 ## Sends the first `PICTURE_LIST` pictures of the parsed page to the
 ## background as it is parsed, as Chromium's preload scanner asks for them:
@@ -3590,6 +3638,16 @@ fn Browser.got_fonts(mut self, f Fetched) bool
 
 ## Keeps `f` when it is this load's scripts; says whether it was.
 fn Browser.got_scripts(mut self, f Fetched) bool
+    if f.kind == 0 and f.serial == self.ld.preload_serial and f.serial != 0
+        ## The preloaded scripts: kept for the scripts the page inserts.
+        self.ld.preload_serial = 0
+        for k in 0..f.urls.len().min(f.walked.len())
+            u := f.urls[k]
+            self.ld.preload_wait.remove(u)
+            self.ld.preloaded[u] = f.walked[k]
+            if self.ld.stage == LOAD_SERVE
+                self.ld.serving.ahead["s {u}"] = f.walked[k]
+        return true
     if f.kind != 0 or f.serial != self.ld.serial or not self.ld.pre_sent or self.ld.pre_got
         return false
     for k in 0..f.urls.len().min(f.walked.len())
@@ -3765,6 +3823,13 @@ fn Browser.load_run_step(mut self)
         self.ld.serving = serving(self.ld.out)
         self.ld.serving.wire = self.wire
         self.ld.serving.parse = self.workers.preludes
+        ## Preloaded scripts the page may insert: those that came, and
+        ## those still on their way, which `turn` waits for rather than
+        ## asking for them again.
+        for u in self.ld.preloaded.keys()
+            self.ld.serving.ahead["s {u}"] = self.ld.preloaded[u]
+        for u in self.ld.preload_wait
+            self.ld.serving.keys_sent.add("s {u}")
         self.ld.stage = LOAD_SERVE
     self.ld.live = live
     self.paint_progress()
@@ -7410,7 +7475,9 @@ fn app_main(
     a.g.b.bg = bg
     steps := TaskGroup()
     steps.add(spawn step_poster(kick, inbox))
-    steps.add(spawn fetcher(bg.scripts, bg.done, inbox))
+    ## Two for scripts: the preloads (`send_preloads`) beside the parser's.
+    for _ in 0..2
+        steps.add(spawn fetcher(bg.scripts, bg.done, inbox))
     for _ in 0..PICTURE_FETCHERS
         steps.add(spawn fetcher(bg.pictures, bg.done, inbox))
     window_main(mut a, attached, sites, inbox) else err
