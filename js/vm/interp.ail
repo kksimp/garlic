@@ -38,6 +38,11 @@ pub struct Vm
     ## calls run in place (`fast_cca`): string hashing loops call it per
     ## character.
     pub cca_id int
+    ## The id of the built-in `Function.prototype.call`: a compiled call of
+    ## it on compiled code pushes the callee's frame in the same loop.
+    pub fcall_id int
+    ## The same for `Function.prototype.apply` with an array's arguments.
+    pub fapply_id int
     ## 0 for no limit.
     pub step_limit int
     ## Wall-clock time (`time.now_ms()`) past which a statement stops the
@@ -247,6 +252,8 @@ pub struct Vm
     pub bc_ic_shape2 List[ref Shape]
     ## `true` and `false`, made once.
     pub v_true Value
+    ## `typeof`'s answers, made once (`type_of_value`).
+    pub typeofs List[Value]
     ## `this` of a sloppy call with none: the global object.
     pub v_global Value
     ## Each installed code's places and sizes, META ints a row (exec.ail).
@@ -694,7 +701,7 @@ pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
             return e.vars.value_at(i)
         if name == "arguments" and e.has_this and e.is_function and e != self.global_env
             if e.func != none
-                args := self.make_arguments(e.args)
+                args := self.make_arguments(e.args else [])
                 e.vars.set("arguments", Binding(value: args, mutable: true, ready: true))
                 return args
         if o := obj_of(env_object(e))
@@ -1420,11 +1427,17 @@ fn is_anonymous_fn(e syntax.Expr) bool
         Paren | Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | PrivName | Yield | Await =>
             false
 
+## Whether `v` is the empty string (no `Str("")` made to compare with).
+fn is_empty_str(v Value) bool
+    match v
+        Str(t) => t == ""
+        Undef | Null | Bool | Num | Big | Sym | Obj => false
+
 fn set_fn_name(v Value, name str)
     match v
         Obj(o) =>
             i := o.props.find("name")
-            if i >= 0 and not o.props.is_accessor_at(i) and o.props.value_at(i) == Str("")
+            if i >= 0 and not o.props.is_accessor_at(i) and is_empty_str(o.props.value_at(i))
                 # Same attributes (configurable only): the value alone changes.
                 o.props.set_value_at(i, Str(name))
         Undef | Null | Bool | Num | Str | Big | Sym => return
@@ -1799,8 +1812,8 @@ fn Vm.unary(mut self, op str, operand syntax.Expr, env ref Env) Value ! Thrown
                 if not self.is_declared(name, env)
                     return Value.Str("undefined")
                 return err
-            return Value.Str(type_of(v))
-        return Value.Str(type_of(self.eval(operand, env)?))
+            return self.type_of_value(v)
+        return self.type_of_value(self.eval(operand, env)?)
     if op == "delete"
         return Value.Bool(self.delete_expr(operand, env)?)
     v := self.eval(operand, env)?
@@ -2259,10 +2272,10 @@ pub fn Vm.make_function_slot(
 ## A function's own `length` and `name`, with the shape of every function's.
 fn Vm.fn_props(mut self, length Value, name Value) Props
     if sh := self.fn_shape
-        return Props(t: prop_table(sh, [length, name]))
+        return Props(t: prop_table2(sh, length, name))
     sh := shape_child(shape_child(self.root_shape, "length", CONFIGURABLE), "name", CONFIGURABLE)
     self.fn_shape = sh
-    Props(t: prop_table(sh, [length, name]))
+    Props(t: prop_table2(sh, length, name))
 
 ## The number of parameters before the first default or rest (§15.1.5).
 fn param_count(f syntax.Func) int

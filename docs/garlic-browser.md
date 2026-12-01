@@ -111,8 +111,10 @@ way the editor's screen does (ADR 0181).
   load to the update after which its first frame goes out, window only),
   `requests`, `bytes` (as received, before decompression),
   `requests.failed`, `fetch.batches` (side-by-side batches),
-  `net.retries` (requests sent again after a TLS failure or a reset; std.net reports
-  no connection or handshake counts, `AIL_NET_DEBUG=1` prints them),
+  `net.retries` (requests sent again after a reset), and at
+  `load.complete.ms` the process's `net.stats` (std.net.78):
+  `net.connections`, `net.reused`, `net.tls.full`, `net.tls.resumed`,
+  `net.http1`, `net.h2`,
   `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
   `scripts.inserted`, `modules`, `replies`, `dom.nodes.parsed`,
   `dom.mutations`, `js.steps`, `js.stopped` (the step limit or the time
@@ -286,11 +288,11 @@ way the editor's screen does (ADR 0181).
   of one connection (std.net.31) and TLS sessions are resumed. A lane takes
   the next request from one queue; HTTP/1.1 origins are bounded by the
   pool. A sub-resource has a 3 s connect and 10 s read limit. A `GET` or
-  `HEAD` that fails with kind `tls` is sent again once: ail's TLS client
-  loses resumed sessions when several tasks handshake at once
-  (`bad_record_mac`); remove the retry when ail fixes it. One that fails
-  with kind `closed` (a reset: a proxy that loses its tunnel can only
-  reset) is sent again once too, as browsers retry an idempotent request.
+  `HEAD` that fails with kind `closed` (a reset: a proxy that loses its
+  tunnel can only reset) is sent again once, as browsers retry an
+  idempotent request. One that fails with kind `tls` is not: the retry for
+  ail's TLS resumption race (`bad_record_mac` when several tasks handshake
+  at once) went when ail fixed it (kksimp/ail#1739, 2026-12-01).
   Documents, sheets
   and scripts offer `gzip, deflate, br, zstd` and `body_text` undoes them
   (std.net offers no `zstd`); pictures set no `Accept-Encoding`, so std.net
@@ -309,8 +311,8 @@ way the editor's screen does (ADR 0181).
   Modes and destinations: documents `navigate`/`document`, classic scripts
   `no-cors`/`script`, modules `cors`/`script`, sheets `no-cors`/`style`,
   pictures `no-cors`/`image`, fonts `cors`/`font`, a page's `fetch` and
-  XMLHttpRequest `cors`/`empty`. A site is the host's last two labels (no
-  public suffix list, as std.net.jar). Every browser sends them; without
+  XMLHttpRequest `cors`/`empty`. A site is the host's registrable domain by
+  the Public Suffix List (`psl.site_of`, std.net.94, as std.net.jar). Every browser sends them; without
   them this container's egress proxy answered `github.com` pages 403
   (it lets a request with `Sec-Fetch-Site` through as a browser's).
   Since then `html.duckduckgo.com` answers Garlic's search with its 202
@@ -728,7 +730,7 @@ module lays the document out in CSS pixels, with no cells:
   holds; `justify-content: center` overflows both sides. An inline `<svg>`'s `<text>` is drawn as text through its `viewBox`
   (`Ctx.svg_texts`: `font-size`, `fill`, `font-weight`, `text-anchor`). An SVG file without a `viewBox`
   scales to its shown size (`images.file_view`); a PNG whose CRC or Adler-32 is wrong is read as browsers
-  read it (`images.repaired_png`); an unquoted `url()` with a quote, `(` or inner space names nothing.
+  read it (`png.decode_lenient`, std.png.15); an unquoted `url()` with a quote, `(` or inner space names nothing.
   Relative `url()`s resolve against the page, not the style sheet, for now),
   buttons and fields drawn as boxes (not yet interactive).
 - **Widths and lines**: `width: min-content | max-content | fit-content`

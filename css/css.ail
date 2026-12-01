@@ -341,11 +341,13 @@ pub fn parse(src str, start int) Sheet
 ## Parses a style sheet whose rules all sit in the media queries `media`
 ## (as `Rule.media`), such as a `<link media=...>` sheet.
 pub fn parse_in(src str, start int, media str) Sheet
-    mut rules := List[Rule]()
-    mut layers := List[str]()
+    ## The rules go straight into the sheet: a list handed to `build`
+    ## would be copied into it.
+    mut s := empty_sheet()
     top := Nest(media, layer: -1, layer_name: "", parent: "", start)
-    rules_of(strip_comments(src).chars(), top, mut rules, mut layers)
-    build(rules, layers)
+    rules_of(strip_comments(src).chars(), top, mut s.rules, mut s.layers)
+    file_all(mut s, 0)
+    s
 
 ## Adds the rules in `cs`, a list of rules and at-rules, to `rules`.
 fn rules_of(cs List[char], sc Nest, mut rules List[Rule], mut layers List[str])
@@ -659,10 +661,29 @@ fn build(rules List[Rule], layers List[str]) Sheet
         shares: {},
         book: ref fonts.off(),
     )
-    add_needs(mut s)
-    for k in 0..s.rules.len()
-        file_rule(mut s, k)
+    file_all(mut s, 0)
     s
+
+## A sheet with no rules, to fill in place (`file_all`).
+fn empty_sheet() Sheet
+    Sheet(
+        rules: [],
+        by_id: {},
+        by_class: {},
+        by_tag: {},
+        general: [],
+        layers: [],
+        need: [],
+        dark: false,
+        shares: {},
+        book: ref fonts.off(),
+    )
+
+## Files the rules of `s` from index `from` on, with their `need` words.
+fn file_all(mut s Sheet, from int)
+    add_needs(mut s)
+    for k in from..s.rules.len()
+        file_rule(mut s, k)
 
 ## Fills `s.need` for the rules that have no entry yet.
 fn add_needs(mut s Sheet)
@@ -1293,10 +1314,8 @@ pub fn declarations(body str) List[Decl]
 ## `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, and the ` `,
 ## `>`, `+`, `~` combinators.
 pub fn selector(text str) Selector?
-    s := parse_selector(text)?
-    if not can_match(s)
-        return none
-    s
+    ## Not bound and returned: that copies the selector.
+    parse_some(text, false)
 
 ## The hex escape that starts at `cs[i]`, just after a backslash: the
 ## character its one to six hex digits name and how many characters it
@@ -1330,6 +1349,11 @@ fn can_match(s Selector) bool
 
 ## Parses one complex selector, keeping those that can never match.
 fn parse_selector(text str) Selector?
+    parse_some(text, true)
+
+## `parse_selector`; `never` keeps a selector that can never match, else
+## it is none (`can_match`).
+fn parse_some(text str, never bool) Selector?
     t := text.trim().replace(":root", "html")
     if t == ""
         return none
@@ -1416,7 +1440,10 @@ fn parse_selector(text str) Selector?
                     ## Pushed as it comes: binding it to a name would copy it.
                     if parts.len() > 0
                         comb.push(if pending == "" then " " else pending)
-                    parts.push(compound(word)?)
+                    n := parts.len()
+                    parts.push(no_compound())
+                    if not fill_compound(word, mut parts[n])
+                        return none
                 buf.clear()
                 pending = ""
             if i < cs.len() and sym
@@ -1434,11 +1461,26 @@ fn parse_selector(text str) Selector?
         return none
     mut spec := 0
     mut has := false
-    for p in parts
-        spec += simple_weight(p.tag, p.ids, p.classes, p.attrs, p.pseudos)
-        for ng in p.nots
-            spec += simple_weight(ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
-        for alt in p.alts
+    ## By index: a `for` over `parts` with a call in it copies the list.
+    for j in 0..parts.len()
+        if not never and parts[j].pseudos.contains("never")
+            return none
+        spec += simple_weight(
+            parts[j].tag,
+            parts[j].ids,
+            parts[j].classes,
+            parts[j].attrs,
+            parts[j].pseudos,
+        )
+        for g in 0..parts[j].nots.len()
+            spec += simple_weight(
+                parts[j].nots[g].tag,
+                parts[j].nots[g].ids,
+                parts[j].nots[g].classes,
+                parts[j].nots[g].attrs,
+                parts[j].nots[g].pseudos,
+            )
+        for alt in parts[j].alts
             spec += alt.weight
             if alt.leads.len() > 0
                 has = true
@@ -1725,20 +1767,31 @@ fn nth_ab(arg str) List[int]
 
 ## Parses a compound selector such as `a.nav#top[href]:not(.x)`.
 fn compound(word str) Compound?
-    mut c := Compound(tag: "", ids: [], classes: [], attrs: [], pseudos: [], nots: [], alts: [])
+    mut c := no_compound()
+    if not fill_compound(word, mut c)
+        return none
+    c
+
+## A compound with nothing in it, to fill in place (`fill_compound`).
+fn no_compound() Compound
+    Compound(tag: "", ids: [], classes: [], attrs: [], pseudos: [], nots: [], alts: [])
+
+## Fills `c`, empty, with compound `word`; false when it is not one. In
+## place: a compound made and returned is copied on the way out.
+fn fill_compound(word str, mut c Compound) bool
     ## Most compounds are one type, class or id (`p`, `.x`, `#y`): read
     ## without the walk below, which builds each name a character at a time.
     if plain_name(word)
         c.tag = if word == "*" then "" else word.to_lower()
-        return c
+        return true
     if rest := word.strip_prefix(".")
         if rest != "" and plain_name(rest)
             c.classes.push(rest)
-            return c
+            return true
     if rest := word.strip_prefix("#")
         if rest != "" and plain_name(rest)
             c.ids.push(rest)
-            return c
+            return true
     cs := word.chars()
     mut i := 0
     mut kind := 't'
@@ -1756,13 +1809,13 @@ fn compound(word str) Compound?
             continue
         if i == cs.len() or ch == '.' or ch == '#' or ch == '[' or ch == ':'
             if not add_simple(mut c, kind, buf.join(""))
-                return none
+                return false
             buf.clear()
             if i == cs.len()
                 break
             if ch == '['
-                close := word.slice(i, cs.len()).find("]")?
-                c.attrs.push(attr_test(word.slice(i + 1, i + close))?)
+                close := word.slice(i, cs.len()).find("]") else return false
+                c.attrs.push(attr_test(word.slice(i + 1, i + close)) else return false)
                 i += close + 1
                 kind = 'x'
                 continue
@@ -1779,7 +1832,7 @@ fn compound(word str) Compound?
                         j += 1
                     pe := ename.join("").to_lower()
                     if pe != "before" and pe != "after"
-                        return none
+                        return false
                     c.pseudos.push("::{pe}")
                     i = j
                     kind = 'x'
@@ -1809,7 +1862,7 @@ fn compound(word str) Compound?
                     arg = inner.join("")
                     j = k
                 if not add_pseudo(mut c, pname.join("").to_lower(), arg)
-                    return none
+                    return false
                 i = j
                 kind = 'x'
                 continue
@@ -1818,7 +1871,7 @@ fn compound(word str) Compound?
             continue
         buf.push(ch)
         i += 1
-    c
+    true
 
 ## Whether `word` holds none of the characters that start a simple
 ## selector or escape one, so it is one name.
@@ -2126,11 +2179,11 @@ fn simple_ok(
             for want in classes
                 if not has_class(have, want)
                     return false
-    for a in attrs
-        if not attr_ok(d, id, a)
+    for i in 0..attrs.len()
+        if not attr_ok(d, id, attrs[i])
             return false
-    for p in pseudos
-        if not pseudo_ok(d, m, id, p)
+    for i in 0..pseudos.len()
+        if not pseudo_ok(d, m, id, pseudos[i])
             return false
     true
 
@@ -2140,29 +2193,40 @@ fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
         return false
     if not simple_ok(d, m, id, c.tag, c.ids, c.classes, c.attrs, c.pseudos)
         return false
-    for ng in c.nots
-        if simple_ok(d, m, id, ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
+    ## By index, and the selectors passed in place: a `for` over the
+    ## compound's lists, or a binding of one selector, copies it per call.
+    for g in 0..c.nots.len()
+        if simple_ok(
+            d,
+            m,
+            id,
+            c.nots[g].tag,
+            c.nots[g].ids,
+            c.nots[g].classes,
+            c.nots[g].attrs,
+            c.nots[g].pseudos,
+        )
             return false
-    for alt in c.alts
+    for a in 0..c.alts.len()
         mut hit := false
-        for k in 0..alt.sels.len()
-            s := alt.sels[k]
-            if alt.leads.len() > 0
-                if rel_match(d, m, id, alt.leads[k], s, 0)
+        for k in 0..c.alts[a].sels.len()
+            last := c.alts[a].sels[k].parts.len() - 1
+            if c.alts[a].leads.len() > 0
+                if rel_match(d, m, id, c.alts[a].leads[k], c.alts[a].sels[k], 0)
                     hit = true
                     break
-            elif alt.context
+            elif c.alts[a].context
                 mut n := id
                 while n > 0 and not hit
                     if d.nodes[n].kind == html.Kind.Element and d.nodes[n].tag != "#shadow-root"
-                        hit = matches_from(d, m, n, s, s.parts.len() - 1)
+                        hit = matches_from(d, m, n, c.alts[a].sels[k], last)
                     n = d.nodes[n].parent
                 if hit
                     break
-            elif matches_from(d, m, id, s, s.parts.len() - 1)
+            elif matches_from(d, m, id, c.alts[a].sels[k], last)
                 hit = true
                 break
-        if hit == alt.negate
+        if hit == c.alts[a].negate
             return false
     true
 
@@ -2228,22 +2292,27 @@ fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
 fn candidates(d html.Doc, m Matcher, id int, sheet Sheet) List[int]
     mut out := List[int]()
     if known(m, id)
+        ## By index, not `for k in` the sheet's lists: a `for` over a list
+        ## the loop's calls could reach copies it first.
         lo := m.lo[id]
         hi := m.hi[id]
-        for k in sheet.general
-            if fits(sheet, k, lo, hi)
-                out.push(k)
+        for j in 0..sheet.general.len()
+            if fits(sheet, sheet.general[j], lo, hi)
+                out.push(sheet.general[j])
         if m.ids[id] != "" and sheet.by_id.contains(m.ids[id])
-            for k in sheet.by_id[m.ids[id]]
+            for j in 0..sheet.by_id[m.ids[id]].len()
+                k := sheet.by_id[m.ids[id]][j]
                 if fits(sheet, k, lo, hi)
                     out.push(k)
-        for cls in m.classes[id]
-            if sheet.by_class.contains(cls)
-                for k in sheet.by_class[cls]
+        for c in 0..m.classes[id].len()
+            if sheet.by_class.contains(m.classes[id][c])
+                for j in 0..sheet.by_class[m.classes[id][c]].len()
+                    k := sheet.by_class[m.classes[id][c]][j]
                     if fits(sheet, k, lo, hi)
                         out.push(k)
         if sheet.by_tag.contains(d.nodes[id].tag)
-            for k in sheet.by_tag[d.nodes[id].tag]
+            for j in 0..sheet.by_tag[d.nodes[id].tag].len()
+                k := sheet.by_tag[d.nodes[id].tag][j]
                 if fits(sheet, k, lo, hi)
                     out.push(k)
         return out
@@ -2392,24 +2461,25 @@ pub fn pseudo_sheet(s Sheet, which str) Sheet
     for key in s.by_tag.keys()
         for k in s.by_tag[key]
             filed[k] = true
-    mut rules := List[Rule]()
+    mut out := empty_sheet()
+    out.layers = s.layers
     for k in 0..s.rules.len()
-        r := s.rules[k]
-        last := r.selector.parts.len() - 1
-        if filed[k] and last >= 0 and r.selector.parts[last].pseudos.contains(which)
-            mut sel := r.selector
+        last := s.rules[k].selector.parts.len() - 1
+        if filed[k] and last >= 0 and s.rules[k].selector.parts[last].pseudos.contains(which)
+            mut sel := s.rules[k].selector
             mut part := sel.parts[last]
             part.pseudos = [p for p in part.pseudos if p != which]
             sel.parts[last] = part
-            rules.push(Rule(
+            out.rules.push(Rule(
                 selector: sel,
-                decls: r.decls,
-                order: r.order,
-                media: r.media,
-                layer: r.layer,
-                scope: r.scope,
+                decls: s.rules[k].decls,
+                order: s.rules[k].order,
+                media: s.rules[k].media,
+                layer: s.rules[k].layer,
+                scope: s.rules[k].scope,
             ))
-    build(rules, s.layers)
+    file_all(mut out, 0)
+    out
 
 ## The scope whose rules apply in tree `scope` (a shadow root, or -1 for
 ## the document): the root that shares its parse (`Sheet.shares`), else
@@ -2495,8 +2565,16 @@ fn sources(d html.Doc) List[Source]
 ## Every `<style>` element's sheet and every adopted sheet, in order, as
 ## one sheet. The rules are collected into one list and indexed once.
 pub fn document_sheet(d html.Doc) Sheet
-    mut rules := List[Rule]()
-    mut layers := List[str]()
+    mut out := empty_sheet()
+    append_document(mut out, d)
+    out
+
+## `append(mut all, document_sheet(d))` with no sheet copied: the
+## document's rules are parsed into `all` itself. Their order and layers
+## come out as `append` gives them: a rule's order is its place in
+## `all.rules`, and a layer is declared in `all.layers` by name.
+pub fn append_document(mut all Sheet, d html.Doc)
+    base := all.rules.len()
     mut shares := Map[int, int]()
     srcs := sources(d)
     ## The sources of each shadow root, in order.
@@ -2536,19 +2614,19 @@ pub fn document_sheet(d html.Doc) Sheet
         root := scopes[n]
         if root >= 0 and shares.contains(root)
             continue
-        from := rules.len()
+        from := all.rules.len()
         if srcs[n].adopted
             sc := Nest(media: "", layer: -1, layer_name: "", parent: "", start: 0)
             text := d.attr(srcs[n].node, ADOPTED) else ""
-            rules_of(strip_comments(text).chars(), sc, mut rules, mut layers)
+            rules_of(strip_comments(text).chars(), sc, mut all.rules, mut all.layers)
         else
-            style_rules(d, srcs[n].node, mut rules, mut layers)
+            style_rules(d, srcs[n].node, mut all.rules, mut all.layers)
         if root >= 0
-            for k in from..rules.len()
-                rules[k].scope = root
-    mut out := build(rules, layers)
-    out.shares = shares
-    out
+            for k in from..all.rules.len()
+                all.rules[k].scope = root
+    for root in shares.keys()
+        all.shares[root] = shares[root]
+    file_all(mut all, base)
 
 ## Appends the rules of `<style>` element `s` to `rules`: its text, then the
 ## rules a script added with `sheet.insertRule` (js/vm/platform.ail).
