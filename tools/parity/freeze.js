@@ -74,7 +74,10 @@ const fs = require('fs');
     const h = document.documentElement;
     const attrs = [...h.attributes].map(a => ` ${a.name}="${a.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join('');
     const inner = h.getHTML ? h.getHTML({ serializableShadowRoots: true, shadowRoots: roots }) : h.innerHTML;
-    return `<!DOCTYPE html>\n<html${attrs}>${inner}</html>`;
+    // The page's own doctype keeps its rendering mode (quirks, limited quirks).
+    const dt = document.doctype;
+    const doctype = !dt ? '' : `<!DOCTYPE ${dt.name}${dt.publicId ? ` PUBLIC "${dt.publicId}"` : (dt.systemId ? ' SYSTEM' : '')}${dt.systemId ? ` "${dt.systemId}"` : ''}>\n`;
+    return `${doctype}<html${attrs}>${inner}</html>`;
   }, css);
   let page_html = html;
   const kept = Object.keys(fonts);

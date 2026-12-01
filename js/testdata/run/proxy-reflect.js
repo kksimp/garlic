@@ -36,3 +36,8 @@ console.log(Reflect.set({}, "y", 5, into), into.y, Reflect.set(Object.freeze({ f
 const seen = [];
 const withSetter = { set s(v) { seen.push(this === into, v); } };
 console.log(Reflect.set(withSetter, "s", 7, into), seen.join(" "), Reflect.set({ get g() { return 1; } }, "g", 2));
+// A trap sees a symbol key as the Symbol: spreading through a forwarding get trap.
+const gen = { *[Symbol.iterator]() { yield 7; yield 8; } };
+const keys = [];
+const fwd = new Proxy(gen, { get(t, k, r) { keys.push(typeof k); return Reflect.get(t, k, r); }, has(t, k) { keys.push(typeof k); return k in t; } });
+console.log([...fwd].join(","), keys[0], Symbol.iterator in fwd, keys[keys.length - 1]);

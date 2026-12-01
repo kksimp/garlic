@@ -18,8 +18,14 @@ pub struct BcState
     ## The slots of functions the tree walker makes, by source position,
     ## length and strictness (`bc_slot_of`): its closures share one code.
     slot_at Map[str, int]
+    ## The same by position, strictness and arrowness alone: checked
+    ## against `slot_text`, it finds most with no key text made.
+    slot_pos Map[int, int]
     slot_text List[syntax.SrcText]
     slots List[ref FnSlot]
+    ## The scope of every class's implicit constructor: empty and never
+    ## filled (it is not lazy), so one serves all.
+    no_scope ref syntax.FuncScope?
 
 pub fn new_bc_state() ref BcState
     ref BcState(
@@ -30,8 +36,10 @@ pub fn new_bc_state() ref BcState
         tree_count: env.get("GARLIC_TREE_COUNT") != none,
         tree_steps: Map[str, int](),
         slot_at: Map[str, int](),
+        slot_pos: Map[int, int](),
         slot_text: [],
         slots: [],
+        no_scope: none,
     )
 
 ## The slot for a function the tree walker makes: compiled code depends
@@ -40,6 +48,11 @@ pub fn new_bc_state() ref BcState
 pub fn Vm.bc_slot_of(mut self, f syntax.Func) ref FnSlot
     if not self.bc.on
         return new_slot()
+    pk := int(f.pos) * 4 + (if f.strict then 2 else 0) + (if f.is_arrow then 1 else 0)
+    if j := self.bc.slot_pos.get(pk)
+        u := self.bc.slot_text[j]
+        if u.src == f.text.src and u.from == f.text.from and u.to == f.text.to
+            return self.bc.slots[j]
     key := "{int(f.pos)}:{f.text.to - f.text.from}:{f.strict}:{f.is_arrow}"
     if i := self.bc.slot_at.get(key)
         t := self.bc.slot_text[i]
@@ -47,10 +60,20 @@ pub fn Vm.bc_slot_of(mut self, f syntax.Func) ref FnSlot
             return self.bc.slots[i]
         return new_slot()
     s := new_slot()
+    if not self.bc.slot_pos.contains(pk)
+        self.bc.slot_pos[pk] = self.bc.slots.len()
     self.bc.slot_at[key] = self.bc.slots.len()
     self.bc.slot_text.push(f.text)
     self.bc.slots.push(s)
     s
+
+## The empty scope of a class's implicit constructor (`make_class`).
+pub fn Vm.no_scope(mut self) ref syntax.FuncScope
+    if sc := self.bc.no_scope
+        return sc
+    sc := syntax.no_func_scope()
+    self.bc.no_scope = sc
+    sc
 
 ## A frame's ints in `Vm.lv_fi`: where it goes on, its base, the register
 ## for the result, whether it is a `new` (the result is `this` unless the
@@ -98,6 +121,9 @@ struct BHandler
 
 ## The code of a closure, compiling it on its first call; none when it runs
 ## on the tree walker.
+## `bc_code` times one function in this many (`Vm.fns_readied`).
+TIME_EVERY := 8
+
 pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
     if not self.bc.on
         return none
@@ -117,19 +143,22 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                     return none
                 derived = i.derived
             mut ready := fc.f
+            self.fns_readied += 1
+            timed := self.fns_readied % TIME_EVERY == 0
             if fc.f.scope.lazy
                 # A syntax error in a lazy body is thrown by the tree walker's call.
-                t_parse := time.mono_ns()
+                t_parse := if timed then time.mono_ns() else 0
                 if g := syntax.ready_body(fc.f)
-                    self.parse_ns += time.mono_ns() - t_parse
+                    if timed
+                        self.parse_ns += (time.mono_ns() - t_parse) * TIME_EVERY
                     ready = g
                 else err
-                    self.parse_ns += time.mono_ns() - t_parse
                     return none
             t0 := if self.bc.debug then time.now_ms() else 0
-            t_compile := time.mono_ns()
+            t_compile := if timed then time.mono_ns() else 0
             if code := compile_function(ready, slot.chain, derived)
-                self.compile_ns += time.mono_ns() - t_compile
+                if timed
+                    self.compile_ns += (time.mono_ns() - t_compile) * TIME_EVERY
                 if self.bc.debug and time.now_ms() - t0 > 20
                     io.eprint("bytecode: compiled {fc.f.name else "<anonymous>"} at {syntax.line_of(fc.f.pos)}:{syntax.col_of(fc.f.pos)} in {time.now_ms() - t0} ms, {code.ops.len()} ops")
                 self.bc_install(code)
@@ -140,7 +169,8 @@ pub fn Vm.bc_code(mut self, fo ref JsObject) ref BCode?
                 self.bc.compiled += 1
                 return code
             else err
-                self.compile_ns += time.mono_ns() - t_compile
+                if timed
+                    self.compile_ns += (time.mono_ns() - t_compile) * TIME_EVERY
                 slot.state = SLOT_REFUSED
                 slot.why = err.why
                 self.bc.refused += 1
@@ -608,7 +638,7 @@ fn Vm.bc_iter_init(mut self, subject Value) Value ! Thrown
             or o.class == "Iterator" and o.props.get(ITERATOR) == none
         if not eager
             return self.open_iterator(subject)
-    self.array(self.iterate(subject)?)
+    self.array(move self.iterate(subject)?)
 
 fn Vm.bc_iter_start(mut self, subject Value, keys bool) Value ! Thrown
     if keys
@@ -618,11 +648,11 @@ fn Vm.bc_iter_start(mut self, subject Value, keys bool) Value ! Thrown
 ## `for-in`'s keys, as an array.
 fn Vm.bc_forin_keys(mut self, subject Value) Value ! Thrown
     if is_nullish(subject)
-        return self.array([])
+        return self.array(move [])
     mut items := List[Value]()
     for k in for_in_keys(self.to_object(subject)?)
         items.push(Str(k))
-    self.array(items)
+    self.array(move items)
 
 ## A literal's `...spread` (§13.2.5.4).
 fn Vm.bc_obj_spread(mut self, o ref JsObject, v Value) ! Thrown
@@ -1749,7 +1779,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     pc += 3
             # NEWARR d
             56 =>
-                self.lv_regs[base + self.bc_ops[pc + 1]] = self.array([])
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.bc_newarr()
                 pc += 2
             # ARRPUSH a s
             57 =>
@@ -1973,7 +2003,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             79 =>
                 n := self.bc_ops[pc + 2]
                 tail := if n < self.lv_args.len() then self.lv_args[n..] else List[Value]()
-                self.lv_regs[base + self.bc_ops[pc + 1]] = self.array(tail)
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.array(move tail)
                 pc += 3
             # BINDPAT s p mode
             80 =>
@@ -2185,6 +2215,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     self.bc_template_fill(ic, self.bc_ops[pc + 3])
                 self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(self.bc_ic_holder[ic])
                 pc += 4
+            # ARRLIT d r n
+            111 =>
+                self.bc_arrlit(base, pc)
+                pc += 4
             # FLATTEN r
             106 =>
                 r := base + self.bc_ops[pc + 1]
@@ -2297,12 +2331,13 @@ fn Vm.fcall_enter(mut self, fv Value, f int, argc int, base int, ret_pc int, dst
         return -1
     # `apply`'s arguments: none, or an array's or `arguments`' items
     # (`iterate`, holes undefined); anything else takes the native's way.
-    mut items := List[Value]()
+    # Read in place; copied only for an `arguments` object.
+    mut src := none
     if apply and argc > 1
         a1 := self.lv_regs[f + 3]
         if not is_nullish(a1)
             lo := own_list(a1) else return -1
-            items = dense_elems(lo)
+            src = lo
     to := obj_of(self.lv_regs[f + 1]) else return -1
     tc := to.call else return -1
     mut callee := none
@@ -2337,12 +2372,15 @@ fn Vm.fcall_enter(mut self, fv Value, f int, argc int, base int, ret_pc int, dst
     )
     if apply
         # The parameters, as `bc_enter` binds them from registers.
-        np := nc.nparams
-        for i in 0..np
-            if i < items.len()
-                self.lv_regs[nb + i] = items[i]
-        if nc.needs_args
-            self.lv_args = items
+        if lo := src
+            np := nc.nparams
+            for i in 0..np
+                if i < lo.elems.len()
+                    self.lv_regs[nb + i] = unhole(lo.elems[i])
+            if nc.needs_args
+                self.lv_args = dense_elems(lo)
+        elif nc.needs_args
+            self.lv_args = []
     # Inside, the depth is what the native's call gives (`native`).
     self.call_depth += NATIVE_DEPTH
     nb
@@ -2378,6 +2416,29 @@ fn Vm.fast_cca(mut self, fv Value, f int, argc int) Value?
         return none
     self.step_count = nx
     self.int_num((s.char_at(i) else ' ').code())
+
+## An empty array (NEWARR), made with its own empty list: `array([])`
+## would copy one.
+fn Vm.bc_newarr(mut self) Value
+    Obj(self.object("Array", self.proto_of("Array")))
+
+## ARRLIT at `pc`: an array of its registers, into its destination. Its
+## list is made in the object, not passed in, which would copy it.
+fn Vm.bc_arrlit(mut self, base int, pc int)
+    at := base + self.bc_ops[pc + 2]
+    n := self.bc_ops[pc + 3]
+    next_id += 1
+    self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(ref JsObject(
+        class: "Array",
+        proto: self.proto_of("Array"),
+        props: no_props(),
+        elems: [self.lv_regs[at + i] for i in 0..n],
+        call: none,
+        prim: Undef,
+        id: next_id,
+        extra: none,
+        lazy_proto: false,
+    ))
 
 fn Vm.int_num(self, n int) Value
     if n >= 0 and n < NUM_CACHE

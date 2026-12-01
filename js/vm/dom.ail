@@ -72,6 +72,7 @@ UNDRAWN_TAGS := ["script", "style", "template", "noscript", "head", "meta", "lin
 ## `getBoundingClientRect` and friends.
 pub fn Vm.measure(mut self, boxes List[List[float]], scroll float)
     rects = {}
+    change_gen += 1
     for b in boxes
         rects[b[0].to_int()] = [b[1], b[2], b[3], b[4]]
     scroll_y = scroll
@@ -107,6 +108,7 @@ pub fn Vm.viewport(
 )
     changed := view_set and (w != view_w or h != view_h or dpr != view_dpr)
     view_w = w
+    change_gen += 1
     view_h = h
     view_dpr = dpr
     page_h = page_height
@@ -308,23 +310,47 @@ fn Vm.count_text(self, id int)(int, bool)
 ## or an ancestor is hidden (the `hidden` attribute, `display: none` in its
 ## style) or it is not in the document, else the width of the nearest
 ## ancestor with a box, else the viewport's.
-fn Vm.unmeasured_width(self, id int) float
+fn Vm.unmeasured_width(mut self, id int) float
+    # Kept while the tree, its attributes and the layout stand still:
+    # scripts ask for many boxes in a row (BBC: 113,000, each a walk up 26
+    # ancestors), and every element passed on the way has the same answer.
+    key := dom_gen + change_gen
+    if widths_key != key
+        widths = {}
+        widths_key = key
+    if had := widths.get(id)
+        return had
+    mut path := List[int]()
     mut e := id
     mut first := true
-    while e > 0
+    mut w := -1.0
+    while e > 0 and w < 0.0
+        if not first
+            if had := widths.get(e)
+                w = had
+                break
         if dom[e].kind == 1
             if not first
                 if r := rects.get(e)
-                    return r[2]
+                    w = r[2]
+                    break
             if self.attr_of(e, "hidden") != none
-                return 0.0
-            style := (self.attr_of(e, "style") else "").to_lower().replace(" ", "")
-            if style.contains("display:none")
-                return 0.0
+                w = 0.0
+                break
+            style := self.attr_of(e, "style") else ""
+            if style != "" and style.to_lower().replace(" ", "").contains("display:none")
+                w = 0.0
+                break
+        path.push(e)
         first = false
         p := dom[e].parent
         e = if p >= 0 then p else (shadow_hosts.get(e) else -1)
-    if e == 0 then view_w else 0.0
+    if w < 0.0
+        w = if e == 0 then view_w else 0.0
+    for n in path
+        widths[n] = w
+    widths[id] = w
+    w
 
 ## A new empty document: node 0.
 pub fn Vm.dom_reset(mut self)
@@ -352,6 +378,7 @@ pub fn Vm.dom_create(mut self, tag str, kind int, text str) int
     id
 
 fn Vm.dom_log(mut self, op str, node int, parent int, before int, name str, value str)
+    change_gen += 1
     if recording
         mutations.push(Mutation(
             op: op,
@@ -690,9 +717,25 @@ pub fn Vm.script_arrived(mut self, s int, url str, source str)
 
 ## `id` and its descendants with the tag, in document order.
 pub fn Vm.descendants_by_tag(self, id int, tag str) List[int]
+    tl := self.tag_lists
+    if tl.gen != dom_gen
+        tl.gen = dom_gen
+        tl.lists = {}
+    key := "{id} {tag}"
+    if got := tl.lists.get(key)
+        return got
     mut out := List[int]()
     self.walk_tag(id, tag, mut out)
+    tl.lists[key] = out
     out
+
+## `descendants_by_tag`'s lists by "NODE TAG", as browsers keep a live
+## collection: they hold while `dom_gen` is `gen` (every tree change bumps
+## it; tags never change), so `document.baseURI` and the like do not walk
+## the whole page per call (apple: 1,800 walks, 3% of its load).
+pub struct TagLists
+    gen int
+    lists Map[str, List[int]]
 
 fn Vm.walk_tag(self, id int, tag str, mut out List[int])
     if dom[id].kind == 1 and (tag == "*" or dom[id].tag == tag)
@@ -788,7 +831,7 @@ fn Vm.need_node(mut self, v Value, what str) int ! Thrown
     id
 
 fn Vm.node_list(mut self, ids List[int]) Value
-    v := array([self.node_value(i) for i in ids])
+    v := array(move [self.node_value(i) for i in ids])
     if o := obj_of(v)
         o.proto = proto_of("NodeList")
     v
@@ -1298,7 +1341,7 @@ pub fn Vm.dom_setup(mut self)
     # No `userAgentData`: User-Agent Client Hints are Chromium's, and Garlic
     # is not Chromium; as in Firefox and Safari, `navigator.userAgentData`
     # is undefined and the browser sends no `Sec-CH-UA` headers.
-    nav_proto.props.set("languages", data(array([Value.Str("en-US"), Value.Str("en")])))
+    nav_proto.props.set("languages", data(array(move [Value.Str("en-US"), Value.Str("en")])))
     for kv in ["cookieEnabled=1", "onLine=1", "webdriver=0", "pdfViewerEnabled=1"]
         parts := kv.split("=")
         nav_proto.props.set(parts[0], data(Bool(parts[1] == "1")))
@@ -1660,8 +1703,8 @@ pub fn Vm.dom_native(
                 ## The navigation entry is the only one kept (weak.ail).
                 kind := to_string(arg_at(args, 0))?
                 if p == "getEntries" or (p == "getEntriesByType" and kind == "navigation")
-                    return array([self.navigation_entry()])
-                return array([])
+                    return array(move [self.navigation_entry()])
+                return array(move [])
             Undef
         12 => url_method(p, this_val, args)
         13 => params_method(p, this_val, args)
@@ -2278,7 +2321,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
             ce_attr_changed(id, name, none, "")
             self.vbool(true)
         "hasAttributes" => self.vbool(dom[id].attrs.len() > 0)
-        "getAttributeNames" => array([Value.Str(a.name) for a in dom[id].attrs])
+        "getAttributeNames" => array(move [Value.Str(a.name) for a in dom[id].attrs])
         "getElementsByTagName" =>
             tag := to_string(a0)?.to_lower()
             self.node_list([e for e in self.elements_under(id) if tag == "*" or dom[e].tag == tag])
@@ -2424,7 +2467,7 @@ fn Vm.node_method(mut self, m str, id int, args List[Value]) Value ! Thrown
         "checkValidity" => self.vbool(true)
         "getBoundingClientRect" | "getBBox" => self.rect_value(self.read(id))
         "getClientRects" => if self.read_rect(id)[2]
-            == 0.0 then array([]) else array([self.rect_value(id)])
+            == 0.0 then array(move []) else array(move [self.rect_value(id)])
         "insertAdjacentHTML" | "insertAdjacentText" | "insertAdjacentElement" =>
             pos := to_string(a0)?.to_lower()
             holder := self.dom_create("#fragment", 1, "")
@@ -2806,8 +2849,8 @@ fn Vm.event_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             if o := obj_of(this_val)
                 if p := o.props.get("{PRIVATE}path")
                     if items := obj_of(p.value)
-                        return array(items.elems)
-            return array([])
+                        return array_of(items.elems)
+            return array(move [])
     Undef
 
 ## Dispatch an event (DOM §2.9): capture from the window down, the target,
@@ -2848,7 +2891,7 @@ fn Vm.dispatch_run(mut self, target int, ev Value) bool ! Thrown
         seen.push(-1)
     o.props.set("target", data(self.target_value(target)))
     o.props.set("{PRIVATE}stop", hidden(Bool(false)))
-    o.props.set("{PRIVATE}path", hidden(array([self.target_value(e) for e in path])))
+    o.props.set("{PRIVATE}path", hidden(array(move [self.target_value(e) for e in path])))
     # Capture: outermost first, the target excluded.
     mut i := path.len() - 1
     while i > 0
@@ -3081,7 +3124,7 @@ fn Vm.plain_listener(mut self, m str, this_val Value, args List[Value]) Value ! 
     o := obj_of(this_val) else return Undef
     key := "{PRIVATE}listeners"
     if o.props.get(key) == none
-        o.props.set(key, hidden(array([])))
+        o.props.set(key, hidden(array(move [])))
     list := obj_of(o.props.at(key).value) else return Undef
     if m == "dispatchEvent"
         ev := arg_at(args, 0)
@@ -3138,7 +3181,12 @@ fn Vm.plain_listener(mut self, m str, this_val Value, args List[Value]) Value ! 
                 list.elems = [x for x in list.elems if x != entry]
             return Undef
     if m == "addEventListener"
-        list.elems.push(array([Value.Str(type_name), cb, self.vbool(capture), self.vbool(once)]))
+        list.elems.push(array(move [
+            Value.Str(type_name),
+            cb,
+            self.vbool(capture),
+            self.vbool(once),
+        ]))
     Undef
 
 ## Whether nodes `a` and `b` are equal (DOM §4.4 "equals"): the same kind,
@@ -3533,8 +3581,8 @@ fn split_top(text str, sep char) List[str]
     out
 
 fn Vm.matches_selector(self, id int, groups List[List[Compound]]) bool
-    for chain in groups
-        if self.match_chain(id, chain, chain.len() - 1)
+    for g in 0..groups.len()
+        if self.match_chain(id, groups[g], groups[g].len() - 1)
             return true
     false
 
@@ -3583,24 +3631,28 @@ fn Vm.match_compound(self, id int, c Compound) bool
         return false
     if c.tag != "" and c.tag != dom[id].tag
         return false
-    for want in c.ids
-        if self.attr_of(id, "id") != want
+    # By index: a `for` over a list copies it, and `attrs` deeply.
+    for i in 0..c.ids.len()
+        if self.attr_of(id, "id") != c.ids[i]
             return false
     if c.classes.len() > 0
         cls := self.classes_of(id)
-        for want in c.classes
-            if not cls.contains(want)
+        for i in 0..c.classes.len()
+            if not cls.contains(c.classes[i])
                 return false
-    for t in c.attrs
-        v := self.attr_of(id, t[0]) else return false
-        ok := match t[1]
+    for i in 0..c.attrs.len()
+        name := c.attrs[i][0]
+        op := c.attrs[i][1]
+        want := c.attrs[i][2]
+        v := self.attr_of(id, name) else return false
+        ok := match op
             "" => true
-            "=" => v == t[2]
-            "~=" => v.split(" ").contains(t[2])
-            "^=" => t[2] != "" and v.starts_with(t[2])
-            "$=" => t[2] != "" and v.ends_with(t[2])
-            "*=" => t[2] != "" and v.contains(t[2])
-            _ => v == t[2] or v.starts_with("{t[2]}-")
+            "=" => v == want
+            "~=" => v.split(" ").contains(want)
+            "^=" => want != "" and v.starts_with(want)
+            "$=" => want != "" and v.ends_with(want)
+            "*=" => want != "" and v.contains(want)
+            _ => v == want or v.starts_with("{want}-")
         if not ok
             return false
     for i in 0..c.pseudos.len()
@@ -3763,7 +3815,7 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
                     and y >= top
                     and y < top + b[3]
                     out.push(self.node_value(e))
-            array(out)
+            array(move out)
         "__adoptSheets" =>
             # The sheets a document or shadow root adopted (platform.ail):
             # a key naming them and their versions, and their text, for

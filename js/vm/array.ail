@@ -11,8 +11,8 @@ fn Vm.array_constructor(mut self, args List[Value]) Value ! Thrown
             mut items := List[Value]()
             for _ in 0..len
                 items.push(hole())
-            return holey_array(items, len > 0)
-    array(args)
+            return holey_array(move items, len > 0)
+    array_of(args)
 
 ## Array.from(items, mapFn, thisArg) (§23.1.2.1).
 fn Vm.array_from(mut self, args List[Value]) Value ! Thrown
@@ -22,13 +22,13 @@ fn Vm.array_from(mut self, args List[Value]) Value ! Thrown
     items := iterate(src)?
     f := arg_at(args, 1)
     if f == Undef
-        return array(items)
+        return array(move items)
     if not is_callable(f)
         return type_error("{describe(f)} is not a function")
     mut out := List[Value]()
     for i in 0..items.len()
         out.push(call(f, arg_at(args, 2), [items[i], Num(i.to_float())])?)
-    array(out)
+    array(move out)
 
 ## The elements of `this` for a method that reads them: an array's own
 ## list, or an array-like's indexed properties.
@@ -67,6 +67,13 @@ fn own_list(v Value) ref JsObject?
     match v
         Obj(o) => if o.class == "Array" or o.class == "Arguments" then o else none
         Undef | Null | Bool | Num | Str | Big | Sym => none
+
+## Adds the elements of `o` to `out`, holes kept. A loop of pushes: `extend`
+## copies a list it is given from a field before adding it.
+fn push_elems(mut out List[Value], o ref JsObject)
+    out.reserve(o.elems.len())
+    for i in 0..o.elems.len()
+        out.push(o.elems[i])
 
 ## How many items `items_of` would give, without copying an array's.
 fn Vm.items_len(mut self, this_val Value) int ! Thrown
@@ -157,12 +164,13 @@ fn Vm.array_like_method(mut self, m str, this_val Value, args List[Value]) Value
         self.put(Obj(o), "length", total)?
         return total
     xs := self.elements_of(Obj(o))?
-    tmp := array(xs)
+    n_before := xs.len()
+    tmp := array(move xs)
     r := self.array_method(m, tmp, args)?
     items := self.elements_of(tmp)?
     for i in 0..items.len()
         self.put(Obj(o), "{i}", items[i])?
-    for i in items.len()..xs.len()
+    for i in items.len()..n_before
         if o.class == "Proxy"
             self.proxy_delete(o, "{i}")?
         else
@@ -197,7 +205,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
         "unshift" =>
             o := self.this_array(this_val, m)?
             mut items := args
-            items.extend(o.elems)
+            push_elems(mut items, o)
             o.elems = items
             Value.Num(o.elems.len().to_float())
         "slice" =>
@@ -207,17 +215,17 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
                 start := self.relative(a0, n, 0)?
                 end := self.relative(a1, n, n)?
                 if start >= end
-                    return array([])
+                    return array(move [])
                 e := if end < o.elems.len() then end else o.elems.len()
                 part := if start < e then o.elems[start..e] else List[Value]()
-                return holey_array(part, has_hole(part))
+                return scanned_array(move part, true)
             xs := self.items_of(this_val)?
             start := self.relative(a0, xs.len(), 0)?
             end := self.relative(a1, xs.len(), xs.len())?
             if start >= end
-                return array([])
+                return array(move [])
             part := xs[start..end]
-            holey_array(part, has_hole(part))
+            scanned_array(move part, true)
         "splice" =>
             o := self.this_array(this_val, m)?
             len := o.elems.len()
@@ -235,7 +243,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
                 out.extend(args[2..])
             out.extend(o.elems[start + count..])
             o.elems = out
-            holey_array(removed, is_holey(o) and has_hole(removed))
+            scanned_array(move removed, is_holey(o))
         "toSpliced" =>
             xs := self.elements_of(this_val)?
             len := xs.len()
@@ -251,19 +259,20 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             if args.len() > 2
                 out.extend(args[2..])
             out.extend(xs[start + count..])
-            array(out)
+            array(move out)
         "concat" =>
             mut out := self.items_of(this_val)?
             for a in args
                 if is_array(a)
                     if o := own_list(a)
-                        # Extended from the array's own list: no copy first.
-                        out.extend(o.elems)
+                        # Pushed from the array's own list: `extend` would
+                        # copy the field first.
+                        push_elems(mut out, o)
                     else
                         out.extend(self.items_of(a)?)
                 else
                     out.push(a)
-            holey_array(out, has_hole(out))
+            scanned_array(move out, true)
         "join" | "toString" =>
             if m == "toString" and not is_array(this_val)
                 return Value.Str("[object Object]")
@@ -290,7 +299,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
         "toReversed" =>
             mut xs := self.elements_of(this_val)?
             xs.reverse()
-            array(xs)
+            array(move xs)
         "indexOf" | "lastIndexOf" | "includes" =>
             # A hole is never equal to the value, so indexOf skips holes;
             # includes reads them as undefined (§23.1.3.16).
@@ -331,7 +340,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             if a0 != Undef and not is_callable(a0)
                 return type_error("The comparison function must be either a function or undefined")
             if m == "toSorted"
-                return array(self.merge_sort(self.elements_of(this_val)?, a0)?)
+                return array(move self.merge_sort(self.elements_of(this_val)?, a0)?)
             # Holes go after the undefineds, at the end (§23.1.3.30).
             items := self.items_of(this_val)?
             mut xs := List[Value]()
@@ -357,7 +366,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             this_val
         "flat" =>
             depth := if a0 == Undef then 1 else int_of(to_number(a0)?)
-            array(self.flatten(self.items_of(this_val)?, depth)?)
+            array(move self.flatten(self.items_of(this_val)?, depth)?)
         "flatMap" =>
             f := self.callback(a0)?
             xs := self.items_of(this_val)?
@@ -365,7 +374,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             for i in 0..xs.len()
                 if not is_hole(xs[i])
                     mapped.push(call(f, a1, [xs[i], Num(i.to_float()), this_val])?)
-            array(self.flatten(mapped, 1)?)
+            array(move self.flatten(mapped, 1)?)
         "at" =>
             xs := self.elements_of(this_val)?
             n := trunc(to_number(a0)?)
@@ -380,7 +389,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             if i < 0.0 or i >= xs.len().to_float()
                 return range_error("Invalid index : {syntax.number_to_string(n)}")
             xs[i.to_int()] = a1
-            array(xs)
+            array(move xs)
         "keys" =>
             n := self.elements_of(this_val)?.len()
             list_iterator([Value.Num(i.to_float()) for i in 0..n], "Array Iterator")
@@ -389,7 +398,7 @@ fn Vm.array_method(mut self, m str, this_val Value, args List[Value]) Value ! Th
             xs := self.elements_of(this_val)?
             mut out := List[Value]()
             for i in 0..xs.len()
-                out.push(array([Value.Num(i.to_float()), xs[i]]))
+                out.push(array(move [Value.Num(i.to_float()), xs[i]]))
             list_iterator(out, "Array Iterator")
         "copyWithin" =>
             o := self.this_array(this_val, m)?
@@ -437,7 +446,7 @@ fn Vm.array_callback_method(mut self, m str, this_val Value, args List[Value]) V
                 if not is_hole(x)
                     if truthy(call(f, a1, [x, self.int_num(i), this_val])?)
                         out.push(x)
-            array(out)
+            array(move out)
         "map" =>
             # A hole stays a hole in the result (§23.1.3.21).
             f := self.callback(a0)?
@@ -451,7 +460,7 @@ fn Vm.array_callback_method(mut self, m str, this_val Value, args List[Value]) V
                     holes = true
                 else
                     out.push(call(f, a1, [x, self.int_num(i), this_val])?)
-            holey_array(out, holes)
+            holey_array(move out, holes)
         "forEach" =>
             f := self.callback(a0)?
             # The length is read once; later pushes are not visited (§23.1.3.15).
