@@ -109,7 +109,10 @@ pub struct Parser
     tok Token
     ## Where the last token consumed ends.
     last_end int
-    ahead List[Token]
+    ## The token after `tok`, when `has_ahead` (`look`): a field written in
+    ## place, as `tok` is, so looking ahead allocates no token.
+    ahead Token
+    has_ahead bool
     strict bool
     in_function bool
     labels List[Label]
@@ -213,7 +216,8 @@ fn new_parser(source str, module bool, lazy bool) Parser ! JsError
         base: 0,
         tok: first,
         last_end: 0,
-        ahead: [],
+        ahead: first,
+        has_ahead: false,
         strict: module,
         in_function: false,
         labels: [],
@@ -241,17 +245,24 @@ fn new_parser(source str, module bool, lazy bool) Parser ! JsError
 
 fn Parser.next(mut self) ! JsError
     self.last_end = self.tok.end
-    if self.ahead.len() > 0
-        self.tok = self.ahead.remove_at(0)
+    if self.has_ahead
+        set_token(mut self.tok, self.ahead)
+        self.has_ahead = false
     else
         self.lx.scan(false)?
         set_token(mut self.tok, self.lx.t)
 
 ## The token after the current one.
 fn Parser.peek(mut self) Token ! JsError
-    if self.ahead.len() == 0
-        self.ahead.push(self.lx.next(false)?)
-    self.ahead[0]
+    self.look()?
+    self.ahead
+
+## Read the token after the current one into `ahead`.
+fn Parser.look(mut self) ! JsError
+    if not self.has_ahead
+        self.lx.scan(false)?
+        set_token(mut self.ahead, self.lx.t)
+        self.has_ahead = true
 
 ## The source from `p` to the last token consumed, as a place in the
 ## script's source: nested functions share it, with no copy each.
@@ -1443,8 +1454,8 @@ fn Parser.assign(mut self, no_in bool) Expr ! JsError
     before := self.covers.len()
     p := self.pos()
     if self.tok.kind == Name and not RESERVED.contains(self.tok.text)
-        n := self.peek()?
-        if n.kind == Punct and n.text == "=>" and not n.nl_before
+        self.look()?
+        if self.ahead.kind == Punct and self.ahead.text == "=>" and not self.ahead.nl_before
             if self.in_async and self.tok.text == "await"
                 or self.in_gen and self.tok.text == "yield"
                 return self.unexpected()
@@ -1950,7 +1961,7 @@ fn Parser.primary(mut self) Expr ! JsError
         Punct =>
             match self.tok.text
                 "/" | "/=" =>
-                    self.ahead.clear()
+                    self.has_ahead = false
                     self.tok = self.lx.regex_at(self.tok)?
                     pattern := self.tok.text
                     flags := self.tok.raw
@@ -2200,7 +2211,7 @@ fn Parser.template(mut self, tagged bool) TemplateParts ! JsError
         exprs.push(self.expression(false)?)
         if not self.is_p("}")
             return self.unexpected()
-        self.ahead.clear()
+        self.has_ahead = false
         self.tok = self.lx.template_continue(self.tok)?
     TemplateParts(quasis: quasis, exprs: exprs)
 
