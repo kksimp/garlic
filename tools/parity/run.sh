@@ -45,7 +45,7 @@ if [ "${PARITY_SHOTS:-1}" = 1 ] && [ "$mode" != --first-diff ] && command -v xvf
     if [ ! -x "$host" ]; then
         if pkg-config --exists gtk+-3.0 2>/dev/null; then
             # shellcheck disable=SC2046
-            gcc -O2 -w -o "$host" "$ail_dir/tools/app-host/linux/host.c" $(pkg-config --cflags --libs gtk+-3.0 fontconfig) -lm >&2 || host=""
+            gcc -O2 -w -o "$host" "$ail_dir/tools/app-host/linux/host.c" $(pkg-config --cflags --libs gtk+-3.0 fontconfig pangoft2) -lm >&2 || host=""
         else
             echo "parity: no GTK 3 headers (apt-get install libgtk-3-dev xdotool); scores only, no pictures" >&2
             host=""

@@ -15,8 +15,6 @@ use std.net
 use std.net.jar
 use std.fs
 use std.app
-use std.compress
-use std.hash
 use css
 use html
 use page
@@ -145,7 +143,7 @@ fn some_pictures(
 
 ## Fetches and decodes the pictures at `urls` (resolved addresses, or
 ## `data:` ones) for the page `from`, side by side, into `sizes` and `bits`,
-## counting TLS retries in `nt`; the window's batches of the
+## counting retries after a reset in `nt`; the window's batches of the
 ## pictures near what it shows (garlic `Gui.picture_step`). Returns how many
 ## were taken.
 pub fn prefetch_list(
@@ -265,57 +263,8 @@ fn keep_sized(
     size := image.dims(raw)
     sizes[key] = size
     if decode and size[0] * size[1] <= MAX_PIXELS
-        img := image.decode(raw) else image.decode(repaired_png(raw) else b"") else return
+        img := image.decode(raw) else return
         bits[key] = Bitmap(w: img.width, h: img.height, data: img.pixels.base64(), svg: "")
-
-## PNG `raw` rebuilt with its checksums made right, for a picture
-## `image.decode` refuses: every chunk's CRC-32 computed again, and its
-## image data inflated without the zlib check and compressed again, as
-## browsers read it (Chromium draws the fixture's light green square, whose
-## IDAT fails both). None when `raw` is not a PNG or its data does not
-## inflate.
-pub fn repaired_png(raw bytes) bytes?
-    if raw.len() < 8 or raw[0..8] != PNG_SIGNATURE
-        return none
-    mut head := List[(str, bytes)]()
-    mut z := List[u8]()
-    mut pos := 8
-    while pos + 12 <= raw.len()
-        size := raw.u32_be(pos)
-        if size < 0 or pos + 12 + size > raw.len()
-            return none
-        kind := raw[pos + 4..pos + 8].text()
-        body := raw[pos + 8..pos + 8 + size]
-        if kind == "IDAT"
-            z.push_bytes(body)
-        elif kind == "IEND"
-            break
-        elif z.len() == 0
-            head.push((kind, body))
-        pos += 12 + size
-    if z.len() < 6
-        return none
-    ## The two-byte zlib header and the four-byte Adler-32 left out: the
-    ## raw deflate data between them.
-    stream := bytes.from_list(z)
-    pixels := compress.inflate(stream[2..stream.len() - 4]) else return none
-    mut out := List[u8]()
-    out.push_bytes(PNG_SIGNATURE)
-    for c in head
-        put_chunk(mut out, c.0, c.1)
-    put_chunk(mut out, "IDAT", compress.zlib(pixels))
-    put_chunk(mut out, "IEND", bytes.from_list(List[u8]()))
-    bytes.from_list(out)
-
-PNG_SIGNATURE := b"\x89PNG\r\n\x1a\n"
-
-## Adds chunk `kind` with `body` and its CRC-32 to PNG bytes `out`.
-fn put_chunk(mut out List[u8], kind str, body bytes)
-    tag := kind.to_bytes()
-    out.push_u32_be(body.len())
-    out.push_bytes(tag)
-    out.push_bytes(body)
-    out.push_u32_be(hash.crc32(tag + body))
 
 ## The key of the SVG file `at` drawn `w` by `h` pixels (at most
 ## `SVG_PIXELS`, keeping the shape): an SVG `<img>` is drawn at the size it
@@ -551,7 +500,7 @@ pub fn Pic.keep(self, mut sizes Map[str, List[int]], mut got Map[str, Bitmap])
 pub fn fetch_job(j Job) Pic
     fetch_job_counted(j, new_tally())
 
-## `fetch_job`, counting a TLS retry in `nt`.
+## `fetch_job`, counting a retry after a reset in `nt`.
 fn fetch_job_counted(j Job, nt NetTally) Pic
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, Bitmap]()
@@ -619,7 +568,7 @@ pub fn orb_blocks(headers Map[str, str]) bool
 pub fn fetch_all(jobs List[Job]) List[Pic]
     fetch_all_counted(jobs, new_tally())
 
-## `fetch_all`, counting TLS retries in `nt`; one job runs on the caller's
+## `fetch_all`, counting retries after a reset in `nt`; one job runs on the caller's
 ## thread.
 pub fn fetch_all_counted(jobs List[Job], nt NetTally) List[Pic]
     n := jobs.len()
@@ -1052,15 +1001,12 @@ pub fn media_matches(q str, viewport float) bool
 
 @test fn a_png_with_wrong_checksums_is_drawn_as_browsers_do()
     ## The fixture's 10 x 10 light green square: its IDAT fails its CRC-32
-    ## and its zlib Adler-32.
+    ## and its zlib Adler-32. Chromium draws it; `image.decode` reads PNGs
+    ## leniently (std.png.15).
     raw := data_image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC") else
         assert(false)
         return
-    assert(image.decode(raw) == none)
-    fixed := repaired_png(raw) else
-        assert(false)
-        return
-    img := image.decode(fixed) else
+    img := image.decode(raw) else
         assert(false)
         return
     assert_eq((img.width, img.height), (10, 10))
@@ -1070,7 +1016,7 @@ pub fn media_matches(q str, viewport float) bool
         [0, 255, 127],
     )
     assert_eq(img.pixels[399].to_int(), 127)
-    assert(repaired_png(b"\x89PNG\r\n\x1a\n\x00") == none)
+    assert(image.decode(b"\x89PNG\r\n\x1a\n\x00") == none)
 
 ## A `data:` SVG of `w` by `h`.
 fn sized_svg(w int, h int) str
