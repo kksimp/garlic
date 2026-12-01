@@ -168,8 +168,9 @@ way the editor's screen does (ADR 0181).
   Chromium's preload scanner does, step (1) asks for everything the parsed
   document names before the first layout, sheets first: the sheets in fetch
   lanes, then, once they are in and parsed, the parser scripts (with
-  `<link rel=preload as=script>` in a batch of its own) and the first sixteen eager `<img>`s (fetched and sized, not decoded until
-  the layout puts them near the window). The script lanes parse what they
+  `<link rel=preload as=script>` in a batch of its own), and once the
+  first frame is out the first sixteen eager `<img>`s (fetched and sized,
+  not decoded until the layout puts them near the window). The script lanes parse what they
   fetch (`parsed_in_lane`, into the shared `vm.Preludes`), but only once the
   first frame is out (`Gate`, or after 3 s): their allocations stop the
   window thread at a GC. The first page of a window waits for the host's
