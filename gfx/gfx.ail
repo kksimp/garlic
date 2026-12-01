@@ -2767,6 +2767,8 @@ struct Ctx
     width_reads Map[int, WidthReads] = {}
     ## `GARLIC_SEGWHY` is set: say why each block was laid out afresh.
     seg_debug bool = false
+    ## `sizes_print` of `pics`, when blocks are kept.
+    pics_print int = 0
     ## The keys of `spaced_w` in the order they were set, for `seg_capture`.
     spaced_log List[int] = []
     ## The faces the layout's text took (`Ctx.note_font`): each distinct
@@ -7224,7 +7226,7 @@ fn Ctx.kept_extent(mut self, id int, st St, col float) float
         col_x,
         col_w,
         pics: self.pic_reads > pics0,
-        sizes_n: self.pics.len(),
+        sizes_n: self.pics_print,
         meas: self.meas_misses > meas0,
         meas_n: self.meas.len(),
         ests: self.ests.slice(e0, self.ests.len()),
@@ -7263,7 +7265,7 @@ fn Ctx.intrinsic_fits(mut self, k Intrinsic, id int, st St, item bool) str
         return "state"
     if not same_but_face(k.st, st) or not same_but_face(k.strut, self.strut)
         return "style"
-    if k.pics and k.sizes_n != self.pics.len()
+    if k.pics and k.sizes_n != self.pics_print
         return "pictures"
     if k.meas and k.meas_n != self.meas.len()
         for pr in k.ests
@@ -8484,6 +8486,12 @@ fn Ctx.sub_print(mut self, id int) int
         sh := self.d.nodes[id].shadow
         if sh >= 0 and sh < self.lps.len()
             h = h.wrapping_mul(1099511628211) ^ self.sub_print(sh) ^ 7
+        ## A shadow tree's `<slot>` lays out the host's children assigned
+        ## to it (DOM §4.2.2.3), which are not its own.
+        if self.d.shadows > 0 and self.d.nodes[id].tag == "slot"
+            for c in self.d.assigned(id)
+                if c >= 0 and c < self.lps.len()
+                    h = h.wrapping_mul(1099511628211) ^ self.sub_print(c) ^ 11
     self.sub_prints[id] = h
     h
 
@@ -8543,7 +8551,7 @@ fn Ctx.seg_fits(mut self, at int, id int, parent St, x0 float, w0 float) str
     moved_by := self.y - m.segs[at].y0
     if moved_by != moved_by.round()
         return "fraction"
-    if m.segs[at].pics and m.segs[at].sizes_n != self.pics.len()
+    if m.segs[at].pics and m.segs[at].sizes_n != self.pics_print
         return "pictures"
     if m.segs[at].meas and m.segs[at].meas_n != self.meas.len()
         ## Laid out afresh only when the host has measured a run it
@@ -8810,7 +8818,7 @@ fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
         spaced_at,
         spaced,
         pics: self.pic_reads > pics0,
-        sizes_n: self.pics.len(),
+        sizes_n: self.pics_print,
         meas: self.meas_misses > meas0,
         meas_n: self.meas.len(),
         fonts,
@@ -12159,6 +12167,8 @@ fn lay_page(
     mut c := new_ctx(d, url, width, height, all, sizes, meas, editing, m, base, cut)
     c.segs_on = segs
     c.lps = lps
+    if segs
+        c.pics_print = sizes_print(sizes)
     c.seg_doc = doc
     c.seg_debug = segs and env.get("GARLIC_SEGWHY") != none
     if c.seg_debug
@@ -12359,6 +12369,10 @@ fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
             if inc.hits[k] != full.hits[k]
                 first = " {k}: {inc.hits[k]} against {full.hits[k]}"
                 break
+        if first == "" and full.hits.len() > inc.hits.len()
+            first = " only fresh: {full.hits[inc.hits.len()]}"
+        elif first == "" and inc.hits.len() > full.hits.len()
+            first = " only kept: {inc.hits[full.hits.len()]}"
         bad.push("hits {inc.hits.len()} {full.hits.len()}{first}")
     if inc.probes.len() != full.probes.len()
         bad.push("probes {inc.probes.len()} {full.probes.len()}")
@@ -12703,6 +12717,11 @@ fn prints(d html.Doc) List[int]
                 h = fold(fold(h, d.nodes[c].attrs[k].name), d.nodes[c].attrs[k].value)
             h = h.wrapping_mul(1099511628211) ^ pos
             h = h.wrapping_mul(1099511628211) ^ fill_of(d, c)
+            ## A custom element a script defined matches `:defined` now
+            ## (HTML §4.13.3): its style and its subtree's are worked out
+            ## again.
+            if d.defined.len() > 0 and d.defined.contains(d.nodes[c].tag)
+                h = h.wrapping_mul(31) ^ 0x5d
             fp[c] = if h == 0 then 1 else h
             prev = fp[c]
             stack.push(c)
@@ -12740,6 +12759,20 @@ fn subtree_prints(d html.Doc, fps List[int]) List[int]
     sub
 
 ## `h` with text `t` folded in, order mattering.
+## What a kept block's picture reads are keyed by (`Seg.sizes_n`,
+## `Intrinsic.sizes_n`): every known picture size, in any order. A count
+## would miss a size that changed in place (a picture fetched early, then
+## failed, or decoded to another size).
+fn sizes_print(sizes Map[str, List[int]]) int
+    mut h := sizes.len()
+    for k in sizes.keys()
+        v := sizes[k]
+        mut e := fold(7, k)
+        for n in v
+            e = e.wrapping_mul(31) ^ n
+        h = h.wrapping_add(e)
+    h
+
 fn fold(h int, t str) int
     h.wrapping_mul(1099511628211) ^ hash.hash64(t)
 
@@ -13867,6 +13900,71 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     assert_eq(s.ops.len(), f.ops.len())
     for k in 0..s.ops.len()
         assert(op_near(s.ops[k], f.ops[k]))
+
+@test fn a_relayout_lays_out_again_what_read_a_picture_size_changed_in_place()
+    ## Reddit's ad: a picture whose size the host first gave as failed,
+    ## then as decoded. The number of sizes known stays the same.
+    mut src := "<style>body \{ margin: 0 }</style>"
+    for k in 0..10
+        src = "{src}<div><p>para {k}</p><a href=/ad><img src=p.png alt=\"\"></a></div>"
+    d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    mut kept := no_cascades()
+    failed := {"file:///p.png": [0, 0], "file:///q.png": [1, 1]}
+    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", failed, {}, -1, mut kept)
+    sizes := {"file:///p.png": [300, 225], "file:///q.png": [1, 1]}
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", sizes, {}, -1, mut kept)
+    mut fresh := no_cascades()
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", sizes, {}, -1, mut fresh)
+    assert_eq(s.hits.len(), f.hits.len())
+    assert_eq(s.ops.len(), f.ops.len())
+    for k in 0..s.ops.len()
+        assert(op_near(s.ops[k], f.ops[k]))
+
+@test fn a_relayout_styles_again_a_custom_element_a_script_defined()
+    ## Reddit's sidebar ad: `:not(:defined)` hides the link until the
+    ## element is defined, which changes no attribute.
+    mut src := "<style>body \{ margin: 0 } x-ad:not(:defined) \{ visibility: hidden }</style>"
+    for k in 0..10
+        src = "{src}<div><p>para {k}</p><x-ad><a href=/ad>ad {k}</a></x-ad></div>"
+    mut d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    mut kept := no_cascades()
+    first := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    assert_eq(first.hits.len(), 0)
+    d.defined.add("x-ad")
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    mut fresh := no_cascades()
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut fresh)
+    assert_eq(f.hits.len(), 10)
+    assert_eq(s.hits, f.hits)
+    assert_eq(s.ops.len(), f.ops.len())
+
+@test fn a_relayout_lays_out_again_a_slot_whose_assigned_nodes_changed()
+    ## Reddit's sidebar: a shadow tree's block holds a `<slot>`, and a
+    ## script changes the host's children, which the slot lays out.
+    mut src := "<style>body \{ margin: 0 }</style>"
+    for k in 0..10
+        src = "{src}<p>para {k}</p><x-side><template shadowrootmode=open><div><div>side</div><slot></slot></div></template><div id=ad{k}>ad {k}</div></x-side>"
+    mut d := html.parse(src)
+    d.declarative_shadows()
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    mut kept := no_cascades()
+    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    mut ad := 0
+    for e in d.all("div")
+        if (d.attr(e, "id") else "") == "ad4"
+            ad = e
+    a := d.create("a")
+    d.set_attr(a, "href", "/ad")
+    d.append(a, d.create_text("a link"))
+    d.append(ad, a)
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    mut fresh := no_cascades()
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut fresh)
+    assert_eq(f.hits.len(), 1)
+    assert_eq(s.hits, f.hits)
+    assert_eq(s.ops.len(), f.ops.len())
 
 ## The estimate of probe `p` with no fonts.
 fn tw_estimate(p Probe) float

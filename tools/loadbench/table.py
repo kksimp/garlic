@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The tools/loadbench.sh table: table.py CHROMIUM_JSONL GARLIC_TXT SITES_TXT [HEADFUL_JSONL [EXCLUDE_TXT [OUT]]].
 
-GARLIC_TXT lines are `NAME ROUND KEY VALUE` (first.frame.ms, first.drawn.ms, nav.total,
+GARLIC_TXT lines are `NAME ROUND KEY VALUE` (first.frame.ms, first.contentful.ms, first.drawn.ms, nav.total,
 scripts.in.ms, pictures.in.ms, load.complete.ms, peak.rss.mb, cpu.ms, hops, js.stopped, replay.miss,
 replay.near, fault, timeout). Medians per site; ratio = Garlic / Chromium. Three pairs (tools/loadbench.sh
 says what each is): paint (fcp against first.drawn.ms), load and done (quiet against
@@ -201,7 +201,7 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
         if any(r.get("hops") for r in rows):
             note.append("C hops")
         gs = g[n]
-        gp = med(gs["first.drawn.ms"].values()) or med(gs["first.frame.ms"].values())
+        gp = med(gs["first.drawn.ms"].values()) or med(gs["first.contentful.ms"].values()) or med(gs["first.frame.ms"].values())
         if gs["first.frame.ms"] and not gs["first.drawn.ms"]:
             note.append("paint = first.frame")
         # The load pair per round; a page with no picture near the window has no pictures.in.ms.
