@@ -99,10 +99,12 @@ pub struct Rule
 ## a rule in a later layer wins over one in an earlier layer.
 pub struct Sheet
     pub rules List[Rule]
-    pub by_id Map[str, List[int]]
-    pub by_class Map[str, List[int]]
-    pub by_tag Map[str, List[int]]
-    pub general List[int]
+    ## The rule lookup of each tree scope (`Rule.scope`): `idx[0]` is the
+    ## document's, and `scoped` gives a shadow root's place in `idx`. An
+    ## element looks only in the scopes whose rules can reach it, not in a
+    ## thousand components' (CSS Scoping 1 §3).
+    pub idx List[Index]
+    pub scoped Map[int, int]
     pub layers List[str]
     ## Two words per rule: the ancestor-filter bits its selector needs
     ## (`need_bits`), so `cascade_with` drops it without walking up.
@@ -119,6 +121,17 @@ pub struct Sheet
     ## The faces text is measured with (`fonts.Book`): shared by every copy
     ## of the sheet; off unless the browser sets the system's.
     pub book ref fonts.Book
+
+## One tree scope's rules, by their rightmost compound's id, first class
+## or type; `general` for the rest.
+pub struct Index
+    pub by_id Map[str, List[int]]
+    pub by_class Map[str, List[int]]
+    pub by_tag Map[str, List[int]]
+    pub general List[int]
+
+fn no_index() Index
+    Index(by_id: {}, by_class: {}, by_tag: {}, general: [])
 
 ## Where the parser is: the media queries, layer and enclosing style
 ## rule's selector list ("" at the top level) of the rules it reads.
@@ -651,10 +664,8 @@ pub fn index(rules List[Rule]) Sheet
 fn build(rules List[Rule], layers List[str]) Sheet
     mut s := Sheet(
         rules,
-        by_id: {},
-        by_class: {},
-        by_tag: {},
-        general: [],
+        idx: [no_index()],
+        scoped: {},
         layers,
         need: [],
         dark: false,
@@ -668,10 +679,8 @@ fn build(rules List[Rule], layers List[str]) Sheet
 fn empty_sheet() Sheet
     Sheet(
         rules: [],
-        by_id: {},
-        by_class: {},
-        by_tag: {},
-        general: [],
+        idx: [no_index()],
+        scoped: {},
         layers: [],
         need: [],
         dark: false,
@@ -698,15 +707,24 @@ fn add_needs(mut s Sheet)
 fn file_rule(mut s Sheet, k int)
     last := s.rules[k].selector.parts.len() - 1
     keys := index_keys(s.rules[k].selector.parts[last])
+    scope := s.rules[k].scope
+    mut at := 0
+    if scope >= 0
+        if have := s.scoped.get(scope)
+            at = have
+        else
+            at = s.idx.len()
+            s.scoped[scope] = at
+            s.idx.push(no_index())
     if keys.len() == 0
-        s.general.push(k)
+        s.idx[at].general.push(k)
     for key in keys
         if key.0 == KEY_ID
-            s.by_id.push(key.1, k)
+            s.idx[at].by_id.push(key.1, k)
         elif key.0 == KEY_CLASS
-            s.by_class.push(key.1, k)
+            s.idx[at].by_class.push(key.1, k)
         else
-            s.by_tag.push(key.1, k)
+            s.idx[at].by_tag.push(key.1, k)
 
 KEY_TAG := 0
 KEY_ID := 1
@@ -793,10 +811,8 @@ pub fn for_size(s Sheet, w int, h int, dark bool) Sheet
 pub fn select_size(mut s Sheet, w int, h int, dark bool)
     scr := Media(w, h, dark)
     s.dark = dark
-    s.by_id = {}
-    s.by_class = {}
-    s.by_tag = {}
-    s.general = []
+    s.idx = [no_index()]
+    s.scoped = {}
     mut seen := Map[str, bool]()
     for k in 0..s.rules.len()
         if s.rules[k].media != ""
@@ -2289,48 +2305,55 @@ fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
 ## fresh list, so the sheet's own lists are read, not copied. A rule whose
 ## ancestor-filter bits (`need_bits`) the element's ancestors lack is left
 ## out when `m` knows the element.
-fn candidates(d html.Doc, m Matcher, id int, sheet Sheet) List[int]
+fn candidates(d html.Doc, m Matcher, id int, sheet Sheet, scopes List[int]) List[int]
     mut out := List[int]()
+    for scope in scopes
+        at := if scope < 0 then 0 else sheet.scoped.get(scope) else -1
+        if at >= 0
+            index_candidates(d, m, id, sheet, at, mut out)
+    out
+
+## The rules of `sheet.idx[at]` element `id` may match, onto `out`.
+fn index_candidates(d html.Doc, m Matcher, id int, sheet Sheet, at int, mut out List[int])
     if known(m, id)
         ## By index, not `for k in` the sheet's lists: a `for` over a list
         ## the loop's calls could reach copies it first.
         lo := m.lo[id]
         hi := m.hi[id]
-        for j in 0..sheet.general.len()
-            if fits(sheet, sheet.general[j], lo, hi)
-                out.push(sheet.general[j])
-        if m.ids[id] != "" and sheet.by_id.contains(m.ids[id])
-            for j in 0..sheet.by_id[m.ids[id]].len()
-                k := sheet.by_id[m.ids[id]][j]
+        for j in 0..sheet.idx[at].general.len()
+            if fits(sheet, sheet.idx[at].general[j], lo, hi)
+                out.push(sheet.idx[at].general[j])
+        if m.ids[id] != "" and sheet.idx[at].by_id.contains(m.ids[id])
+            for j in 0..sheet.idx[at].by_id[m.ids[id]].len()
+                k := sheet.idx[at].by_id[m.ids[id]][j]
                 if fits(sheet, k, lo, hi)
                     out.push(k)
         for c in 0..m.classes[id].len()
-            if sheet.by_class.contains(m.classes[id][c])
-                for j in 0..sheet.by_class[m.classes[id][c]].len()
-                    k := sheet.by_class[m.classes[id][c]][j]
+            if sheet.idx[at].by_class.contains(m.classes[id][c])
+                for j in 0..sheet.idx[at].by_class[m.classes[id][c]].len()
+                    k := sheet.idx[at].by_class[m.classes[id][c]][j]
                     if fits(sheet, k, lo, hi)
                         out.push(k)
-        if sheet.by_tag.contains(d.nodes[id].tag)
-            for j in 0..sheet.by_tag[d.nodes[id].tag].len()
-                k := sheet.by_tag[d.nodes[id].tag][j]
+        if sheet.idx[at].by_tag.contains(d.nodes[id].tag)
+            for j in 0..sheet.idx[at].by_tag[d.nodes[id].tag].len()
+                k := sheet.idx[at].by_tag[d.nodes[id].tag][j]
                 if fits(sheet, k, lo, hi)
                     out.push(k)
-        return out
-    for k in sheet.general
+        return
+    for k in sheet.idx[at].general
         out.push(k)
     if key := d.attr(id, "id")
-        if sheet.by_id.contains(key)
-            for k in sheet.by_id[key]
+        if sheet.idx[at].by_id.contains(key)
+            for k in sheet.idx[at].by_id[key]
                 out.push(k)
     if attr := d.attr(id, "class")
         for cls in attr.replace("\n", " ").replace("\t", " ").split(" ")
-            if cls != "" and sheet.by_class.contains(cls)
-                for k in sheet.by_class[cls]
+            if cls != "" and sheet.idx[at].by_class.contains(cls)
+                for k in sheet.idx[at].by_class[cls]
                     out.push(k)
-    if sheet.by_tag.contains(d.nodes[id].tag)
-        for k in sheet.by_tag[d.nodes[id].tag]
+    if sheet.idx[at].by_tag.contains(d.nodes[id].tag)
+        for k in sheet.idx[at].by_tag[d.nodes[id].tag]
             out.push(k)
-    out
 
 ## Whether the ancestor filter words `lo` and `hi` hold every bit rule `k`
 ## of `sheet` needs.
@@ -2385,6 +2408,26 @@ pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
                 out[decl.name] = decl.value
     out
 
+## `cascade_with` as a method, so a sheet held in a `ref` is read in its
+## cell: passing a `ref Sheet`'s contents as a `Sheet` would copy them.
+pub fn Sheet.cascade_of(self, d html.Doc, id int, m Matcher) Map[str, str]
+    cascade_with(d, id, self, m)
+
+## `pseudo_sheet` as a method, for a sheet held in a `ref`.
+pub fn Sheet.pseudo_of(self, which str) Sheet
+    pseudo_sheet(self, which)
+
+## `select_size` on a sheet held in a `ref`.
+pub fn Sheet.select(mut self, w int, h int, dark bool)
+    select_size(mut self, w, h, dark)
+
+## `for_size` in a new cell: one copy of `s`, where `ref for_size(...)`
+## makes two.
+pub fn sized_ref(s Sheet, w int, h int, dark bool) ref Sheet
+    r := ref s
+    r.select(w, h, dark)
+    r
+
 ## The cascaded values of the rules of `sheet` that match element `id`,
 ## without its `style` attribute: with a `pseudo_sheet`, the values of the
 ## element's `::before` or `::after`. `best` gets each value's weight.
@@ -2407,7 +2450,15 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
     ## The `::part()` rules of the tree around this element's host reach it.
     phost := if d.shadows > 0 then part_host(d, id) else -1
     parted := if phost >= 0 then scope_rules(sheet, d.tree_scope(phost)) else -2
-    for k in candidates(d, m, id, sheet)
+    ## Only the scopes whose rules can reach the element.
+    mut scopes := [mine]
+    if hosted >= 0 and not scopes.contains(hosted)
+        scopes.push(hosted)
+    if slotted >= 0 and not scopes.contains(slotted)
+        scopes.push(slotted)
+    if parted != -2 and not scopes.contains(parted)
+        scopes.push(parted)
+    for k in candidates(d, m, id, sheet, scopes)
         if sheet.rules[k].scope == mine
             if d.shadows > 0
                 and (host_rule(sheet.rules[k].selector) or slotted_rule(sheet.rules[k].selector) or part_rule(sheet.rules[k].selector))
@@ -2450,17 +2501,18 @@ fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, in
 pub fn pseudo_sheet(s Sheet, which str) Sheet
     ## Only the rules `s` files (whose media queries match, `select_size`).
     mut filed := [false for _ in 0..s.rules.len()]
-    for k in s.general
-        filed[k] = true
-    for key in s.by_id.keys()
-        for k in s.by_id[key]
+    for at in 0..s.idx.len()
+        for k in s.idx[at].general
             filed[k] = true
-    for key in s.by_class.keys()
-        for k in s.by_class[key]
-            filed[k] = true
-    for key in s.by_tag.keys()
-        for k in s.by_tag[key]
-            filed[k] = true
+        for key in s.idx[at].by_id.keys()
+            for k in s.idx[at].by_id[key]
+                filed[k] = true
+        for key in s.idx[at].by_class.keys()
+            for k in s.idx[at].by_class[key]
+                filed[k] = true
+        for key in s.idx[at].by_tag.keys()
+            for k in s.idx[at].by_tag[key]
+                filed[k] = true
     mut out := empty_sheet()
     out.layers = s.layers
     for k in 0..s.rules.len()
@@ -2769,10 +2821,10 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     assert_eq(cascade(d, ps[0], later)["display"], "block")
     stronger := parse(":is(.x) p \{ display: none } p \{ display: block }", 0)
     assert_eq(cascade(d, ps[0], stronger)["display"], "none")
-    assert(stronger.by_tag.contains("p"))
+    assert(stronger.idx[0].by_tag.contains("p"))
     keyed := parse(":is(h1, .a) \{ display: none }", 0)
-    assert(keyed.by_class.contains("a") and keyed.by_tag.contains("h1"))
-    assert_eq(keyed.general.len(), 0)
+    assert(keyed.idx[0].by_class.contains("a") and keyed.idx[0].by_tag.contains("h1"))
+    assert_eq(keyed.idx[0].general.len(), 0)
 
 @test fn css_media_queries_read_minified_calc_ranges_and_features()
     assert(media_matches("(min-width:640px)and (hover:hover)and (pointer:fine)", 1000))
@@ -2892,8 +2944,8 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
         "[data-mode] \{ color: red } .a \{ display: none } #i \{ font-style: italic } span \{ font-weight: bold } .zz \{ color: blue }",
         0,
     )
-    assert_eq(sheet.general.len(), 1)
-    assert(sheet.by_class.contains("a") and sheet.by_id.contains("i") and sheet.by_tag.contains("span"))
+    assert_eq(sheet.idx[0].general.len(), 1)
+    assert(sheet.idx[0].by_class.contains("a") and sheet.idx[0].by_id.contains("i") and sheet.idx[0].by_tag.contains("span"))
     d := html.parse("<span id=i data-mode=x class='q\na'>t</span>")
     got := cascade(d, d.first("span")?, sheet)
     assert_eq(got["color"], "red")
