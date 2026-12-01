@@ -189,6 +189,9 @@ struct Browser
     ## 0 while the window makes a load's first frame, else 1: lanes parse
     ## scripts only once it is out (`wait_gate`). Copies share it.
     gate Gate
+    ## 1 while the load waits for a script of its batch (`PartSink`): the
+    ## next one to come wakes the window. Copies share it.
+    wake Gate
     ## Whether the text cells wait to be laid out (`ready_cells`).
     cells_stale bool = false
 
@@ -596,7 +599,7 @@ fn fetch_many(wants List[Want], mut cj jar.Jar, perf ref Perf) List[Walked]
     queue.close()
     out := Mutex([not_fetched(w.url) for w in wants])
     nt := images.new_tally()
-    run_text_lanes(wants, queue, out, cj, nt, n.min(images.LANES))
+    run_text_lanes(wants, queue, out, cj, nt, n.min(images.LANES), none)
     got := out.get()
     tally(perf, "fetch.batches", 1)
     count_retries(perf, nt)
@@ -617,7 +620,7 @@ fn fetch_lanes(wants List[Want], cj jar.Jar, perf ref Perf) List[Walked]
     queue.close()
     out := Mutex([not_fetched(w.url) for w in wants])
     nt := images.new_tally()
-    run_text_lanes(wants, queue, out, cj, nt, n.min(images.LANES))
+    run_text_lanes(wants, queue, out, cj, nt, n.min(images.LANES), none)
     tally(perf, "fetch.batches", 1)
     count_retries(perf, nt)
     out.get()
@@ -647,11 +650,44 @@ fn run_text_lanes(
     cj jar.Jar,
     nt images.NetTally,
     lanes int,
+    sink PartSink?,
 )
     g := TaskGroup()
     for _ in 0..lanes
-        g.add(spawn text_lane(wants, queue, out, cj, nt))
+        g.add(spawn text_lane(wants, queue, out, cj, nt, sink))
     g.wait_all() else return
+
+## Where the lanes of a page's script batch hand each script once it is in
+## and parsed (`kind` 4, `Browser.got_scripts`), so the load can run it
+## before the batch's slowest parse ends (YouTube's 2 MB script parsed for
+## 0.8 s while the window had nothing to run).
+struct PartSink
+    serial int
+    done Mutex[List[Fetched]]
+    inbox app.Inbox
+    ## Set while the window waits for a script (`Browser.wake`): only then
+    ## does a part post an event; every event redraws the window, and
+    ## GitHub's 64 parts each posting one cost its first frame.
+    wake Gate?
+
+## Hands `got`, what the batch's want `url` got, to the window.
+fn PartSink.give(self, url str, got Walked)
+    cell := self.done
+    with cell as mut v
+        v.push(Fetched(
+            serial: self.serial,
+            kind: 4,
+            walked: [got],
+            urls: [url],
+            sizes: {},
+            bits: {},
+            retries: 0,
+        ))
+    if w := self.wake
+        if w.cell.load() == 0
+            return
+        w.cell.store(0)
+    self.inbox.post(app.external("fetched", ""))
 
 ## One text lane (a task): takes the next want's index from `queue`, sends
 ## it, and stores what came back at that index of `out`, until `queue` is
@@ -665,6 +701,7 @@ fn text_lane(
     out Mutex[List[Walked]],
     cj jar.Jar,
     nt images.NetTally,
+    sink PartSink?,
 )
     mut own := cj
     mut later := List[int]()
@@ -699,8 +736,13 @@ fn text_lane(
             got = file_walk(w.url)
         with out as mut results
             results[i] = got
-    for k in 0..later.len()
-        parsed_in_lane(wants[later[k]], kept[k])
+        if k := sink
+            if not later.contains(i)
+                k.give(w.url, got)
+    for j in 0..later.len()
+        parsed_in_lane(wants[later[j]], kept[j])
+        if k := sink
+            k.give(wants[later[j]].url, kept[j])
 
 ## Parses the script `w` asked for from what it got, `got`, into the
 ## process's parsed scripts (`vm.Preludes.script`), as Chromium parses a
@@ -768,6 +810,8 @@ struct BgJob
     ## bytes such a batch brought, decoded now instead of fetched.
     early bool = false
     raws Map[str, bytes] = {}
+    ## Scripts: the window's wake-up for each script as it comes (`PartSink`).
+    wake Gate? = none
 
 ## What a background fetch got: per want for scripts, and for pictures
 ## their sizes and decoded bitmaps (`images.prefetch_list`).
@@ -852,7 +896,7 @@ fn fetcher(jobs Channel[BgJob], done Mutex[List[Fetched]], inbox app.Inbox)
         if job.kind == 2 and job.urls.len() > 1
             font_lanes(job, done, inbox)
             continue
-        got := run_job(job)
+        got := if job.kind == 0 then script_job(job, done, inbox) else run_job(job)
         cell := done
         with cell as mut v
             v.push(got)
@@ -950,6 +994,36 @@ fn picture_lane(job BgJob, queue Channel[int], done Mutex[List[Fetched]], inbox 
         with cell as mut v
             v.push(got)
         inbox.post(app.external("fetched", ""))
+
+## The page's script batch (`kind` 0), each script handed to the window as
+## it is in (`PartSink`), then all of them in order.
+fn script_job(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox) Fetched
+    n := job.wants.len()
+    queue := Channel[int](n.max(1))
+    for k in 0..n
+        queue.send(k)
+    queue.close()
+    out := Mutex([not_fetched(w.url) for w in job.wants])
+    nt := images.new_tally()
+    if n > 0
+        run_text_lanes(
+            job.wants,
+            queue,
+            out,
+            job.cj,
+            nt,
+            n.min(images.LANES),
+            PartSink(serial: job.serial, done, inbox, wake: job.wake),
+        )
+    Fetched(
+        serial: job.serial,
+        kind: 0,
+        walked: out.get(),
+        urls: job.urls,
+        sizes: {},
+        bits: {},
+        retries: nt.retries(),
+    )
 
 ## Fetches what `job` asks for.
 fn run_job(job BgJob) Fetched
@@ -2265,6 +2339,14 @@ struct Loading
     pre_since int
     pre_got bool
     pre Map[str, Walked]
+    ## The engine started before the batch came whole (`early_start`):
+    ## the sources handed to it so far, by engine address, the scripts
+    ## of the batch that came since the last slice, and since when (ms
+    ## since 1970, 0 for not) the load waits for one (`jsdom.Session.blocked`).
+    early bool = false
+    fed Map[str, str] = {}
+    came List[str] = []
+    stalled int = 0
     ## The page's `<link rel=preload as=script>` batch (`send_preloads`):
     ## its serial, the addresses still on their way and what came.
     preload_serial int = 0
@@ -3537,6 +3619,7 @@ fn Browser.empty(url str, width int, height int) Browser
         pic_serial: 0,
         pixel_ms: 0,
         gate: Gate(cell: Atomic(1)),
+        wake: Gate(cell: Atomic(0)),
     )
     b
 
@@ -3938,6 +4021,10 @@ PRE_WAIT_MS := 30000
 ## to the background (`Background`), so they come while the first frame is
 ## laid out and drawn; `script_step` takes them.
 fn Browser.send_scripts(mut self)
+    self.ld.early = false
+    self.ld.fed = {}
+    self.ld.came = []
+    self.ld.stalled = 0
     if not self.bg.on
         return
     at := self.ld.at
@@ -3970,6 +4057,7 @@ fn Browser.send_scripts(mut self)
     self.ld.serial = self.bg.next()
     self.ld.pre_sent = true
     self.ld.pre_since = now
+    self.wake.cell.store(1)
     self.bg.scripts.send(BgJob(
         serial: self.ld.serial,
         kind: 0,
@@ -3977,6 +4065,7 @@ fn Browser.send_scripts(mut self)
         urls: [w.url for w in wants],
         from: at,
         cj: self.cj,
+        wake: self.wake,
     ))
 
 ## Fetches the page's linked sheets (`sheet_links`) in lanes of their own
@@ -4152,9 +4241,15 @@ fn inert(d html.Doc, id int) bool
 
 ## Whether the load waits for its scripts from the background.
 fn Browser.waiting(self) bool
+    if self.ld.stage == LOAD_RUN and self.ld.stalled > 0
+        ## The engine waits for a script of the batch (`feed_scripts`).
+        return self.ld.came.len() == 0
+            and not self.ld.pre_got
+            and time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
     self.ld.stage == LOAD_SCRIPTS
         and self.ld.pre_sent
         and not self.ld.pre_got
+        and (self.ld.pre.len() == 0 or not gate_open(self.gate))
         and time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
 
 ## Takes this load's scripts from the background if they came; the rest
@@ -4190,6 +4285,15 @@ fn Browser.got_fonts(mut self, f Fetched) bool
 
 ## Keeps `f` when it is this load's scripts; says whether it was.
 fn Browser.got_scripts(mut self, f Fetched) bool
+    if f.kind == 4
+        ## One script of the batch, in and parsed (`PartSink`).
+        if f.serial == 0 or f.serial != self.ld.serial
+            return false
+        if not self.ld.pre_got
+            for k in 0..f.urls.len().min(f.walked.len())
+                self.ld.pre[f.urls[k]] = f.walked[k]
+                self.ld.came.push(f.urls[k])
+        return true
     if f.kind == 0 and f.serial == self.ld.preload_serial and f.serial != 0
         ## The preloaded scripts: kept for the scripts the page inserts.
         self.ld.preload_serial = 0
@@ -4278,6 +4382,97 @@ fn Browser.fetch_step(mut self)
     if self.ld.paint
         self.first_paint()
 
+## The batch's scripts that came since the last call (`got_scripts`), as
+## `page_scripts` gives them, by engine address; with `first`, also the
+## page's scripts the batch never asked for (kept fresh, or not on the web).
+fn Browser.came_scripts(mut self, first bool) Map[str, str]
+    mut urls := [u for u in self.ld.came]
+    self.ld.came = []
+    if first
+        now := time.now_ms()
+        mut all := script_addresses(self.ld.d, self.ld.at)
+        all.extend(preload_addresses(self.ld.d, self.ld.at))
+        for u in all
+            if not web_url(u) or (self.cache.get(u) else continue).fresh_until > now
+                if not urls.contains(u)
+                    urls.push(u)
+    self.sources_of(urls)
+
+## The sources of the batch's `urls`, by engine address, as `page_scripts`
+## settles them against the cache and the jar.
+fn Browser.sources_of(mut self, urls List[str]) Map[str, str]
+    mut out := Map[str, str]()
+    if urls.len() == 0
+        return out
+    got := fetch_gots_with(
+        urls,
+        self.ld.at,
+        "no-cors script",
+        mut self.cj,
+        mut self.cache,
+        self.perf,
+        self.ld.pre,
+    )
+    for k in 0..urls.len()
+        if got[k].ok
+            out[script_url(urls[k])] = got[k].text
+    out
+
+## The batch's scripts still on their way, by engine address.
+fn Browser.batch_pending(self) Set[str]
+    mut out := Set[str]()
+    for u in script_addresses(self.ld.d, self.ld.at)
+        if web_url(u) and not self.ld.fed.contains(script_url(u))
+            out.add(script_url(u))
+    for u in preload_addresses(self.ld.d, self.ld.at)
+        if web_url(u) and not self.ld.fed.contains(script_url(u))
+            out.add(script_url(u))
+    out
+
+## Hands the engine the batch's scripts that came since the last slice;
+## once the whole batch is in, the modules they import that it lacked are
+## fetched (`prefetch_module_graph`) and the engine runs with what it has.
+fn Browser.feed_scripts(mut self, mut live jsdom.Session)
+    if self.ld.pre_sent and not self.ld.pre_got
+        self.collect()
+    if self.ld.came.len() > 0 and not self.ld.pre_got
+        more := self.came_scripts(false)
+        for k in more.keys()
+            self.ld.fed[k] = more[k]
+        live.add_sources(more)
+    if self.ld.pre_got or time.now_ms() - self.ld.pre_since >= PRE_WAIT_MS
+        ## The rest of the batch, then the imports nobody preloaded.
+        mut rest := List[str]()
+        for u in self.ld.pre.keys()
+            if not self.ld.fed.contains(script_url(u))
+                rest.push(u)
+        mut all := self.ld.fed
+        more := self.sources_of(rest)
+        for k in more.keys()
+            all[k] = more[k]
+        prefetch_module_graph(
+            self.ld.d,
+            self.ld.at,
+            mut all,
+            mut self.cj,
+            mut self.cache,
+            self.perf,
+            {},
+        )
+        mut add := Map[str, str]()
+        for k in all.keys()
+            if not self.ld.fed.contains(k)
+                add[k] = all[k]
+        live.add_sources(add)
+        live.hold_for(Set[str](), false)
+        self.ld.early = false
+        self.ld.fed = {}
+    if self.ld.stalled > 0
+        ## The wait is network time: the scripts' deadline moves on.
+        if self.ld.deadline > 0
+            self.ld.deadline += time.now_ms() - self.ld.stalled
+        self.ld.stalled = 0
+
 ## Fetches the scripts and modules of the page `fetch_step` parsed, side
 ## by side, and starts its engine; `load_run_step` runs the load. A page with no
 ## scripts is done here.
@@ -4285,9 +4480,27 @@ fn Browser.script_step(mut self)
     if self.ld.pre_sent and not self.ld.pre_got
         self.collect()
         if self.waiting()
+            self.wake.cell.store(1)
             return
     at := self.ld.at
-    scripts := page_scripts(self.ld.d, at, mut self.cj, mut self.cache, self.perf, self.ld.pre)
+    ## With part of the batch in and the first frame made, the engine
+    ## starts on what came; the rest is handed to it as it comes
+    ## (`feed_scripts`), and a script waits for its own source only.
+    self.ld.early = self.ld.pre_sent
+        and not self.ld.pre_got
+        and time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
+        and gate_open(self.gate)
+    if self.ld.pre_sent and not self.ld.pre_got and not self.ld.early
+        if time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
+            return
+    scripts := if self.ld.early then self.came_scripts(true) else page_scripts(
+        self.ld.d,
+        at,
+        mut self.cj,
+        mut self.cache,
+        self.perf,
+        self.ld.pre,
+    )
     ## A page with no scripts has nothing to run, and starting the engine
     ## costs about 0.2 s.
     if self.ld.d.all("script").len() == 0
@@ -4352,6 +4565,9 @@ fn Browser.script_step(mut self)
         self.ld.lay_key = ""
         self.ld.lay_casc = gfx.no_cascades()
         self.ld.lays = 0
+    if self.ld.early
+        self.ld.fed = scripts
+        live.hold_for(self.batch_pending(), true)
     self.ld.live = live
     spent(self.perf, "script.run", t_run)
     limit := script_ms()
@@ -4435,6 +4651,8 @@ fn Browser.serve_step(mut self)
 
 ## A slice of `load_run_step`.
 fn Browser.load_slice(mut self, mut live jsdom.Session)
+    if self.ld.early
+        self.feed_scripts(mut live)
     t0 := time.now_ms()
     slice := self.slice_ms()
     live.limit_time(self.ld.deadline)
@@ -4449,6 +4667,9 @@ fn Browser.load_slice(mut self, mut live jsdom.Session)
     live.limit_time(0)
     spent(self.perf, "script.run", t0)
     note_slice(self.perf, t0)
+    if live.blocked() and self.ld.stalled == 0
+        self.ld.stalled = time.now_ms()
+        self.wake.cell.store(1)
     self.ld.out.absorb(more)
     if more.changes > 0
         self.ld.changed = true
