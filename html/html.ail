@@ -3063,29 +3063,35 @@ pub fn Doc.attr(self, id int, name str) str?
     for k in 0..count
         if self.nodes[id].attrs[k].name == name
             return self.nodes[id].attrs[k].value
-    ## The slow path lowers `name` once, and only an attribute name of the
-    ## same length (parsed HTML names are lower case already).
+    ## The slow path compares names of the same length ignoring ASCII case,
+    ## byte by byte: no name is lowered unless one is not ASCII (a lowered
+    ## copy per call was 0.6% of reddit's load, from selector matching).
     n := name.byte_len()
-    mut lower := ""
     for k in 0..count
-        if self.nodes[id].attrs[k].name.byte_len() == n
-            if lower == ""
-                lower = name.to_lower()
-            ## The first and last characters turn most names away before
-            ## one is lowered (`data-*` names share their start).
-            if fold_eq(self.nodes[id].attrs[k].name, lower, n)
-                return self.nodes[id].attrs[k].value
+        if self.nodes[id].attrs[k].name.byte_len() == n and fold_eq(
+            self.nodes[id].attrs[k].name,
+            name,
+        )
+            return self.nodes[id].attrs[k].value
     none
 
-## Whether `a` lowered is `low`, both `n` bytes long.
-fn fold_eq(a str, low str, n int) bool
-    if n > 0 and a.len() == low.len()
-        last := a.len() - 1
-        if (a.char_at(last) else ' ').to_lower() != (low.char_at(last) else ' ')
+## Whether `a` and `b`, of one byte length, are equal lowered: by ASCII
+## byte, and through `to_lower` once either has a byte past ASCII.
+fn fold_eq(a str, b str) bool
+    x := a.to_bytes()
+    y := b.to_bytes()
+    for i in 0..x.len()
+        p := x[i]
+        q := y[i]
+        if p == q
+            continue
+        if p >= 128 or q >= 128
+            return a.to_lower() == b.to_lower()
+        lp := if p >= 65 and p <= 90 then p + 32 else p
+        lq := if q >= 65 and q <= 90 then q + 32 else q
+        if lp != lq
             return false
-        if (a.char_at(0) else ' ').to_lower() != (low.char_at(0) else ' ')
-            return false
-    a.to_lower() == low
+    true
 
 ## Whether attribute names `a` and `b` are equal ignoring ASCII case.
 fn same_name(a str, b str) bool
@@ -3525,6 +3531,19 @@ fn dump_node(d Doc, id int, depth int, mut out List[str])
     assert_eq((d.attr(svg, "viewBox") else ""), "0 0 2 2")
     d.remove_attr(svg, "viewbox")
     assert(d.attr(svg, "viewBox") == none)
+
+@test fn attr_finds_names_ignoring_ascii_case_only()
+    mut d := parse("<svg viewBox=\"0 0 1 1\" data-x=1></svg>")
+    svg := d.first("svg") else
+        assert(false)
+        return
+    assert_eq((d.attr(svg, "viewbox") else ""), "0 0 1 1")
+    assert_eq((d.attr(svg, "VIEWBOX") else ""), "0 0 1 1")
+    assert(d.attr(svg, "viewbix") == none)
+    assert(d.attr(svg, "data-y") == none)
+    d.set_attr(svg, "\u{c9}t\u{c9}", "v")
+    assert_eq((d.attr(svg, "\u{e9}t\u{e9}") else ""), "v")
+    assert(d.attr(svg, "\u{e9}x\u{e9}") == none)
 
 @test fn foreign_content_reads_cdata_and_empty_scripts()
     d := parse("<svg><desc><![CDATA[a<b]]></desc><script href=\"x.js\"/><rect/></svg><p>after</p>")

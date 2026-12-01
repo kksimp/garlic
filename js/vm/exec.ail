@@ -91,7 +91,7 @@ FI_FO := 6
 ## A code's row in `Vm.bc_meta`: where its parts start in the Vm's stores,
 ## its sizes and flags, read through `self` (a read through a `ref` is
 ## checked; one through `self` is not).
-META := 8
+META := 9
 M_START := 0
 M_KSTART := 1
 M_NSTART := 2
@@ -100,6 +100,7 @@ M_SSTART := 4
 M_NREGS := 5
 M_NPARAMS := 6
 M_FLAGS := 7
+M_NCLEAR := 8
 MF_ARGS := 1
 MF_ENV := 2
 MF_STRICT := 4
@@ -204,6 +205,7 @@ pub fn Vm.bc_install(mut self, code ref BCode)
     if code.strict
         flags += MF_STRICT
     self.bc_meta.push(flags)
+    self.bc_meta.push(code.nclear)
     self.bc_ops.extend(code.ops)
     self.bc_consts.extend(code.consts)
     self.bc_names.extend(code.names)
@@ -603,6 +605,18 @@ fn Vm.reg_args(mut self, at int, n int) List[Value]
     # and a list pushed to is copied again when returned.
     [self.lv_regs[at + i] for i in 0..n]
 
+## The running call's arguments from the `n`th on (`ARGUMENTS`, `REST`):
+## read from the caller's registers, or from `lv_args`.
+fn Vm.call_args(mut self, n int) List[Value]
+    if self.lv_argr >= 0
+        return if n < self.lv_argn then self.reg_args(
+            self.lv_argr + n,
+            self.lv_argn - n,
+        ) else List[Value]()
+    if n == 0
+        return self.lv_args
+    if n < self.lv_args.len() then self.lv_args[n..] else List[Value]()
+
 ## `a + b` past the number fast path.
 fn Vm.bc_add(mut self, a Value, b Value) Value ! Thrown
     match a
@@ -705,6 +719,7 @@ fn Vm.bc_run(
     self.lv_fobj = fobj
     if code.needs_args
         self.lv_args = args
+        self.lv_argr = -1
     r := self.bc_loop(base, self.lv_nf, self.lv_hs.len(), self.lv_cs) else err
         self.bc_leave(base, s_code, s_env, s_this, s_fobj)
         return err
@@ -747,10 +762,13 @@ fn Vm.bc_enter(
     np := self.bc_meta[m + M_NPARAMS]
     for i in 0..np
         self.lv_regs[nb + i] = if i < argc then self.lv_regs[f + 2 + i] else Value.Undef
-    for i in np..nregs
+    # The bindings' registers start undefined; temporaries are written
+    # before they are read.
+    for i in np..self.bc_meta[m + M_NCLEAR]
         self.lv_regs[nb + i] = Undef
     if flags.bit_and(MF_ARGS) != 0
-        self.lv_args = self.reg_args(f + 2, argc)
+        self.lv_argr = f + 2
+        self.lv_argn = argc
     mut new_this := this_arg
     if not construct and flags.bit_and(MF_STRICT) == 0
         match this_arg
@@ -974,6 +992,7 @@ fn Vm.bc_gen_run(mut self, g ref BcGen, mode str, value Value) Value ! Thrown
     self.lv_fobj = g.fobj
     if code.needs_args
         self.lv_args = g.args
+        self.lv_argr = -1
     ffloor := self.lv_nf
     hfloor := self.lv_hs.len()
     for h in g.hs
@@ -1122,19 +1141,24 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
     while true
         op := self.bc_ops[pc]
         match op
-            0 => pc += 1
+            0 =>
+                pc += 1
+                continue
             # MOVE d s
             1 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = self.lv_regs[base + self.bc_ops[pc + 2]]
                 pc += 3
+                continue
             # LOADK d k
             2 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = self.bc_consts[self.lv_ks + self.bc_ops[pc + 2]]
                 pc += 3
+                continue
             # LOADUNDEF d
             3 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = Undef
                 pc += 2
+                continue
             # GETREGC d r n
             4 =>
                 v := self.lv_regs[base + self.bc_ops[pc + 2]]
@@ -1149,6 +1173,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 e := env_up(self.lv_env, self.bc_ops[pc + 2])
                 self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(self.bc_ops[pc + 3])
                 pc += 4
+                continue
             # GETENVC d depth idx n
             6 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 2])
@@ -1164,6 +1189,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
                 e.vars.set_value_at(self.bc_ops[pc + 2], self.lv_regs[base + self.bc_ops[pc + 3]])
                 pc += 4
+                continue
             # SETENVC depth idx s n
             8 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
@@ -1185,6 +1211,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     t.vals[i] = self.lv_regs[base + self.bc_ops[pc + 3]]
                     e.vars.set_ready_at(i)
                 pc += 4
+                continue
             # GETNAME d n skip ic
             10 =>
                 name := self.bc_names[self.lv_ns + self.bc_ops[pc + 2]]
@@ -1253,6 +1280,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             14 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = self.lv_this
                 pc += 2
+                continue
             # THISARROW d
             15 =>
                 if v := self.this_value(self.lv_env)
@@ -1294,6 +1322,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                                 throwing = true
                 if hit
                     pc += 5
+                    continue
             # SETPROP o n s ic
             17 =>
                 bv := self.lv_regs[base + self.bc_ops[pc + 1]]
@@ -1425,13 +1454,13 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                         done = true
                 if done
                     pc += 4
-                else
-                    if v := self.binary(op_text(op), a, b)
-                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
-                        pc += 4
-                    else err
-                        self.lv_pending = err
-                        throwing = true
+                    continue
+                if v := self.binary(op_text(op), a, b)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 4
+                else err
+                    self.lv_pending = err
+                    throwing = true
             # BITAND, BITOR, BITXOR, SHL, SHR, USHR d a b
             93 | 94 | 95 | 96 | 97 | 98 =>
                 a := self.lv_regs[base + self.bc_ops[pc + 2]]
@@ -1451,13 +1480,13 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                 if done
                     pc += 4
-                else
-                    if v := self.binary(bit_text(op), a, b)
-                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
-                        pc += 4
-                    else err
-                        self.lv_pending = err
-                        throwing = true
+                    continue
+                if v := self.binary(bit_text(op), a, b)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                    pc += 4
+                else err
+                    self.lv_pending = err
+                    throwing = true
             # SEQ, SNE d a b
             29 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = if strict_eq(
@@ -1465,12 +1494,14 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     self.lv_regs[base + self.bc_ops[pc + 3]],
                 ) then self.v_true else self.v_false
                 pc += 4
+                continue
             30 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = if strict_eq(
                     self.lv_regs[base + self.bc_ops[pc + 2]],
                     self.lv_regs[base + self.bc_ops[pc + 3]],
                 ) then self.v_false else self.v_true
                 pc += 4
+                continue
             # BINOP d a b n
             33 =>
                 if v := self.binary(
@@ -1487,6 +1518,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             34 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = if not truthy(self.lv_regs[base + self.bc_ops[pc + 2]]) then self.v_true else self.v_false
                 pc += 3
+                continue
             # NEG, TONUM d s
             35 | 36 =>
                 v := self.lv_regs[base + self.bc_ops[pc + 2]]
@@ -1510,6 +1542,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             37 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = self.type_of_value(self.lv_regs[base + self.bc_ops[pc + 2]])
                 pc += 3
+                continue
             # UNOP d s n
             38 =>
                 if r := self.bc_unary(
@@ -1532,30 +1565,40 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                 if done
                     pc += 3
-                else
-                    if r := self.bc_step(v, op == 39)
-                        self.lv_regs[base + self.bc_ops[pc + 1]] = r
-                        pc += 3
-                    else err
-                        self.lv_pending = err
-                        throwing = true
+                    continue
+                if r := self.bc_step(v, op == 39)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = r
+                    pc += 3
+                else err
+                    self.lv_pending = err
+                    throwing = true
             # JMP to
-            41 => pc = self.lv_cs + self.bc_ops[pc + 1]
+            41 =>
+                pc = self.lv_cs + self.bc_ops[pc + 1]
+                continue
             # JT s to
-            42 => pc = if truthy(self.lv_regs[base + self.bc_ops[pc + 1]]) then self.lv_cs
-                + self.bc_ops[pc + 2] else pc
-                + 3
+            42 =>
+                pc = if truthy(self.lv_regs[base + self.bc_ops[pc + 1]]) then self.lv_cs
+                    + self.bc_ops[pc + 2] else pc
+                    + 3
+                continue
             # JF s to
-            43 => pc = if truthy(self.lv_regs[base + self.bc_ops[pc + 1]]) then pc
-                + 3 else self.lv_cs
-                + self.bc_ops[pc + 2]
+            43 =>
+                pc = if truthy(self.lv_regs[base + self.bc_ops[pc + 1]]) then pc
+                    + 3 else self.lv_cs
+                    + self.bc_ops[pc + 2]
+                continue
             # JNOTNULLISH s to
-            44 => pc = if is_nullish(self.lv_regs[base + self.bc_ops[pc + 1]]) then pc
-                + 3 else self.lv_cs
-                + self.bc_ops[pc + 2]
+            44 =>
+                pc = if is_nullish(self.lv_regs[base + self.bc_ops[pc + 1]]) then pc
+                    + 3 else self.lv_cs
+                    + self.bc_ops[pc + 2]
+                continue
             # JNOTUNDEF s to
-            45 => pc = if self.lv_regs[base + self.bc_ops[pc + 1]]
-                == Undef then pc + 3 else self.lv_cs + self.bc_ops[pc + 2]
+            45 =>
+                pc = if self.lv_regs[base + self.bc_ops[pc + 1]]
+                    == Undef then pc + 3 else self.lv_cs + self.bc_ops[pc + 2]
+                continue
             # CALL d f argc n
             46 =>
                 f := base + self.bc_ops[pc + 2]
@@ -1781,11 +1824,13 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             56 =>
                 self.lv_regs[base + self.bc_ops[pc + 1]] = self.bc_newarr()
                 pc += 2
+                continue
             # ARRPUSH a s
             57 =>
                 if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
                     o.elems.push(self.lv_regs[base + self.bc_ops[pc + 2]])
                 pc += 3
+                continue
             # ARRSPREAD a s
             58 =>
                 if o := obj_of(self.lv_regs[base + self.bc_ops[pc + 1]])
@@ -1843,6 +1888,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     if self.trace
                         self.cur_stmt = self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]]
                     pc += 2
+                    continue
                 else
                     if self.prof_on and self.step_count % DEADLINE_STEPS == 0
                         self.prof_sample()
@@ -1997,12 +2043,12 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     throwing = true
             # ARGUMENTS d
             78 =>
-                self.lv_regs[base + self.bc_ops[pc + 1]] = self.make_arguments(self.lv_args)
+                self.lv_regs[base + self.bc_ops[pc + 1]] = self.make_arguments(self.call_args(0))
                 pc += 2
             # REST d n
             79 =>
                 n := self.bc_ops[pc + 2]
-                tail := if n < self.lv_args.len() then self.lv_args[n..] else List[Value]()
+                tail := self.call_args(n)
                 self.lv_regs[base + self.bc_ops[pc + 1]] = self.array(move tail)
                 pc += 3
             # BINDPAT s p mode
@@ -2141,8 +2187,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                         throwing = true
                 if res == 1
                     pc += 5
+                    continue
                 elif res == 2
                     pc = self.lv_cs + self.bc_ops[pc + 4]
+                    continue
             # YIELD d s cont, AWAIT d s: suspend; only a resumable frame
             # at this run's floor has them.
             99 | 100 =>
@@ -2215,10 +2263,12 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     self.bc_template_fill(ic, self.bc_ops[pc + 3])
                 self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(self.bc_ic_holder[ic])
                 pc += 4
+                continue
             # ARRLIT d r n
             111 =>
                 self.bc_arrlit(base, pc)
                 pc += 4
+                continue
             # FLATTEN r
             106 =>
                 r := base + self.bc_ops[pc + 1]
@@ -2228,6 +2278,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                             self.lv_regs[r] = Str(rope_text(o))
                     Undef | Null | Bool | Num | Str | Big | Sym => _ := 0
                 pc += 2
+                continue
             _ =>
                 self.lv_pending = self.syntax_error("bad bytecode {op}")
                 throwing = true
@@ -2379,8 +2430,10 @@ fn Vm.fcall_enter(mut self, fv Value, f int, argc int, base int, ret_pc int, dst
                     self.lv_regs[nb + i] = unhole(lo.elems[i])
             if nc.needs_args
                 self.lv_args = dense_elems(lo)
+                self.lv_argr = -1
         elif nc.needs_args
             self.lv_args = []
+            self.lv_argr = -1
     # Inside, the depth is what the native's call gives (`native`).
     self.call_depth += NATIVE_DEPTH
     nb
