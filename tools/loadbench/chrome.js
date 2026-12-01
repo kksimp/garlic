@@ -19,7 +19,8 @@
 // Chromium at its best, against a cold Garlic), at Garlic's page area, 1000 x 626, and headful unless
 // LOADBENCH_HEADLESS=1 (headless Chromium says "HeadlessChrome" and gets bot walls;
 // loadbench.sh runs this under xvfb-run). The user agent is not changed.
-// With DETAIL_DIR, NAME.ROUND.requests.json gets every request: start, end, kind, method, url.
+// With DETAIL_DIR, NAME.ROUND.requests.json gets every request: start, end, kind, method, url;
+// with LOADBENCH_TRACE=1 too, NAME.ROUND.trace.json is Chromium's trace of the run.
 // Recorded network (tools/loadbench.sh --replay): with LOADBENCH_REPLAY=DIR every request is
 // answered from DIR/NAME/net/ (Garlic's GARLIC_RECORD format, images/replay.ail: by the SHA-256
 // of "METHOD URL\nBODY", else of "METHOD URL\n", else the first of the address's shape: `near`,
@@ -211,8 +212,14 @@ const fixedClock = t0 => `(() => {
       });
       page.on('requestfinished', done);
       page.on('requestfailed', q => { const e = reqs.get(q); if (e) e.failed = true; done(q); });
+      // LOADBENCH_TRACE=1 (with DETAIL_DIR): Chromium's own trace of the run, for
+      // tools/loadbench/timeline.py (it costs Chromium time: not for the table's numbers).
+      const tracing = process.env.LOADBENCH_TRACE === '1' && detail;
+      if (tracing) await browser.startTracing(page, { path: `${detail}/${name}.${row.round}.trace.json`,
+        categories: ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'v8', 'blink', 'loading', 'netlog', 'toplevel'] });
       try {
         t0 = Date.now();
+        row.t0 = t0;
         const resp = await page.goto(url, { waitUntil: 'load', timeout: cap });
         row.status = resp ? resp.status() : 0;
         let idle = false;
@@ -250,6 +257,7 @@ const fixedClock = t0 => `(() => {
         row.requests = m.requests; row.bytes = m.bytes; row.before = m.before;
         if (idle) row.quiet = Math.max(Math.round(last - t0), row.load || 0);
       } catch (e) { row.err = String(e).split('\n')[0].slice(0, 120); }
+      if (tracing) { try { await browser.stopTracing(); } catch (e) {} }
       // A body that never ends (a stream) is not kept.
       await Promise.race([Promise.all(keeping), new Promise(f => setTimeout(f, 10000))]);
       console.log(JSON.stringify(row));
