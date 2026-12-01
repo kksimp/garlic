@@ -107,11 +107,23 @@ fn Vm.json_value(mut self, mut r JsonReader, text str) Value ! Thrown
             r.pos += 1
         if r.pos >= r.cs.len() or not r.cs[r.pos].is_digit()
             return self.json_error(r, text)
+        mut whole := 0
+        digits := r.pos
         if r.cs[r.pos] == '0'
             r.pos += 1
         else
             while r.pos < r.cs.len() and r.cs[r.pos].is_digit()
+                if r.pos - digits < 15
+                    whole = whole * 10 + (r.cs[r.pos].code() - 48)
                 r.pos += 1
+        plain := r.pos - digits <= 15
+            and (r.pos >= r.cs.len() or r.cs[r.pos] != '.' and r.cs[r.pos] != 'e' and r.cs[r.pos] != 'E')
+        if plain
+            # An integer of up to 15 digits is exact as a float: no text to
+            # make and parse again.
+            if r.cs[start] == '-'
+                return if whole == 0 then Value.Num(-0.0) else Value.Num(-whole.to_float())
+            return self.num(whole.to_float())
         if r.pos < r.cs.len() and r.cs[r.pos] == '.'
             r.pos += 1
             if r.pos >= r.cs.len() or not r.cs[r.pos].is_digit()
@@ -127,19 +139,45 @@ fn Vm.json_value(mut self, mut r JsonReader, text str) Value ! Thrown
             while r.pos < r.cs.len() and r.cs[r.pos].is_digit()
                 r.pos += 1
         return Value.Num(string_to_number(r.cs[start..r.pos].join("")))
-    for word in ["true", "false", "null"]
-        wc := word.chars()
-        if r.pos + wc.len() <= r.cs.len() and r.cs[r.pos..r.pos + wc.len()] == wc
-            r.pos += wc.len()
-            return match word
-                "true" => self.vbool(true)
-                "false" => self.vbool(false)
-                _ => Value.Null
+    if json_word(mut r, "true")
+        return self.vbool(true)
+    if json_word(mut r, "false")
+        return self.vbool(false)
+    if json_word(mut r, "null")
+        return Value.Null
     self.json_error(r, text)
+
+## Whether `word` is next in the JSON text; it is read when so.
+fn json_word(mut r JsonReader, word str) bool
+    n := word.byte_len()
+    if r.pos + n > r.cs.len()
+        return false
+    mut i := 0
+    for c in word.chars()
+        if r.cs[r.pos + i] != c
+            return false
+        i += 1
+    r.pos += n
+    true
 
 fn Vm.json_string(mut self, mut r JsonReader, text str) str ! Thrown
     r.pos += 1
-    mut units_out := List[int]()
+    # Most strings have no escape: up to the closing quote in one piece,
+    # with no list of UTF-16 units to build and decode again.
+    mut k := r.pos
+    while k < r.cs.len()
+        c := r.cs[k]
+        if c == '"' or c == '\\' or c.code() < 0x20
+            break
+        k += 1
+    if k < r.cs.len() and r.cs[k] == '"'
+        piece := r.cs[r.pos..k].join("")
+        r.pos = k + 1
+        return piece
+    # With escapes: plain runs copied in pieces; `\u` units gathered until
+    # something else comes, so a surrogate pair written as two escapes joins.
+    mut parts := List[str]()
+    mut pending := List[int]()
     while true
         if r.pos >= r.cs.len()
             return throw_error("SyntaxError", "Unterminated string in JSON at position {r.pos}")
@@ -153,45 +191,59 @@ fn Vm.json_string(mut self, mut r JsonReader, text str) str ! Thrown
                 "Bad control character in string literal in JSON at position {r.pos}",
             )
         if c != '\\'
-            if c.code() >= 0x10000
-                units_out.extend(units("{c}"))
-            else
-                units_out.push(c.code())
-            r.pos += 1
+            mut e := r.pos + 1
+            while e < r.cs.len()
+                d := r.cs[e]
+                if d == '"' or d == '\\' or d.code() < 0x20
+                    break
+                e += 1
+            if pending.len() > 0
+                parts.push(from_units(pending))
+                pending = []
+            parts.push(r.cs[r.pos..e].join(""))
+            r.pos = e
             continue
         r.pos += 1
         if r.pos >= r.cs.len()
             return self.json_error(r, text)
         e := r.cs[r.pos]
         r.pos += 1
-        match e
-            '"' => units_out.push(34)
-            '\\' => units_out.push(92)
-            '/' => units_out.push(47)
-            'b' => units_out.push(8)
-            'f' => units_out.push(12)
-            'n' => units_out.push(10)
-            'r' => units_out.push(13)
-            't' => units_out.push(9)
-            'u' =>
-                mut v := 0
-                for _ in 0..4
-                    if r.pos >= r.cs.len()
-                        return self.json_error(r, text)
-                    d := r.cs[r.pos].to_digit(16) else return throw_error(
-                        "SyntaxError",
-                        "Bad Unicode escape in JSON at position {r.pos}",
-                    )
-                    v = v * 16 + d
-                    r.pos += 1
-                units_out.push(v)
-            _ =>
-                r.pos -= 1
-                return throw_error(
+        if e == 'u'
+            mut v := 0
+            for _ in 0..4
+                if r.pos >= r.cs.len()
+                    return self.json_error(r, text)
+                d := r.cs[r.pos].to_digit(16) else return throw_error(
                     "SyntaxError",
-                    "Bad escaped character in JSON at position {r.pos}",
+                    "Bad Unicode escape in JSON at position {r.pos}",
                 )
-    from_units(units_out)
+                v = v * 16 + d
+                r.pos += 1
+            pending.push(v)
+            continue
+        one := match e
+            '"' => "\""
+            '\\' => "\\"
+            '/' => "/"
+            'b' => "\u{8}"
+            'f' => "\u{c}"
+            'n' => "\n"
+            'r' => "\r"
+            't' => "\t"
+            _ => ""
+        if one == ""
+            r.pos -= 1
+            return throw_error(
+                "SyntaxError",
+                "Bad escaped character in JSON at position {r.pos}",
+            )
+        if pending.len() > 0
+            parts.push(from_units(pending))
+            pending = []
+        parts.push(one)
+    if pending.len() > 0
+        parts.push(from_units(pending))
+    parts.join("")
 
 ## The state of one JSON.stringify call (§25.5.2).
 struct Stringifier
@@ -273,7 +325,7 @@ fn Vm.serialize_into(
     match v
         Null => out.push("null")
         Bool(b) => out.push(if b then "true" else "false")
-        Str(s) => out.push(syntax.quote(s))
+        Str(s) => out.push(syntax.quote_json(s))
         Sym | Big | Undef => return false
         Num(n) => out.push(if is_finite(n) then syntax.number_to_string(n) else "null")
         Obj(o) =>
@@ -312,7 +364,7 @@ fn Vm.serialize_into(
                         out.push(",")
                     if st.gap != ""
                         out.push("\n{inner}")
-                    out.push(syntax.quote(k))
+                    out.push(syntax.quote_json(k))
                     out.push(sep)
                     wrote := self.serialize_into(mut st, mut out, v, k, pv) else err
                         busy.remove(o.id)
