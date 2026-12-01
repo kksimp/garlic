@@ -1533,7 +1533,7 @@ fn Browser.add_fonts(
     for j in 0..urls.len().min(got.len())
         rules := users.get(urls[j]) else continue
         f := faces[rules[0]]
-        name := "web:f{self.book.faces.len()}"
+        name := web_face_name(urls[j])
         k := if not got[j].ok then -1 else if t := tables.get(j) then self.book.add_web_tables(
             t,
             got[j].data,
@@ -1546,6 +1546,19 @@ fn Browser.add_fonts(
         self.book.remember(urls[j], k)
         for r in rules[1..rules.len()]
             self.book.reuse(k, faces[r].family)
+
+## The name a web face from address `url` is filed under (`web:u` and a
+## hash of the address): the same in every run, whatever order the fonts
+## came back in, so a boxes dump names it the same.
+fn web_face_name(url str) str
+    mut h := 2166136261
+    for c in url.chars()
+        h = (h.bit_xor(c.code() % 4294967296) * 16777619) % 4294967296
+    "web:u{h}"
+
+@test fn web_face_names_follow_the_address()
+    assert_eq(web_face_name("https://a.test/f.woff2"), web_face_name("https://a.test/f.woff2"))
+    assert(web_face_name("https://a.test/f.woff2") != web_face_name("https://a.test/g.woff2"))
 
 ## The indices of `faces` in the order to fetch them, as far as
 ## `MAX_WEB_FONTS` allows: a browser loads only the faces its text uses
@@ -1774,6 +1787,7 @@ fn sheet_with_imports(
     mut parsed Map[str, css.Sheet],
 ) css.Sheet
     mut all := css.parse("", 0)
+    mut imported := false
     if depth < MAX_IMPORT_DEPTH
         for imp in leading_imports(text)
             u := page.resolve(at, imp.href)
@@ -1782,6 +1796,7 @@ fn sheet_with_imports(
                 continue
             seen.add(u)
             got := memo.get(u) else fetch_sheet(u, from, mut cj, mut cache, perf)
+            imported = true
             css.append(mut all, sheet_with_imports(
                 got,
                 u,
@@ -1802,6 +1817,10 @@ fn sheet_with_imports(
         t0 := time.now_ms()
         parsed[key] = css.parse_in(absolute_urls(text, at), 0, media)
         spent(perf, "css.parse", t0)
+    ## Without imports the parsed sheet is the answer: appending it to an
+    ## empty one gave the same sheet at the cost of a copy of every rule.
+    if not imported
+        return parsed[key]
     css.append(mut all, parsed[key])
     all
 
@@ -2488,6 +2507,7 @@ fn Serving.turn(
     elif self.mods.len() > 0 and self.in_flight("m {self.mods[0]}")
         self.wait_wire(perf)
         return
+    self.replay_in_order(perf)
     pick := self.ready_ask()
     ## The batch is network waiting too: it moves the scripts' deadline on.
     t_ahead := time.now_ms()
@@ -2608,11 +2628,16 @@ fn Serving.turn(
         ## short wait, so the window keeps its frames.
         self.wait_wire(perf)
         return
+    elif live.load_waits()
+        ## Inserted scripts the page never got: `load` waits no more.
+        more = live.finish_load(mut d, true)
     else
         self.done = true
         return
     self.take(more)
     if self.work >= MAX_REPLIES
+        if live.load_waits()
+            self.take(live.finish_load(mut d, true))
         self.done = true
 
 ## Adds what the engine reported in `more` to the serving: its output, and
@@ -2808,9 +2833,23 @@ fn Serving.wait_wire(mut self, perf ref Perf)
     spent(perf, "fetch.replies", t0)
     self.waited += time.now_ms() - t0
 
+## A replayed load answers its asks in the order asked, each once its reply
+## is back, so the page's timers and steps repeat from run to run
+## (`tools/jsbench.sh`); a live load takes them as they come.
+fn Serving.replay_in_order(mut self, perf ref Perf)
+    if images.replay_dir() == ""
+        return
+    while self.asks.len() > 0 and self.flying > 0
+        id := self.asks[0].id
+        if self.arrived.contains(id) or not self.sent.contains(id)
+            return
+        self.wait_wire(perf)
+
 ## The ask to answer next: the first, in the order asked, whose reply came
 ## or that the lanes do not carry; -1 when every ask is still on its way.
 fn Serving.ready_ask(self) int
+    if images.replay_dir() != ""
+        return if self.asks.len() > 0 then 0 else -1
     for k in 0..self.asks.len()
         id := self.asks[k].id
         if self.arrived.contains(id) or not self.sent.contains(id)
@@ -4193,12 +4232,13 @@ fn Browser.load_slice(mut self, mut live jsdom.Session)
     self.ld.out.absorb(more)
     if more.changes > 0
         self.ld.changed = true
-    ## Once the `load` event fired (`load_some` stops there): with scripts
-    ## or modules the page inserted still to come, they come before its
-    ## timers (`skip_load_timers`), as Chromium's `load` waits for them;
-    ## with none, the scripts are in, whatever its timers do next.
+    ## Once the document's scripts ran (`load_some` stops at the `load`
+    ## event): with scripts the page inserted still to come, `load` waits
+    ## for them (`load_waits`) and serving runs them first; with modules to
+    ## come, they also come before the load's timers (`skip_load_timers`);
+    ## with neither, the scripts are in, whatever its timers do next.
     if live.scripts_ran()
-        if self.ld.out.missing.len() > 0 or self.ld.out.mods.len() > 0
+        if live.load_waits() or self.ld.out.mods.len() > 0
             live.skip_load_timers()
         else
             note_late(self.perf, "scripts.in.ms")
@@ -4241,7 +4281,13 @@ fn Browser.serve_slice(mut self, mut live jsdom.Session)
     ## The page as its scripts left it is laid out for them; when that
     ## makes IntersectionObserver report (a feed's next page, a lazy
     ## picture), the reports run and what they ask for is answered too.
-    if self.lay_for_scripts(mut live, self.ld.serving.done)
+    ## Not while scripts or modules the page inserted wait: they run first,
+    ## as the load's timers wait for them (`Serving.late_budget`), and the
+    ## reports' timers after them (YouTube's 100 ms took 1.2 s before its
+    ## next two scripts). The window's frame of reports below is not held:
+    ## YouTube then ran 0.5M more statements.
+    owed := self.ld.serving.wanted.len() > 0 or self.ld.serving.mods.len() > 0
+    if self.lay_for_scripts(mut live, self.ld.serving.done) and not owed
         live.limit_time(self.ld.script_deadline())
         more := live.idle(mut self.ld.d, 100.0)
         live.limit_time(0)
@@ -6034,8 +6080,8 @@ fn Gui.mark_fresh(mut self)
             self.fresh.add(src)
 
 ## Gives the host the web font text operation `op` is drawn in, once: its
-## face rebuilt as an sfnt file, under the id after `web:` (`fN`, or
-## `fN@WEIGHT` for a variable face at a weight), so the window draws the
+## face rebuilt as an sfnt file, under the id after `web:` (`uHASH`, or
+## `uHASH@WEIGHT` for a variable face at a weight, `web_face_name`), so the window draws the
 ## face the text was measured in rather than `sans`.
 fn Gui.mark_font(mut self, op draw.Op)
     match op
@@ -8427,6 +8473,10 @@ fn main() !
     g := TaskGroup()
     for slot in pool.slots
         g.add(spawn worker_task(slot, pool.free, inbox, not headless))
+    ## Parses the scripts parsed lazily again with their function bodies,
+    ## off the page's thread (`vm.Preludes.run_whole`).
+    whole := TaskGroup()
+    whole.add(spawn whole_task(pool.preludes))
     ## The lanes that answer the page's requests (`Wire`); at the end a
     ## request still on its way is cancelled.
     wire := new_wire()
@@ -8440,7 +8490,16 @@ fn main() !
     lanes.wait_all() else
         print("garlic: a request lane trapped")
     pool.shutdown()
+    pool.preludes.close_whole()
+    whole.cancel()
+    whole.wait_all() else
+        print("garlic: the script parse task trapped")
     g.wait_all()?
+
+## The task of `vm.Preludes.run_whole` (a local function, which `spawn`
+## needs natively).
+fn whole_task(p vm.Preludes)
+    p.run_whole()
 
 ## The flags that print and exit instead of opening the window.
 HEADLESS := [
@@ -10510,13 +10569,47 @@ fn flat(s gfx.Scene) List[str]
     assert_eq(b.net_log.len(), 2)
     assert(b.net_log[1].ends_with("no-such-script.js (script, failed)"))
 
+@test fn a_port_sent_to_a_worker_carries_messages_both_ways()
+    ## As Chromium runs it: the worker answers on the port it was sent, and
+    ## a message posted before the transfer waits for it there.
+    page := [
+        "<script>",
+        "var src = \"onmessage = function (e) \{ var p = e.ports[0]; p.onmessage = function (m) \{ p.postMessage('echo ' + m.data); }; p.postMessage('hi ' + (e.data.p === p) + ' ' + e.ports.length + ' ' + e.data.n); };\";\n",
+        "var w = new Worker(URL.createObjectURL(new Blob([src])));\n",
+        "var ch = new MessageChannel(), log = [];\n",
+        "ch.port1.onmessage = function (e) \{\n",
+        "  log.push(e.data);\n",
+        "  if (log.length === 1) ch.port1.postMessage(\"x\");\n",
+        "  else console.log(log.join(\" | \"));\n",
+        "};\n",
+        "ch.port1.postMessage(\"early\");\n",
+        "w.postMessage(\{ n: 7, p: ch.port2 }, [ch.port2]);\n",
+        "</script>",
+    ].join("")
+    inbox := app.new_inbox()
+    pool := jsdom.new_pool(inbox, false, 1)
+    g := TaskGroup()
+    for slot in pool.slots
+        g.add(spawn worker_task(slot, pool.free, inbox, false))
+    mut d := html.parse(page)
+    mut s := jsdom.start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+    mut said := s.1.console
+    mut tries := 0
+    while said.len() < 2 and tries < 500
+        said.extend(s.0.workers_poll(mut d, 100.0).console)
+        time.sleep_ms(10)
+        tries += 1
+    pool.shutdown()
+    g.wait_all() else return
+    assert_eq(said, ["hi true 1 7 | echo early", "hi true 1 7 | echo early | echo x"])
+
 @test fn an_inserted_script_runs_before_the_load_timers_it_beats()
     ## The script a page inserts comes back before its 300 ms timer is due,
     ## as in a browser: the load's timers wait for it instead of running a
-    ## second of virtual time first. (Chromium also holds `load` for the
-    ## inserted script, "late load timer"; Garlic fires it first.)
+    ## second of virtual time first, and `load` waits for it (HTML
+    ## §4.12.1.1), as in Chromium.
     b := Browser.new("{testdata()}/late-order.html", 80, 12)
-    assert(b.pg.text().contains("late timer"))
+    assert(b.pg.text().contains("order: late load timer"))
 
 @test fn boxes_dump_names_each_element_by_its_tag_path()
     d := html.parse("<div></div><p>a</p><div><span>b</span><span>c</span></div>")

@@ -45,6 +45,9 @@
 # AIL_APP_HOST (a built GTK host), LOADBENCH_ROUNDS (3), LOADBENCH_TIMEOUT (25 s a run; a
 # site that times out is not run again). The table is also written as LOADBENCH_OUT/summary.json;
 # tools/loadbench/spread.py OUT1 OUT2 ... prints the run-to-run spread of several runs.
+# Where the load time goes: LOADBENCH_THREADS=1 (Garlic's threads' CPU every 20 ms) and
+# LOADBENCH_TRACE=1 (Chromium's trace), then tools/loadbench/timeline.py OUT NAME...; both
+# cost their browser time, so such a run is for the breakdown, not the table.
 # LOADBENCH_OUT must be where files can be made executable. Needs xvfb-run, GTK 3 headers (or
 # AIL_APP_HOST), node with playwright and python3. About 12 minutes for the 16 reference sites.
 set -u
@@ -138,6 +141,8 @@ for line in open(sys.argv[1]):
     esac
     env "${genv[@]}" AIL_HOST_DEBUG="$out/host.fifo" AIL_APP_HOST="$host" setsid nice -n "$nice_by" timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --noisy --timings "$url" > "$f" 2>&1 < /dev/null &
     local pid=$!
+    # LOADBENCH_THREADS=1: each thread's CPU time every 20 ms in RUN.threads (timeline.py).
+    [ "${LOADBENCH_THREADS:-0}" = 1 ] && python3 "$here/loadbench/threads.py" "$pid" "$(basename "$bin")" "$f.threads" &
     local hwm=0 g h cpu=0 c
     for i in $(seq 1 $((cap * 10))); do
         sleep 0.1

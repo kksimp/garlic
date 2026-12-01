@@ -57,7 +57,7 @@ LOAD_KINDS = {"document", "stylesheet", "script", "image", "font", "media"}
 KIND_SHORT = {"image": "img", "stylesheet": "css", "script": "js", "font": "font", "document": "frame", "media": "media"}
 
 REPLAY = re.compile(r"replay: (\d{10,}) (miss \S+|\S+ \d+ \d+) (https?://[^\s]+?)(?=replay:|timings:|net:|\s|$)")
-PICTURE = re.compile(r"timings: picture\.in (\d+) (https?://[^\s]+?)(?=replay:|timings:|net:|\s|$)")
+PICTURE = re.compile(r"timings: picture\.in (\d+) ((?:https?|data):[^\s]+?)(?=replay:|timings:|net:|\s|$)")
 
 def norm(u):
     """An address as both browsers' logs compare it: no fragment, an empty path as `/`."""
@@ -139,10 +139,14 @@ def like_for_like(out, name, crows, gs):
         if s_in is None:
             continue
         raw = max(s_in, gs["pictures.in.ms"].get(r, 0))
-        mine = [u for u in pics if u not in c_before]
+        # A `data:` picture is no request in Chromium's log: it is waited for as the load event
+        # would wait for it only when it was in by scripts.in.ms; one a script put in after that
+        # (x.com's landing pictures) is Garlic's only, as a picture Chromium never asked for is.
+        shared = {u for u in pics if u in c_before or (u.startswith("data:") and pics[u] <= s_in)}
+        mine = [u for u in pics if u not in shared]
         g_only.append(len(mine))
         if mine:
-            g_loads.append(max([s_in] + [t for u, t in pics.items() if u in c_before]))
+            g_loads.append(max([s_in] + [t for u, t in pics.items() if u in shared]))
         else:
             g_loads.append(raw)
     return {"c_load": med(c_loads), "g_load": med(g_loads), "far": med(c_only["img"]),
