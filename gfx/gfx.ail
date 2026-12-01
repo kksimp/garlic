@@ -2649,6 +2649,10 @@ struct Ctx
     ## (CSS Sizing 3 §5: out-of-flow boxes do not contribute).
     measuring int
     out_of_flow List[int]
+    ## While a width is measured: the operation ranges of boxes with a
+    ## negative right margin, and the right edge each adds to the measure
+    ## (`Ctx.extent` reads what they draw no further).
+    caps List[Cap]
     ## Where the next block's border edge must start at the earliest: the
     ## bottom of the floats it clears (`clear`), or -1.
     clear_y float
@@ -6805,6 +6809,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     self.floats = []
     self.deferred = []
     oof0 := self.out_of_flow.len()
+    caps0 := self.caps.len()
     self.measuring += 1
     self.measures += 1
     measured0 := self.measured
@@ -6834,8 +6839,19 @@ fn Ctx.extent(mut self, id int, st St, col float) float
         r += 2
     while self.out_of_flow.len() > oof0
         self.out_of_flow.pop()
+    ## Each operation's cap from the boxes with a negative right margin.
+    mut capped := List[float]()
+    if self.caps.len() > caps0
+        capped = [1.0e12 for _ in o0..self.ops.len()]
+        for c in caps0..self.caps.len()
+            for k in self.caps[c].o0..self.caps[c].o1.min(self.ops.len())
+                if k >= o0
+                    capped[k - o0] = fmin(capped[k - o0], self.caps[c].at)
+        while self.caps.len() > caps0
+            self.caps.pop()
     for k in o0..self.ops.len()
-        cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
+        cut0 := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
+        cut := if capped.len() > 0 then fmin(cut0, capped[k - o0]) else cut0
         ## An out-of-flow box's clips open and close inside its range.
         if skip.contains(k)
             continue
@@ -7735,10 +7751,15 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.reach = fmax(outer_reach, fmin(self.reach, left + border_w + bx.mr))
     if framed
         inner := fmax(self.reach, self.ops_right(o_start))
-        self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
+        mut own := if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0
         if set_w != none
             ## Its used width (`max-width` capped it) with its right margin.
-            self.reach = fmax(self.reach, left + border_w + bx.mr)
+            own = fmax(own, left + border_w + bx.mr)
+        self.reach = fmax(outer_reach, own)
+        if bx.mr < 0.0
+            ## A negative right margin pulls the box's margin edge in over
+            ## what it draws: that edge is what it adds to the measure.
+            self.caps.push(Cap(o0: o_start, o1: self.ops.len(), at: own))
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -8593,7 +8614,9 @@ fn Ctx.item_min_width(mut self, it int, st St, w float) float
 ## wide (CSS Flexbox 1 §9.2).
 fn Ctx.item_content(mut self, it int, st St, ib Bx) float
     mc := self.max_content(it, st)
-    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 then 0.5 else 0.0)
+    ## Half a pixel of slack for measured text; a whole-pixel measure is of
+    ## boxes and pictures, which take none (wikipedia's 32 px menu button).
+    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 and mc != mc.round() then 0.5 else 0.0)
 
 ## A row flex container (CSS Flexbox 1 §9, one pass): each item's base size
 ## is its `flex-basis`, else its width, else its content; lines break when
@@ -9142,6 +9165,12 @@ TRACK_AUTO := 2
 MIN_TRACK := 2.0e9
 ## The most tracks a `repeat()` makes, and the most rows an item spans.
 MAX_TRACKS := 1000
+
+## A range of operations measured no further right than `at` (`Ctx.caps`).
+struct Cap
+    o0 int
+    o1 int
+    at float
 
 ## One column track of a grid template: a fixed width, a share of the free
 ## space (`fr`), or sized by its content (`auto`, `min-content`,
@@ -11083,6 +11112,7 @@ fn new_ctx(
         capping: {},
         measuring: 0,
         out_of_flow: [],
+        caps: [],
         clear_y: -1.0,
         adjoining: false,
         deferred: [],
@@ -13409,3 +13439,12 @@ fn Styler.font_px(mut self, cx ref Ctx, id int) float
     s.d.append(host, banner)
     s.changed(true)
     assert(s.computed(banner, "div").get("display") == "none")
+
+@test fn a_negative_right_margin_and_a_whole_pixel_box_measure_as_chromium()
+    ## Wikipedia's menu button: a 32 px box in a block with -6 px side
+    ## margins adds 20 px to a shrink-to-fit width, and a flex item holding
+    ## only boxes takes no text slack.
+    floated := "<body style='margin:0'><div id=want style='float:left'><div style='margin:0 -6px'><span style='display:inline-block;width:32px;height:32px'></span></div></div></body>"
+    assert_eq(box_with_id(floated, 400.0, "want")[2], 20.0)
+    item := "<body style='margin:0'><div style='display:flex'><nav id=want><span style='display:inline-block;width:32px;height:32px'></span></nav></div></body>"
+    assert_eq(box_with_id(item, 400.0, "want")[2], 32.0)
