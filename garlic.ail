@@ -2685,15 +2685,20 @@ fn Serving.send_asks(mut self, at str, cj jar.Jar, cache Map[str, Cached])
         key := "m {m}"
         if self.keys_sent.contains(key) or self.ahead.contains(key) or not web_url(u)
             continue
-        self.send_keyed(wire, key, Want(
-            url: u,
-            from: at,
-            cond: cors_headers(at, u),
-            creds: origin_of(at) == origin_of(u),
-            meta: "cors script",
-            parse: self.parse,
-            module: true,
-        ), cj)
+        self.send_keyed(
+            wire,
+            key,
+            Want(
+                url: u,
+                from: at,
+                cond: cors_headers(at, u),
+                creds: origin_of(at) == origin_of(u),
+                meta: "cors script",
+                parse: self.parse,
+                module: true,
+            ),
+            cj,
+        )
     for ask in self.asks
         if self.sent.contains(ask.id) or not web_url(ask.url)
             continue
@@ -3724,7 +3729,13 @@ fn Browser.send_preloads(mut self, sent Set[str], now int)
         if h := self.cache.get(u)
             if h.fresh_until > now
                 continue
-        wants.push(Want(url: u, from: self.ld.at, cond: {}, parse: self.workers.preludes, gate: self.gate))
+        wants.push(Want(
+            url: u,
+            from: self.ld.at,
+            cond: {},
+            parse: self.workers.preludes,
+            gate: self.gate,
+        ))
     if wants.len() == 0
         return
     self.ld.preload_serial = self.bg.next()
@@ -3759,7 +3770,10 @@ fn Browser.send_early_pictures(mut self)
         if images.lazy_img(d, id) or inert(d, id)
             continue
         at := images.picture_key(d, id, base, self.sizes) else continue
-        if not web_url(at) or self.sizes.contains(at) or self.pic_flying.contains(at) or not seen.add(at)
+        if not web_url(at)
+            or self.sizes.contains(at)
+            or self.pic_flying.contains(at)
+            or not seen.add(at)
             continue
         urls.push(at)
     if urls.len() == 0
@@ -5659,7 +5673,7 @@ fn Gui.got_pictures(mut self, f Fetched) bool
     if f.bits.len() > 0 and known > 0
         ## A picture that came before the first frame is drawn with it
         ## (`Garlic.update` notes it then).
-        if self.b.perf.framed
+        if self.b.perf.framed or not self.b.loading()
             note_late(self.b.perf, "first.picture.ms")
             ## The last batch before the load's end: `pictures.in.ms`.
             note_last(self.b.perf, "pictures.in.ms")
@@ -7448,7 +7462,8 @@ impl app.App for Garlic
                         from: self.g.b.url,
                         cj: self.g.b.cj,
                     ))
-                self.g.icon = if at != "" and (if bm := self.icons.get(at) then bm.w > 0 else false) then at else ""
+                self.g.icon = if at != ""
+                    and (if bm := self.icons.get(at) then bm.w > 0 else false) then at else ""
             else
                 self.g.icon = favicon.fetch(
                     self.g.b.doc,
@@ -11111,6 +11126,44 @@ fn pic_box(op draw.Op) List[float]
         assert_eq(a.g.b.sizes["file://{dir}/gray8.png"], [37, 29])
         assert_eq(a.g.b.stamp - before, case.1)
         assert(a.g.b.perf.counts.contains("first.picture.ms"))
+
+@test fn early_pictures_are_the_documents_eager_images_in_order()
+    mut b := Browser.empty("https://a.test/p", 100, 32)
+    b.bg = new_background()
+    b.lazy_pics = true
+    b.url = "https://a.test/p"
+    b.ld.at = b.url
+    b.ld.d = html.parse("<img src=a.png><img src=b.png loading=lazy><noscript><img src=c.png></noscript><template><img src=d.png></template><img src=a.png><img src=\"data:image/png;base64,AA\"><img src=e.png>")
+    b.send_early_pictures()
+    job := b.bg.pictures.try_recv() else
+        assert(false)
+        return
+    assert_eq(job.urls, ["https://a.test/a.png", "https://a.test/e.png"])
+    assert(job.early)
+    assert(b.pic_flying.contains("https://a.test/e.png"))
+    ## Asked for once: a second scan finds them on their way.
+    b.send_early_pictures()
+    if _ := b.bg.pictures.try_recv()
+        assert(false)
+
+@test fn preloaded_scripts_go_in_a_batch_of_their_own()
+    mut b := Browser.empty("https://a.test/p", 100, 32)
+    b.bg = new_background()
+    b.url = "https://a.test/p"
+    b.ld.at = b.url
+    b.ld.d = html.parse("<link rel=preload as=script href=/late.js><link rel=preload as=script href=/x.js crossorigin><link rel=preload as=style href=/s.css><script src=/main.js></script><link rel=preload as=script href=/main.js>")
+    b.send_scripts()
+    ## The preloads first, in a batch the parser's scripts do not wait for.
+    pre := b.bg.scripts.try_recv() else
+        assert(false)
+        return
+    main := b.bg.scripts.try_recv() else
+        assert(false)
+        return
+    assert_eq(pre.urls, ["https://a.test/late.js"])
+    assert_eq(pre.serial, b.ld.preload_serial)
+    assert_eq(main.urls, ["https://a.test/main.js"])
+    assert(b.ld.preload_wait.contains("https://a.test/late.js"))
 
 @test fn script_requests_fetched_ahead_answer_as_sent_alone()
     ask := jsdom.Ask(
