@@ -130,7 +130,8 @@ way the editor's screen does (ADR 0181).
   fetch), `hops` (documents the page went on to by itself; the first
   frame, script and picture marks are the last document's), `scripts.in.ms`
   (the document's scripts and `load` handlers ran and no script or module
-  they inserted waits), `first.picture.ms`, `pictures.in.ms` and
+  script they inserted waits; a module only `import()` asked for does
+  not hold it, as it does not hold Chromium's `load`), `first.picture.ms`, `pictures.in.ms` and
   `load.complete.ms` (window only: from the start of the load to the first
   and to the last batch of pictures the window took before the load's end,
   and to the step that found the load done and no picture near the window
@@ -464,8 +465,11 @@ way the editor's screen does (ADR 0181).
 - **Style sharing across layouts**: the page's sheet (linked sheets plus
   `<style>` rules, all indexed) is built once per style version: the linked
   sheets' generation and a hash of every `<style>` element's `media`, text
-  and script-inserted rules. A layout picks the rules for its window size
-  in place (`css.select_size`, no rule copied). Each layout first
+  and script-inserted rules. A new style version parses only the sources
+  whose contents are new (`css.ParseKeep`, shared by the window, the
+  layouts for the load's scripts and their `getComputedStyle`): Reddit's
+  six builds parsed 1.4 s of rules, now about 0.6 s. A layout picks the
+  rules for its window size in place (`css.select_size`, no rule copied). Each layout first
   `css.prepare`s the document once: per element its id, class list,
   element-sibling positions and a 2 x 64-bit ancestor filter (Blink's Bloom
   filter); a rule whose selector needs an ancestor type, id or class the

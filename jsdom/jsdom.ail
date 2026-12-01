@@ -612,137 +612,192 @@ enum Clause
 ## ... from "m"`; not `import("m")` or `import.meta`. Comments, strings,
 ## template literals and regular expressions are skipped; a `/` is taken as
 ## a regular expression where the previous token can't end an operand.
+## The scan reads UTF-8 bytes and makes no string per word: GitHub's 5 MB
+## of modules cost the window's thread up to 300 ms as characters.
 pub fn import_specifiers(source str) List[str]
-    cs := source.chars()
+    cs := source.to_bytes()
     n := cs.len()
     mut out := List[str]()
     mut i := 0
-    ## The last character of the previous token (' ' at the start, 'a' for a
-    ## word), for telling a regular expression from a division.
-    mut prev := ' '
+    ## The last byte of the previous token (' ' at the start, 'a' for a
+    ## word, 'f' for a word a specifier may follow), for telling a regular
+    ## expression from a division.
+    mut prev := B_SPACE
     mut clause := Clause.Free
     while i < n
         c := cs[i]
-        if c == '/' and i + 1 < n and cs[i + 1] == '/'
-            while i < n and cs[i] != '\n'
+        if c == B_SLASH and i + 1 < n and cs[i + 1] == B_SLASH
+            while i < n and cs[i] != B_NL
                 i += 1
             continue
-        if c == '/' and i + 1 < n and cs[i + 1] == '*'
+        if c == B_SLASH and i + 1 < n and cs[i + 1] == B_STAR
             i = comment_after(cs, i + 2)
             continue
-        if c == '"' or c == '\''
+        if c == B_DQ or c == B_SQ
             end := quote_end(cs, i)
             ## `from "m"` ends a clause; a bare string ends it too.
-            if clause != Clause.Free and prev == 'f' and end < n
-                out.push(cs[i + 1..end].join(""))
+            if clause != Clause.Free and prev == B_F and end < n
+                out.push(cs[i + 1..end].to_str() else "")
             clause = Clause.Free
             i = end + 1
-            prev = '"'
+            prev = B_DQ
             continue
-        if c == '`'
+        if c == B_BQ
             i = quote_end(cs, i) + 1
-            prev = '"'
+            prev = B_DQ
             clause = Clause.Free
             continue
-        if c == '/' and regex_can_start(prev)
+        if c == B_SLASH and regex_can_start(prev)
             i = regex_end(cs, i) + 1
-            prev = '"'
+            prev = B_DQ
             continue
-        if c.is_alpha() or c == '_' or c == '$'
+        if word_start(c)
             mut j := i
-            while j < n and (cs[j].is_alnum() or cs[j] == '_' or cs[j] == '$')
+            while j < n and word_part(cs[j])
                 j += 1
-            word := cs[i..j].join("")
             after := next_token(cs, j)
-            mut mark := 'a'
-            if prev != '.' and word == "import"
-                if after == '"' or after == '\''
+            mut mark := B_A
+            if prev != B_DOT and is_word(cs, i, j, "import")
+                if after == B_DQ or after == B_SQ
                     clause = Clause.Importing
-                    mark = 'f'
-                elif after != '(' and after != '.'
+                    mark = B_F
+                elif after != B_LP and after != B_DOT
                     clause = Clause.Importing
-            elif prev != '.' and word == "export"
+            elif prev != B_DOT and is_word(cs, i, j, "export")
                 clause = Clause.Exporting
-            elif word == "from" and clause != Clause.Free and (after == '"' or after == '\'')
-                mark = 'f'
+            elif clause != Clause.Free and (after == B_DQ or after == B_SQ) and is_word(
+                cs,
+                i,
+                j,
+                "from",
+            )
+                mark = B_F
             i = j
             prev = mark
             continue
-        if not c.is_space()
+        if not space_byte(c)
             ## Only names, `*`, braces and commas come between `import` or
             ## `export` and `from`; anything else ends the clause.
-            if c != '{' and c != '}' and c != ',' and c != '*'
+            if c != B_LB and c != B_RB and c != B_COMMA and c != B_STAR
                 clause = Clause.Free
             prev = c
         i += 1
     out
 
+B_SPACE := 32.to_u8()
+B_NL := 10.to_u8()
+B_SLASH := 47.to_u8()
+B_STAR := 42.to_u8()
+B_DQ := 34.to_u8()
+B_SQ := 39.to_u8()
+B_BQ := 96.to_u8()
+B_BACK := 92.to_u8()
+B_DOT := 46.to_u8()
+B_LP := 40.to_u8()
+B_LB := 123.to_u8()
+B_RB := 125.to_u8()
+B_COMMA := 44.to_u8()
+B_LSQ := 91.to_u8()
+B_RSQ := 93.to_u8()
+B_A := 97.to_u8()
+B_F := 102.to_u8()
+
+## Whether byte `c` can start a name: a letter, `_`, `$`, or a byte of a
+## non-ASCII character.
+fn word_start(c u8) bool
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 36 or c >= 128
+
+## Whether byte `c` can go on a name: `word_start` or a digit.
+fn word_part(c u8) bool
+    word_start(c) or (c >= 48 and c <= 57)
+
+## Whether byte `c` is ASCII white space.
+fn space_byte(c u8) bool
+    c == 32 or (c >= 9 and c <= 13)
+
+## Whether bytes `i..j` of `cs` are the ASCII word `w`.
+fn is_word(cs bytes, i int, j int, w str) bool
+    wb := w.to_bytes()
+    if j - i != wb.len()
+        return false
+    for k in 0..wb.len()
+        if cs[i + k] != wb[k]
+            return false
+    true
+
 ## The index just after the `*/` that ends a comment whose body starts at `at`.
-fn comment_after(cs List[char], at int) int
+fn comment_after(cs bytes, at int) int
     mut i := at
     while i + 1 < cs.len()
-        if cs[i] == '*' and cs[i + 1] == '/'
+        if cs[i] == B_STAR and cs[i + 1] == B_SLASH
             return i + 2
         i += 1
     cs.len()
 
 ## The index of the quote that closes the string or template literal opened
 ## at `open`, past backslash escapes; `cs.len()` when it is not closed.
-fn quote_end(cs List[char], open int) int
+fn quote_end(cs bytes, open int) int
     q := cs[open]
     mut i := open + 1
     while i < cs.len()
-        if cs[i] == '\\'
+        if cs[i] == B_BACK
             i += 2
             continue
         if cs[i] == q
             return i
-        if q != '`' and cs[i] == '\n'
+        if q != B_BQ and cs[i] == B_NL
             return cs.len()
         i += 1
     cs.len()
 
 ## The index of the `/` that closes the regular expression opened at `open`
 ## (a `/` inside `[...]` doesn't close it).
-fn regex_end(cs List[char], open int) int
+fn regex_end(cs bytes, open int) int
     mut i := open + 1
     mut in_class := false
     while i < cs.len()
         c := cs[i]
-        if c == '\\'
+        if c == B_BACK
             i += 2
             continue
-        if c == '\n'
+        if c == B_NL
             return i
-        if c == '['
+        if c == B_LSQ
             in_class = true
-        elif c == ']'
+        elif c == B_RSQ
             in_class = false
-        elif c == '/' and not in_class
+        elif c == B_SLASH and not in_class
             return i
         i += 1
     cs.len() - 1
 
-## Whether a `/` after a token ending in `prev` starts a regular expression
-## rather than dividing: after an operator, an opening bracket or the start.
-fn regex_can_start(prev char) bool
-    "(,=:[!&|?\{};+-*%<>~^ ".contains(prev)
+## Whether a `/` after a token ending in byte `prev` starts a regular
+## expression rather than dividing: after an operator, an opening bracket or
+## the start.
+fn regex_can_start(prev u8) bool
+    for c in REGEX_AFTER
+        if c == prev
+            return true
+    false
 
-## The first character from `at` that is not white space or inside a
-## comment, ' ' at the end.
-fn next_token(cs List[char], at int) char
+## The bytes after which a `/` starts a regular expression (`regex_can_start`).
+REGEX_AFTER := "(,=:[!&|?\{};+-*%<>~^ ".to_bytes()
+
+## The first byte from `at` that is not white space or inside a comment,
+## ' ' at the end.
+fn next_token(cs bytes, at int) u8
     mut i := at
     while i < cs.len()
-        if cs[i].is_space()
+        if space_byte(cs[i])
             i += 1
-        elif cs[i] == '/' and i + 1 < cs.len() and cs[i + 1] == '*'
+        elif cs[i] == B_SLASH and i + 1 < cs.len() and cs[i + 1] == B_STAR
             i = comment_after(cs, i + 2)
-        elif cs[i] == '/' and i + 1 < cs.len() and cs[i + 1] == '/'
-            while i < cs.len() and cs[i] != '\n'
+        elif cs[i] == B_SLASH and i + 1 < cs.len() and cs[i + 1] == B_SLASH
+            while i < cs.len() and cs[i] != B_NL
                 i += 1
         else
             return cs[i]
-    ' '
+    B_SPACE
 
 ## Lets the page's timers and microtasks run for `budget_ms` of its own clock
 ## (`wait:idle`), and replays what they changed.
@@ -1020,7 +1075,7 @@ document.getElementById('p').textContent = 'b';
         lines.push("var pad_{lines.len()} = \"0123456789abcdef0123456789abcdef\";")
     lines.push("console.log(f(41));")
     src := lines.join("\n")
-    cache := vm.new_preludes()
+    cache := vm.with_whole_parse(vm.new_preludes())
     lazy := cache.script(src, false) else return
     assert(first_func_lazy(lazy))
     assert(cache.whole_one())

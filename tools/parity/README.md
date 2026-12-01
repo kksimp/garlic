@@ -26,12 +26,22 @@ every cross-origin font without CORS headers and fell back to another face (mdn'
 DuckSans), while Garlic loaded them; that cost mdn about 30 parity points. Pages frozen before
 2026-11-30 have no fonts kept: freeze them again.
 
+The pictures and fonts a frozen page still names on the live site (picture elements' `src`, `poster`
+and `srcset`, CSS `url()`) are served from `PARITY_OUT/frozen/ext/` too: `run.sh --frozen` fetches
+the missing ones first (`serve.py --warm`, an HTTP error kept as the answer), and `serve.py` points
+the pages at them. Fetched live in each run, duckduckgo.com's stalled 10 s about a third of the
+time, so the same binary scored ddg's `look` 93 or 53, and a reference captured during a stall
+lacks a picture for good (ddg's illustration: 9964 px tall instead of 10346). References captured
+before 2026-12-01 loaded them live: capture them again (`PARITY_REUSE=0`). `PARITY_EXT=0` serves
+the pages as they are.
+
 ## The reference
 
 - Chromium runs **headful** under `xvfb-run` with `--hide-scrollbars` (else the layout viewport is 1265 px).
   Headless Chromium says `HeadlessChrome` in its user agent and gets bot walls on ddg-html, stackoverflow,
   x and reddit. The user agent is not changed and nothing hides automation (`navigator.webdriver` is true).
-- Settle: `load`, then network idle (at most 8 s), `document.fonts.ready`, 1 s.
+- Settle: `load`, then network idle (at most 8 s), `document.fonts.ready`, the animations that end
+  (at most 5 s), 1 s.
 - A first answer that is not 200 (a JS check) gets up to 20 s for the page's own redirect to a 200:
   stackoverflow answers 307, 403, then its own script passes Cloudflare's check and navigates (301, 200,
   about 12 s). No interaction and no user-agent change: a real browser sitting through the check (the

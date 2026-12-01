@@ -93,6 +93,8 @@ if [ "$mode" = --frozen ] || { [ "$mode" = --first-diff ] && [ "${PARITY_FROZEN:
             (cd "$here" && "${xv[@]}" node freeze.js "$name" "$url" "$out/frozen") 2>> "$out/errors.log"
         fi
     done
+    # The outside pictures and fonts the pages name, fetched once into frozen/ext/ (serve.py).
+    [ "${PARITY_EXT:-1}" = 0 ] || python3 "$here/serve.py" --warm "$out/frozen" >&2
     # One server for the run; its port is on its first line.
     coproc SERVE { exec python3 "$here/serve.py" "$out/frozen"; }
     trap 'kill "$SERVE_PID" 2>/dev/null' EXIT
