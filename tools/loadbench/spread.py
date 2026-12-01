@@ -3,7 +3,7 @@
 LOADBENCH_OUT with summary.json). Per site and for the geomeans, each column's spread is
 (max - min) / median over the runs, in %: under 5% on a column means a change of 5% there is
 outside what repeating the run moves it by."""
-import json, os, sys
+import json, math, os, sys
 
 def med(xs):
     xs = sorted(xs)
@@ -39,12 +39,16 @@ def main(outs):
                     xs.append(None)
             vals.append(spread(xs))
         print(f"{n:<14}" + "".join(f"{fmt(v):>10}" for v in vals))
-    print("geomeans:")
+    # The geomeans again over the sites with a valid reference in every run, so a site that
+    # changes status between runs does not move them.
+    common = [n for n in names if all(r["sites"].get(n, {}).get("ok") for r in runs)]
+    gm = lambda xs: math.exp(sum(math.log(x) for x in xs if x) / len([x for x in xs if x])) if any(xs) else None
+    print(f"geomeans over the {len(common)} sites valid in every run:")
     for k in ("paint", "load", "done", "strict"):
-        xs = [r["geomean"].get(k) for r in runs]
+        xs = [gm([r["sites"][n]["ratios"][k] for n in common]) for r in runs]
         print(f"  ratio {k:<7} {' '.join('-' if x is None else f'{x:.3f}' for x in xs)}  spread {fmt(spread(xs))}%")
-    for k in ("paint", "load", "done", "cpu"):
-        xs = [r["garlic_ms"].get(k) for r in runs]
+    for k, key in (("paint", "g_paint"), ("load", "g_load"), ("done", "g_done"), ("cpu", "g_cpu")):
+        xs = [gm([r["sites"][n].get(key) for n in common]) for r in runs]
         print(f"  Garlic ms {k:<5} {' '.join('-' if x is None else f'{x:.0f}' for x in xs)}  spread {fmt(spread(xs))}%")
 
 if __name__ == "__main__":
