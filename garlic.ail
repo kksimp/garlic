@@ -173,6 +173,9 @@ struct Browser
     ## `Browser.send_early_pictures`), by serial, and their addresses.
     pic_wait Map[int, List[str]] = {}
     pic_flying Set[str] = Set[str]()
+    ## The bytes of pictures an early batch brought that are not decoded
+    ## yet (`send_early_pictures`), by address.
+    raws Map[str, bytes] = {}
     ## The web fonts on their way in the background (`web_fonts`): the
     ## job's serial (0 for none) and the `@font-face` rules that name them.
     font_serial int = 0
@@ -730,6 +733,11 @@ struct BgJob
     urls List[str]
     from str
     cj jar.Jar
+    ## Pictures: asked for before the layout (`send_early_pictures`), so
+    ## only their sizes are read and their bytes come back undecoded; and
+    ## bytes such a batch brought, decoded now instead of fetched.
+    early bool = false
+    raws Map[str, bytes] = {}
 
 ## What a background fetch got: per want for scripts, and for pictures
 ## their sizes and decoded bitmaps (`images.prefetch_list`).
@@ -743,6 +751,8 @@ struct Fetched
     retries int
     ## Web fonts (`kind` 2): the bytes at each of `urls`.
     fonts List[images.Fetched] = []
+    ## Pictures of an early batch (`BgJob.early`): their bytes, undecoded.
+    raws Map[str, bytes] = {}
 
 ## The window's background fetches: a queue of script jobs and one of
 ## picture jobs, each emptied by a `fetcher` task, what came back, and the
@@ -803,7 +813,39 @@ fn Background.give(self, rest List[Fetched])
 ## tells the window, until `jobs` closes.
 fn fetcher(jobs Channel[BgJob], done Mutex[List[Fetched]], inbox app.Inbox)
     for job in jobs
+        if job.kind == 1 and job.urls.len() > 1
+            picture_lanes(job, done, inbox)
+            continue
         got := run_job(job)
+        cell := done
+        with cell as mut v
+            v.push(got)
+        inbox.post(app.external("fetched", ""))
+
+## A batch of pictures (`job`, `kind` 1) fetched and decoded side by side,
+## each handed to the window as it comes (its own `Fetched` and `fetched`
+## event), so the first picture is not held for the batch's slowest
+## (BBC News: a 1536 px WebP decodes for a few hundred ms).
+fn picture_lanes(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox)
+    n := job.urls.len()
+    queue := Channel[int](n)
+    for k in 0..n
+        queue.send(k)
+    queue.close()
+    g := TaskGroup()
+    for _ in 0..n.min(images.LANES)
+        g.add(spawn picture_lane(job, queue, done, inbox))
+    g.wait_all() else return
+
+## One lane of `picture_lanes` (a task).
+fn picture_lane(job BgJob, queue Channel[int], done Mutex[List[Fetched]], inbox app.Inbox)
+    for i in queue
+        mut one := job
+        one.urls = [job.urls[i]]
+        one.raws = {}
+        if raw := job.raws.get(job.urls[i])
+            one.raws[job.urls[i]] = raw
+        got := run_job(one)
         cell := done
         with cell as mut v
             v.push(got)
@@ -836,9 +878,35 @@ fn run_job(job BgJob) Fetched
             retries,
             fonts,
         )
+    elif job.early
+        ## Sizes only: a picture is decoded once the layout puts it near
+        ## the window, as Chromium decodes only what it paints.
+        nt := images.new_tally()
+        mut raws := Map[str, bytes]()
+        for at in job.urls
+            raw := images.fetch_raw(at, image_options(), job.from, job.cj, nt) else
+                sizes[at] = [0, 0]
+                continue
+            images.take_raw(raw, at, false, mut sizes, mut bits)
+            if (sizes.get(at) else [0, 0])[0] > 0
+                raws[at] = raw
+        return Fetched(
+            serial: job.serial,
+            kind: 1,
+            walked,
+            urls: job.urls,
+            sizes,
+            bits,
+            retries: nt.retries(),
+            raws,
+        )
     else
         nt := images.new_tally()
-        images.prefetch_list(job.urls, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
+        fetch := [u for u in job.urls if not job.raws.contains(u)]
+        for u in job.urls
+            if raw := job.raws.get(u)
+                images.take_raw(raw, u, true, mut sizes, mut bits)
+        images.prefetch_list(fetch, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
         retries = nt.retries()
         if trace_net_on()
             for at in job.urls
@@ -3696,16 +3764,30 @@ fn Browser.send_early_pictures(mut self)
         urls.push(at)
     if urls.len() == 0
         return
-    self.send_picture_batch(urls)
+    self.send_picture_batch(urls, true)
     tally(self.perf, "pictures.early", urls.len())
 
-## Sends the pictures at `urls` to the background as one batch.
-fn Browser.send_picture_batch(mut self, urls List[str])
+## Sends the pictures at `urls` to the background as one batch: `early`
+## for their sizes and bytes only (`run_job`); else decoded, from the
+## bytes an early batch kept (`raws`) or fetched.
+fn Browser.send_picture_batch(mut self, urls List[str], early bool)
     serial := self.bg.next()
     self.pic_wait[serial] = urls
+    mut raws := Map[str, bytes]()
     for u in urls
         self.pic_flying.add(u)
-    self.bg.pictures.send(BgJob(serial, kind: 1, wants: [], urls, from: self.url, cj: self.cj))
+        if raw := self.raws.get(u)
+            raws[u] = raw
+    self.bg.pictures.send(BgJob(
+        serial,
+        kind: 1,
+        wants: [],
+        urls,
+        from: self.url,
+        cj: self.cj,
+        early,
+        raws,
+    ))
 
 ## Whether node `id` is inside a `<noscript>` or `<template>` element, whose
 ## content a browser with scripting on does not fetch for.
@@ -3797,9 +3879,14 @@ fn Browser.fetch_step(mut self)
         ))
         return
     self.ld.hops += 1
-    ## Picture batches still on their way are the last document's.
+    ## Picture batches still on their way are the last document's, and so
+    ## are the pictures fetched early and never decoded: forgotten, sizes
+    ## too, so a page that shows them asks for them again.
     self.pic_wait = {}
     self.pic_flying = Set[str]()
+    for k in self.raws.keys()
+        self.sizes.remove(k)
+    self.raws = {}
     t_doc := time.now_ms()
     got := fetch_got(
         self.ld.at,
@@ -5376,6 +5463,10 @@ struct Gui
     sized bool
     ## Whether pictures came before the load's first frame (`got_pictures`).
     pics_early bool = false
+    ## Pictures that came after the load in a shape their room did not
+    ## have, and when the page was last laid out for them (`got_pictures`).
+    pics_moved bool = false
+    pics_laid int = 0
 
 fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
     mut g := Gui(
@@ -5502,7 +5593,7 @@ fn Gui.send_pictures(mut self)
         self.b.pics_left = picked.far
         self.b.note_pictures_in()
         return
-    self.b.send_picture_batch(picked.urls)
+    self.b.send_picture_batch(picked.urls, false)
 
 ## Keeps the pictures of batch `f` when it is the one on its way, and says
 ## whether it was. The page is laid out again only when a picture's room
@@ -5513,9 +5604,19 @@ fn Gui.got_pictures(mut self, f Fetched) bool
     if f.kind != 1
         return false
     if urls := self.b.pic_wait.get(f.serial)
-        self.b.pic_wait.remove(f.serial)
-        for u in urls
+        ## A batch comes a picture at a time (`picture_lanes`).
+        left := [u for u in urls if not f.urls.contains(u)]
+        if left.len() == 0
+            self.b.pic_wait.remove(f.serial)
+        else
+            self.b.pic_wait[f.serial] = left
+        for u in f.urls
             self.b.pic_flying.remove(u)
+            ## Decoded (or found not to be): its bytes are not kept.
+            if not f.raws.contains(u)
+                self.b.raws.remove(u)
+        for k in f.raws.keys()
+            self.b.raws[k] = f.raws[k]
     elif f.serial == self.b.pic_serial and f.serial != 0
         self.b.pic_serial = 0
     else
@@ -5555,7 +5656,7 @@ fn Gui.got_pictures(mut self, f Fetched) bool
         self.b.bits[k] = f.bits[k]
     tally(self.b.perf, "images", f.urls.len())
     tally(self.b.perf, "net.retries", f.retries)
-    if known > 0
+    if f.bits.len() > 0 and known > 0
         ## A picture that came before the first frame is drawn with it
         ## (`Garlic.update` notes it then).
         if self.b.perf.framed
@@ -5565,11 +5666,21 @@ fn Gui.got_pictures(mut self, f Fetched) bool
         else
             self.pics_early = true
     if moved
-        tally(self.b.perf, "pictures.relayouts", 1)
         if self.b.loading()
+            tally(self.b.perf, "pictures.relayouts", 1)
             self.b.ld.changed = true
         else
-            self.b.stamp += 1
+            self.pics_moved = true
+    ## Pictures come one at a time: after the load the page is laid out
+    ## again once its batches are in, or at most every `REPAINT_MS`.
+    now := time.now_ms()
+    if self.pics_moved
+        and not self.b.loading()
+        and (self.b.pic_wait.len() == 0 or now - self.pics_laid >= REPAINT_MS)
+        tally(self.b.perf, "pictures.relayouts", 1)
+        self.pics_moved = false
+        self.pics_laid = now
+        self.b.stamp += 1
     true
 
 ## Pictures `Gui.pictures_near` chose, and whether others wait for a scroll.
@@ -5604,7 +5715,9 @@ fn Gui.pictures_near(self, limit int) Picked
     mut seen := Set[str]()
     for id in self.b.doc.all("img")
         at := images.picture_key(self.b.doc, id, base, self.b.sizes) else continue
-        if self.b.sizes.contains(at) or self.b.pic_flying.contains(at) or not seen.add(at)
+        if (self.b.sizes.contains(at) and not self.b.raws.contains(at))
+            or self.b.pic_flying.contains(at)
+            or not seen.add(at)
             continue
         mut near := false
         if y := tops.get(at)
@@ -5627,7 +5740,7 @@ fn Gui.pictures_near(self, limit int) Picked
     ## Background pictures the layout asked for (`Scene.wants`).
     for at in self.scene.wants
         if out.len() < limit
-            and not self.b.sizes.contains(at)
+            and (not self.b.sizes.contains(at) or self.b.raws.contains(at))
             and not self.b.pic_flying.contains(at)
             and seen.add(at)
             out.push(at)
