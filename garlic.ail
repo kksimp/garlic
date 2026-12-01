@@ -718,6 +718,8 @@ fn text_lane(
     mut own := cj
     mut later := List[int]()
     mut kept := List[Walked]()
+    mut parsed := List[int]()
+    mut texts := List[Walked]()
     for i in queue
         w := wants[i]
         mut got := not_fetched(w.url)
@@ -741,6 +743,8 @@ fn text_lane(
             trace_net(w.method, w.url, got, t0)
             if gate_open(w.gate)
                 parse_counted(w, got, sink)
+                parsed.push(i)
+                texts.push(got)
             else
                 later.push(i)
                 kept.push(got)
@@ -755,6 +759,11 @@ fn text_lane(
         parse_counted(wants[later[j]], kept[j], sink)
         if k := sink
             k.give(wants[later[j]].url, kept[j])
+    ## The bodies last, once the lane's scripts are all in and handed on.
+    for j in 0..parsed.len()
+        whole_in_lane(wants[parsed[j]], texts[j])
+    for j in 0..later.len()
+        whole_in_lane(wants[later[j]], kept[j])
 
 ## `sink`'s count of the scripts parsed now, if it keeps one.
 fn busy_of(sink PartSink?) Gate?
@@ -771,10 +780,10 @@ fn parse_counted(w Want, got Walked, sink PartSink?)
         c.cell.add(-1)
 
 ## Parses the script `w` asked for from what it got, `got`, into the
-## process's parsed scripts (`vm.Preludes.script_ahead`, every function
-## body with it), as Chromium parses a script on another thread while it
-## downloads: the engine that runs it later finds the tree by its text and
-## parses neither it nor its bodies on the window's thread. A script that does not parse is left for the engine, which
+## process's parsed scripts (`vm.Preludes.script_ahead`), as Chromium
+## parses a script on another thread while it downloads: the engine that
+## runs it later finds the tree by its text and does not parse it on the
+## window's thread (`whole_in_lane` then parses its bodies too). A script that does not parse is left for the engine, which
 ## reports the error when it runs it.
 fn parsed_in_lane(w Want, got Walked)
     p := w.parse else return
@@ -782,6 +791,15 @@ fn parsed_in_lane(w Want, got Walked)
         return
     wait_gate(w.gate)
     _ := p.script_ahead(got.text, w.module) else return
+
+## After `parsed_in_lane`, outside the batch's `busy` count: the script's
+## tree again with every function body (`vm.Preludes.whole_ahead`), for an
+## engine that has not taken it yet.
+fn whole_in_lane(w Want, got Walked)
+    p := w.parse else return
+    if got.failure != "" or got.status != 200 or got.text == ""
+        return
+    p.whole_ahead(got.text, w.module)
 
 ## Whether the window's first frame is made (`wait_gate`), or there is no gate.
 fn gate_open(gate Gate?) bool
@@ -3167,6 +3185,7 @@ fn wire_lane(jobs Channel[WireJob], done Channel[WireDone])
         trace_net(w.method, w.url, got, t0)
         parsed_in_lane(w, got)
         done.send(WireDone(serial: job.serial, id: job.id, walked: got, key: job.key))
+        whole_in_lane(w, got)
 
 ## Sends the asks not sent yet to the lanes, with the jar as it is now.
 ## An ask that is not a web request stays to be answered in turn.
@@ -4051,6 +4070,7 @@ fn Browser.reload(mut self)
 ## document, its sheets and a first frame); `step` does the rest.
 fn Browser.load(mut self, target str, method str, body str)
     restart(self.perf)
+    self.workers.preludes.open_ahead()
     self.close_sockets()
     self.stop_workers()
     ## The old page's engine must not touch the new page between steps.
@@ -4834,7 +4854,7 @@ fn Browser.load_slice(mut self, mut live jsdom.Session)
         if not self.perf.counts.contains("scripts.in.ms")
             and not live.load_waits()
             and not holds_load(self.ld.out.mods, self.ld.d, self.ld.at, Set[str]())
-            note_late(self.perf, "scripts.in.ms")
+            self.scripts_in()
     ## Its IntersectionObserver reports are timers: the load runs them, or,
     ## when it has none left, `idle` does, unless inserted scripts wait
     ## (serving runs the timers after them).
@@ -4857,7 +4877,7 @@ fn Browser.serve_slice(mut self, mut live jsdom.Session)
         if not self.perf.counts.contains("scripts.in.ms")
             and self.ld.serving.wanted.len() == 0
             and not holds_load(self.ld.serving.mods, self.ld.d, at, self.ld.serving.held)
-            note_late(self.perf, "scripts.in.ms")
+            self.scripts_in()
         self.ld.serving.turn(
             mut live,
             mut self.ld.d,
@@ -5122,7 +5142,7 @@ fn Browser.scripts_done(mut self)
         next = refresh_target(d, at, true) else ""
         if next == ""
             hide_noscript(mut d)
-            note_late(self.perf, "scripts.in.ms")
+            self.scripts_in()
             self.finish(Loaded(url: at, doc: d, js: session, out: out, status: self.ld.status))
             if self.message == ""
                 self.message = stop_note
@@ -5321,6 +5341,13 @@ fn Browser.pictures_for(mut self, urls List[str], far bool)
         note_late(self.perf, "first.picture.ms")
         note_last(self.perf, "pictures.in.ms")
     self.stamp += 1
+
+## The page's scripts are in (Chromium's `load` waits for no more): noted
+## as `scripts.in.ms`, and the bodies lanes parsed ahead that no call took
+## are let go (`vm.Preludes.drop_ahead`).
+fn Browser.scripts_in(mut self)
+    note_late(self.perf, "scripts.in.ms")
+    self.workers.preludes.drop_ahead()
 
 ## The window found no picture near it missing: with the load done too,
 ## that is `load.complete.ms`, the end of everything the load does.
@@ -6586,6 +6613,20 @@ fn Gui.pictures_near(self, limit int) Picked
         if not near
             far = true
         elif out.len() < limit
+            out.push(at)
+    ## Other pictures the scene draws, by their place: a `<video>`'s
+    ## `poster` (Wikipedia's video stills).
+    for at in tops.keys()
+        sch := page.scheme(at)
+        if not (sch == "http" or sch == "https" or sch == "file")
+            or (self.b.sizes.contains(at) and not self.b.raws.contains(at) and not self.b.too_small(at, drawn))
+            or self.b.pic_flying.contains(at)
+            or seen.contains(at)
+            continue
+        y := tops[at]
+        if not near_view(y, (ends.get(at) else y) - y, self.top, self.area_h)
+            far = true
+        elif out.len() < limit and seen.add(at)
             out.push(at)
     ## Background pictures the layout asked for (`Scene.wants`).
     for at in self.scene.wants
@@ -10810,6 +10851,20 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     a.g.b.doc = html.parse("<img src=jpeg444.jpg width=37 height=29>")
     a.g.b.stamp += 1
     a.g.b.pics_due = true
+    a.g.refresh()
+    a.g.picture_step()
+    a.g.refresh()
+    assert_eq(bitmap_data_lens([to_app(op, a.g) for op in a.g.display()]), [[37, 29, 1]])
+
+@test fn the_window_fetches_a_video_poster_it_draws()
+    dir := "{env.cwd()}/images/testdata"
+    mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 300.0, 8.0, 16.0)
+    a.g.pixel = true
+    a.g.b.lazy_pics = true
+    a.g.b.url = "file://{dir}/page.html"
+    a.g.b.pics_due = true
+    a.g.b.doc = html.parse("<video poster=gray8.png width=37 height=29></video>")
+    a.g.b.stamp += 1
     a.g.refresh()
     a.g.picture_step()
     a.g.refresh()

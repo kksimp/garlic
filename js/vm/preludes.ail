@@ -30,7 +30,16 @@ pub struct WholeJob
 pub fn new_preludes() Preludes
     Preludes(
         progs: Mutex(Map[str, syntax.Program]()),
-        scripts: Mutex(ScriptCache(classic: {}, modules: {}, order: [], bytes: 0, parses: 0)),
+        scripts: Mutex(ScriptCache(
+            classic: {},
+            modules: {},
+            order: [],
+            bytes: 0,
+            parses: 0,
+            taken: {},
+            ahead: {},
+            ahead_on: true,
+        )),
         whole: Channel[WholeJob](WHOLE_QUEUE),
         whole_on: env.get("GARLIC_WHOLE_PARSE") == "1",
     )
@@ -53,6 +62,14 @@ pub struct ScriptCache
     bytes int
     ## Sources parsed for the cache, hits not counted.
     parses int
+    ## Sources an engine took the tree of (`script`), `m ` before a module's:
+    ## `whole_ahead` replaces only a tree no engine holds.
+    taken Set[str]
+    ## The bodies `whole_ahead` parsed for each such tree, for `drop_ahead`.
+    ahead Map[str, List[ref syntax.FuncScope]]
+    ## Whether `whole_ahead` parses: from `open_ahead` (a load starts) to
+    ## `drop_ahead` (its scripts are in).
+    ahead_on bool
 
 ## Sources shorter than this parse faster than they are worth keeping.
 SCRIPT_CACHE_MIN := 512
@@ -84,17 +101,75 @@ fn parse_page_script(source str, module bool, whole bool) syntax.Program ! synta
 ## The tree of a page's script or module `source`: parsed once, then shared
 ## by every engine made from this set, as the preludes are.
 pub fn Preludes.script(self, source str, module bool) syntax.Program ! syntax.JsError
-    self.cached_script(source, module, false)
+    p := self.cached_script(source, module, false)?
+    n := source.byte_len()
+    if n >= LAZY_MIN and n <= AHEAD_WHOLE_MAX
+        with self.scripts as mut c
+            c.taken.add(taken_key(source, module))
+    p
+
+fn taken_key(source str, module bool) str
+    if module then "m {source}" else source
 
 ## `script` for a thread that parses a script while it downloads, off the
-## page's thread, as Chromium streams it: every function body is parsed
-## too, up to `AHEAD_WHOLE_MAX`. On apple, BBC, DuckDuckGo and GitHub 75 to
-## 94% of the lazily parsed bytes were parsed again on a first call, on the
-## page's thread; a whole tree costs the bodies that never run (BBC: a
-## quarter), and no second pass over the skipped tokens.
+## page's thread, as Chromium streams it; the engine does not take it yet.
 pub fn Preludes.script_ahead(self, source str, module bool) syntax.Program ! syntax.JsError
-    whole := source.byte_len() <= AHEAD_WHOLE_MAX and env.get("GARLIC_LANE_LAZY") == none
-    self.cached_script(source, module, whole)
+    self.cached_script(source, module, false)
+
+## After `script_ahead`, on the same thread: parses the bodies the lazy
+## tree skipped too (`syntax.parse_ahead`), up to `AHEAD_WHOLE_MAX`, and
+## puts that tree in the cache in place of the lazy one if no engine took
+## that yet. On apple, BBC, DuckDuckGo and GitHub 75 to 94% of the lazily
+## parsed bytes were parsed again on a first call, on the page's thread.
+## A held body goes with its first compile, and the rest with `drop_ahead`
+## (a whole tree kept every body as long as the script: x's live heap +54
+## MB, BBC's +34). Done in place of `script_ahead`, the longer parse held
+## the load's start back (BBC's load +500 ms: the engine starts early only
+## while no lane parses). GARLIC_LANE_LAZY=1 turns it off.
+pub fn Preludes.whole_ahead(self, source str, module bool)
+    n := source.byte_len()
+    if n < LAZY_MIN or n > AHEAD_WHOLE_MAX or env.get("GARLIC_LANE_LAZY") != none
+        return
+    key := taken_key(source, module)
+    mut held := false
+    with self.scripts as mut c
+        held = c.taken.contains(key) or not c.ahead_on
+    if held
+        return
+    a := syntax.parse_ahead(source, module) else return
+    with self.scripts as mut c
+        if c.taken.contains(key) or not c.ahead_on
+            return
+        if module
+            if not c.modules.contains(source)
+                return
+            c.modules[source] = a.prog
+        else
+            if not c.classic.contains(source)
+                return
+            c.classic[source] = a.prog
+        c.ahead[key] = a.scopes
+
+## Lets go of the bodies `whole_ahead` parsed that no call took yet
+## (`syntax.drop_ahead`): a later first call parses its body itself. The
+## window calls it once a load's scripts are in, on the page's thread;
+## scripts after that are parsed lazily, as `script_ahead` does, until
+## `open_ahead`: a late script's held bodies would stay to the load's end,
+## when the heap is largest.
+pub fn Preludes.drop_ahead(self)
+    mut all := List[List[ref syntax.FuncScope]]()
+    with self.scripts as mut c
+        c.ahead_on = false
+        for k in c.ahead.keys()
+            all.push(c.ahead[k])
+        c.ahead = {}
+    for scopes in all
+        syntax.drop_ahead(scopes)
+
+## Lets `whole_ahead` parse again: the window calls it as a load starts.
+pub fn Preludes.open_ahead(self)
+    with self.scripts as mut c
+        c.ahead_on = true
 
 fn Preludes.cached_script(self, source str, module bool, whole bool) syntax.Program ! syntax.JsError
     n := source.byte_len()
@@ -122,6 +197,8 @@ fn Preludes.cached_script(self, source str, module bool, whole bool) syntax.Prog
                 c.modules.remove(old.0)
             else
                 c.classic.remove(old.0)
+            c.taken.remove(taken_key(old.0, old.1))
+            c.ahead.remove(taken_key(old.0, old.1))
             c.bytes -= old.0.byte_len()
             drop += 1
         if drop > 0
