@@ -167,11 +167,15 @@ way the editor's screen does (ADR 0181).
   style sheets fetched, its scripts sent to the background fetch, and it is
   laid out with `<noscript>` hidden: this frame is the first paint. As
   Chromium's preload scanner does, step (1) asks for everything the parsed
-  document names before the first layout, sheets first: the sheets in fetch
-  lanes, then, once they are in and parsed, the parser scripts (with
-  `<link rel=preload as=script>` in a batch of its own), and once the
-  first frame is out the first sixteen eager `<img>`s (fetched and sized,
-  not decoded until the layout puts them near the window). The script lanes parse what they
+  document names before the first layout: first the first sixteen eager
+  `<img>`s (their source chosen as the layout chooses it: `<picture>`
+  sources by `media` and type, `srcset` by `sizes`) and
+  `<link rel=preload as=image>` addresses (`media`, `imagesrcset`,
+  `imagesizes`), fetched side by side in the background and sized once
+  the first frame is out (an SVG's size is a parse), not decoded until the
+  layout puts them near the window; then the sheets in fetch lanes; then,
+  once they are in and parsed, the parser scripts (with
+  `<link rel=preload as=script>` in a batch of its own). The script lanes parse what they
   fetch (`parsed_in_lane`, into the shared `vm.Preludes`), but only once the
   first frame is out (`Gate`, or after 3 s): their allocations stop the
   window thread at a GC. The first page of a window waits for the host's
