@@ -298,6 +298,8 @@ struct Perf
     pending bool
     ## Whether the load's first frame went out (`note_frame`).
     framed bool
+    ## Whether a frame with content went out (`note_contentful`).
+    contentful bool = false
     ## Whether the load's `--timings` lines were printed, so counters that
     ## come later (`note_late`) print on their own.
     reported bool
@@ -319,6 +321,7 @@ fn restart(p ref Perf)
     p.counts = {}
     p.pending = false
     p.framed = false
+    p.contentful = false
     p.reported = false
 
 ## Adds the time since `since` (a `time.now_ms()`) to phase `name`.
@@ -349,6 +352,29 @@ fn note_frame(p ref Perf, painted bool)
     if painted and not p.framed
         p.framed = true
         tally(p, "first.frame.ms", time.now_ms() - p.start)
+
+## Records when the first frame with content went out (ms after the load
+## began), once per load: text or a picture, as Chromium's
+## first-contentful-paint counts them (Paint Timing §4: text, images,
+## non-white canvas, SVG); a page's background and boxes alone are not
+## content. Reddit's first frame is its background and a box, its content
+## a few hundred ms later.
+fn note_contentful(p ref Perf, painted bool, g Gui)
+    if not painted or p.contentful
+        return
+    for op in g.display()
+        if has_content(op, g)
+            p.contentful = true
+            note_late(p, "first.contentful.ms")
+            return
+
+## Whether `op` draws content (`note_contentful`): a picture once it came.
+fn has_content(op draw.Op, g Gui) bool
+    match op
+        Str(_, _, t, _, _, _, _, _, _, _) => t.trim() != ""
+        Text(_, _, t, _, _, _, _) => t.trim() != ""
+        Pic(_, _, _, _, src) => g.b.bits.contains(src)
+        Rect | Clip | Unclip => false
 
 ## Records counter `name` as the ms since the load began, once per load:
 ## the window's pictures come after the load's `--timings` lines, so once
@@ -5137,7 +5163,15 @@ fn Browser.scripts_done(mut self)
     ## The next hop's first frame, scripts and pictures are the load's, not
     ## this one's (Chromium's clocks begin again at each document).
     self.perf.counts.remove("first.frame.ms")
+    self.perf.counts.remove("first.contentful.ms")
     self.perf.framed = false
+    self.perf.contentful = false
+    ## The next hop's document is not painted yet: until its first frame
+    ## (`first_paint`) the window's scene is this one's, and that frame
+    ## lays out its top only (`ld.laid`). Reddit's first frame was counted
+    ## at the hop, from the challenge page's scene.
+    self.ld.painted = false
+    self.ld.laid = false
     if self.ld.paint
         self.gate.cell.store(0)
     self.perf.counts.remove("scripts.in.ms")
@@ -7389,6 +7423,23 @@ struct Garlic
     kick Channel[int]
     has_kick bool
     step_posted bool
+    ## Pacing (std.app.40): once the host says it drew a frame
+    ## (`presented`), a new view tree goes to it only after it drew the one
+    ## before, or `PRESENT_WAIT_MS` after it was handed over; meanwhile the
+    ## window keeps `held`, the tree last handed over (`Garlic.pace`).
+    ## The GTK host draws only when no view line waits, so a view line per
+    ## update kept Reddit's first frame from the screen for 170-230 ms.
+    paced bool = false
+    pace_wait bool = false
+    pace_at int = 0
+    held app.Node? = none
+    held_text str = ""
+    ## A tree with the fresh fonts and pictures went out since `update`
+    ## last counted them sent.
+    gave bool = false
+
+## How long a view tree waits for the host to draw the one before it.
+PRESENT_WAIT_MS := 50
 
 fn Garlic.new(b Browser, w float, h float, cell_w float, cell_h float) Garlic
     g := Gui.new(b, w, h, cell_w, cell_h)
@@ -8114,13 +8165,17 @@ impl app.App for Garlic
             self.g.refresh()
         self.want = ""
         self.g.b.pump()
-        self.g.sent = self.g.sent.union(self.g.fresh)
-        self.g.fresh = {}
-        for id in self.g.fonts_fresh.keys()
-            self.g.fonts_sent.add(id)
-        self.g.fonts_fresh = {}
-        self.icon_sent = self.icon_sent.union(self.icon_fresh)
-        self.icon_fresh = {}
+        ## What the last tree handed over carried is with the host now; a
+        ## tree held back (`pace`) carried nothing yet.
+        if not self.paced or self.gave
+            self.gave = false
+            self.g.sent = self.g.sent.union(self.g.fresh)
+            self.g.fresh = {}
+            for id in self.g.fonts_fresh.keys()
+                self.g.fonts_sent.add(id)
+            self.g.fonts_fresh = {}
+            self.icon_sent = self.icon_sent.union(self.icon_fresh)
+            self.icon_fresh = {}
         match ev.kind
             Start =>
                 self.inset_left = ev.inset_left
@@ -8278,6 +8333,9 @@ impl app.App for Garlic
                     self.decide(true)
                 elif ev.id == "agent_deny"
                     self.decide(false)
+            Presented =>
+                self.paced = true
+                self.pace_wait = false
             _ => self.menu_tab = self.menu_tab
         ## The first page is laid out once the host has said how big the
         ## page area is (its size comes in the events right behind the
@@ -8328,6 +8386,8 @@ impl app.App for Garlic
             self.g.b.perf,
             (self.g.b.ld.painted or not self.g.b.loading()) and self.g.scene_stamp == self.g.b.stamp,
         )
+        if self.g.b.perf.framed and not self.g.b.perf.contentful
+            note_contentful(self.g.b.perf, self.g.scene_stamp == self.g.b.stamp, self.g)
         if self.g.b.perf.framed or not self.g.b.loading()
             self.g.b.gate.cell.store(1)
         if self.g.pics_early and self.g.b.perf.framed
@@ -8342,67 +8402,10 @@ impl app.App for Garlic
         self.continue_load()
 
     fn view(self) app.Node
-        ## A canvas of 0 by 0 fills the window; the host reports its size.
-        mut page_ops := List[app.Op]()
-        for id in self.g.fonts_fresh.keys()
-            if self.g.fonts_fresh[id] != ""
-                page_ops.push(app.Op.Font(id, data: self.g.fonts_fresh[id]))
-        for op in self.g.display()
-            page_ops.extend(app_ops(op, self.g))
-        page_ops.extend(chrome.status_ops(
-            self.theme(),
-            self.bubble(),
-            self.g.area_h,
-            self.g.scene.bg,
-            sans_w,
-            self.cw,
-        ))
-        page_ops.extend(chrome.menu_ops(
-            self.theme(),
-            self.menu_rows(),
-            self.menu_x,
-            self.menu_y,
-            self.g.scene.bg,
-            chrome.menu_hit(
-                self.page_x,
-                self.page_y,
-                self.menu_rows().len(),
-                self.menu_x,
-                self.menu_y,
-            ),
-        ))
-        if self.omni.editing
-            ## The row the arrow keys chose, else the one under the pointer.
-            sugg := self.suggestions()
-            under := chrome.suggest_hit(
-                self.page_x,
-                self.page_y,
-                sugg.len(),
-                self.strip_w,
-                self.attached,
-            )
-            page_ops.extend(chrome.suggest_ops(
-                self.theme(),
-                sugg,
-                if self.pick_row >= 0 then self.pick_row else under,
-                self.strip_w,
-                self.attached,
-                self.g.scene.bg,
-                sans_w,
-                self.cw,
-            ))
-        if self.finding
-            page_ops.extend(chrome.find_ops(
-                self.theme(),
-                self.find,
-                self.g.find_k,
-                self.g.find_n,
-                self.g.area_w,
-                self.g.scene.bg,
-                sans_w,
-                self.cw,
-            ))
-        app.column([self.chrome_node(), app.canvas("page", 0.0, 0.0, page_ops)])
+        if self.paced
+            if t := self.held
+                return t
+        self.tree()
 
     fn hover(self) bool
         true
@@ -8411,6 +8414,7 @@ impl app.App for Garlic
         true
 
     fn lines(mut self) List[str]
+        self.pace()
         for text in self.g.b.clips
             self.queue.push(app.clipboard(text))
         self.g.b.clips = []
@@ -8446,6 +8450,84 @@ impl app.App for Garlic
 
     fn focus(self) str
         self.want
+
+## Decides, after an update and its measures (`lines` runs just before the
+## frame goes out), which tree `view` gives: the one held while the host
+## has not drawn the last (`paced`), else the window as it is now.
+fn Garlic.pace(mut self)
+    if not self.paced
+        return
+    now := time.now_ms()
+    if self.pace_wait and now - self.pace_at < PRESENT_WAIT_MS
+        return
+    t := self.tree()
+    text := t.to_json().to_text()
+    if text == self.held_text
+        self.pace_wait = false
+        return
+    self.held = t
+    self.held_text = text
+    self.pace_wait = true
+    self.pace_at = now
+    self.gave = true
+
+## The window's tree (`view`).
+fn Garlic.tree(self) app.Node
+    ## A canvas of 0 by 0 fills the window; the host reports its size.
+    mut page_ops := List[app.Op]()
+    for id in self.g.fonts_fresh.keys()
+        if self.g.fonts_fresh[id] != ""
+            page_ops.push(app.Op.Font(id, data: self.g.fonts_fresh[id]))
+    for op in self.g.display()
+        page_ops.extend(app_ops(op, self.g))
+    page_ops.extend(chrome.status_ops(
+        self.theme(),
+        self.bubble(),
+        self.g.area_h,
+        self.g.scene.bg,
+        sans_w,
+        self.cw,
+    ))
+    page_ops.extend(chrome.menu_ops(
+        self.theme(),
+        self.menu_rows(),
+        self.menu_x,
+        self.menu_y,
+        self.g.scene.bg,
+        chrome.menu_hit(self.page_x, self.page_y, self.menu_rows().len(), self.menu_x, self.menu_y),
+    ))
+    if self.omni.editing
+        ## The row the arrow keys chose, else the one under the pointer.
+        sugg := self.suggestions()
+        under := chrome.suggest_hit(
+            self.page_x,
+            self.page_y,
+            sugg.len(),
+            self.strip_w,
+            self.attached,
+        )
+        page_ops.extend(chrome.suggest_ops(
+            self.theme(),
+            sugg,
+            if self.pick_row >= 0 then self.pick_row else under,
+            self.strip_w,
+            self.attached,
+            self.g.scene.bg,
+            sans_w,
+            self.cw,
+        ))
+    if self.finding
+        page_ops.extend(chrome.find_ops(
+            self.theme(),
+            self.find,
+            self.g.find_k,
+            self.g.find_n,
+            self.g.area_w,
+            self.g.scene.bg,
+            sans_w,
+            self.cw,
+        ))
+    app.column([self.chrome_node(), app.canvas("page", 0.0, 0.0, page_ops)])
 
 ## A drawing operation of the page as `std.app` canvas operations: one,
 ## or for letter-spaced text one per character, each where the text's own
@@ -11676,6 +11758,19 @@ fn fwd_slashes(p str) str
         "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\{\"name\":\"events\",\"arguments\":\{}}}",
     ))
     assert((a.bridge.replies.recv() else "").contains("appeared"))
+
+@test fn once_the_host_draws_frames_a_new_tree_waits_for_the_last_to_be_drawn()
+    b := Browser.new("{testdata()}/form.html", 80, 24)
+    mut a := Garlic.new(b, 800.0, 600.0, 7.5, 15.0)
+    a.update(app.event(app.EventKind.Presented))
+    _ := a.lines()
+    first := a.view().to_json().to_text()
+    a.menu_tab = -2
+    _ := a.lines()
+    assert_eq(a.view().to_json().to_text(), first)
+    a.update(app.event(app.EventKind.Presented))
+    _ := a.lines()
+    assert(a.view().to_json().to_text() != first)
 
 @test fn a_scheduled_action_runs_when_due_and_follows_the_rules()
     b := Browser.new("{testdata()}/form.html", 80, 24)

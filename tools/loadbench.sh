@@ -23,8 +23,12 @@
 # RSS (VmHWM, MB), then the geometric means. Garlic runs in the std.app window under Xvfb with
 # --timings; every time is ms from the start of the load.
 #   paint  Chromium's first-contentful-paint against the moment the host began to draw the first
-#          page canvas with something on it (`first.drawn.ms`, read from the host's AIL_HOST_DEBUG
-#          log; `first.frame.ms`, when Garlic's update returned, is about 20 ms earlier).
+#          page canvas with content on it (`first.drawn.ms`, read from the host's AIL_HOST_DEBUG
+#          log): the first draw once Garlic's first frame with text or a picture that came went out
+#          (`first.contentful.ms`, when its update returned, about 20 ms earlier). Background and
+#          boxes alone are not content, as for Chromium; before 2026-12-01 the first draw after
+#          `first.frame.ms` counted, so a near-blank first frame (Reddit's shell) was paint
+#          or not depending on a few ms of draw timing.
 #   load   Chromium's load event against the later of `scripts.in.ms` (the document's scripts and
 #          load handlers ran and no script or module script they inserted waits; `import()` targets
 #          don't hold it, as they don't hold Chromium's) and `pictures.in.ms`
@@ -167,11 +171,14 @@ for line in open(sys.argv[1]):
     : > "$out/host.fifo" & sleep 0.1; kill "$stamper" $! 2>/dev/null; wait "$stamper" 2>/dev/null
     [ "$hwm" -gt 0 ] && echo "timings: peak.rss.mb $((hwm / 1024))" >> "$f"
     [ "$cpu" -gt 0 ] && echo "timings: cpu.ms $((cpu * 1000 / $(getconf CLK_TCK)))" >> "$f"
-    # The host's first draw of the page canvas with more than its background once the first
-    # frame was ready (the last document's, when the page navigated itself), from the load's start.
+    # The host's first draw of the page canvas once the first frame with content (text or a
+    # picture that came: `first.contentful.ms`, as Chromium's first-contentful-paint) was ready,
+    # the last document's when the page navigated itself, from the load's start. Without the
+    # content mark (a page with none), from the first frame.
     local start frame drawn
     start="$(grep -a "^timings: start.epoch.ms " "$f" | tail -1 | awk '{ print $3 }')"
-    frame="$(grep -a "^timings: first.frame.ms " "$f" | tail -1 | awk '{ print $3 }')"
+    frame="$(grep -a "^timings: first.contentful.ms " "$f" | tail -1 | awk '{ print $3 }')"
+    [ -n "$frame" ] || frame="$(grep -a "^timings: first.frame.ms " "$f" | tail -1 | awk '{ print $3 }')"
     if [ -n "$start" ] && [ -n "$frame" ]; then
         drawn="$(awk -v s="$start" -v fr="$frame" '$2 == "draw" && $4 == "page" && $1 >= s + fr { for (i = 5; i < NF; i++) if ($i == "ops" && $(i + 1) > 1) { print $1 - s; exit } }' "$f.host")"
         [ -n "$drawn" ] && echo "timings: first.drawn.ms $drawn" >> "$f"
@@ -213,7 +220,7 @@ while read -r name url; do
             [ "$garlic_out" = 1 ] && continue
             f="$out/runs/$name.$r.txt"
             garlic_run "$f" "$url" "$name"
-            for k in first.frame.ms first.drawn.ms nav.total first.picture.ms scripts.in.ms pictures.in.ms load.complete.ms hops js.stopped peak.rss.mb cpu.ms js.steps script.run script.parse script.compile layout.pixels; do
+            for k in first.frame.ms first.contentful.ms first.drawn.ms nav.total first.picture.ms scripts.in.ms pictures.in.ms load.complete.ms hops js.stopped peak.rss.mb cpu.ms js.steps script.run script.parse script.compile layout.pixels; do
                 v="$(grep -a "^timings: $k " "$f" | tail -1 | awk '{ print $3 }')"
                 [ -n "$v" ] && echo "$name $r $k $v" >> "$out/garlic.txt"
             done
