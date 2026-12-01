@@ -19,14 +19,101 @@
 // Chromium at its best, against a cold Garlic), at Garlic's page area, 1000 x 626, and headful unless
 // LOADBENCH_HEADLESS=1 (headless Chromium says "HeadlessChrome" and gets bot walls;
 // loadbench.sh runs this under xvfb-run). The user agent is not changed.
-// With DETAIL_DIR, NAME.ROUND.requests.json gets every request: start, end, kind, bytes, url.
+// With DETAIL_DIR, NAME.ROUND.requests.json gets every request: start, end, kind, method, url.
+// Recorded network (tools/loadbench.sh --replay): with LOADBENCH_REPLAY=DIR every request is
+// answered from DIR/NAME/net/ (Garlic's GARLIC_RECORD format, images/replay.ail: by the SHA-256
+// of "METHOD URL\nBODY", else of "METHOD URL\n") after LOADBENCH_DELAY ms (0) plus its bytes at
+// LOADBENCH_MBPS megabits a second (none when 0), as GARLIC_REPLAY_DELAY and GARLIC_REPLAY_MBPS
+// do for Garlic; one never recorded fails as a refused connection, WebSockets and service
+// workers are refused, and the page clock starts at DIR/NAME/clock.txt and Math.random is seeded
+// (Garlic's replay does both), so the page asks for what it asked for when recorded. Each row
+// gets replay: {hits, misses}. With LOADBENCH_RECORD=DIR the answers DIR/NAME/net/ has already
+// (Garlic's recording, made first) are given at once, and what it lacks goes to the network
+// and is added (the first answer kept). Both run headless.
 const { chromium } = require('playwright');
 const fs = require('fs');
+const crypto = require('crypto');
+const zlib = require('zlib');
+// A recorded body as sent (Garlic keeps the bytes before decoding), decoded here.
+function decoded(body, enc) {
+  const tries = { br: zlib.brotliDecompressSync, gzip: zlib.gunzipSync, 'x-gzip': zlib.gunzipSync, deflate: zlib.inflateSync, zstd: zlib.zstdDecompressSync };
+  let out = body;
+  for (const e of enc.split(',').map(s => s.trim().toLowerCase()).filter(e => e && e !== 'identity').reverse()) {
+    const f = tries[e] || null;
+    if (!f) return body;
+    try { out = f(out); } catch (err) {
+      if (e === 'deflate') { try { out = zlib.inflateRawSync(out); continue; } catch (err2) {} }
+      return body;
+    }
+  }
+  return out;
+}
+const keyOf = (method, url, body) => crypto.createHash('sha256').update(`${method} ${url}\n${body}`).digest('hex');
+// The recorded answer to a request: {status, headers, body} or {error}, else null.
+function recorded(dir, method, url, post) {
+  // The site's own address may be recorded with or without the slash of an empty path.
+  const alt = /^https?:\/\/[^/]+\/$/.test(url) ? url.slice(0, -1) : url;
+  let key = keyOf(method, url, post || '');
+  if (!fs.existsSync(`${dir}/net/${key}.meta`)) key = keyOf(method, url, '');
+  if (!fs.existsSync(`${dir}/net/${key}.meta`)) key = keyOf(method, alt, '');
+  let meta;
+  try { meta = fs.readFileSync(`${dir}/net/${key}.meta`, 'utf8'); } catch (e) { return null; }
+  const headers = {};
+  let status = 0, enc = '';
+  for (const line of meta.split('\n')) {
+    if (line.startsWith('status ')) status = +line.slice(7);
+    else if (line.startsWith('error ')) return { error: line.slice(6) };
+    else if (line.startsWith('h ')) {
+      const at = line.indexOf(': ', 2);
+      if (at < 0) continue;
+      const name = line.slice(2, at).toLowerCase(), v = line.slice(at + 2);
+      // The body is handed over decoded, and its length is the body's.
+      if (name === 'content-encoding') { enc = v; continue; }
+      if (name === 'content-length' || name === 'transfer-encoding') continue;
+      // Repeated headers as one, Set-Cookie a line each (Playwright's form).
+      headers[name] = name in headers ? `${headers[name]}${name === 'set-cookie' ? '\n' : ', '}${v}` : v;
+    }
+  }
+  let body = Buffer.alloc(0);
+  try { body = fs.readFileSync(`${dir}/net/${key}.body`); } catch (e) {}
+  return { status, headers, body: enc ? decoded(body, enc) : body, sent: body.length };
+}
+// Keeps what Chromium got for a request the recording lacked, under both keys, unless kept.
+async function keep(dir, req, resp) {
+  const method = req.method(), url = req.url(), post = req.postData() || '';
+  const meta = [`${method} ${url}`, `status ${resp.status()}`];
+  // Chromium hands over the body decoded: kept without its encoding, as Garlic then reads it.
+  for (const h of await resp.headersArray()) {
+    const n = h.name.toLowerCase();
+    if (n !== 'content-encoding' && n !== 'content-length' && n !== 'transfer-encoding') meta.push(`h ${n}: ${h.value}`);
+  }
+  let body = Buffer.alloc(0);
+  try { body = await Promise.race([resp.body(), new Promise((_, no) => setTimeout(() => no(new Error('slow')), 8000))]); } catch (e) { return; }
+  fs.mkdirSync(`${dir}/net`, { recursive: true });
+  for (const key of [keyOf(method, url, post), keyOf(method, url, '')]) {
+    if (fs.existsSync(`${dir}/net/${key}.meta`)) continue;
+    fs.writeFileSync(`${dir}/net/${key}.body`, body);
+    fs.writeFileSync(`${dir}/net/${key}.meta`, meta.join('\n'));
+  }
+}
+// The page clock of a recording and a seeded Math.random, before any script of the page.
+const fixedClock = t0 => `(() => {
+  const R = Date, off = ${t0} - R.now();
+  function D(...a) { if (!new.target) return new R(R.now() + off).toString(); return a.length ? new R(...a) : new R(R.now() + off); }
+  D.prototype = R.prototype; D.now = () => R.now() + off; D.UTC = R.UTC; D.parse = R.parse;
+  Object.defineProperty(R.prototype, 'constructor', { value: D, writable: true, configurable: true });
+  globalThis.Date = D;
+  let s = 0x2545f491;
+  Math.random = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+})();`;
 (async () => {
   const sites = fs.readFileSync(process.argv[2], 'utf8').trim().split('\n').map(l => l.trim().split(/\s+/));
   const rounds = +(process.argv[3] || 3);
   const detail = process.argv[4] || '';
-  const headless = process.env.LOADBENCH_HEADLESS === '1';
+  const replayDir = process.env.LOADBENCH_REPLAY || '';
+  const recordDir = process.env.LOADBENCH_RECORD || '';
+  const delay = +(process.env.LOADBENCH_DELAY || 0), mbps = +(process.env.LOADBENCH_MBPS || 0);
+  const headless = process.env.LOADBENCH_HEADLESS === '1' || !!replayDir || !!recordDir;
   const cap = +(process.env.LOADBENCH_TIMEOUT || 25) * 1000;
   const quietCap = +(process.env.LOADBENCH_QUIET || 10) * 1000;
   const warm = process.env.LOADBENCH_WARM === '1';
@@ -43,14 +130,50 @@ const fs = require('fs');
   for (const [name, url] of sites) {
     for (let r = 0; r < rounds; r++) {
       const browser = shared || await launch();
-      const ctx = await browser.newContext({ viewport: { width: 1000, height: 626 } });
+      const recDir = replayDir ? `${replayDir}/${name}` : recordDir ? `${recordDir}/${name}` : '';
+      const ctx = await browser.newContext({ viewport: { width: 1000, height: 626 }, serviceWorkers: recDir ? 'block' : 'allow' });
+      // LOADBENCH_ROUND names a single round run on its own (tools/loadbench.sh).
+      const row = { name, r, round: +(process.env.LOADBENCH_ROUND || r + 1) };
+      const keeping = [];
+      if (recDir) {
+        const stats = { hits: 0, misses: 0, kept: 0 };
+        row.replay = stats;
+        let clock = 0;
+        try { clock = +fs.readFileSync(`${recDir}/clock.txt`, 'utf8').trim(); } catch (e) {}
+        if (clock > 0) await ctx.addInitScript(fixedClock(clock));
+        await ctx.routeWebSocket(/.*/, ws => ws.close());
+        await ctx.route('**/*', async route => {
+          const q = route.request();
+          const got = recorded(recDir, q.method(), q.url(), q.postData());
+          if (!got) {
+            stats.misses++;
+            if (replayDir) return route.abort('connectionrefused');
+            return route.continue();
+          }
+          stats.hits++;
+          if (replayDir) {
+            // The bytes as recorded, as Garlic's replay counts them.
+            const wait = delay + (mbps > 0 && got.sent ? Math.floor(got.sent / (mbps * 125)) : 0);
+            if (wait > 0) await new Promise(f => setTimeout(f, wait));
+          }
+          if (got.error) return route.abort('failed');
+          try { await route.fulfill({ status: got.status, headers: got.headers, body: got.body }); } catch (e) {
+            stats.bad = (stats.bad || 0) + 1;
+            try { await route.abort('failed'); } catch (e2) {}
+          }
+        });
+        if (recordDir) ctx.on('response', resp => {
+          const q = resp.request();
+          if (recorded(recDir, q.method(), q.url(), q.postData())) return;
+          keeping.push(keep(recDir, q, resp).then(() => stats.kept++, () => {}));
+        });
+      }
       const page = await ctx.newPage();
-      const row = { name, r };
       const reqs = new Map();
       let inflight = 0, last = 0, hops = -1, t0 = 0;
       const done = q => { const e = reqs.get(q); if (e && e.end === undefined) { e.end = Date.now() - t0; inflight--; last = Date.now(); } };
       page.on('request', q => {
-        reqs.set(q, { start: Date.now() - t0, kind: q.resourceType(), url: q.url().slice(0, 300) }); inflight++; last = Date.now();
+        reqs.set(q, { start: Date.now() - t0, kind: q.resourceType(), method: q.method(), url: q.url().slice(0, 2000) }); inflight++; last = Date.now();
         // A document asked for by the page itself, not a redirect of the one before.
         if (q.isNavigationRequest() && q.frame() === page.mainFrame() && !q.redirectedFrom()) hops++;
       });
@@ -95,8 +218,10 @@ const fs = require('fs');
         row.requests = m.requests; row.bytes = m.bytes; row.before = m.before;
         if (idle) row.quiet = Math.max(Math.round(last - t0), row.load || 0);
       } catch (e) { row.err = String(e).split('\n')[0].slice(0, 120); }
+      // A body that never ends (a stream) is not kept.
+      await Promise.race([Promise.all(keeping), new Promise(f => setTimeout(f, 10000))]);
       console.log(JSON.stringify(row));
-      if (detail) fs.writeFileSync(`${detail}/${name}.${r + 1}.requests.json`, JSON.stringify([...reqs.values()]));
+      if (detail) fs.writeFileSync(`${detail}/${name}.${row.round}.requests.json`, JSON.stringify([...reqs.values()]));
       await ctx.close();
       if (!shared) await browser.close();
     }
