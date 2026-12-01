@@ -562,13 +562,35 @@ pub fn data_image(src str) bytes?
     raw := bytes.from_base64(payload) else return none
     raw
 
+## The `Cookie` header of a request to `url` from the page `from` (`site`,
+## its `Sec-Fetch-Site`, or "" when not worked out): `cj.header_from`,
+## without its two Public Suffix List lookups (a scan of the whole list
+## each, ail#1991: 4% of apple's load) when no cookie's domain is `url`'s
+## host or a suffix of it, and with no `from` when the request is
+## same-site already (same host, or `site` says so): the jar's SameSite
+## test (RFC 6265bis 5.2) then has nothing to tell apart.
+pub fn cookie_header(cj jar.Jar, url str, from str, site str, navigation bool) str
+    host := page.host_part(url)
+    if host != "" and not host.starts_with("[")
+        mut some := false
+        for c in cj.items
+            if c.domain == host or host.ends_with(".{c.domain}")
+                some = true
+                break
+        if not some
+            return ""
+    same := site == "same-origin"
+        or site == "same-site"
+        or (host != "" and page.host_part(from) == host)
+    cj.header_from(url, if same then "" else from, navigation)
+
 ## The bytes of the picture at `at`, or none.
 pub fn load(at str, base net.Options, from str, cj jar.Jar) bytes?
     s := page.scheme(at)
     if s == "http" or s == "https"
         mut o := base
         o.headers = page.with_fetch_meta(o.headers, from, at)
-        cookie := cj.header_from(at, from, false)
+        cookie := cookie_header(cj, at, from, "", false)
         if cookie != ""
             o.headers["cookie"] = cookie
         sent := page.referrer(from, at)
@@ -623,7 +645,7 @@ pub fn job(at str, base net.Options, from str, cj jar.Jar) Job
     s := page.scheme(at)
     if s == "http" or s == "https"
         o.headers = page.with_fetch_meta(o.headers, from, at)
-        cookie := cj.header_from(at, from, false)
+        cookie := cookie_header(cj, at, from, "", false)
         if cookie != ""
             o.headers["cookie"] = cookie
         sent := page.referrer(from, at)
@@ -1402,3 +1424,21 @@ fn fixture(name str, ext str) bytes ! fs.IoError
     keep_picture(raw, "a.ico", mut sizes, mut bits)
     assert_eq(sizes["a.ico"], [2, 1])
     assert_eq(bits["a.ico"].w, 2)
+
+@needs(fs) @test fn a_jpegs_size_comes_from_its_header_turned_by_its_exif()
+    raw := fs.read_bytes("{TESTDATA}/jpeg444.jpg")?
+    exif := b"\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00"
+    turned := raw[0..2].concat(exif).concat(raw[2..])
+    assert_eq(image.dims(turned), [29, 37])
+    img := image.decode(turned) else
+        assert(false)
+        return
+    assert_eq([img.width, img.height], [29, 37])
+    ## Cut before the frame header, or a lossless frame: no size.
+    assert_eq(image.dims(raw[0..20]), [0, 0])
+    mut lossless := raw
+    for i in 2..raw.len() - 1
+        if raw[i] == 0xff and raw[i + 1] == 0xc0
+            lossless = raw[0..i + 1].concat(b"\xc3").concat(raw[i + 2..])
+            break
+    assert_eq(image.dims(lossless), [0, 0])

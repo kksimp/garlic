@@ -2543,6 +2543,8 @@ struct Layer
 struct Ctx
     d html.Doc
     svgs Map[str, images.Bitmap]
+    ## This layout's inline SVG pictures by `svg_print` (`Memo.svg_bits`).
+    svg_kept Map[str, images.Bitmap]
     ## Background pictures whose size is not known yet (`Scene.wants`).
     wants List[str]
     ## Shared with the caller (`layout_shared`): a sheet stored by value
@@ -5251,6 +5253,13 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
         w = 0.0
         h = 0.0
     key := "svg:{id}:{w.round().to_int()}x{h.round().to_int()}:{st.color.to_hex()}"
+    mut pk := ""
+    if not self.svgs.contains(key)
+        pk = self.svg_print(id, key)
+        if pk != ""
+            if bm := self.memo.svg_bits.get(pk)
+                self.svgs[key] = bm
+                self.svg_kept[pk] = bm
     if not self.svgs.contains(key)
         bm := images.svg_render_styled(
             self.d,
@@ -5266,6 +5275,8 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
                 return atom_of(IMAGE, "", w, h, st)
             return none
         self.svgs[key] = bm
+        if pk != ""
+            self.svg_kept[pk] = bm
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
     a.inner = ref Inner(ops: self.svg_texts(id, w, h, st), hits: [], boxes: [])
@@ -5280,6 +5291,32 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
     a.w = w + sane(bx.ml + bx.bl + bx.pl + bx.mr + bx.br + bx.pr)
     a.h = h + a.oy + sane(bx.mb + bx.bb + bx.pb)
     a
+
+## What inline `<svg>` `id`'s picture `key` (its size and ink) is drawn
+## from, for `Memo.svg_bits`: the `prints` numbers of its subtree, which
+## are unchanged with its ancestors, attributes and elements, and so its
+## cascaded values (kept by the same rule as `Memo.styles`); with `:has()`
+## its parent's whole subtree too. "" when the layout keeps no numbers.
+fn Ctx.svg_print(self, id int, key str) str
+    ## By index: the numbers are a list the page's length, and naming it
+    ## would copy it at every picture.
+    n := self.memo.fps.len()
+    if self.memo.key == "" or id >= n or self.memo.fps[id] == 0
+        return ""
+    mut h := self.memo.fps[id]
+    mut stack := [id]
+    while stack.len() > 0
+        p := stack.pop() else break
+        kids := self.d.nodes[p].children.len()
+        for j in 0..kids
+            c := self.d.nodes[p].children[j]
+            if c >= 0 and c < n
+                h = h.wrapping_mul(1099511628211) ^ self.memo.fps[c]
+                stack.push(c)
+    up := self.d.nodes[id].parent
+    if up >= 0 and up < self.memo.subs.len()
+        h = h.wrapping_mul(1099511628211) ^ self.memo.subs[up]
+    "{key}:{h}"
 
 ## The `<text>` elements of inline `<svg>` `id`, drawn `w` by `h`, as text
 ## operations from its top left (SVG 2 §11.4): each at its `x` and
@@ -10920,6 +10957,9 @@ struct Memo
     ## Cascades shared between elements matching the same rules, kept by
     ## the same rule as `cascades`.
     shared ref css.Shared
+    ## The last layout's inline SVG pictures by `svg_print`: an unchanged
+    ## drawing is not rasterised again in every layout (reddit: 820 a load).
+    svg_bits Map[str, images.Bitmap]
 
 ## Drops the element boxes no node reaches any more (`bx_head`).
 fn Memo.bxs_compact(mut self)
@@ -10959,6 +10999,7 @@ fn no_memo() ref Memo
         bx_head: {},
         parses: no_parses(),
         shared: css.no_shared(),
+        svg_bits: {},
     )
 
 ## No kept cascades.
@@ -11066,6 +11107,11 @@ pub fn layout_shared(
         m.bxs = []
         m.bx_head = {}
         m.shared = css.no_shared()
+        m.svg_bits = {}
+    ## This layout's sheet and numbers, read by `svg_print` as it lays out.
+    m.key = key
+    m.fps = fps
+    m.subs = subs
     base := base_style(all.book)
     mut c := new_ctx(d, url, width, height, all, sizes, meas, editing, m, base, cut)
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
@@ -11091,9 +11137,7 @@ pub fn layout_shared(
     c.col_w = col
     c.block(0, st, 0.0, col)
     c.settle()
-    m.key = key
-    m.fps = fps
-    m.subs = subs
+    m.svg_bits = c.svg_kept
     kept = Cascades(memo: m, calls: c.calls)
     Scene(
         ops: stacked(c.ops, c.layers),
@@ -11159,6 +11203,7 @@ fn new_ctx(
     Ctx(
         d,
         svgs: {},
+        svg_kept: {},
         wants: [],
         sheet: all,
         prep: css.prepare(d),
@@ -12575,6 +12620,23 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     d.append(div, d.create("b"))
     s2 := kept_scene(d, mut kept)
     assert_eq(rect_in(s2, 0x0000ff).len(), 0)
+
+@test fn a_kept_svg_picture_is_drawn_again_only_when_its_subtree_changes()
+    src := "<style>svg \{ display: block }</style><svg width=10 height=10><rect id=r width=10 height=10 fill=#ff0000></rect></svg><p>x</p>"
+    mut d := html.parse(src)
+    mut kept := no_cascades()
+    s0 := kept_scene(d, mut kept)
+    assert_eq(s0.bits.len(), 1)
+    assert_eq(kept.memo.svg_bits.len(), 1)
+    s1 := kept_scene(d, mut kept)
+    assert_eq(s1.bits.values()[0].data, s0.bits.values()[0].data)
+    r := d.first("rect") else
+        assert(false)
+        return
+    d.set_attr(r, "fill", "#0000ff")
+    s2 := kept_scene(d, mut kept)
+    assert(s2.bits.values()[0].data != s0.bits.values()[0].data)
+    assert_eq(kept.memo.svg_bits.len(), 1)
 
 @test fn a_generated_flex_item_before_a_shrinking_one_keeps_the_floors_in_step()
     src := "<style>.f \{ display: flex; width: 60px } .f::before \{ content: 'ab' }</style><div class=f><span>aaaaaaaa bbbbbbbbbb cccccccc</span></div>"
