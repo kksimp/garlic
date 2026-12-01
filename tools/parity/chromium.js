@@ -62,6 +62,14 @@ process.on('uncaughtException', fail);
   // Settle: network idle (at most 8 s), web fonts ready, then 1 s.
   try { await page.waitForLoadState('networkidle', { timeout: 8000 }); } catch (e) {}
   try { await page.evaluate(() => document.fonts.ready.then(() => 1)); } catch (e) {}
+  // Then the animations that end (at most 5 s): apple's ribbon turns from blue to grey 1.6 to
+  // 2.4 s after it starts, so a load served from 127.0.0.1 was taken blue and a live one grey.
+  try {
+    await page.evaluate(() => Promise.race([
+      Promise.all(document.getAnimations().filter(a => isFinite(a.effect?.getComputedTiming().endTime))
+        .map(a => a.finished.catch(() => 0))),
+      new Promise(r => setTimeout(r, 5000))]));
+  } catch (e) {}
   await page.waitForTimeout(1000);
   const grab = () => page.evaluate((maxY) => {
     const words = [], imgs = [], boxes = [];
