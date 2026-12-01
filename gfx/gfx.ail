@@ -75,7 +75,12 @@ pub struct Probe
 
 ## The key of a run in the measured table.
 pub fn probe_key(text str, size float, bold bool, italic bool, font str) str
-    "{size}|{bold}|{italic}|{font}|{text}"
+    sized_key(text, "{size}", bold, italic, font)
+
+## `probe_key` with the size already written as text (`Ctx.size_text`).
+fn sized_key(text str, size str, bold bool, italic bool, font str) str
+    face := (if bold then 1 else 0) + (if italic then 2 else 0)
+    "{size}|{face}|{font}|{text}"
 
 ## Advance widths of ASCII 32 to 126 in a 1000-unit em.
 WIDTHS := [
@@ -1481,12 +1486,40 @@ fn shorthand_weight(words List[str], parent int) int
 ## kept for this layout: the box depends only on those, the column width
 ## and the text style's size and colours.
 fn Ctx.elem_box(mut self, id int, tag str, cs Map[str, str], st St, avail float) Bx
-    key := "{id}|{avail}|{st.size}|{line_px(st)}|{st.color}|{st.under}"
-    if b := self.bxs.get(key)
-        return b
+    lh := line_px(st)
+    mut k := self.bx_head.get(id) else -1
+    while k >= 0
+        if self.bxs[k].avail == avail
+            and self.bxs[k].size == st.size
+            and self.bxs[k].lh == lh
+            and self.bxs[k].color == st.color
+            and self.bxs[k].under == st.under
+            return self.bxs[k].bx
+        k = self.bxs[k].next
     b := box_of(tag, cs, st, avail)
-    self.bxs[key] = b
+    self.bxs.push(BxMemo(
+        avail,
+        size: st.size,
+        lh,
+        color: st.color,
+        under: st.under,
+        bx: b,
+        next: self.bx_head.get(id) else -1,
+    ))
+    self.bx_head[id] = self.bxs.len() - 1
     b
+
+## An element box `Ctx.elem_box` worked out: the column width and the text
+## style's size, line height and colours it was for, and the next one kept
+## for the same node, or -1.
+struct BxMemo
+    avail float
+    size float
+    lh float
+    color int
+    under int
+    bx Bx
+    next int
 
 fn box_of(tag str, cs0 Map[str, str], st St, avail float) Bx
     cs := with_lh(cs0, st)
@@ -2475,7 +2508,9 @@ struct Ctx
     ## Element boxes worked out (`Ctx.elem_box`), by node, column width and
     ## the text style's size and colours: a box is asked for again each
     ## time its element is measured or laid out.
-    bxs Map[str, Bx]
+    bxs List[BxMemo]
+    ## The last of `bxs` worked out for each node.
+    bx_head Map[int, int] = {}
     ## Where a first frame's layout stops (`layout_cut`): no more block flow
     ## children once the flow is below it; -1 for the whole page. And
     ## whether it stopped.
@@ -2501,6 +2536,9 @@ struct Ctx
     ## and per slot the parent style it was for and the style it gave. A
     ## node is styled again each time it is measured or laid out.
     styled_slot Map[int, int] = {}
+    ## The last size `Ctx.size_text` wrote, and its text.
+    key_size float = -1.0
+    key_size_text str = "-1.0"
     styled_parent List[St] = []
     styled_out List[St] = []
 
@@ -3463,10 +3501,19 @@ fn no_break(prev str, next str) bool
         at += p.chars().len()
     true
 
+## `size` as `probe_key` writes it, kept for the next call: words in a row
+## are mostly in one size, and formatting a float costs more than the rest
+## of the key.
+fn Ctx.size_text(mut self, size float) str
+    if size != self.key_size
+        self.key_size = size
+        self.key_size_text = "{size}"
+    self.key_size_text
+
 ## The width of a run: the host's measure when there is one, else the
 ## estimate, which is then noted so the host can be asked.
 fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) float
-    key := probe_key(text, size, bold, italic, font)
+    key := sized_key(text, self.size_text(size), bold, italic, font)
     if w := self.meas.get(key)
         return w
     if w := self.widths.get(key)
@@ -3574,9 +3621,9 @@ fn Ctx.kern_before(mut self, text str, st St)
         or self.atoms.xs[n - 1].text == ""
         return
     prev_text := self.atoms.xs[n - 1].text
-    if self.meas.len() > 0 and self.meas.contains(probe_key(
+    if self.meas.len() > 0 and self.meas.contains(sized_key(
         prev_text,
-        self.atoms.xs[n - 1].size,
+        self.size_text(self.atoms.xs[n - 1].size),
         self.atoms.xs[n - 1].st.bold,
         self.atoms.xs[n - 1].st.italic,
         font_of(self.atoms.xs[n - 1].st),
@@ -10442,7 +10489,7 @@ fn new_ctx(
         befores: css.pseudo_sheet(all, "::before"),
         afters: css.pseudo_sheet(all, "::after"),
         gens: {},
-        bxs: {},
+        bxs: [],
         cut,
         root_px: 16.0,
         spaced_w: {},
