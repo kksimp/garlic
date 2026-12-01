@@ -1665,7 +1665,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 elif not is_callable(fv)
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a function")
                     throwing = true
-                elif v := self.fast_cca(fv, f, argc)
+                elif v := self.fast_native(fv, f, argc)
                     self.lv_regs[base + self.bc_ops[pc + 1]] = v
                     pc += 5
                 else
@@ -2471,24 +2471,55 @@ fn Vm.fcall_ok(self) bool
 ## `s.charCodeAt(i)` for the built-in on ASCII text and an index inside
 ## it, without an argument list or the native dispatch; none for any other
 ## call, and when the step it counts would reach a check (`tick`).
-fn Vm.fast_cca(mut self, fv Value, f int, argc int) Value?
-    if argc != 1
-        return none
+fn Vm.fast_native(mut self, fv Value, f int, argc int) Value?
     fo := obj_of(fv) else return none
-    if fo.id != self.cca_id
+    id := fo.id
+    if id != self.cca_id
+        and id != self.isarray_id
+        and id != self.strtos_id
+        and id != self.strval_id
+        and id != self.hasown_id
         return none
-    s := str_of(self.lv_regs[f + 1]) else return none
-    x := num_of(self.lv_regs[f + 2]) else return none
+    # The native counts its statement, as `native_body` does.
     nx := self.step_count + 1
     if nx % DEADLINE_STEPS == 0 or (self.step_limit > 0 and nx > self.step_limit)
         return none
-    if not (x >= 0.0 and x < s.len().to_float()) or not is_ascii_text(s)
-        return none
-    i := x.to_int()
-    if i.to_float() != x
-        return none
+    v := self.fast_native_value(id, f, argc) else return none
     self.step_count = nx
-    self.int_num((s.char_at(i) else ' ').code())
+    v
+
+## What the built-in `id` gives for the call at `f`, as `native_body`
+## would, or none to take the native's way.
+fn Vm.fast_native_value(mut self, id int, f int, argc int) Value?
+    this := self.lv_regs[f + 1]
+    if id == self.cca_id
+        if argc != 1
+            return none
+        s := str_of(this) else return none
+        x := num_of(self.lv_regs[f + 2]) else return none
+        if not (x >= 0.0 and x < s.len().to_float()) or not is_ascii_text(s)
+            return none
+        i := x.to_int()
+        if i.to_float() != x
+            return none
+        return self.int_num((s.char_at(i) else ' ').code())
+    if id == self.isarray_id
+        if argc == 0
+            return self.vbool(false)
+        return self.vbool(is_array(self.lv_regs[f + 2]))
+    if id == self.strtos_id or id == self.strval_id
+        match this
+            Str => return this
+            Obj(o) => return if o.class == "String" then o.prim else none
+            Undef | Null | Bool | Num | Big | Sym => return none
+    # hasOwnProperty, with a string key on an object.
+    if argc == 0
+        return none
+    key := string_key(str_of(self.lv_regs[f + 2]) else return none)
+    o := obj_of(this) else return none
+    if not o.lazy_proto and props_only(o, key)
+        return self.vbool(o.props.find(key) >= 0)
+    self.vbool(self.own(o, key) != none)
 
 ## An empty array (NEWARR), made with its own empty list: `array([])`
 ## would copy one.
