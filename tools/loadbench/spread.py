@@ -16,7 +16,7 @@ def spread(xs):
         return None
     return 100.0 * (max(xs) - min(xs)) / med(xs)
 
-COLS = [("G paint", lambda s: s["g_paint"]), ("G load", lambda s: s["g_load"]), ("G done", lambda s: s["g_done"]),
+COLS = [("G cpu", lambda s: s.get("g_cpu")), ("G paint", lambda s: s["g_paint"]), ("G load", lambda s: s["g_load"]), ("G done", lambda s: s["g_done"]),
         ("C paint", lambda s: s["c_paint"]), ("C load", lambda s: s["c_load"]),
         ("paint x", lambda s: s["ratios"]["paint"]), ("load x", lambda s: s["ratios"]["load"]),
         ("strict x", lambda s: s["ratios"]["strict"])]
@@ -43,7 +43,7 @@ def main(outs):
     for k in ("paint", "load", "done", "strict"):
         xs = [r["geomean"].get(k) for r in runs]
         print(f"  ratio {k:<7} {' '.join('-' if x is None else f'{x:.3f}' for x in xs)}  spread {fmt(spread(xs))}%")
-    for k in ("paint", "load", "done"):
+    for k in ("paint", "load", "done", "cpu"):
         xs = [r["garlic_ms"].get(k) for r in runs]
         print(f"  Garlic ms {k:<5} {' '.join('-' if x is None else f'{x:.0f}' for x in xs)}  spread {fmt(spread(xs))}%")
 

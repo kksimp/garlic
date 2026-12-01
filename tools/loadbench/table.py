@@ -2,7 +2,7 @@
 """The tools/loadbench.sh table: table.py CHROMIUM_JSONL GARLIC_TXT SITES_TXT [HEADFUL_JSONL [EXCLUDE_TXT [OUT]]].
 
 GARLIC_TXT lines are `NAME ROUND KEY VALUE` (first.frame.ms, first.drawn.ms, nav.total,
-scripts.in.ms, pictures.in.ms, load.complete.ms, peak.rss.mb, hops, js.stopped, replay.miss,
+scripts.in.ms, pictures.in.ms, load.complete.ms, peak.rss.mb, cpu.ms, hops, js.stopped, replay.miss,
 fault, timeout). Medians per site; ratio = Garlic / Chromium. Three pairs (tools/loadbench.sh
 says what each is): paint (fcp against first.drawn.ms), load and done (quiet against
 load.complete.ms); `strict` is done over Chromium's load event. A site whose headless rows are
@@ -23,6 +23,9 @@ lines of a replayed run, `timings: picture.in MS URL` per picture batch the wind
   load is the later of `scripts.in.ms` and the last batch with a picture Chromium asked for too.
 `C load raw` and `G load raw` keep the uncorrected pair. Without the logs (an older build, or a
 live run with no request log for Garlic) the raw pair stands and the row says so.
+
+`G cpu` is the CPU time of Garlic's process (user and system, all threads, from its start) at
+the load's end: other jobs on the box move it much less than the wall times.
 
 The table is also written to OUT/summary.json for tools/loadbench/spread.py."""
 import json, math, os, re, sys
@@ -53,6 +56,9 @@ WALL = re.compile(r"prove your humanity|just a moment|are you a robot|robot chec
 LOAD_KINDS = {"document", "stylesheet", "script", "image", "font", "media"}
 KIND_SHORT = {"image": "img", "stylesheet": "css", "script": "js", "font": "font", "document": "frame", "media": "media"}
 
+REPLAY = re.compile(r"replay: (\d{10,}) (miss \S+|\S+ \d+ \d+) (https?://[^\s]+?)(?=replay:|timings:|net:|\s|$)")
+PICTURE = re.compile(r"timings: picture\.in (\d+) (https?://[^\s]+?)(?=replay:|timings:|net:|\s|$)")
+
 def norm(u):
     """An address as both browsers' logs compare it: no fragment, an empty path as `/`."""
     u = u.split("#")[0]
@@ -73,17 +79,15 @@ def garlic_logs(out, name, r):
         if line.startswith("timings: start.epoch.ms "):
             start = int(line.split()[2])
     seen_replay = False
+    # Lines from the fetch lanes can come out interleaved: each record is found where it is.
     for line in text:
-        f = line.split(" ")
-        if f[0] == "replay:" and len(f) >= 5:
+        for m in REPLAY.finditer(line):
             seen_replay = True
-            if f[2] == "miss":
-                continue
-            at = int(f[1]) - start if start else None
-            reqs[norm(f[-1])] = at
-        elif f[0] == "timings:" and len(f) == 4 and f[1] == "picture.in" and f[3].startswith("http"):
-            pics.setdefault(norm(f[3]), float(f[2]))
-            reqs.setdefault(norm(f[3]), None)
+            if m.group(2) != "miss":
+                reqs[norm(m.group(3))] = int(m.group(1)) - start if start else None
+        for m in PICTURE.finditer(line):
+            pics.setdefault(norm(m.group(2)), float(m.group(1)))
+            reqs.setdefault(norm(m.group(2)), None)
     if not seen_replay and not pics:
         return None, None
     return reqs, pics
@@ -164,9 +168,9 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
             except ValueError:
                 pass
     print(f"{'site':<14}{'C paint':>8}{'G paint':>8}{'ratio':>7}{'C load':>8}{'G load':>8}{'ratio':>7}"
-          f"{'C quiet':>8}{'G done':>8}{'ratio':>7}{'strict':>7}  {'raw C/G load':>13}{'far':>5}{'C-only':>8}{'G-only':>7}{'miss C/G':>9}{'G RSS':>7}  note")
+          f"{'C quiet':>8}{'G done':>8}{'ratio':>7}{'strict':>7}  {'raw C/G load':>13}{'far':>5}{'C-only':>8}{'G-only':>7}{'miss C/G':>9}{'G cpu':>7}{'G RSS':>7}  note")
     means = {"paint": [], "load": [], "done": [], "strict": []}
-    g_ms = {"paint": [], "load": [], "done": []}
+    g_ms = {"paint": [], "load": [], "done": [], "cpu": []}
     fmt = lambda v: "-" if v is None else f"{v:.0f}"
     fr = lambda v: "-" if v is None else f"{v:.2f}x"
     ratio = lambda a, b: a / b if a and b else None
@@ -218,6 +222,7 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
         if gs["js.stopped"]:
             note.append("G scripts stopped")
         rss = med(gs["peak.rss.mb"].values())
+        cpu = med(gs["cpu.ms"].values())
         c_miss = med([(r.get("replay") or {}).get("misses") for r in rows if "replay" in r])
         g_miss = med(gs["replay.miss"].values())
         miss = "-" if c_miss is None and g_miss is None else f"{fmt(c_miss)}/{fmt(g_miss)}"
@@ -226,16 +231,16 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
             for k, v in rs.items():
                 if v:
                     means[k].append(v)
-        for k, v in (("paint", gp), ("load", gl), ("done", gd)):
+        for k, v in (("paint", gp), ("load", gl), ("done", gd), ("cpu", cpu)):
             if v and ok:
                 g_ms[k].append(v)
         raw = f"{fmt(cload)}/{fmt(gl_raw)}"
         print(f"{n:<14}{fmt(cfcp):>8}{fmt(gp):>8}{fr(rs['paint']):>7}{fmt(cl):>8}{fmt(gl):>8}{fr(rs['load']):>7}"
-              f"{fmt(cquiet):>8}{fmt(gd):>8}{fr(rs['done']):>7}{fr(rs['strict']):>7}  {raw:>13}{fmt(far):>5}{fmt(c_only):>8}{fmt(g_only):>7}{miss:>9}{fmt(rss):>7}  {', '.join(note)}")
+              f"{fmt(cquiet):>8}{fmt(gd):>8}{fr(rs['done']):>7}{fr(rs['strict']):>7}  {raw:>13}{fmt(far):>5}{fmt(c_only):>8}{fmt(g_only):>7}{miss:>9}{fmt(cpu):>7}{fmt(rss):>7}  {', '.join(note)}")
         summary["sites"][n] = {"ok": ok, "c_paint": cfcp, "g_paint": gp, "c_load": cl, "g_load": gl,
                                "c_load_raw": cload, "g_load_raw": gl_raw, "c_quiet": cquiet, "g_done": gd,
                                "far": far, "c_only": c_only, "g_only": g_only, "c_miss": c_miss, "g_miss": g_miss,
-                               "g_rss": rss, "ratios": rs,
+                               "g_rss": rss, "g_cpu": cpu, "ratios": rs,
                                "g_script_run": med(gs["script.run"].values()), "g_script_parse": med(gs["script.parse"].values()),
                                "g_script_compile": med(gs["script.compile"].values()), "g_js_steps": med(gs["js.steps"].values())}
     gm = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else None
@@ -244,7 +249,7 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
     # One line per run for a commit's log: the ratios, and Garlic's own geomean ms over the same
     # sites, which moves with Garlic alone.
     line = (f"loadbench: paint {fr(gm(means['paint']))} load {fr(gm(means['load']))} done {fr(gm(means['done']))} strict {fr(gm(means['strict']))}"
-            f"; Garlic geomean ms paint {fmt(gm(g_ms['paint']))} load {fmt(gm(g_ms['load']))} done {fmt(gm(g_ms['done']))} ({len(g_ms['load'])} sites)")
+            f"; Garlic geomean ms paint {fmt(gm(g_ms['paint']))} load {fmt(gm(g_ms['load']))} done {fmt(gm(g_ms['done']))} cpu {fmt(gm(g_ms['cpu']))} ({len(g_ms['load'])} sites)")
     print(line)
     summary["geomean"] = {k: gm(v) for k, v in means.items()}
     summary["garlic_ms"] = {k: gm(v) for k, v in g_ms.items()}

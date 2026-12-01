@@ -132,13 +132,17 @@ for line in open(sys.argv[1]):
     esac
     env "${genv[@]}" AIL_HOST_DEBUG="$out/host.fifo" AIL_APP_HOST="$host" setsid nice -n "$nice_by" timeout "$cap" xvfb-run -a -s "-screen 0 1280x900x24" "$bin" --noisy --timings "$url" > "$f" 2>&1 < /dev/null &
     local pid=$!
-    local hwm=0 g h
+    local hwm=0 g h cpu=0 c
     for i in $(seq 1 $((cap * 10))); do
         sleep 0.1
-        # Peak RSS of the browser process (VmHWM), sampled every tick until it is stopped.
+        # Peak RSS of the browser process (VmHWM), sampled every tick until it is stopped, and
+        # its CPU time (user + system, all threads) so far: the last sample is within a tick of
+        # the load's end.
         for g in $(pgrep -s "$pid" -x "$(basename "$bin" | cut -c1-15)" 2>/dev/null); do
             h="$(awk '/^VmHWM:/ { print $2 }' "/proc/$g/status" 2>/dev/null)"
             [ -n "$h" ] && [ "$h" -gt "$hwm" ] && hwm=$h
+            c="$(sed 's/.*) //' "/proc/$g/stat" 2>/dev/null | awk '{ print $12 + $13 }')"
+            [ -n "$c" ] && cpu=$c
         done
         grep -aq "load.complete.ms" "$f" 2>/dev/null && break
         if [ "$done_at" = 0 ] && grep -aq "nav.total" "$f" 2>/dev/null; then done_at=$i; fi
@@ -150,6 +154,7 @@ for line in open(sys.argv[1]):
     # A host that never opened the pipe leaves the stamper waiting: open it once.
     : > "$out/host.fifo" & sleep 0.1; kill "$stamper" $! 2>/dev/null; wait "$stamper" 2>/dev/null
     [ "$hwm" -gt 0 ] && echo "timings: peak.rss.mb $((hwm / 1024))" >> "$f"
+    [ "$cpu" -gt 0 ] && echo "timings: cpu.ms $((cpu * 1000 / $(getconf CLK_TCK)))" >> "$f"
     # The host's first draw of the page canvas with more than its background once the first
     # frame was ready (the last document's, when the page navigated itself), from the load's start.
     local start frame drawn
@@ -196,12 +201,12 @@ while read -r name url; do
             [ "$garlic_out" = 1 ] && continue
             f="$out/runs/$name.$r.txt"
             garlic_run "$f" "$url" "$name"
-            for k in first.frame.ms first.drawn.ms nav.total first.picture.ms scripts.in.ms pictures.in.ms load.complete.ms hops js.stopped peak.rss.mb js.steps script.run script.parse script.compile layout.pixels; do
+            for k in first.frame.ms first.drawn.ms nav.total first.picture.ms scripts.in.ms pictures.in.ms load.complete.ms hops js.stopped peak.rss.mb cpu.ms js.steps script.run script.parse script.compile layout.pixels; do
                 v="$(grep -a "^timings: $k " "$f" | tail -1 | awk '{ print $3 }')"
                 [ -n "$v" ] && echo "$name $r $k $v" >> "$out/garlic.txt"
             done
             if [ "$bench" = replay ]; then
-                echo "$name $r replay.miss $(grep -ac '^replay: [0-9]* miss ' "$f")" >> "$out/garlic.txt"
+                echo "$name $r replay.miss $(grep -ao 'replay: [0-9]* miss ' "$f" | wc -l)" >> "$out/garlic.txt"
             fi
             fault="$(grep -a -m1 -o 'trap\[[^]]*\]\|Segmentation fault\|out of memory' "$f")"
             [ -n "$fault" ] && echo "$name $r fault ${fault// /_}" >> "$out/garlic.txt"
