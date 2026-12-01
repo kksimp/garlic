@@ -1272,10 +1272,45 @@ fn split_decls(body str) List[str]
     out.push(cur.join(""))
     out
 
+## `s.to_lower()`, cheaper for the text sheets are nearly all made of:
+## `s` itself when it has no uppercase ASCII letter and nothing outside
+## ASCII, the 26 letters mapped by byte, and each run of other characters
+## through `to_lower` (whole when one is a capital sigma, whose lowercase
+## depends on its neighbours). The runtime's per-character Unicode case
+## mapping was 5% of a reddit load (css.lower_outside, css.decls_of) and
+## 0.8 G instructions of YouTube's (`face_order`).
+pub fn ascii_lower(s str) str
+    b := s.to_bytes()
+    mut plain := true
+    for x in b
+        if x >= 128 or (x >= 65 and x <= 90)
+            plain = false
+            break
+    if plain
+        return s
+    n := b.len()
+    mut out := List[u8]()
+    mut i := 0
+    while i < n
+        x := b[i]
+        if x < 128
+            out.push(if x >= 65 and x <= 90 then x + 32 else x)
+            i += 1
+            continue
+        mut j := i
+        while j < n and b[j] >= 128
+            j += 1
+        run := b[i..j].to_str() else return s.to_lower()
+        if run.contains('\u{3a3}')
+            return s.to_lower()
+        out.push_bytes(run.to_lower().to_bytes())
+        i = j
+    bytes.from_list(out).to_str() else s.to_lower()
+
 ## `v` in lowercase except inside quoted strings and `url(...)`, whose
 ## case matters (URLs, `content` text, font names).
 fn lower_outside(v str) str
-    low := v.to_lower()
+    low := ascii_lower(v)
     if not low.contains("url(") and not v.contains("\"") and not v.contains("'")
         return low
     cs := v.chars()
@@ -1319,14 +1354,14 @@ fn decls_of(parts List[str]) List[Decl]
     mut out := List[Decl]()
     for part in parts
         colon := part.find(":") else continue
-        name := part.slice(0, colon).trim().to_lower()
+        name := ascii_lower(part.slice(0, colon).trim())
         ## Custom properties (`--x`) are kept for `var()` in the layout.
         if not USED.contains(name) and not name.starts_with("--") and not is_shorthand(name)
             continue
         mut value := part.slice(colon + 1, part.len()).trim()
         mut important := false
         if bang := value.rfind("!")
-            if value.slice(bang + 1, value.len()).trim().to_lower() == "important"
+            if ascii_lower(value.slice(bang + 1, value.len()).trim()) == "important"
                 important = true
                 value = value.slice(0, bang).trim()
         if name.starts_with("--")
@@ -1368,8 +1403,16 @@ fn hex_escape(cs List[char], i int)(char, int)?
 
 ## The value of hex digit `c`, or none.
 fn hex_digit(c char) int?
-    at := "0123456789abcdef".find("{c}".to_lower())?
-    at
+    ## By code: no character outside ASCII lowercases to a hex digit, and a
+    ## string per character was a third of reddit's CSS lowering.
+    n := c.code()
+    if n >= 48 and n <= 57
+        return n - 48
+    if n >= 97 and n <= 102
+        return n - 87
+    if n >= 65 and n <= 70
+        return n - 55
+    none
 
 ## Whether selector `s` may match some element: none of its compounds
 ## needs a pseudo-class that never holds.
@@ -1815,7 +1858,7 @@ fn fill_compound(word str, mut c Compound) bool
     ## Most compounds are one type, class or id (`p`, `.x`, `#y`): read
     ## without the walk below, which builds each name a character at a time.
     if plain_name(word)
-        c.tag = if word == "*" then "" else word.to_lower()
+        c.tag = if word == "*" then "" else ascii_lower(word)
         return true
     if rest := word.strip_prefix(".")
         if rest != "" and plain_name(rest)
@@ -2718,6 +2761,30 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
 
 ## Tests: run with `ail test garlic.ail` (this module's `@test` functions
 ## are picked up with the program's).
+
+@test fn hex_digits_by_code()
+    for c in "0123456789abcdefABCDEFgG/:@`\u{ff21}".chars()
+        want := "0123456789abcdef".find("{c}".to_lower())
+        assert(hex_digit(c) == want)
+
+@test fn ascii_lower_is_to_lower()
+    for s in [
+        "",
+        "abc",
+        "ABC",
+        "Mixed-Case 12px",
+        "url(X.PNG)",
+        "ÉCOLE",
+        "straße",
+        "Σ",
+        "a\u{130}b",
+        "A\u{3a3}",
+        "\u{3a3}A b",
+        "\u{dc}n\u{ef}c\u{f6}d\u{e9} MIXED",
+        "x\u{130}Y \u{1e9e}Z",
+        "\u{3a3}\u{3a3}",
+    ]
+        assert(ascii_lower(s) == s.to_lower())
 
 @test fn css_keeps_the_layout_and_paint_properties()
     got := declarations("overflow: hidden; opacity: 0; grid-column: 1 / span 12; z-index: 2; inset: 0; transition: all 1s")
