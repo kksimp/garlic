@@ -367,6 +367,13 @@ fn Vm.bc_casetab(mut self, base int, pc int) int
     v := self.lv_regs[base + self.bc_ops[pc + 1]]
     e := env_up(self.lv_env, self.bc_ops[pc + 2])
     n := self.bc_ops[pc + 3]
+    if n >= CASE_INDEX_MIN
+        if ix := self.casetab_index(pc, n, e)
+            r := self.casetab_lookup(ix, v, e, pc, n)
+            if r >= 0
+                return r
+            # A binding a case reads changed: index the table again.
+            self.casetab_stale(pc, ix)
     t := e.vt else return self.bc_casetab_slow(v, e, pc + 4, n)
     # A number against numbers, the common state-machine `switch`: compared
     # in place, not through `strict_eq` per case.
@@ -386,6 +393,107 @@ fn Vm.bc_casetab(mut self, base int, pc int) int
                     return self.lv_cs + self.bc_ops[at + 2]
         at += 4
     at
+
+## A `BC_CASETAB` of this many entries or more whose values are whole
+## numbers or strings is looked up in a map (`CaseIndex`), not scanned:
+## x.com runs a `switch` of 290 cases, most of them names bound to numbers,
+## 370k times.
+CASE_INDEX_MIN := 12
+
+## Times a table's index is made again after a binding it read changed,
+## before the table is scanned for good.
+CASE_REINDEX := 4
+
+## A case table's entries by value: each whole number's and each string's
+## first entry (its position in the table). When a case reads a binding,
+## the index holds while the scope's table is the one it was made from and
+## no value in it was written since (`VarTable.ver`); `ok` false scans the
+## table.
+pub struct CaseIndex
+    ok bool
+    nums Map[int, int]
+    strs Map[str, int]
+    vt ref VarTable?
+    ver int
+    made int
+
+## The index of the case table at `pc` with `n` entries reading bindings
+## from `e`, made on its first run; none when the table is scanned.
+fn Vm.casetab_index(mut self, pc int, n int, e ref Env) ref CaseIndex?
+    if ix := self.bc_casemaps.get(pc)
+        return if ix.ok then ix else none
+    ix := self.casetab_build(pc, n, e, 1)
+    self.bc_casemaps[pc] = ix
+    if ix.ok then ix else none
+
+fn Vm.casetab_build(self, pc int, n int, e ref Env, made int) ref CaseIndex
+    mut ix := ref CaseIndex(ok: true, nums: {}, strs: {}, vt: none, ver: 0, made: made)
+    for q in 0..n
+        at := pc + 4 + q * 4
+        a := self.bc_ops[at + 1]
+        mut v := Value.Undef
+        if self.bc_ops[at] == 1
+            v = self.bc_consts[self.lv_ks + a]
+        elif self.bc_ops[at + 3] >= 0
+            # A `let` or `const` that may be in its dead zone.
+            ix.ok = false
+            break
+        else
+            v = vt_value_at(e.vt, a)
+            ix.vt = e.vt
+            if t := e.vt
+                vt_watch(t, a)
+                ix.ver = t.ver
+        match v
+            Num(y) =>
+                if not whole(y)
+                    ix.ok = false
+                    break
+                if not ix.nums.contains(y.to_int())
+                    ix.nums[y.to_int()] = q
+            Str(t) =>
+                if not ix.strs.contains(t)
+                    ix.strs[t] = q
+            Undef | Null | Bool | Big | Sym | Obj =>
+                ix.ok = false
+                break
+    if not ix.ok
+        ix.nums = {}
+        ix.strs = {}
+        ix.vt = none
+    ix
+
+## After a lookup found a binding changed: a new index, or none past
+## `CASE_REINDEX` times.
+fn Vm.casetab_stale(mut self, pc int, ix ref CaseIndex)
+    if ix.made >= CASE_REINDEX
+        ix.ok = false
+        ix.nums = {}
+        ix.strs = {}
+        return
+    n := self.bc_ops[pc + 3]
+    e := env_up(self.lv_env, self.bc_ops[pc + 2])
+    self.bc_casemaps[pc] = self.casetab_build(pc, n, e, ix.made + 1)
+
+## A float that is a whole number an int holds exactly.
+fn whole(y float) bool
+    y == y and y.floor() == y and y < 9007199254740992.0 and y > -9007199254740992.0
+
+## `bc_casetab` for `v` through the table's index (only a number or a
+## string can be `===` one of its values), or -1 when the bindings its
+## cases read may have changed.
+fn Vm.casetab_lookup(self, ix ref CaseIndex, v Value, e ref Env, pc int, n int) int
+    if x := ix.vt
+        t := e.vt else return -1
+        if t != x or t.ver != ix.ver
+            return -1
+    q := match v
+        Num(x) => if whole(x) then ix.nums.get(x.to_int()) else none
+        Str(t) => ix.strs.get(t)
+        Undef | Null | Bool | Big | Sym | Obj => none
+    if i := q
+        return self.lv_cs + self.bc_ops[pc + 4 + i * 4 + 2]
+    pc + 4 + n * 4
 
 ## `bc_casetab` from entry `at` on, `n` entries left, through `strict_eq`.
 fn Vm.bc_casetab_slow(mut self, v Value, e ref Env, at0 int, n int) int
@@ -1284,6 +1392,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 if t := e.vt
                     i := self.bc_ops[pc + 2]
                     t.vals[i] = self.lv_regs[base + self.bc_ops[pc + 3]]
+                    vt_wrote(t, i)
                     vt_set_ready_at(e.vt, i)
                 pc += 4
                 continue
@@ -1347,6 +1456,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 if i >= 0
                     if t := e.vt
                         t.vals[i] = v
+                        vt_wrote(t, i)
                         vt_set_ready_at(e.vt, i)
                 else
                     init_binding(e, name, v, true)
