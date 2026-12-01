@@ -417,8 +417,14 @@ way the editor's screen does (ADR 0181).
   first frame. Flex and grid items keep two versions (a grid lays its
   items out twice); other blocks one, since every collection marks what
   is kept. An inline SVG is drawn again only when its subtree or styles
-  changed and it reaches nothing outside itself (`<use>`, `url()`). A
-  layout whose inputs are all unchanged (`inputs_print`: the sheet's key,
+  changed and it reaches nothing outside itself (`<use>`, `url()`). The
+  min-content and max-content widths a flex, grid or shrink-to-fit box
+  measures its children by are kept the same way (`Intrinsic`, one per
+  element and measure, checked as a block is), with what the measure left
+  behind: the widths of the nodes inside it and the background pictures
+  it wants, so a later measure inside sees what a fresh one would; on a
+  YouTube load the blocks laid out while measuring fell from 6,800 to
+  1,600. A layout whose inputs are all unchanged (`inputs_print`: the sheet's key,
   the window, the nodes, focus, custom elements, shadow roots, picture
   sizes, measured widths, fonts) returns the last one: a repaint after a
   script changed only a `<script>` or a long hidden text. A measure
