@@ -224,7 +224,11 @@ way the editor's screen does (ADR 0181).
   changed it and at most every 250 ms (`REPAINT_MS`), or every four
   layouts' time when a layout takes longer (`repaint_gap`), with the first
   frame's sheets. Text widths the host measures during a load are laid out
-  with the next repaint, or at the load's end, not in a layout of their own. Not cut: one script or one timer callback that runs for
+  with the next repaint, or at the load's end, not in a layout of their own,
+  so the first frame goes out before its runs are measured (they are asked
+  for with the next update). Once the batch's scripts are in, the engine
+  starts in that `fetched` event, not after the events queued before its
+  step. Not cut: one script or one timer callback that runs for
   seconds, since the engine walks the syntax tree recursively and keeps no
   state a slice could resume from; a step budget inside a script needs a
   resumable interpreter (a bytecode loop or explicit frames). A canvas a
@@ -703,7 +707,7 @@ module lays the document out in CSS pixels, with no cells:
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
   `font` is the face's family (`Liberation Sans`, `Inter SemiBold`) or
-  `web:fN[@WEIGHT]`, so the window's host draws and measures the face
+  `web:uHASH[@WEIGHT]` (a hash of the font address's path and query), so the window's host draws and measures the face
   that was measured; `--pixels-dump` writes it with `_` for spaces. Arabic
   runs are shaped for width (joining forms from GSUB, `rlig` ligatures,
   GDEF marks take no room). The window gives the host each web face its
