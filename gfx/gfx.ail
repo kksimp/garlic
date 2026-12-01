@@ -2256,6 +2256,10 @@ struct Atom
     ## a word comes from; words of two runs are drawn as two strings.
     run int = 0
 
+## A list of atoms, held in a `ref` cell by `Ctx.atoms`.
+struct Atoms
+    xs List[Atom]
+
 WORD := 0
 SPACE := 1
 BREAK := 2
@@ -2338,7 +2342,9 @@ struct Ctx
     ops List[draw.Op]
     hits List[Hit]
     boxes List[Box]
-    atoms List[Atom]
+    ## The inline atoms waiting for `flush`, in a cell so a nested layout
+    ## sets them aside and back without copying them.
+    atoms ref Atoms
     ## The next line starts here, and the margin still owed above it.
     y float
     pend float
@@ -3203,12 +3209,12 @@ fn Ctx.add_text(mut self, raw str, st St)
         lines := text.replace("\r", "").split("\n")
         for k in 0..lines.len()
             if k > 0
-                self.atoms.push(self.break_atom(st))
+                self.atoms.xs.push(atom_of(BREAK, "", 0.0, line_px(st), st))
             if not st.pre
                 self.collapsed(lines[k], st)
             elif st.nowrap
                 if lines[k] != ""
-                    self.push_word(self.word_atom(lines[k], st))
+                    self.push_word(lines[k], st)
             else
                 self.kept_spaces(lines[k], st)
         return
@@ -3225,18 +3231,18 @@ fn Ctx.kept_spaces(mut self, line str, st St)
             spaced = true
         elif spaced
             if first
-                self.push_word(self.word_atom(cur.join(""), st))
+                self.push_word(cur.join(""), st)
             else
-                self.atoms.push(self.word_atom(cur.join(""), st))
+                self.push_piece(cur.join(""), st)
             first = false
             cur = []
             spaced = false
         cur.push(c)
     if cur.len() > 0
         if first
-            self.push_word(self.word_atom(cur.join(""), st))
+            self.push_word(cur.join(""), st)
         else
-            self.atoms.push(self.word_atom(cur.join(""), st))
+            self.push_piece(cur.join(""), st)
 
 ## Text whose white space collapses to single spaces (CSS Text 3 §4.1.1).
 fn Ctx.collapsed(mut self, text str, st St)
@@ -3248,8 +3254,8 @@ fn Ctx.collapsed(mut self, text str, st St)
                 self.word_atoms(cur, plain, st)
                 cur = []
                 plain = true
-            if self.atoms.len() == 0 or self.atoms[self.atoms.len() - 1].kind != SPACE
-                self.atoms.push(self.space_atom(st))
+            if self.atoms.xs.len() == 0 or self.atoms.xs[self.atoms.xs.len() - 1].kind != SPACE
+                self.push_space(st)
         else
             cur.push(c)
             if plain and not page.plain_char(c)
@@ -3264,14 +3270,14 @@ fn Ctx.collapsed(mut self, text str, st St)
 fn Ctx.word_atoms(mut self, cs List[char], plain bool, st St)
     text := cs.join("")
     if plain
-        self.push_word(self.word_atom(text, st))
+        self.push_word(text, st)
         return
     pieces := split_digit_hyphens(slash_glued(page.line_pieces(text)))
     for k in 0..pieces.len()
         if k == 0
-            self.push_word(self.word_atom(pieces[k], st))
+            self.push_word(pieces[k], st)
         else
-            self.atoms.push(self.word_atom(pieces[k], st))
+            self.push_piece(pieces[k], st)
 
 ## `pieces` with a break after each hyphen between two digits: Chromium's
 ## line breaker (ICU) breaks `2299-` `0984`, where plain UAX #14 (LB25)
@@ -3307,11 +3313,11 @@ fn slash_glued(pieces List[str]) List[str]
 ## drawn, left to right (UAX #9 at paragraph level 1, simplified): words
 ## with a right-to-left letter and the neutrals between them are reversed;
 ## a run of left-to-right words (Latin, digits) keeps its own order.
-fn visual_order(line List[Atom]) List[Atom]
+fn visual_order(atoms List[Atom], line List[int]) List[int]
     n := line.len()
     mut strong := List[int]()
-    for a in line
-        strong.push(if a.kind == WORD then bidi_class(a.text) else 0)
+    for k in 0..n
+        strong.push(if atoms[line[k]].kind == WORD then bidi_class(atoms[line[k]].text) else 0)
     ## A neutral between two left-to-right atoms is left-to-right.
     mut ltr := List[bool]()
     for k in 0..n
@@ -3325,7 +3331,7 @@ fn visual_order(line List[Atom]) List[Atom]
             while f < n and strong[f] == 0
                 f += 1
             ltr.push(b >= 0 and f < n and strong[b] > 0 and strong[f] > 0)
-    mut out := List[Atom]()
+    mut out := List[int]()
     mut k := n - 1
     while k >= 0
         if ltr[k]
@@ -3340,22 +3346,23 @@ fn visual_order(line List[Atom]) List[Atom]
             k -= 1
     out
 
-## Whether a word of `line` is right-to-left (`bidi_class`).
-fn has_rtl(line List[Atom]) bool
-    for a in line
-        if a.kind == WORD and bidi_class(a.text) < 0
+## Whether a word of the atoms of `atoms` at `line` is right-to-left
+## (`bidi_class`).
+fn has_rtl(atoms List[Atom], line List[int]) bool
+    for k in line
+        if atoms[k].kind == WORD and bidi_class(atoms[k].text) < 0
             return true
     false
 
 ## The atoms of a line in a left-to-right paragraph in the order they are
 ## drawn (UAX #9 at paragraph level 0, simplified): each run of
 ## right-to-left words, with the neutrals between them, is reversed.
-fn ltr_visual_order(line List[Atom]) List[Atom]
+fn ltr_visual_order(atoms List[Atom], line List[int]) List[int]
     n := line.len()
     mut strong := List[int]()
-    for a in line
-        strong.push(if a.kind == WORD then bidi_class(a.text) else 0)
-    mut out := List[Atom]()
+    for k in 0..n
+        strong.push(if atoms[line[k]].kind == WORD then bidi_class(atoms[line[k]].text) else 0)
+    mut out := List[int]()
     mut k := 0
     while k < n
         if strong[k] < 0
@@ -3390,25 +3397,28 @@ fn bidi_class(t str) int
             return 1
     0
 
-## Pushes word atom `w`, glued to the word before it when nothing but inline
+## Pushes the word atom of `text` in `st`, glued to the word before it when nothing but inline
 ## box edges (`PAD`) come between and UAX #14 allows no break between the
 ## two (`no_break`): a link followed by "." or ";" stays on its line (CSS
 ## Text 3 §5.1: break opportunities come from the text, not from inline
 ## box edges). A word right after an inline box's start edge is glued to
 ## that edge; the edge takes the break, if any.
-fn Ctx.push_word(mut self, w Atom)
-    mut a := w
-    n := self.atoms.len()
+fn Ctx.push_word(mut self, text str, st St)
+    self.push_piece(text, st)
+    ## The glue is set on the atom in place, not on a copy.
+    n := self.atoms.xs.len() - 1
     mut k := n - 1
-    while k >= 0 and self.atoms[k].kind == PAD
+    while k >= 0 and self.atoms.xs[k].kind == PAD
         k -= 1
-    if k >= 0 and self.atoms[k].kind == WORD and no_break(self.atoms[k].text, a.text)
-        a.glue = true
+    if k >= 0 and self.atoms.xs[k].kind == WORD and no_break(
+        self.atoms.xs[k].text,
+        self.atoms.xs[n].text,
+    )
+        self.atoms.xs[n].glue = true
         for j in k + 1..n
-            self.atoms[j].glue = true
+            self.atoms.xs[j].glue = true
     elif k < n - 1
-        a.glue = true
-    self.atoms.push(a)
+        self.atoms.xs[n].glue = true
 
 ## Whether a line may not break between text ending in `prev` and text
 ## starting with `next` (UAX #14, `page.line_pieces` on the two chars each
@@ -3458,13 +3468,31 @@ pub fn run_width(book ref fonts.Book, text0 str, size float, bold bool, italic b
             return book.width(k, text, size)
     text_width(text, size, bold, font == "mono")
 
+## Pushes the word atom of `text` in `st`, with no glue. The atom is made
+## by a plain function: one a `mut self` method returns is copied when it
+## is stored.
+fn Ctx.push_piece(mut self, text str, st St)
+    w := self.word_w(text, st)
+    self.atoms.xs.push(word_atom_of(text, w, st, self.runs))
+
+## The word atom of `text` in `st`, as `push_piece` makes it.
 fn Ctx.word_atom(mut self, text str, st St) Atom
+    w := self.word_w(text, st)
+    word_atom_of(text, w, st, self.runs)
+
+## The width of word `text` in `st` with its letter spacing, after kerning
+## the atom before it to it (`kern_before`).
+fn Ctx.word_w(mut self, text str, st St) float
     self.kern_before(text, st)
     mut w := self.tw(text, st.size, st.bold, st.italic, font_of(st))
     if st.ls != 0.0
         w += st.ls * text.chars().len().to_float()
-    mut a := atom_of(WORD, text, w, line_px(st), st)
-    a.run = self.runs
+    w
+
+## The word atom of `text`, `w` wide, in `st`, from text run `run`.
+fn word_atom_of(text str, w float, st St, run int) Atom
+    mut h := line_px(st)
+    mut base := -1.0
     if st.face >= 0 and st.lh_px <= 0.0 and st.lh <= 0.0 and not st.lh_zero and beyond_latin(text)
         ## With `line-height: normal`, the faces that draw the characters
         ## the font lacks widen the word's box (CSS Inline 3 §4.3.1).
@@ -3473,80 +3501,101 @@ fn Ctx.word_atom(mut self, text str, st St) Atom
         above := own.0
         below := own.1
         if fb.0 > above or fb.1 > below
-            a.base = fmax(above, fb.0)
-            a.h = a.base + fmax(below, fb.1)
-    a
-
-fn Ctx.space_atom(mut self, st St) Atom
-    self.kern_before(" ", st)
-    atom_of(
-        SPACE,
-        " ",
-        self.tw(" ", st.size, st.bold, st.italic, font_of(st)) + st.ls + st.wsp,
-        line_px(st),
+            base = fmax(above, fb.0)
+            h = base + fmax(below, fb.1)
+    ## Built whole: a `mut` atom set field by field is copied when returned.
+    Atom(
+        kind: WORD,
+        text,
+        w,
+        h,
+        size: st.size,
         st,
+        src: "",
+        fill: 0,
+        edge: 0,
+        node: -1,
+        pw: w,
+        ph: h,
+        sub: [],
+        sub_hits: [],
+        sub_boxes: [],
+        glue: false,
+        base,
+        ox: 0.0,
+        oy: 0.0,
+        cw: w,
+        ch: h,
+        va: "",
+        run,
     )
+
+## Pushes a space atom in `st`.
+fn Ctx.push_space(mut self, st St)
+    self.kern_before(" ", st)
+    w := self.tw(" ", st.size, st.bold, st.italic, font_of(st)) + st.ls + st.wsp
+    self.atoms.xs.push(atom_of(SPACE, " ", w, line_px(st), st))
 
 ## Shaping kerns across the gaps between atoms too (`A` before a space is
 ## narrower in Liberation Sans): the pair of the last atom's last character
 ## and `text`'s first goes to the last atom when both are text in one face
 ## and size, unless the host measured that atom.
 fn Ctx.kern_before(mut self, text str, st St)
-    n := self.atoms.len()
+    n := self.atoms.xs.len()
     if st.face < 0 or n == 0 or text == ""
         return
-    prev := self.atoms[n - 1]
-    if (prev.kind != WORD and prev.kind != SPACE)
-        or prev.st.face != st.face
-        or prev.size != st.size
-        or prev.text == ""
+    ## The last atom is read in place, not copied.
+    if (self.atoms.xs[n - 1].kind != WORD and self.atoms.xs[n - 1].kind != SPACE)
+        or self.atoms.xs[n - 1].st.face != st.face
+        or self.atoms.xs[n - 1].size != st.size
+        or self.atoms.xs[n - 1].text == ""
         return
+    prev_text := self.atoms.xs[n - 1].text
     if self.meas.len() > 0 and self.meas.contains(probe_key(
-        prev.text,
-        prev.size,
-        prev.st.bold,
-        prev.st.italic,
-        font_of(prev.st),
+        prev_text,
+        self.atoms.xs[n - 1].size,
+        self.atoms.xs[n - 1].st.bold,
+        self.atoms.xs[n - 1].st.italic,
+        font_of(self.atoms.xs[n - 1].st),
     ))
         return
-    a := prev.text.char_at(prev.text.len() - 1) else return
+    a := prev_text.char_at(prev_text.len() - 1) else return
     b := text.char_at(0) else return
-    self.atoms[n - 1].w += st.book.pair(st.face, a, b, st.size)
-
-fn Ctx.break_atom(mut self, st St) Atom
-    atom_of(BREAK, "", 0.0, line_px(st), st)
+    self.atoms.xs[n - 1].w += st.book.pair(st.face, a, b, st.size)
 
 ## Lays out the pending inline atoms as lines in the column from `x`, `w`
 ## wide.
 fn Ctx.flush(mut self, x float, w float, align0 str)
-    if self.atoms.len() == 0
+    if self.atoms.xs.len() == 0
         return
     ## In the very wide column `max_content` measures in, nothing is centred
     ## or pushed right: the extent would be the column's; nor in the
     ## one-pixel column `min_content` measures in.
     align := if w >= SHRINK_W or w <= 1.0 then "left" else align0
     self.resolve_floats()
-    mut line := List[Atom]()
+    mut line := List[int]()
     mut lw := 0.0
     mut lx := x
     mut room := w
-    mut pending := self.atoms
-    self.atoms = []
+    ## The pending atoms are taken whole, cell and all, and read in place:
+    ## a line is the indexes of its atoms.
+    pending := self.atoms
+    self.atoms = ref Atoms([])
     mut i := -1
-    while i + 1 < pending.len()
+    while i + 1 < pending.xs.len()
         i += 1
-        mut a := pending[i]
-        if a.kind == BREAK
-            self.emit(line, lx, room, last_align(align), a.h)
+        kind := pending.xs[i].kind
+        if kind == BREAK
+            self.emit(pending.xs, line, lx, room, last_align(align), pending.xs[i].h)
             line = []
             lw = 0.0
-        elif a.kind == SPACE
-            if line.len() > 0 and line[line.len() - 1].kind != SPACE
-                line.push(a)
-                lw += a.w
+        elif kind == SPACE
+            if line.len() > 0 and pending.xs[line[line.len() - 1]].kind != SPACE
+                line.push(i)
+                lw += pending.xs[i].w
         else
             if line.len() == 0
-                beside := self.line_room(x, w, a)
+                beside := self.line_room(x, w, pending.xs[i])
                 lx = beside.0
                 room = beside.1
                 ## The block's first line starts `text-indent` in.
@@ -3557,72 +3606,71 @@ fn Ctx.flush(mut self, x float, w float, align0 str)
             ## `overflow-wrap` and `word-break` (CSS Text 3 §5.2, §5.5): a
             ## word wider than the line, or with `break-all` any word that
             ## overflows, is cut between characters, the head kept here.
-            wrap := wrap_of(a.st)
-            if a.kind == WORD
+            wrap := wrap_of(pending.xs[i].st)
+            if kind == WORD
                 and wrap > 0
-                and not a.st.nowrap
+                and not pending.xs[i].st.nowrap
                 and not (wrap == WRAP_WORD and w <= 1.0)
-                and lw + a.w > room + 0.5
+                and lw + pending.xs[i].w > room + 0.5
                 mut free := room - lw
-                if wrap != WRAP_ALL and a.w <= room + 0.5
+                if wrap != WRAP_ALL and pending.xs[i].w <= room + 0.5
                     free = -1.0
                 elif wrap != WRAP_ALL
-                    or (free < self.piece_w(a.text.chars()[0..1].join(""), a.st) and self.has_content(line))
-                    if self.has_content(line)
-                        self.emit(line, lx, room, align, 0.0)
+                    or (free < self.piece_w(pending.xs[i].text.chars()[0..1].join(""), pending.xs[i].st) and self.has_content(pending.xs, line))
+                    if self.has_content(pending.xs, line)
+                        self.emit(pending.xs, line, lx, room, align, 0.0)
                         line = []
                         lw = 0.0
-                        beside := self.line_room(x, w, a)
+                        beside := self.line_room(x, w, pending.xs[i])
                         lx = beside.0
                         room = beside.1
                     free = room
                 if free >= 0.0
-                    parts := self.split_word(a, free)
+                    parts := self.split_word(pending.xs[i], free)
                     if parts.len() == 2
-                        a = parts[0]
-                        pending[i] = parts[0]
-                        pending.insert(i + 1, parts[1])
+                        pending.xs[i] = parts[0]
+                        pending.xs.insert(i + 1, parts[1])
             ## A line breaks only before an atom that is not glued to the
             ## one before it, and the glued atoms after it go with it.
-            mut unit := a.w
-            if not a.glue
+            mut unit := pending.xs[i].w
+            if not pending.xs[i].glue
                 mut j := i + 1
                 ## A `nowrap` space joins its neighbours into the unit.
-                while j < pending.len()
-                    p := pending[j]
-                    q := pending[j - 1]
-                    held := (p.kind == SPACE and p.st.nowrap)
-                        or (q.kind == SPACE and q.st.nowrap and p.kind != BREAK)
+                while j < pending.xs.len()
+                    held := (pending.xs[j].kind == SPACE and pending.xs[j].st.nowrap)
+                        or (pending.xs[j - 1].kind == SPACE and pending.xs[j - 1].st.nowrap and pending.xs[j].kind != BREAK)
                     ## Inline box edges between a word and one glued to it
                     ## (`[`, `18`, `]` of a citation's spans) are in the unit.
-                    if not p.glue and not held and not (p.kind == PAD and glued_after(pending, j))
+                    if not pending.xs[j].glue
+                        and not held
+                        and not (pending.xs[j].kind == PAD and glued_after(pending.xs, j))
                         break
-                    unit += p.w
+                    unit += pending.xs[j].w
                     j += 1
             ## A break follows the `white-space` of what it comes after (CSS
             ## Text 3 §4.1.3, as Chromium's line breaker): a space outside a
             ## `nowrap` link before it breaks, and so does `.` before a
             ## `nowrap` citation.
-            mut kept := a.st.nowrap
+            mut kept := pending.xs[i].st.nowrap
             mut b := line.len() - 1
-            while b >= 0 and line[b].kind == PAD
+            while b >= 0 and pending.xs[line[b]].kind == PAD
                 b -= 1
-            if b >= 0 and (line[b].kind == SPACE or line[b].kind == WORD)
-                kept = line[b].st.nowrap
+            if b >= 0 and (pending.xs[line[b]].kind == SPACE or pending.xs[line[b]].kind == WORD)
+                kept = pending.xs[line[b]].st.nowrap
             ## Chromium fits a line to 1/64 px (`LayoutUnit`): only float
             ## noise is let through.
-            if not a.glue and lw + unit > room + FIT_SLACK and not kept
-                if self.has_content(line)
-                    self.emit(line, lx, room, align, 0.0)
+            if not pending.xs[i].glue and lw + unit > room + FIT_SLACK and not kept
+                if self.has_content(pending.xs, line)
+                    self.emit(pending.xs, line, lx, room, align, 0.0)
                     line = []
                     lw = 0.0
-                    beside := self.line_room(x, w, a)
+                    beside := self.line_room(x, w, pending.xs[i])
                     lx = beside.0
                     room = beside.1
-            line.push(a)
-            lw += a.w
-    if self.has_content(line)
-        self.emit(line, lx, room, last_align(align), 0.0)
+            line.push(i)
+            lw += pending.xs[i].w
+    if self.has_content(pending.xs, line)
+        self.emit(pending.xs, line, lx, room, last_align(align), 0.0)
 
 ## Whether the first atom after the inline box edges (`PAD`) from `j` on
 ## is glued to the word before them.
@@ -3776,9 +3824,9 @@ fn same_look(a St, b St) bool
         and a.clear == b.clear
         and a.raise == b.raise
 
-fn Ctx.has_content(mut self, line List[Atom]) bool
-    for a in line
-        if a.kind != SPACE
+fn Ctx.has_content(mut self, atoms List[Atom], line List[int]) bool
+    for k in line
+        if atoms[k].kind != SPACE
             return true
     false
 
@@ -3861,21 +3909,36 @@ fn half_leading(h float, st St) float
         return (h - st.book.ascent(st.face, st.size) - st.book.descent(st.face, st.size)) / 2.0
     (h - normal_line(st.size, font_of(st)) + (st.size * 0.033).round()) / 2.0
 
-## Draws one line of atoms at `y`; `empty` is the height of an empty
-## line (a `<br>`).
-fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty float)
-    mut line := atoms_in
-    while line.len() > 0 and line[line.len() - 1].kind == SPACE
-        line.pop()
+## Draws one line, the atoms of `atoms` at indexes `idx`, at `y`; `empty`
+## is the height of an empty line (a `<br>`).
+fn Ctx.emit(mut self, atoms List[Atom], idx List[int], x float, w float, align str, empty float)
+    ## The trailing spaces are left off by length.
+    mut n := idx.len()
+    while n > 0 and atoms[idx[n - 1]].kind == SPACE
+        n -= 1
     ## A right-to-left line is drawn in visual order, word by word.
-    mut turned := self.rtl and line.len() > 1
-    if turned
-        line = visual_order(line)
-    elif line.len() > 1 and has_rtl(line)
+    if self.rtl and n > 1
+        self.emit_line(atoms, visual_order(atoms, idx[0..n]), n, true, x, w, align, empty)
+    elif n > 1 and has_rtl(atoms, idx)
         ## Right-to-left words in a left-to-right line run right to left.
-        line = ltr_visual_order(line)
-        turned = true
-    if line.len() == 0
+        self.emit_line(atoms, ltr_visual_order(atoms, idx[0..n]), n, true, x, w, align, empty)
+    else
+        self.emit_line(atoms, idx, n, false, x, w, align, empty)
+
+## Draws the atoms of `atoms` at the first `n` indexes of `idx`, in the
+## order drawn (`turned`: put in visual order), as `emit` does.
+fn Ctx.emit_line(
+    mut self,
+    atoms List[Atom],
+    idx List[int],
+    n int,
+    turned bool,
+    x float,
+    w float,
+    align str,
+    empty float,
+)
+    if n == 0
         self.settle()
         if self.clamp == 0
             return
@@ -3896,13 +3959,15 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         strut := atom_of(WORD, "", 0.0, line_px(self.strut), self.strut)
         asc = atom_asc(strut)
         desc = strut.h - asc
-    for a in line
+    for q in 0..n
+        a := atoms[idx[q]]
         total += a.w
         if not line_edge(a)
             a_asc := atom_asc(a)
             asc = fmax(asc, a_asc)
             desc = fmax(desc, a.h - a_asc)
-    for a in line
+    for q in 0..n
+        a := atoms[idx[q]]
         if line_edge(a) and a.h > asc + desc
             if a.va == "top"
                 desc = a.h - asc
@@ -3916,8 +3981,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     mut just := 0.0
     if align == "justify" and w < SHRINK_W and w > total
         mut gaps := 0
-        for a in line
-            if a.kind == SPACE
+        for q in 0..n
+            if atoms[idx[q]].kind == SPACE
                 gaps += 1
         if gaps > 0
             just = (w - total) / gaps.to_float()
@@ -3926,7 +3991,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
     elif align == "right" or align == "end" or align == "-webkit-right"
         cx = x + fmax(w - total, 0.0)
     if self.marker != ""
-        first := line[0]
+        first := atoms[idx[0]]
         mw := self.tw(self.marker, first.size, false, false, "sans")
         if inked(first.st)
             self.ops.push(draw.Op.Str(
@@ -3946,8 +4011,8 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             ))
         self.marker = ""
     mut k := 0
-    while k < line.len()
-        a := line[k]
+    while k < n
+        a := atoms[idx[k]]
         top := atom_top(a, self.y, asc, desc)
         inks := inked(a.st)
         ## Neighbouring words in one style are drawn as one string, so the
@@ -3965,15 +4030,15 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
             spaced := a.st.ls != 0.0 or a.st.wsp != 0.0 or just > 0.0 or turned
             if a.kind == SPACE
                 run_w += just
-            while j < line.len()
-                and joins_run(line[j - 1], line[j], spaced)
-                and same_look(line[j].st, a.st)
-                and line[j].size == a.size
-                and line[j].st.ls == a.st.ls
-                and line[j].st.wsp == a.st.wsp
-                text = "{text}{line[j].text}"
-                run_w += line[j].w
-                if line[j].kind == WORD
+            while j < n
+                and joins_run(atoms[idx[j - 1]], atoms[idx[j]], spaced)
+                and same_look(atoms[idx[j]].st, a.st)
+                and atoms[idx[j]].size == a.size
+                and atoms[idx[j]].st.ls == a.st.ls
+                and atoms[idx[j]].st.wsp == a.st.wsp
+                text = "{text}{atoms[idx[j]].text}"
+                run_w += atoms[idx[j]].w
+                if atoms[idx[j]].kind == WORD
                     ink_w = run_w
                 j += 1
             if text.trim() != "" and inks
@@ -4115,7 +4180,7 @@ fn Ctx.emit(mut self, atoms_in List[Atom], x float, w float, align str, empty fl
         k += 1
     ## An inline box's end edge closing the line counts in a measure, though
     ## it draws nothing.
-    if line[line.len() - 1].kind == PAD
+    if atoms[idx[n - 1]].kind == PAD
         self.reach = fmax(self.reach, cx)
     self.y += asc + desc
     self.pend = 0.0
@@ -4939,12 +5004,12 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
     st := self.styled(id, tag, cs, parent)
     if tag == "svg"
         if a := self.svg_atom(id, cs, st, avail, true)
-            self.atoms.push(a)
+            self.atoms.xs.push(a)
         elif parent.alt != ""
             self.add_text(parent.alt, parent)
         return
     if tag == "br"
-        self.atoms.push(self.break_atom(st))
+        self.atoms.xs.push(atom_of(BREAK, "", 0.0, line_px(st), st))
         return
     if tag == "img" or tag == "canvas" or tag == "video"
         side := (cs.get("float") else (self.d.attr(id, "align") else "")).trim()
@@ -4979,7 +5044,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
                     right: side == "right",
                 ))
             else
-                self.atoms.push(a)
+                self.atoms.xs.push(a)
         elif alt := self.d.attr(id, "alt")
             if alt != ""
                 ## Inline `alt` text takes at least a normal line, even
@@ -4994,18 +5059,18 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
             elif images.fitted_source(self.d, id, self.url, self.pics) != none
                 ## A picture not (yet) known with no text for it is an empty
                 ## box on its line, which still has its strut (HTML §15.4.1).
-                self.atoms.push(atom_of(IMAGE, "", 0.0, 0.0, st))
+                self.atoms.xs.push(atom_of(IMAGE, "", 0.0, 0.0, st))
         return
     if ATOMIC.contains(display) or (tag == "button" and styled_control(cs))
-        ## Built before the push: `self.atoms.push(self.box_atom(..))` loses
-        ## the atom, because box_atom swaps `self.atoms` out and back while
+        ## Built before the push: `self.atoms.xs.push(self.box_atom(..))` loses
+        ## the atom, because box_atom swaps `self.atoms.xs` out and back while
         ## the push already holds the old list (ail v0.1.0).
         boxed := self.box_atom(id, parent, cs, avail)
-        self.atoms.push(boxed)
+        self.atoms.xs.push(boxed)
         return
     if CONTROLS.contains(tag)
         if a := self.control_atom(id, st)
-            self.atoms.push(self.styled_field(a, id, cs, st, avail, false))
+            self.atoms.xs.push(self.styled_field(a, id, cs, st, avail, false))
         return
     bx := self.elem_box(id, tag, cs, st, avail)
     ## The box's start and end edges take room on the line (CSS 2.1
@@ -5013,14 +5078,14 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
     lead := sane(bx.ml + bx.bl + bx.pl)
     trail := sane(bx.mr + bx.br + bx.pr)
     if lead != 0.0
-        self.atoms.push(atom_of(PAD, "", lead, line_px(st), st))
+        self.atoms.xs.push(atom_of(PAD, "", lead, line_px(st), st))
     self.generated(id, 0, st)
     self.inline_kids(id, st, avail)
     self.generated(id, 1, st)
     if trail != 0.0
         mut end := atom_of(PAD, "", trail, line_px(st), st)
         end.glue = true
-        self.atoms.push(end)
+        self.atoms.xs.push(end)
 
 ## The children of inline element `id` (text style `st`) onto the line;
 ## a block child breaks the line and takes the column (CSS 2.1 §9.2.1.1).
@@ -5091,7 +5156,7 @@ fn Ctx.generated(mut self, id int, which int, st St)
                             h: bx.height else 0.0,
                             color: tint(bg, pst),
                         )]
-                self.atoms.push(a)
+                self.atoms.xs.push(a)
             return
     elif display != "inline" and display != "contents"
         clr := (pcs.get("clear") else "").trim()
@@ -5127,13 +5192,13 @@ fn Ctx.generated(mut self, id int, which int, st St)
     lead := sane(bx.ml + bx.bl + bx.pl)
     trail := sane(bx.mr + bx.br + bx.pr)
     if lead != 0.0
-        self.atoms.push(atom_of(PAD, "", lead, line_px(pst), pst))
+        self.atoms.xs.push(atom_of(PAD, "", lead, line_px(pst), pst))
     if text != ""
         self.add_text(text, pst)
     if trail != 0.0
         mut end := atom_of(PAD, "", trail, line_px(pst), pst)
         end.glue = text != ""
-        self.atoms.push(end)
+        self.atoms.xs.push(end)
 
 ## An empty block `::before` or `::after` with a set height (`hh`): a box
 ## of its own in the column, as tall as that and as wide as its `width`
@@ -5486,7 +5551,7 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     self.clamp = -1
     self.first_base = -1.0
     self.last_base = -1.0
-    self.atoms = []
+    self.atoms = ref Atoms([])
     self.y = 0.0
     self.pend = 0.0
     self.marker = ""
@@ -6326,7 +6391,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     ## item is: it widens nothing measured here.
     self.marker = ""
     saved := self.atoms
-    self.atoms = []
+    self.atoms = ref Atoms([])
     saved_reach := self.reach
     self.reach = 0.0
     fb0 := self.first_base
@@ -6480,7 +6545,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 a.node = id
             bx0 := box_of(tag, cs, st0, w)
             self.pend = collapse(self.pend, bx0.mt)
-            self.atoms.push(a)
+            self.atoms.xs.push(a)
             ## A block picture is no line: no strut.
             strut0 := self.strut
             self.strut = no_strut(st0)
@@ -6829,7 +6894,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     if tag == "img" or tag == "canvas" or tag == "video"
         ## A picture made a block (`display: block`, a flex or grid item).
         if a := self.image_atom(id, cs, st, content_w, false)
-            self.atoms.push(a)
+            self.atoms.xs.push(a)
             strut0 := self.strut
             self.strut = no_strut(st)
             self.flush(content_x, content_w, st.align)
@@ -6880,7 +6945,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                 a.h = line_px(st) + (if pads then 0.0 else 2.0) + (if edges then 0.0 else 4.0)
             self.settle()
             y_field := self.y
-            self.atoms.push(a)
+            self.atoms.xs.push(a)
             self.flush(content_x, content_w, st.align)
             ## The field's box is the field: no strut below a baseline.
             self.settle()
@@ -7825,7 +7890,7 @@ fn Ctx.columns(mut self, id int, st St, cs Map[str, str], x float, w float, n in
         b0 := self.boxes.len()
         h0 := self.hits.len()
         saved := self.atoms
-        self.atoms = []
+        self.atoms = ref Atoms([])
         self.y = y0
         self.pend = 0.0
         self.lay_item(it, st, x, colw)
@@ -8418,7 +8483,7 @@ fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     b0 := self.boxes.len()
     h0 := self.hits.len()
     saved := self.atoms
-    self.atoms = []
+    self.atoms = ref Atoms([])
     y0 := self.y
     p0 := self.pend
     self.pend = 0.0
@@ -10296,7 +10361,7 @@ fn new_ctx(
         ops: [],
         hits: [],
         boxes: [],
-        atoms: [],
+        atoms: ref Atoms([]),
         y: 0.0,
         pend: 0.0,
         marker: "",
