@@ -530,9 +530,6 @@ pub fn Props.copy(self) Props
 ## call's table starts on the function's own list of names
 ## (`syntax.FuncScope.slots`), shared until a name is added, and a
 ## per-iteration copy shares its loop scope's names the same way.
-pub struct Vars
-    t ref VarTable?
-
 pub struct VarTable
     names ref syntax.NameList
     ## Whether `names` is this table's alone; a shared list is copied before
@@ -551,9 +548,6 @@ pub struct VarFlags
 READY := 1
 MUTABLE := 2
 DEFAULT_FLAGS := 3
-
-pub fn no_vars() Vars
-    Vars(t: none)
 
 fn binding_flags(b Binding) int
     (if b.ready then READY else 0) + (if b.mutable then MUTABLE else 0)
@@ -598,9 +592,13 @@ fn name_index(xs List[str]) ref syntax.NameIndex
         at[xs[i]] = i
     ref syntax.NameIndex(at: at)
 
+## A scope's bindings are its `Env.vt`, a table or none (no names yet),
+## read and changed through these: a struct held in a scope would be a
+## block of its own beside the table.
+
 ## The position of `name` in the table's lists, or -1.
-pub fn Vars.find(self, name str) int
-    t := self.t else return -1
+pub fn vt_find(vt ref VarTable?, name str) int
+    t := vt else return -1
     nl := t.names
     if ix := nl.index
         return ix.at.get(name) else -1
@@ -609,59 +607,63 @@ pub fn Vars.find(self, name str) int
             return i
     -1
 
-pub fn Vars.contains(self, name str) bool
-    self.find(name) >= 0
+pub fn vt_contains(vt ref VarTable?, name str) bool
+    vt_find(vt, name) >= 0
 
-pub fn Vars.get(self, name str) Binding?
-    i := self.find(name)
+pub fn vt_get(vt ref VarTable?, name str) Binding?
+    i := vt_find(vt, name)
     if i < 0
         return none
-    t := self.t else return none
+    t := vt else return none
     f := flag_at(t, i)
     Binding(value: t.vals[i], mutable: has_flag(f, MUTABLE), ready: has_flag(f, READY))
 
-## The binding at position `i` (from `find`), read in place.
-pub fn Vars.value_at(self, i int) Value
-    t := self.t else return Undef
+## The binding at position `i` (from `vt_find`), read in place.
+pub fn vt_value_at(vt ref VarTable?, i int) Value
+    t := vt else return Undef
     t.vals[i]
 
-pub fn Vars.ready_at(self, i int) bool
-    t := self.t else return false
+pub fn vt_ready_at(vt ref VarTable?, i int) bool
+    t := vt else return false
     fl := t.flags else return true
     i >= fl.xs.len() or has_flag(fl.xs[i], READY)
 
-pub fn Vars.mutable_at(self, i int) bool
-    t := self.t else return false
+pub fn vt_mutable_at(vt ref VarTable?, i int) bool
+    t := vt else return false
     fl := t.flags else return true
     i >= fl.xs.len() or has_flag(fl.xs[i], MUTABLE)
 
 ## Marks the binding at position `i` initialised (out of its dead zone).
-pub fn Vars.set_ready_at(self, i int)
-    t := self.t else return
+pub fn vt_set_ready_at(vt ref VarTable?, i int)
+    t := vt else return
     fl := t.flags else return
     if i < fl.xs.len()
         fl.xs[i] = fl.xs[i].bit_or(READY)
 
-pub fn Vars.set_value_at(self, i int, v Value)
-    t := self.t else return
+pub fn vt_set_value_at(vt ref VarTable?, i int, v Value)
+    t := vt else return
     t.vals[i] = v
 
-## Add `name` or replace its binding.
-pub fn Vars.set(mut self, name str, b Binding)
+## Add `name` to `e`'s bindings or replace its binding.
+pub fn env_set(e ref Env, name str, b Binding)
+    e.vt = vt_set(e.vt, name, b)
+
+## `vt` with `name` added or its binding replaced: the same table, or a new
+## one when there was none.
+pub fn vt_set(vt ref VarTable?, name str, b Binding) ref VarTable?
     f := binding_flags(b)
-    t := self.t else
-        self.t = ref VarTable(
+    t := vt else
+        return ref VarTable(
             names: ref syntax.NameList(xs: [name], index: none),
             own: true,
             vals: [b.value],
             flags: if f == DEFAULT_FLAGS then none else ref VarFlags(xs: [f]),
         )
-        return
-    i := self.find(name)
+    i := vt_find(vt, name)
     if i >= 0
         t.vals[i] = b.value
         set_flag(t, i, f)
-        return
+        return t
     own_names(t)
     nl := t.names
     n := nl.xs.len()
@@ -677,35 +679,35 @@ pub fn Vars.set(mut self, name str, b Binding)
     elif n + 1 > SMALL_TABLE
         nl.index = name_index(nl.xs)
     set_flag(t, n, f)
+    t
 
 ## A function call's table on `names` (`syntax.FuncScope.slots`, shared):
 ## the first `n` bound to `args` (undefined past their end), the rest
 ## undefined; all ready and mutable.
-pub fn slot_vars(names ref syntax.NameList, n int, args List[Value]) Vars
+pub fn slot_vars(names ref syntax.NameList, n int, args List[Value]) ref VarTable?
     k := names.xs.len()
     m := if n < args.len() then n else args.len()
     vals := if m == k then args[0..k] else [if i < m then args[i] else Value.Undef for i in 0..k]
-    Vars(t: ref VarTable(names: names, own: false, vals: vals, flags: none))
+    ref VarTable(names: names, own: false, vals: vals, flags: none)
 
-pub fn Vars.len(self) int
-    t := self.t else return 0
+pub fn vt_len(vt ref VarTable?) int
+    t := vt else return 0
     t.names.xs.len()
 
 ## An independent copy (a per-iteration scope, §14.7.4.4); both tables then
 ## share the names until either adds one.
-pub fn Vars.copy(self) Vars
-    t := self.t else return no_vars()
+pub fn vt_copy(vt ref VarTable?) ref VarTable?
+    t := vt else return none
     t.own = false
-    Vars(t: ref VarTable(names: t.names, own: false, vals: t.vals, flags: copy_flags(t.flags)))
+    ref VarTable(names: t.names, own: false, vals: t.vals, flags: copy_flags(t.flags))
 
 @test fn shared_names_are_copied_before_a_name_is_added()
-    mut a := no_vars()
-    a.set("x", Binding(value: Value.Num(1.0), mutable: true, ready: true))
-    mut b := a.copy()
-    b.set("y", Binding(value: Value.Num(2.0), mutable: false, ready: false))
-    assert(a.find("y") < 0)
-    assert(b.find("x") == 0 and b.find("y") == 1)
-    assert(not b.mutable_at(1) and not b.ready_at(1) and b.ready_at(0))
+    a := vt_set(none, "x", Binding(value: Value.Num(1.0), mutable: true, ready: true))
+    mut b := vt_copy(a)
+    b = vt_set(b, "y", Binding(value: Value.Num(2.0), mutable: false, ready: false))
+    assert(vt_find(a, "y") < 0)
+    assert(vt_find(b, "x") == 0 and vt_find(b, "y") == 1)
+    assert(not vt_mutable_at(b, 1) and not vt_ready_at(b, 1) and vt_ready_at(b, 0))
     for i in 0..20
-        b.set("v{i}", Binding(value: Value.Undef, mutable: true, ready: true))
-    assert(b.find("v19") == 21 and a.len() == 1)
+        b = vt_set(b, "v{i}", Binding(value: Value.Undef, mutable: true, ready: true))
+    assert(vt_find(b, "v19") == 21 and vt_len(a) == 1)

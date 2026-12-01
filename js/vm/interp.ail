@@ -729,12 +729,12 @@ pub fn Vm.declare_var(mut self, env ref Env, name str)
                 configurable: false,
             ))
         return
-    if not scope.vars.contains(name)
-        scope.vars.set(name, Binding(value: Undef, mutable: true, ready: true))
+    if not vt_contains(scope.vt, name)
+        env_set(scope, name, Binding(value: Undef, mutable: true, ready: true))
 
 ## Give `name` its value in `env` itself (`let`, `const`, parameters).
 pub fn init_binding(env ref Env, name str, v Value, mutable bool)
-    env.vars.set(name, Binding(value: v, mutable: mutable, ready: true))
+    env_set(env, name, Binding(value: v, mutable: mutable, ready: true))
 
 ## The value of a name (§9.1.2.1 ResolveBinding, then GetValue). A binding
 ## is read in place (`vars[name].value`): binding it with `get` would copy
@@ -742,15 +742,15 @@ pub fn init_binding(env ref Env, name str, v Value, mutable bool)
 pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
     mut e := env
     while true
-        i := e.vars.find(name)
+        i := vt_find(e.vt, name)
         if i >= 0
-            if not e.vars.ready_at(i)
+            if not vt_ready_at(e.vt, i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            return e.vars.value_at(i)
+            return vt_value_at(e.vt, i)
         if name == "arguments" and e.has_this and e.is_function and e != self.global_env
             if e.func != none
                 args := self.make_arguments(e.args else [])
-                e.vars.set("arguments", Binding(value: args, mutable: true, ready: true))
+                env_set(e, "arguments", Binding(value: args, mutable: true, ready: true))
                 return args
         if o := obj_of(env_object(e))
             # The global object's own data properties: what has_property
@@ -772,7 +772,7 @@ pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
 pub fn Vm.is_declared(self, name str, env ref Env) bool
     mut e := env
     while true
-        if e.vars.contains(name)
+        if vt_contains(e.vt, name)
             return true
         if o := obj_of(env_object(e))
             if has_property(o, name)
@@ -784,14 +784,14 @@ pub fn Vm.is_declared(self, name str, env ref Env) bool
 pub fn Vm.assign_name(mut self, name str, v Value, env ref Env) ! Thrown
     mut e := env
     while true
-        i := e.vars.find(name)
+        i := vt_find(e.vt, name)
         if i >= 0
-            if not e.vars.ready_at(i)
+            if not vt_ready_at(e.vt, i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            if not e.vars.mutable_at(i)
+            if not vt_mutable_at(e.vt, i)
                 return self.type_error("Assignment to constant variable.")
             # Ready and mutable: only the value changes.
-            e.vars.set_value_at(i, v)
+            vt_set_value_at(e.vt, i, v)
             return
         if o := obj_of(env_object(e))
             if has_property(o, name) or e.parent == none
@@ -804,7 +804,7 @@ pub fn Vm.assign_name(mut self, name str, v Value, env ref Env) ! Thrown
 
 pub fn copy_env(e ref Env) ref Env
     ref Env(
-        vars: e.vars.copy(),
+        vt: vt_copy(e.vt),
         parent: e.parent,
         is_function: e.is_function,
         has_this: e.has_this,
@@ -907,14 +907,14 @@ fn Vm.declare_lexical(mut self, s syntax.Stmt, env ref Env) ! Thrown
             if d.kind != "var"
                 for decl in d.decls
                     for name in pattern_names(decl.target)
-                        env.vars.set(name, Binding(
+                        env_set(env, name, Binding(
                             value: Undef,
                             mutable: d.kind != "const",
                             ready: false,
                         ))
         ClassDecl(c) =>
             if name := c.name
-                env.vars.set(name, Binding(value: Undef, mutable: true, ready: false))
+                env_set(env, name, Binding(value: Undef, mutable: true, ready: false))
         FuncDecl(f) =>
             fv := self.make_function(f, env, Undef, "normal")
             name := f.name else ""
@@ -1326,7 +1326,7 @@ fn Vm.try_statement(
             catch_env := new_env(env, false)
             if p := param
                 for name in pattern_names(p)
-                    catch_env.vars.set(name, Binding(value: Undef, mutable: true, ready: true))
+                    env_set(catch_env, name, Binding(value: Undef, mutable: true, ready: true))
                 self.bind_pattern(p, err.value, catch_env, "let")?
             if f2 := self.exec_block(h, new_env(catch_env, false))
                 flow = f2
@@ -2548,7 +2548,7 @@ fn Vm.run_params_and_body(
     if fun.scope.slots.xs.len() > 0
         # Plain parameters (`Func.slots`): the scope's table made at once,
         # parameters then `var`s, with no binding added one at a time.
-        env.vars = slot_vars(fun.scope.slots, n, args)
+        env.vt = slot_vars(fun.scope.slots, n, args)
     else
         for i in 0..n
             v := if i < args.len() then args[i] else Undef
@@ -2560,8 +2560,8 @@ fn Vm.run_params_and_body(
         return self.eval(body, env)
     if fun.scope.slots.xs.len() == 0
         for name in fun.scope.vars
-            if not env.vars.contains(name)
-                env.vars.set(name, Binding(value: Undef, mutable: true, ready: true))
+            if not vt_contains(env.vt, name)
+                env_set(env, name, Binding(value: Undef, mutable: true, ready: true))
     f := self.exec_block(fun.body, env)?
     match f
         Ret(v) => v
@@ -2670,7 +2670,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
     class_env.strict = true
     name := c.name else ""
     if name != ""
-        class_env.vars.set(name, Binding(value: Undef, mutable: false, ready: false))
+        env_set(class_env, name, Binding(value: Undef, mutable: false, ready: false))
     mut proto_parent := proto_of("Object")
     mut ctor_parent := proto_of("Function")
     derived := c.superclass != none

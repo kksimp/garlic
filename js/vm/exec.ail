@@ -243,21 +243,21 @@ fn Vm.bc_env(
         set_env_new_target(env, new_target)
         env.this_val = this_v
     if code.env_layout >= 0
-        env.vars = layout_vars(code, code.env_layout)
+        env.vt = layout_vars(code, code.env_layout)
     env
 
 ## The bindings of a scope made by compiled code: its layout's names, all
 ## undefined, with their initial flags.
-fn layout_vars(code ref BCode, l int) Vars
+fn layout_vars(code ref BCode, l int) ref VarTable?
     if code.layouts[l].names.xs.len() == 0
-        return no_vars()
+        return none
     # One copy of the template (a table built here would be copied again
     # into its cell); its flags, when a binding has a dead zone or is
     # constant, are a cell of their own.
     t := ref code.layouts[l].tmpl
     if t.flags != none
         t.flags = copy_flags(t.flags)
-    Vars(t: t)
+    t
 
 ## `this` as a function of `code` sees it (§10.2.1.2 OrdinaryCallBindThis).
 fn Vm.bc_this(mut self, code ref BCode, this_val Value) Value
@@ -361,7 +361,7 @@ fn env_up(env ref Env, n int) ref Env
 fn Vm.global_hit(self, ic int, name str) Value?
     if self.bc_ic_kind[ic] != 1
         return none
-    if self.bc_ic_aux[ic] != self.global_env.vars.len()
+    if self.bc_ic_aux[ic] != vt_len(self.global_env.vt)
         return none
     t := self.global_obj.props.t else return none
     i := self.bc_ic_index[ic]
@@ -374,7 +374,7 @@ fn Vm.global_hit(self, ic int, name str) Value?
 fn Vm.global_set(mut self, ic int, name str, v Value) bool
     if self.bc_ic_kind[ic] != 1
         return false
-    if self.bc_ic_aux[ic] != self.global_env.vars.len()
+    if self.bc_ic_aux[ic] != vt_len(self.global_env.vt)
         return false
     t := self.global_obj.props.t else return false
     i := self.bc_ic_index[ic]
@@ -386,7 +386,7 @@ fn Vm.global_set(mut self, ic int, name str, v Value) bool
     true
 
 fn Vm.global_fill(mut self, ic int, name str)
-    if self.global_env.vars.find(name) >= 0
+    if vt_find(self.global_env.vt, name) >= 0
         return
     t := self.global_obj.props.t else return
     i := shape_find(t.shape, name)
@@ -394,7 +394,7 @@ fn Vm.global_fill(mut self, ic int, name str)
         return
     self.bc_ic_kind[ic] = 1
     self.bc_ic_index[ic] = i
-    self.bc_ic_aux[ic] = self.global_env.vars.len()
+    self.bc_ic_aux[ic] = vt_len(self.global_env.vt)
 
 ## A property read through cache `ic`: an own data property of a shared
 ## shape (kind 1), or one on the prototype (kind 2; kind 3 when the object
@@ -598,13 +598,13 @@ fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str, before ref Shape?)
 fn Vm.bc_assign_name(mut self, name str, v Value, env ref Env, strict bool) ! Thrown
     mut e := env
     while true
-        i := e.vars.find(name)
+        i := vt_find(e.vt, name)
         if i >= 0
-            if not e.vars.ready_at(i)
+            if not vt_ready_at(e.vt, i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            if not e.vars.mutable_at(i)
+            if not vt_mutable_at(e.vt, i)
                 return self.type_error("Assignment to constant variable.")
-            e.vars.set_value_at(i, v)
+            vt_set_value_at(e.vt, i, v)
             return
         if o := obj_of(env_object(e))
             if has_property(o, name) or e.parent == none
@@ -1191,45 +1191,45 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             # GETENV d depth idx
             5 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 2])
-                self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(self.bc_ops[pc + 3])
+                self.lv_regs[base + self.bc_ops[pc + 1]] = vt_value_at(e.vt, self.bc_ops[pc + 3])
                 pc += 4
                 continue
             # GETENVC d depth idx n
             6 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 2])
                 i := self.bc_ops[pc + 3]
-                if not e.vars.ready_at(i)
+                if not vt_ready_at(e.vt, i)
                     self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]}' before initialization")
                     throwing = true
                 else
-                    self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(i)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = vt_value_at(e.vt, i)
                     pc += 5
             # SETENV depth idx s
             7 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
-                e.vars.set_value_at(self.bc_ops[pc + 2], self.lv_regs[base + self.bc_ops[pc + 3]])
+                vt_set_value_at(e.vt, self.bc_ops[pc + 2], self.lv_regs[base + self.bc_ops[pc + 3]])
                 pc += 4
                 continue
             # SETENVC depth idx s n
             8 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
                 i := self.bc_ops[pc + 2]
-                if not e.vars.ready_at(i)
+                if not vt_ready_at(e.vt, i)
                     self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]}' before initialization")
                     throwing = true
-                elif not e.vars.mutable_at(i)
+                elif not vt_mutable_at(e.vt, i)
                     self.lv_pending = self.type_error("Assignment to constant variable.")
                     throwing = true
                 else
-                    e.vars.set_value_at(i, self.lv_regs[base + self.bc_ops[pc + 3]])
+                    vt_set_value_at(e.vt, i, self.lv_regs[base + self.bc_ops[pc + 3]])
                     pc += 5
             # INITENV depth idx s
             9 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
-                if t := e.vars.t
+                if t := e.vt
                     i := self.bc_ops[pc + 2]
                     t.vals[i] = self.lv_regs[base + self.bc_ops[pc + 3]]
-                    e.vars.set_ready_at(i)
+                    vt_set_ready_at(e.vt, i)
                 pc += 4
                 continue
             # GETNAME d n skip ic
@@ -1288,11 +1288,11 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 name := self.bc_names[self.lv_ns + self.bc_ops[pc + 1]]
                 e := env_up(self.lv_env, self.bc_ops[pc + 3])
                 v := self.lv_regs[base + self.bc_ops[pc + 2]]
-                i := e.vars.find(name)
+                i := vt_find(e.vt, name)
                 if i >= 0
-                    if t := e.vars.t
+                    if t := e.vt
                         t.vals[i] = v
-                        e.vars.set_ready_at(i)
+                        vt_set_ready_at(e.vt, i)
                 else
                     init_binding(e, name, v, true)
                 pc += 4
@@ -1948,7 +1948,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             # PUSHSCOPE layout
             67 =>
                 e := new_env(self.lv_env, false)
-                e.vars = layout_vars(self.lv_code, self.bc_ops[pc + 1])
+                e.vt = layout_vars(self.lv_code, self.bc_ops[pc + 1])
                 self.lv_env = e
                 pc += 2
             # POPSCOPE
