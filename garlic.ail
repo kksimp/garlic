@@ -1784,6 +1784,7 @@ fn sheet_with_imports(
     mut parsed Map[str, css.Sheet],
 ) css.Sheet
     mut all := css.parse("", 0)
+    mut imported := false
     if depth < MAX_IMPORT_DEPTH
         for imp in leading_imports(text)
             u := page.resolve(at, imp.href)
@@ -1792,6 +1793,7 @@ fn sheet_with_imports(
                 continue
             seen.add(u)
             got := memo.get(u) else fetch_sheet(u, from, mut cj, mut cache, perf)
+            imported = true
             css.append(mut all, sheet_with_imports(
                 got,
                 u,
@@ -1812,6 +1814,10 @@ fn sheet_with_imports(
         t0 := time.now_ms()
         parsed[key] = css.parse_in(absolute_urls(text, at), 0, media)
         spent(perf, "css.parse", t0)
+    ## Without imports the parsed sheet is the answer: appending it to an
+    ## empty one gave the same sheet at the cost of a copy of every rule.
+    if not imported
+        return parsed[key]
     css.append(mut all, parsed[key])
     all
 
@@ -8455,6 +8461,10 @@ fn main() !
     g := TaskGroup()
     for slot in pool.slots
         g.add(spawn worker_task(slot, pool.free, inbox, not headless))
+    ## Parses the scripts parsed lazily again with their function bodies,
+    ## off the page's thread (`vm.Preludes.run_whole`).
+    whole := TaskGroup()
+    whole.add(spawn whole_task(pool.preludes))
     ## The lanes that answer the page's requests (`Wire`); at the end a
     ## request still on its way is cancelled.
     wire := new_wire()
@@ -8468,7 +8478,16 @@ fn main() !
     lanes.wait_all() else
         print("garlic: a request lane trapped")
     pool.shutdown()
+    pool.preludes.close_whole()
+    whole.cancel()
+    whole.wait_all() else
+        print("garlic: the script parse task trapped")
     g.wait_all()?
+
+## The task of `vm.Preludes.run_whole` (a local function, which `spawn`
+## needs natively).
+fn whole_task(p vm.Preludes)
+    p.run_whole()
 
 ## The flags that print and exit instead of opening the window.
 HEADLESS := [

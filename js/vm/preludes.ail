@@ -12,16 +12,22 @@ pub struct Preludes
     progs Mutex[Map[str, syntax.Program]]
     ## Pages' parsed scripts and modules, by source text (`script`).
     scripts Mutex[ScriptCache]
+    ## Scripts `script` parsed lazily, for `parse_whole` to parse again with
+    ## every function body, off the page's thread (`run_whole`).
+    whole Channel[WholeJob]
+
+## A script for `run_whole`: its source and whether it is a module.
+pub struct WholeJob
+    source str
+    module bool
 
 ## An empty set.
 pub fn new_preludes() Preludes
-    Preludes(progs: Mutex(Map[str, syntax.Program]()), scripts: Mutex(ScriptCache(
-        classic: {},
-        modules: {},
-        order: [],
-        bytes: 0,
-        parses: 0,
-    )))
+    Preludes(
+        progs: Mutex(Map[str, syntax.Program]()),
+        scripts: Mutex(ScriptCache(classic: {}, modules: {}, order: [], bytes: 0, parses: 0)),
+        whole: Channel[WholeJob](WHOLE_QUEUE),
+    )
 
 ## Parsed page scripts, so a script that runs again (the same bundle in two
 ## elements, a reload, another tab) is not parsed again. Classic scripts and
@@ -40,10 +46,18 @@ pub struct ScriptCache
 SCRIPT_CACHE_MIN := 512
 SCRIPT_CACHE_BYTES := 32000000
 
+## How many lazily parsed scripts wait for `run_whole` at most; more are
+## left lazy.
+WHOLE_QUEUE := 64
+
+## The longest script `run_whole` parses again whole: a longer one's bodies
+## stay lazy (the parse would take seconds, and the tree would be large).
+WHOLE_MAX := 4000000
+
 ## Scripts this long skip their function bodies until each is first
 ## called (`syntax.parse_lazy`); GARLIC_LAZY_ALL skips them in every
 ## script, to test the lazy parse on small ones.
-LAZY_MIN := 16384
+pub LAZY_MIN := 16384
 
 fn parse_page_script(source str, module bool) syntax.Program ! syntax.JsError
     syntax.parse_lazy(
@@ -84,7 +98,49 @@ pub fn Preludes.script(self, source str, module bool) syntax.Program ! syntax.Js
             drop += 1
         if drop > 0
             c.order = c.order[drop..]
+    ## Its function bodies are parsed on another thread (`run_whole`), so an
+    ## engine that takes the tree later calls them with no parse of its
+    ## own; one that took it already parses each on its first call.
+    if n >= LAZY_MIN and n <= WHOLE_MAX
+        _ := offer(self.whole, WholeJob(source: source, module: module))
     p
+
+## Sends `job` on `ch` unless it is full: whether it went.
+fn offer(ch Channel[WholeJob], job WholeJob) bool
+    select
+        ch.send(job) => return true
+        after 0 => return false
+    false
+
+## Parses the scripts `script` parsed lazily again, with every function
+## body (`syntax.parse_lazy` with no skipping), and puts each tree in the
+## cache in place of the lazy one, until `whole` closes. Chromium compiles
+## scripts off its main thread the same way; a lazy body parsed on the
+## page's thread cost 200 to 400 ms of a load (x, GitHub, DuckDuckGo).
+pub fn Preludes.run_whole(self)
+    for job in self.whole
+        self.parse_whole(job.source, job.module)
+
+## `run_whole` for the next script waiting, if any: whether there was one.
+pub fn Preludes.whole_one(self) bool
+    job := self.whole.try_recv() else return false
+    self.parse_whole(job.source, job.module)
+    true
+
+## `run_whole` for one script: its whole tree replaces the lazy one, if the
+## cache still holds that.
+pub fn Preludes.parse_whole(self, source str, module bool)
+    p := syntax.parse_lazy(source, module, false) else return
+    with self.scripts as mut c
+        if module
+            if c.modules.contains(source)
+                c.modules[source] = p
+        elif c.classic.contains(source)
+            c.classic[source] = p
+
+## Closes `whole`: `run_whole` ends once the scripts in it are parsed.
+pub fn Preludes.close_whole(self)
+    self.whole.close()
 
 ## `Preludes.script` from this engine's set, its time added to `parse_ns`.
 pub fn Vm.parse_page(mut self, source str, module bool) syntax.Program ! syntax.JsError

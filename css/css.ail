@@ -89,7 +89,11 @@ pub struct Selector
 ## the media queries it sits in, one per line, all of which must match;
 ## "" for none. `layer` indexes its sheet's `layers` (-1: unlayered).
 pub struct Rule
-    pub selector Selector
+    ## Shared, not copied, by the copies of a sheet (a window keeps several:
+    ## the page's, the cells', each size's): it does not change once parsed
+    ## but for the bits `add_needs` sets, the same in every copy. Copying it
+    ## was 0.8 G instructions of a GitHub load.
+    pub selector ref Selector
     pub decls List[Decl]
     pub order int
     pub media str
@@ -335,30 +339,39 @@ USED := {
     "direction",
 }
 
-## Removes `/* ... */` comments.
+## Removes `/* ... */` comments. By bytes: `/` and `*` are ASCII, so no
+## UTF-8 sequence holds them, and the text between comments is copied a
+## run at a time (a list of characters was 30% of parsing GitHub's sheets).
+## An unclosed comment drops the rest.
 fn strip_comments(src str) str
     if not src.contains("/*")
         return src
-    cs := src.chars()
-    mut out := List[char]()
+    b := src.to_bytes()
+    n := b.len()
+    mut out := List[u8]()
+    out.reserve(n)
+    mut keep := 0
     mut i := 0
-    n := cs.len()
-    while i < n
-        if cs[i] == '/' and i + 1 < n and cs[i + 1] == '*'
-            i += 2
-            mut closed := false
-            while i + 1 < n
-                if cs[i] == '*' and cs[i + 1] == '/'
-                    closed = true
-                    break
-                i += 1
-            if not closed
-                break
-            i += 2
-        else
-            out.push(cs[i])
+    while i + 1 < n
+        if b[i] != 47 or b[i + 1] != 42
             i += 1
-    out.join("")
+            continue
+        out.push_bytes(b[keep..i])
+        i += 2
+        mut closed := false
+        while i + 1 < n
+            if b[i] == 42 and b[i + 1] == 47
+                closed = true
+                break
+            i += 1
+        if not closed
+            keep = n
+            break
+        i += 2
+        keep = i
+    if keep < n
+        out.push_bytes(b[keep..n])
+    bytes.from_list(out).to_str() else src
 
 ## Parses a style sheet. Rules after an index of `start` keep their order
 ## after earlier sheets' rules.
@@ -378,49 +391,52 @@ pub fn parse_in(src str, start int, media str) Sheet
 
 ## Adds the rules in `cs`, a list of rules and at-rules, to `rules`.
 fn rules_of(cs List[char], sc Nest, mut rules List[Rule], mut layers List[str])
-    mut i := 0
-    mut prelude := List[char]()
-    while i < cs.len()
+    rules_in(cs, 0, cs.len(), sc, mut rules, mut layers)
+
+## `rules_of` for `cs[lo..hi]`. The parser works on ranges of the one
+## list of the sheet's characters: a block copied out of it (and a prelude
+## or declaration built a character at a time) was most of the garbage that
+## made collection a third of parsing GitHub's sheets.
+fn rules_in(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut layers List[str])
+    mut i := lo
+    ## The prelude so far is `cs[start..i]`.
+    mut start := lo
+    while i < hi
         c := cs[i]
-        if c == '@' and prelude.join("").trim() == ""
-            i = at_rule(cs, i, sc, mut rules, mut layers)
-            prelude.clear()
+        if c == '@' and cs[start..i].join("").trim() == ""
+            i = at_rule(cs, i, hi, sc, mut rules, mut layers)
+            start = i
             continue
         ## A backslash escapes the next character, so `\'` in a
         ## class name (`.\[class\*\=\'x\'\]`) opens no string.
-        if c == '\\' and i + 1 < cs.len()
-            prelude.push(c)
-            prelude.push(cs[i + 1])
+        if c == '\\' and i + 1 < hi
             i += 2
             continue
         if c == '"' or c == '\''
-            stop := string_end(cs, i).min(cs.len())
-            for k in i..stop
-                prelude.push(cs[k])
-            i = stop
+            i = string_end_in(cs, i, hi).min(hi)
             continue
         if c == '{'
-            close := block_end(cs, i)
-            style_rule(prelude.join(""), cs[i + 1..close], sc, mut rules, mut layers)
-            prelude.clear()
-            i = (close + 1).min(cs.len())
+            close := block_end_in(cs, i, hi)
+            style_rule(cs[start..i].join(""), cs, i + 1, close, sc, mut rules, mut layers)
+            i = (close + 1).min(hi)
+            start = i
             continue
-        prelude.push(c)
         i += 1
 
-## Reads the at-rule starting at `cs[at]` (`@`); returns the index after
-## it. `@layer a, b;` declares layer order; blocks go to `at_block`.
-fn at_rule(cs List[char], at int, sc Nest, mut rules List[Rule], mut layers List[str]) int
+## Reads the at-rule starting at `cs[at]` (`@`), within `cs[..hi]`;
+## returns the index after it. `@layer a, b;` declares layer order; blocks
+## go to `at_block`.
+fn at_rule(cs List[char], at int, hi int, sc Nest, mut rules List[Rule], mut layers List[str]) int
     mut j := at + 1
     mut depth := 0
-    while j < cs.len()
+    while j < hi
         c := cs[j]
         ## An escaped character, as in `rules_of`.
-        if c == '\\' and j + 1 < cs.len()
+        if c == '\\' and j + 1 < hi
             j += 2
             continue
         if c == '"' or c == '\''
-            j = string_end(cs, j)
+            j = string_end_in(cs, j, hi)
             continue
         if c == '('
             depth += 1
@@ -429,18 +445,18 @@ fn at_rule(cs List[char], at int, sc Nest, mut rules List[Rule], mut layers List
         elif depth == 0 and (c == '{' or c == ';')
             break
         j += 1
-    j = j.min(cs.len())
+    j = j.min(hi)
     head := cs[at + 1..j].join("")
-    if j >= cs.len() or cs[j] == ';'
+    if j >= hi or cs[j] == ';'
         name := at_name(head)
         if name == "layer"
             for n in head.slice(name.len(), head.len()).split(",")
                 if n.trim() != ""
                     _ := declare_layer(layer_path(sc, n.trim()), mut layers)
-        return (j + 1).min(cs.len())
-    close := block_end(cs, j)
-    at_block(head, cs[j + 1..close], sc, mut rules, mut layers)
-    (close + 1).min(cs.len())
+        return (j + 1).min(hi)
+    close := block_end_in(cs, j, hi)
+    at_block(head, cs, j + 1, close, sc, mut rules, mut layers)
+    (close + 1).min(hi)
 
 ## An at-rule's lowercase name: the start of `head` (the text after `@`).
 fn at_name(head str) str
@@ -452,51 +468,54 @@ fn at_name(head str) str
             break
     out.join("").to_lower()
 
-## The block of at-rule `@head { inner }`. `@media`, `@supports` and
+## The block of at-rule `@head { cs[lo..hi] }`. `@media`, `@supports` and
 ## `@layer` blocks hold rules (or, nested in a style rule, declarations
 ## and rules); every other at-rule is skipped.
-fn at_block(head str, inner List[char], sc Nest, mut rules List[Rule], mut layers List[str])
+fn at_block(
+    head str,
+    cs List[char],
+    lo int,
+    hi int,
+    sc Nest,
+    mut rules List[Rule],
+    mut layers List[str],
+)
     name := at_name(head)
     rest := head.slice(name.len(), head.len()).trim()
     if name == "media"
         mut within := sc
         within.media = if sc.media == "" then rest else "{sc.media}\n{rest}"
-        block_rules(inner, within, mut rules, mut layers)
+        block_rules(cs, lo, hi, within, mut rules, mut layers)
     elif name == "supports"
         if supports(rest)
-            block_rules(inner, sc, mut rules, mut layers)
+            block_rules(cs, lo, hi, sc, mut rules, mut layers)
     elif name == "property" and rest.starts_with("--") and sc.parent == ""
         ## A registered custom property (CSS Properties and Values API 1,
         ## §3): its `initial-value` is the value wherever the property is
         ## not set, given here as a `:where(:root)` declaration that every
         ## other one beats. Simplified: it inherits even when the rule says
         ## `inherits: false` (Tailwind 4's `--tw-border-style: solid`).
-        for decl in inner.join("").split(";")
+        for decl in cs[lo..hi].join("").split(";")
             colon := decl.find(":") else continue
             if decl.slice(0, colon).trim().to_lower() == "initial-value"
                 value := decl.slice(colon + 1, decl.len()).trim()
                 if value != ""
-                    style_rule(
-                        ":where(:root)",
-                        "{rest}: {value}".chars(),
-                        sc,
-                        mut rules,
-                        mut layers,
-                    )
+                    body := "{rest}: {value}".chars()
+                    style_rule(":where(:root)", body, 0, body.len(), sc, mut rules, mut layers)
     elif name == "layer"
         full := if rest == "" then "#anonymous{layers.len()}" else layer_path(sc, rest)
         mut within := sc
         within.layer = declare_layer(full, mut layers)
         within.layer_name = full
-        block_rules(inner, within, mut rules, mut layers)
+        block_rules(cs, lo, hi, within, mut rules, mut layers)
 
-## The contents of a conditional block: rules at the top level,
-## declarations and nested rules inside a style rule.
-fn block_rules(cs List[char], sc Nest, mut rules List[Rule], mut layers List[str])
+## The contents of a conditional block `cs[lo..hi]`: rules at the top
+## level, declarations and nested rules inside a style rule.
+fn block_rules(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut layers List[str])
     if sc.parent == ""
-        rules_of(cs, sc, mut rules, mut layers)
+        rules_in(cs, lo, hi, sc, mut rules, mut layers)
     else
-        rule_body(cs, sc, mut rules, mut layers)
+        rule_body(cs, lo, hi, sc, mut rules, mut layers)
 
 ## A layer name as declared inside the current layer (`a` in `@layer x`
 ## is `x.a`).
@@ -515,14 +534,23 @@ fn declare_layer(name str, mut layers List[str]) int
     layers.push(name)
     layers.len() - 1
 
-## A style rule `prelude { body }`: its selectors resolved against the
-## enclosing rule (CSS Nesting 1), then its declarations and nested rules.
-fn style_rule(prelude str, body List[char], sc Nest, mut rules List[Rule], mut layers List[str])
+## A style rule `prelude { cs[lo..hi] }`: its selectors resolved against
+## the enclosing rule (CSS Nesting 1), then its declarations and nested
+## rules.
+fn style_rule(
+    prelude str,
+    cs List[char],
+    lo int,
+    hi int,
+    sc Nest,
+    mut rules List[Rule],
+    mut layers List[str],
+)
     mut within := sc
     within.parent = nest(prelude, sc.parent)
     if within.parent.trim() == ""
         return
-    rule_body(body, within, mut rules, mut layers)
+    rule_body(cs, lo, hi, within, mut rules, mut layers)
 
 ## The selector list `child` nested in `parent` (CSS Nesting 1, 3.1): `&`
 ## stands for the parent (as `:is(parent)` unless it is one compound) and
@@ -587,60 +615,55 @@ fn one_compound(s str) bool
             return false
     true
 
-## A style rule's block: its declarations become one rule per selector of
-## `sc.parent`; nested style rules and `@media`/`@supports`/`@layer`
-## blocks follow it.
-fn rule_body(cs List[char], sc Nest, mut rules List[Rule], mut layers List[str])
+## A style rule's block `cs[lo..hi]`: its declarations become one rule
+## per selector of `sc.parent`; nested style rules and
+## `@media`/`@supports`/`@layer` blocks follow it.
+fn rule_body(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut layers List[str])
     ## The declarations, split at the top-level `;` as `split_decls`
     ## would split them, so they are not joined and split again.
     mut parts := List[str]()
-    mut seg := List[char]()
     mut heads := List[str]()
     mut opens := List[int]()
     mut closes := List[int]()
     mut depth := 0
-    mut i := 0
-    while i < cs.len()
+    mut i := lo
+    ## The declaration or nested rule's prelude so far is `cs[start..i]`.
+    mut start := lo
+    while i < hi
         c := cs[i]
         ## An escaped character, as in `rules_of`.
-        if c == '\\' and i + 1 < cs.len()
-            seg.push(c)
-            seg.push(cs[i + 1])
+        if c == '\\' and i + 1 < hi
             i += 2
             continue
         if c == '"' or c == '\''
-            stop := string_end(cs, i).min(cs.len())
-            for k in i..stop
-                seg.push(cs[k])
-            i = stop
+            i = string_end_in(cs, i, hi).min(hi)
             continue
         if c == '('
             depth += 1
         elif c == ')' and depth > 0
             depth -= 1
         elif depth == 0 and c == ';'
-            parts.push(seg.join(""))
-            seg.clear()
+            parts.push(cs[start..i].join(""))
             i += 1
+            start = i
             continue
         elif depth == 0 and c == '{'
-            close := block_end(cs, i)
-            heads.push(seg.join("").trim())
+            close := block_end_in(cs, i, hi)
+            heads.push(cs[start..i].join("").trim())
             opens.push(i)
             closes.push(close)
-            seg.clear()
-            i = (close + 1).min(cs.len())
+            i = (close + 1).min(hi)
+            start = i
             continue
-        seg.push(c)
         i += 1
-    parts.push(seg.join(""))
+    parts.push(cs[start..hi].join(""))
     decls := decls_of(parts)
     if decls.len() > 0
         for text in split_top(sc.parent)
             ## The selector goes into the rule as it comes: binding it to a
             ## name would copy it.
             rules.push(Rule(
-                selector: selector(text) else continue,
+                selector: ref (selector(text) else continue),
                 decls,
                 order: sc.start + rules.len(),
                 media: sc.media,
@@ -648,12 +671,14 @@ fn rule_body(cs List[char], sc Nest, mut rules List[Rule], mut layers List[str])
             ))
     for n in 0..heads.len()
         if rest := heads[n].strip_prefix("@")
-            at_block(rest, cs[opens[n] + 1..closes[n]], sc, mut rules, mut layers)
+            at_block(rest, cs, opens[n] + 1, closes[n], sc, mut rules, mut layers)
         elif heads[n] != ""
-            style_rule(heads[n], cs[opens[n] + 1..closes[n]], sc, mut rules, mut layers)
+            style_rule(heads[n], cs, opens[n] + 1, closes[n], sc, mut rules, mut layers)
 
 ## `text` split at the commas outside parentheses and brackets.
 fn split_top(text str) List[str]
+    if not text.contains(",")
+        return [text]
     mut out := List[str]()
     mut cur := List[char]()
     mut depth := 0
@@ -712,11 +737,11 @@ fn file_all(mut s Sheet, from int)
 ## Fills `s.need` for the rules that have no entry yet.
 fn add_needs(mut s Sheet)
     for k in s.need.len() / 2..s.rules.len()
-        bits := need_bits(s.rules[k].selector)
+        bits := s.rules[k].selector.need()
         s.need.push(bits[0])
         s.need.push(bits[1])
         for j in 0..s.rules[k].selector.parts.len()
-            own := own_bits(s.rules[k].selector.parts[j])
+            own := s.rules[k].selector.own(j)
             s.rules[k].selector.parts[j].lo = own[0]
             s.rules[k].selector.parts[j].hi = own[1]
 
@@ -724,8 +749,7 @@ fn add_needs(mut s Sheet)
 ## type, or else under the keys of its first `:is()`/`:where()` list
 ## (`alt_keys`); a rule with none is general.
 fn file_rule(mut s Sheet, k int)
-    last := s.rules[k].selector.parts.len() - 1
-    keys := index_keys(s.rules[k].selector.parts[last])
+    keys := s.rules[k].selector.last_keys()
     scope := s.rules[k].scope
     mut at := 0
     if scope >= 0
@@ -793,6 +817,9 @@ pub fn concat(a Sheet, b Sheet) Sheet
 ## indexes them; `a`'s rules are not copied.
 pub fn append(mut a Sheet, b Sheet)
     base := a.rules.len()
+    ## `b`'s rules come with their `need` words and compound bits worked
+    ## out (`add_needs` reads only the selector), so they are copied.
+    reuse := a.need.len() == 2 * base and b.need.len() == 2 * b.rules.len()
     mut remap := List[int]()
     for name in b.layers
         remap.push(declare_layer(name, mut a.layers))
@@ -807,6 +834,8 @@ pub fn append(mut a Sheet, b Sheet)
         ))
     for root in b.shares.keys()
         a.shares[root] = b.shares[root]
+    if reuse
+        a.need.extend(b.need)
     add_needs(mut a)
     for k in base..a.rules.len()
         file_rule(mut a, k)
@@ -1217,16 +1246,20 @@ fn supports_decl(text str) bool
 ## The index just past the matching `}` of the block opening at `open`
 ## (or the end of input), skipping strings.
 fn block_end(cs List[char], open int) int
+    block_end_in(cs, open, cs.len())
+
+## `block_end` within `cs[..hi]`: `hi` when the block does not close.
+fn block_end_in(cs List[char], open int, hi int) int
     mut depth := 0
     mut i := open
-    while i < cs.len()
+    while i < hi
         c := cs[i]
         ## An escaped character, as in `rules_of`.
-        if c == '\\' and i + 1 < cs.len()
+        if c == '\\' and i + 1 < hi
             i += 2
             continue
         if c == '"' or c == '\''
-            i = string_end(cs, i)
+            i = string_end_in(cs, i, hi)
             continue
         if c == '{'
             depth += 1
@@ -1235,13 +1268,17 @@ fn block_end(cs List[char], open int) int
             if depth == 0
                 return i
         i += 1
-    cs.len()
+    hi
 
 ## The index just past the string starting at `at`.
 fn string_end(cs List[char], at int) int
+    string_end_in(cs, at, cs.len())
+
+## `string_end` within `cs[..hi]`: past `hi` when the string does not close.
+fn string_end_in(cs List[char], at int, hi int) int
     q := cs[at]
     mut i := at + 1
-    while i < cs.len() and cs[i] != q
+    while i < hi and cs[i] != q
         if cs[i] == '\\'
             i += 1
         i += 1
@@ -1445,23 +1482,21 @@ fn parse_some(text str, never bool) Selector?
     cs := t.chars()
     mut parts := List[Compound]()
     mut comb := List[str]()
-    mut buf := List[char]()
+    ## The word so far is `cs[start..i]`: every character not at a
+    ## boundary is kept as written, so it is a range, not a list built a
+    ## character at a time.
+    mut start := 0
     mut pending := ""
     mut depth := 0
     mut i := 0
     while i <= cs.len()
         ch := if i < cs.len() then cs[i] else ' '
         if i < cs.len() and ch == '\\'
-            buf.push(ch)
             if h := hex_escape(cs, i + 1)
                 ## `\2c ` is a comma: the space after it belongs to it
                 ## (kept as written; `compound` reads it).
-                for k in i + 1..i + 1 + h.1
-                    buf.push(cs[k])
                 i += 1 + h.1
                 continue
-            if i + 1 < cs.len()
-                buf.push(cs[i + 1])
             i += 2
             continue
         if i < cs.len() and (ch == '(' or ch == '[')
@@ -1471,8 +1506,8 @@ fn parse_some(text str, never bool) Selector?
         gap := ch == ' ' or ch == '\t' or ch == '\n'
         sym := ch == '>' or ch == '+' or ch == '~'
         if depth == 0 and (i == cs.len() or gap or sym)
-            if buf.len() > 0
-                word := buf.join("")
+            if i > start
+                word := cs[start..i].join("")
                 ## `S::slotted(X)` (CSS Scoping 1 §3.2.2): X, an element
                 ## assigned to a slot that is S (any slot when S is empty),
                 ## kept as S, a "slotted" link, then X.
@@ -1529,7 +1564,6 @@ fn parse_some(text str, never bool) Selector?
                     parts.push(no_compound())
                     if not fill_compound(word, mut parts[n])
                         return none
-                buf.clear()
                 pending = ""
             if i < cs.len() and sym
                 if parts.len() == 0 or pending != ""
@@ -1539,8 +1573,7 @@ fn parse_some(text str, never bool) Selector?
                     pending = ">"
                 elif ch == '+'
                     pending = "+"
-        else
-            buf.push(ch)
+            start = i + 1
         i += 1
     if parts.len() == 0 or pending != ""
         return none
@@ -2085,14 +2118,17 @@ fn own_bits(c Compound) List[int]
     mut lo := 0
     mut hi := 0
     if c.tag != ""
-        lo = key_lo(c.tag)
-        hi = key_hi(c.tag)
+        h := hash.hash64(c.tag)
+        lo = 1 << (h & 63)
+        hi = 1 << ((h >> 6) & 63)
     for x in c.ids
-        lo = lo | key_lo("#{x}")
-        hi = hi | key_hi("#{x}")
+        h := hash.hash64("#{x}")
+        lo = lo | (1 << (h & 63))
+        hi = hi | (1 << ((h >> 6) & 63))
     for x in c.classes
-        lo = lo | key_lo(".{x}")
-        hi = hi | key_hi(".{x}")
+        h := hash.hash64(".{x}")
+        lo = lo | (1 << (h & 63))
+        hi = hi | (1 << ((h >> 6) & 63))
     [lo, hi]
 
 ## The ancestor-filter bits selector `s` needs, [low, high]: the type, ids
@@ -2112,15 +2148,10 @@ fn need_bits(s Selector) List[int]
     for j in from..s.parts.len() - 1
         if j >= s.comb.len() or (s.comb[j] != " " and s.comb[j] != ">")
             continue
-        if s.parts[j].tag != ""
-            lo = lo | key_lo(s.parts[j].tag)
-            hi = hi | key_hi(s.parts[j].tag)
-        for x in s.parts[j].ids
-            lo = lo | key_lo("#{x}")
-            hi = hi | key_hi("#{x}")
-        for x in s.parts[j].classes
-            lo = lo | key_lo(".{x}")
-            hi = hi | key_hi(".{x}")
+        ## `own_bits` of the compound: the same keys, each hashed once.
+        own := own_bits(s.parts[j])
+        lo = lo | own[0]
+        hi = hi | own[1]
     [lo, hi]
 
 ## Whether element `id` has attribute `name`, whatever its value.
@@ -2628,19 +2659,13 @@ fn matched(d html.Doc, id int, sheet Sheet, m Matcher) List[int]
     for k in candidates(d, m, id, sheet, scopes)
         if sheet.rules[k].scope == mine
             if d.shadows > 0
-                and (host_rule(sheet.rules[k].selector) or slotted_rule(sheet.rules[k].selector) or part_rule(sheet.rules[k].selector))
+                and (sheet.rules[k].selector.host() or sheet.rules[k].selector.slotted() or sheet.rules[k].selector.part())
                 continue
-        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and host_rule(sheet.rules[k].selector)) or (slotted >= 0 and sheet.rules[k].scope == slotted and slotted_rule(sheet.rules[k].selector)) or (sheet.rules[k].scope == parted and part_rule(sheet.rules[k].selector)))
+        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and sheet.rules[k].selector.host()) or (slotted >= 0 and sheet.rules[k].scope == slotted and sheet.rules[k].selector.slotted()) or (sheet.rules[k].scope == parted and sheet.rules[k].selector.part()))
             continue
-        if not matches_from(
-            d,
-            m,
-            id,
-            sheet.rules[k].selector,
-            sheet.rules[k].selector.parts.len() - 1,
-        )
+        if not sheet.rules[k].selector.matches_at(d, m, id)
             continue
-        outer := sheet.rules[k].scope != mine and part_rule(sheet.rules[k].selector)
+        outer := sheet.rules[k].scope != mine and sheet.rules[k].selector.part()
         inner := sheet.rules[k].scope != mine and not outer
         hits.push(4 * k + (if inner then 1 elif outer then 2 else 0))
     hits
@@ -2695,12 +2720,13 @@ pub fn pseudo_sheet(s Sheet, which str) Sheet
     for k in 0..s.rules.len()
         last := s.rules[k].selector.parts.len() - 1
         if filed[k] and last >= 0 and s.rules[k].selector.parts[last].pseudos.contains(which)
-            mut sel := s.rules[k].selector
+            ## A copy: the rule's own selector is shared with `s`.
+            mut sel := selector_value(s.rules[k].selector)
             mut part := sel.parts[last]
             part.pseudos = [p for p in part.pseudos if p != which]
             sel.parts[last] = part
             out.rules.push(Rule(
-                selector: sel,
+                selector: ref sel,
                 decls: s.rules[k].decls,
                 order: s.rules[k].order,
                 media: s.rules[k].media,
@@ -2709,6 +2735,41 @@ pub fn pseudo_sheet(s Sheet, which str) Sheet
             ))
     file_all(mut out, 0)
     out
+
+# A rule's selector is shared (`Rule.selector`, a `ref`): passing it to a
+# function that takes a `Selector` would copy it, so what the sheet asks of
+# it goes through these methods, which read it where it is.
+
+## `need_bits` of the selector.
+fn Selector.need(self) List[int]
+    need_bits(self)
+
+## `own_bits` of compound `j`.
+fn Selector.own(self, j int) List[int]
+    own_bits(self.parts[j])
+
+## `index_keys` of the rightmost compound.
+fn Selector.last_keys(self) List[(int, str)]
+    index_keys(self.parts[self.parts.len() - 1])
+
+## `host_rule`, `slotted_rule` and `part_rule` of the selector.
+fn Selector.host(self) bool
+    host_rule(self)
+
+fn Selector.slotted(self) bool
+    slotted_rule(self)
+
+fn Selector.part(self) bool
+    part_rule(self)
+
+## Whether the selector matches element `id` (`matches_from` from its
+## rightmost compound).
+fn Selector.matches_at(self, d html.Doc, m Matcher, id int) bool
+    matches_from(d, m, id, self, self.parts.len() - 1)
+
+## The value of a rule's shared selector, to change apart from it.
+fn selector_value(s Selector) Selector
+    s
 
 ## The scope whose rules apply in tree `scope` (a shadow root, or -1 for
 ## the document): the root that shares its parse (`Sheet.shares`), else
@@ -2878,6 +2939,15 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     for c in "0123456789abcdefABCDEFgG/:@`\u{ff21}".chars()
         want := "0123456789abcdef".find("{c}".to_lower())
         assert(hex_digit(c) == want)
+
+@test fn comments_go_by_bytes()
+    assert(strip_comments("a/* x */b") == "ab")
+    assert(strip_comments("/* a /* b */c") == "c")
+    assert(strip_comments("/* x */* y */") == "* y */")
+    assert(strip_comments("a/*/b*/c") == "ac")
+    assert(strip_comments("é/*ü*/ö/* open") == "éö")
+    assert(strip_comments("a/") == "a/")
+    assert(strip_comments("/**/") == "")
 
 @test fn ascii_lower_is_to_lower()
     for s in [
