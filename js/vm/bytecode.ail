@@ -210,6 +210,13 @@ BC_TEMPLATEOBJ := 110
 ## ARRLIT d r n: a new array of registers r to r+n-1 (a literal with no
 ## hole or spread), its list made at its size, not pushed to item by item.
 BC_ARRLIT := 111
+## CASETAB v depth n [kind a target name]*n: a run of `switch` case tests
+## in one op, tried in order, jumping to the first `target` whose value is
+## `===` v: kind 0 reads slot `a` of the scope `depth` out (`name` >= 0: a
+## binding checked for TDZ, its name), kind 1 constant `a`. Past the last,
+## the next op. One dispatch for the run, not two ops per case (x: a
+## `switch` of 200 cases took 140M ops).
+BC_CASETAB := 112
 ## The most items an array literal takes registers for (`BC_ARRLIT`).
 ARRLIT_MAX := 32
 
@@ -523,7 +530,10 @@ fn stmt_is_func(s syntax.Stmt) bool
             false
 
 fn Scan.decl(mut self, d syntax.VarDecl)
-    for x in d.decls
+    # By index: a `for` over `d.decls` copies the list, and a bundle's
+    # `var` can hold thousands of declarators (x: 1.2G instructions).
+    for k in 0..d.decls.len()
+        x := d.decls[k]
         if pat_is_id(x.target)
             self.pat(x.target)
         else
@@ -2983,15 +2993,41 @@ fn Gen.switch_stmt(mut self, disc syntax.Expr, cases List[syntax.Case]) ! Refuse
     pushed := self.enter_block(all, true)?
     k := self.open_jumps(1)
     mut tests := List[int]()
-    for c in cases
-        if t := c.test
-            m := self.top
-            r := self.operand(t)?
-            self.top = m
-            self.emit3(BC_CASEJ, v, r, -1)
-            tests.push(self.here() - 1)
-        else
+    mut ci := 0
+    while ci < cases.len()
+        t := cases[ci].test else
             tests.push(-1)
+            ci += 1
+            continue
+        # A run of tests that read a scope slot or are a constant: one op.
+        depth := self.case_depth(t)
+        mut j := ci
+        mut run_depth := -1
+        while j < cases.len()
+            tj := cases[j].test else break
+            dj := self.case_depth(tj)
+            if dj == -2 or (dj >= 0 and run_depth >= 0 and dj != run_depth)
+                break
+            if dj >= 0
+                run_depth = dj
+            j += 1
+        if depth != -2 and j - ci >= 2
+            self.ops.push(BC_CASETAB)
+            self.ops.push(v)
+            self.ops.push(if run_depth >= 0 then run_depth else 0)
+            self.ops.push(j - ci)
+            for q in ci..j
+                tq := cases[q].test else break
+                self.case_entry(tq)
+                tests.push(self.here() - 2)
+            ci = j
+            continue
+        m := self.top
+        r := self.operand(t)?
+        self.top = m
+        self.emit3(BC_CASEJ, v, r, -1)
+        tests.push(self.here() - 1)
+        ci += 1
     self.emit1(BC_JMP, -1)
     default_at := self.here() - 1
     mut default_pc := -1
@@ -3008,6 +3044,40 @@ fn Gen.switch_stmt(mut self, disc syntax.Expr, cases List[syntax.Case]) ! Refuse
     self.close_jumps(k, -1, end)
     self.leave_block(pushed)
     self.top = mark
+
+## The scope depth a `case` test reads its value from for `BC_CASETAB`, -1
+## for a constant, -2 when it is neither.
+fn Gen.case_depth(self, t syntax.Expr) int
+    match t
+        Num | Str => -1
+        Ident(name, _) =>
+            if name == "undefined"
+                return -2
+            r := self.resolve(name)
+            if r.kind == 1 then r.depth else -2
+        _ => -2
+
+## The `BC_CASETAB` entry of case test `t` (`case_depth` was not -2), its
+## target -1 for now.
+fn Gen.case_entry(mut self, t syntax.Expr)
+    match t
+        Num(x, _) =>
+            self.ops.push(1)
+            self.ops.push(self.konst(Value.Num(x)))
+            self.ops.push(-1)
+            self.ops.push(-1)
+        Str(x, _) =>
+            self.ops.push(1)
+            self.ops.push(self.konst(Value.Str(x)))
+            self.ops.push(-1)
+            self.ops.push(-1)
+        Ident(name, _) =>
+            r := self.resolve(name)
+            self.ops.push(0)
+            self.ops.push(r.idx)
+            self.ops.push(-1)
+            self.ops.push(if r.checked then self.name(name) else -1)
+        _ => _ := 0
 
 # ---------------------------------------------------------- entry points
 
