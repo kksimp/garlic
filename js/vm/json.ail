@@ -238,6 +238,22 @@ fn Vm.json_stringify(mut self, v Value, replacer Value, space Value) Value ! Thr
 OMIT := "\u{0}"
 
 fn Vm.serialize(mut self, mut st Stringifier, holder Value, key str, start Value) str ! Thrown
+    mut out := List[str]()
+    if not self.serialize_into(mut st, mut out, holder, key, start)?
+        return OMIT
+    out.join("")
+
+## SerializeJSONProperty into `out`, piece by piece: a nested value's text
+## is written once, not copied into each enclosing one. False, with nothing
+## written, for a value JSON leaves out (undefined, a function, a symbol).
+fn Vm.serialize_into(
+    mut self,
+    mut st Stringifier,
+    mut out List[str],
+    holder Value,
+    key str,
+    start Value,
+) bool ! Thrown
     mut v := start
     if is_obj(v) or type_of(v) == "bigint"
         to_json := get(v, "toJSON")?
@@ -255,52 +271,63 @@ fn Vm.serialize(mut self, mut st Stringifier, holder Value, key str, start Value
         elif o.class == "Boolean"
             v = o.prim
     match v
-        Null => "null"
-        Bool(b) => if b then "true" else "false"
-        Str(s) => syntax.quote(s)
-        Sym => OMIT
-        Big => OMIT
-        Num(n) => if is_finite(n) then syntax.number_to_string(n) else "null"
-        Undef => OMIT
+        Null => out.push("null")
+        Bool(b) => out.push(if b then "true" else "false")
+        Str(s) => out.push(syntax.quote(s))
+        Sym | Big | Undef => return false
+        Num(n) => out.push(if is_finite(n) then syntax.number_to_string(n) else "null")
         Obj(o) =>
             if o.call != none
-                return OMIT
+                return false
             if busy.contains(o.id)
                 return type_error("Converting circular structure to JSON")
             busy.add(o.id)
             outer := st.indent
             st.indent = "{outer}{st.gap}"
-            mut parts := List[str]()
+            inner := st.indent
             is_arr := o.class == "Array"
+            out.push(if is_arr then "[" else "\{")
+            mut count := 0
             if is_arr
                 for i in 0..o.elems.len()
-                    item := self.serialize(mut st, v, "{i}", unhole(o.elems[i])) else err
+                    if count > 0
+                        out.push(",")
+                    if st.gap != ""
+                        out.push("\n{inner}")
+                    wrote := self.serialize_into(mut st, mut out, v, "{i}", unhole(o.elems[i])) else err
                         busy.remove(o.id)
                         return err
-                    parts.push(if item == OMIT then "null" else item)
+                    if not wrote
+                        out.push("null")
+                    count += 1
             else
+                sep := if st.gap == "" then ":" else ": "
                 keys := if a := st.allow then a else enum_keys(o)
                 for k in keys
                     pv := get(v, k) else err
                         busy.remove(o.id)
                         return err
-                    item := self.serialize(mut st, v, k, pv) else err
+                    mark := out.len()
+                    if count > 0
+                        out.push(",")
+                    if st.gap != ""
+                        out.push("\n{inner}")
+                    out.push(syntax.quote(k))
+                    out.push(sep)
+                    wrote := self.serialize_into(mut st, mut out, v, k, pv) else err
                         busy.remove(o.id)
                         return err
-                    if item != OMIT
-                        sep := if st.gap == "" then ":" else ": "
-                        parts.push("{syntax.quote(k)}{sep}{item}")
+                    if wrote
+                        count += 1
+                    else
+                        while out.len() > mark
+                            _ := out.pop()
             busy.remove(o.id)
             st.indent = outer
-            open := if is_arr then "[" else "\{"
-            close := if is_arr then "]" else "}"
-            if parts.len() == 0
-                return "{open}{close}"
-            if st.gap == ""
-                return "{open}{parts.join(",")}{close}"
-            inner := "{outer}{st.gap}"
-            body := parts.join(",\n{inner}")
-            "{open}\n{inner}{body}\n{outer}{close}"
+            if count > 0 and st.gap != ""
+                out.push("\n{outer}")
+            out.push(if is_arr then "]" else "}")
+    true
 
 ## An entry of a replacer array as a key; "" to skip it (§25.5.2 step 4.b).
 fn Vm.allow_key(mut self, item Value) str ! Thrown
