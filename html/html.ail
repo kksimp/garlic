@@ -579,11 +579,52 @@ enum LexState
 struct Lexer
     cs List[char]
     i int
+    ## The input as UTF-8, for text taken whole (`Lexer.text`), and the
+    ## last character index whose byte offset was worked out, with it.
+    src bytes = b""
+    ck_c int = 0
+    ck_b int = 0
     state LexState
     ## The appropriate end tag's name in RCDATA, RAWTEXT and script data.
     end_tag str
     ## The adjusted current node is not HTML: `<![CDATA[` is text.
     cdata bool
+
+## A lexer over `text` in state `state`.
+fn lexer(text str, state LexState, end_tag str) Lexer
+    Lexer(cs: text.chars(), i: 0, state, end_tag, cdata: false, src: text.to_bytes())
+
+## The byte offset of character `k` of the input. The lexer reads forward,
+## so this walks on from the last answer.
+fn Lexer.byte_at(mut self, k int) int
+    if k < self.ck_c
+        self.ck_c = 0
+        self.ck_b = 0
+    mut c := self.ck_c
+    mut b := self.ck_b
+    while c < k
+        n := self.cs[c].code()
+        if n < 0x80
+            b += 1
+        elif n < 0x800
+            b += 2
+        elif n < 0x10000
+            b += 3
+        else
+            b += 4
+        c += 1
+    self.ck_c = c
+    self.ck_b = b
+    b
+
+## Characters `a` to `b` of the input as one string, cut from its bytes:
+## joining them a character at a time costs several times more.
+fn Lexer.text(mut self, a int, b int) str
+    if b <= a
+        return ""
+    x := self.byte_at(a)
+    y := self.byte_at(b)
+    self.src[x..y].text()
 
 ## The character `k` places ahead, or U+0000 past the end.
 fn Lexer.at(self, k int) char
@@ -748,6 +789,14 @@ fn Lexer.value(mut self) str
     mut buf := List[char]()
     if q == '"' or q == '\''
         self.i += 1
+        ## Without references or NULs the value is cut whole.
+        mut k := self.i
+        while k < self.cs.len() and self.cs[k] != q and self.cs[k] != '&' and self.cs[k] != '\u{0}'
+            k += 1
+        if k >= self.cs.len() or self.cs[k] == q
+            v := self.text(self.i, k)
+            self.i = k + 1
+            return v
         while self.i < self.cs.len() and self.cs[self.i] != q
             self.value_char(mut buf)
         self.i += 1
@@ -969,22 +1018,31 @@ fn Lexer.markup_here(self) bool
 
 ## The data state (13.2.5.1): text with references decoded, up to markup.
 fn Lexer.data(mut self) Token?
-    mut buf := List[char]()
+    ## The text between references is cut whole from the input.
+    mut pieces := List[str]()
+    mut from := self.i
     while self.i < self.cs.len()
         c := self.cs[self.i]
         if c == '&'
-            buf.extend(self.char_ref(false).chars())
+            pieces.push(self.text(from, self.i))
+            pieces.push(self.char_ref(false))
+            from = self.i
             continue
         if c == '<' and self.markup_here()
-            if buf.len() > 0
-                return Chars(buf.join(""))
+            pieces.push(self.text(from, self.i))
+            got := pieces.join("")
+            if got != ""
+                return Chars(got)
+            pieces.clear()
             if tok := self.markup()
                 return tok
+            from = self.i
             continue
-        buf.push(c)
         self.i += 1
-    if buf.len() > 0
-        return Chars(buf.join(""))
+    pieces.push(self.text(from, self.i))
+    got := pieces.join("")
+    if got != ""
+        return Chars(got)
     none
 
 ## Whether `cs[at..]` is `tag` (any case) followed by whitespace, `/` or `>`.
@@ -1064,23 +1122,29 @@ fn Lexer.next(mut self) Token?
         Plaintext =>
             if self.i >= self.cs.len()
                 return none
-            s := self.cs[self.i..].join("").replace("\u{0}", "\u{fffd}")
+            s := self.text(self.i, self.cs.len()).replace("\u{0}", "\u{fffd}")
             self.i = self.cs.len()
             return Chars(s)
         Rcdata | Rawtext | ScriptData =>
             stop := if self.state == ScriptData then self.script_stop() else self.raw_stop()
-            mut buf := List[char]()
+            ## Cut whole from the input between references (a `<style>` is
+            ## hundreds of kilobytes); NUL becomes U+FFFD.
+            mut pieces := List[str]()
+            mut from := self.i
             refs := self.state == Rcdata
             while self.i < stop
-                c := self.cs[self.i]
-                if refs and c == '&'
-                    buf.extend(self.char_ref(false).chars())
+                if refs and self.cs[self.i] == '&'
+                    pieces.push(self.text(from, self.i).replace("\u{0}", "\u{fffd}"))
+                    pieces.push(self.char_ref(false))
+                    from = self.i
                 else
-                    buf.push(if c == '\u{0}' then '\u{fffd}' else c)
                     self.i += 1
+            if from < self.i
+                pieces.push(self.text(from, self.i).replace("\u{0}", "\u{fffd}"))
             self.state = Data
-            if buf.len() > 0
-                return Chars(buf.join(""))
+            got := pieces.join("")
+            if got != ""
+                return Chars(got)
             self.data()
 
 ## The insertion modes (13.2.4.1).
@@ -2917,7 +2981,7 @@ fn clean_newlines(src str) str
 
 fn parse_with(src str, scripting bool) Doc
     mut b := new_builder(scripting)
-    mut lx := Lexer(cs: clean_newlines(src).chars(), i: 0, state: Data, end_tag: "", cdata: false)
+    mut lx := lexer(clean_newlines(src), Data, "")
     run(mut b, mut lx)
     finish(b)
 
@@ -2945,7 +3009,7 @@ pub fn parse_fragment(src str, context str, ns int, scripting bool) Doc
         "script" => LexState.ScriptData
         "plaintext" => LexState.Plaintext
         _ => LexState.Data
-    mut lx := Lexer(cs: clean_newlines(src).chars(), i: 0, state, end_tag: context, cdata: false)
+    mut lx := lexer(clean_newlines(src), state, context)
     run(mut b, mut lx)
     finish(b)
 
