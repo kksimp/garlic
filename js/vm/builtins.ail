@@ -208,7 +208,7 @@ pub fn Vm.native_fn(mut self, name str, display str, length int) Value
     o.call = Native(name)
     # The shape every function's `length` and `name` share, so reads of
     # `fn.call` and the like hit the inline caches.
-    o.props = self.fn_props(Num(length.to_float()), Str(display))
+    o.props.t = self.fn_props(Num(length.to_float()), Str(display))
     Obj(o)
 
 ## Methods from a spec like "push:1 pop:0": native `PREFIX.push`, length 1.
@@ -493,13 +493,19 @@ pub fn native_is_ctor(name str) bool
 ## Where `Vm.native` sends each native name, kept per name (`native_route`)
 ## so a call tests no prefixes: the group (0 for the names `native` matches
 ## itself) and the name after the group's prefix.
+## A name maps to its route's position: a map of structs would give each
+## lookup's optional struct a block of its own.
 pub struct NativeRoutes
-    by Map[str, NativeRoute]
+    by Map[str, int]
+    groups List[int]
+    rests List[str]
     ## The same for `dom.` natives (dom.ail `dom_route`).
-    dom_by Map[str, DomRoute]
+    dom_by Map[str, int]
+    dom_groups List[int]
+    dom_rests List[str]
 
 pub fn new_native_routes() ref NativeRoutes
-    ref NativeRoutes(by: {}, dom_by: {})
+    ref NativeRoutes(by: {}, groups: [], rests: [], dom_by: {}, dom_groups: [], dom_rests: [])
 
 struct NativeRoute
     group int
@@ -679,12 +685,16 @@ fn Vm.native_body(
         tick()?
     # The group is found once per name (native_route), with the rest of the
     # name in the same lookup; the names matched one by one below are group 0.
-    mut route := self.routes.by.get(name) else NativeRoute(group: -1, rest: "")
-    if route.group < 0
-        route = native_route(name)
-        self.routes.by[name] = route
-    if route.group > 0
-        return self.native_group(route.group, route.rest, name, f, this_val, args, new_target)
+    mut ri := self.routes.by.get(name) else -1
+    if ri < 0
+        ri = self.routes.groups.len()
+        r := native_route(name)
+        self.routes.groups.push(r.group)
+        self.routes.rests.push(r.rest)
+        self.routes.by[name] = ri
+    group := self.routes.groups[ri]
+    if group > 0
+        return self.native_group(group, self.routes.rests[ri], name, f, this_val, args, new_target)
     a0 := arg_at(args, 0)
     match name
         "Function.prototype" => Undef
@@ -1113,7 +1123,7 @@ fn Vm.object_function(mut self, m str, args List[Value]) Value ! Thrown
             ## §20.1.2.13: ToObject first, then the key.
             o := to_object(a0)?
             key := to_key(arg_at(args, 1))?
-            Value.Bool(own(o, key) != none)
+            self.vbool(own(o, key) != none)
         "getOwnPropertySymbols" => array([Value.Sym(k) for k in own_symbols(to_object(a0)?)])
         "getOwnPropertyNames" =>
             o := to_object(a0)?
@@ -1147,13 +1157,13 @@ fn Vm.object_function(mut self, m str, args List[Value]) Value ! Thrown
         "isFrozen" =>
             if o := obj_of(a0)
                 if is_frozen(o)
-                    return Value.Bool(true)
+                    return self.vbool(true)
                 if is_extensible(o) or o.elems.len() > 0
-                    return Value.Bool(false)
+                    return self.vbool(false)
                 for p in o.props.values()
                     if p.configurable or (not p.accessor and p.writable)
-                        return Value.Bool(false)
-            Value.Bool(true)
+                        return self.vbool(false)
+            self.vbool(true)
         "seal" | "preventExtensions" =>
             if o := obj_of(a0)
                 set_extensible(o, false)
@@ -1166,12 +1176,12 @@ fn Vm.object_function(mut self, m str, args List[Value]) Value ! Thrown
         "isSealed" =>
             if o := obj_of(a0)
                 if is_extensible(o)
-                    return Value.Bool(false)
+                    return self.vbool(false)
                 for p in o.props.values()
                     if p.configurable
-                        return Value.Bool(false)
-            Value.Bool(true)
-        "isExtensible" => Value.Bool(if o := obj_of(a0) then is_extensible(o) else false)
+                        return self.vbool(false)
+            self.vbool(true)
+        "isExtensible" => self.vbool(if o := obj_of(a0) then is_extensible(o) else false)
         "fromEntries" =>
             o := plain()
             for item in iterate(a0)?
@@ -1184,10 +1194,10 @@ fn Vm.object_function(mut self, m str, args List[Value]) Value ! Thrown
             if x := num_of(a)
                 if y := num_of(b)
                     if is_nan(x) and is_nan(y)
-                        return Value.Bool(true)
+                        return self.vbool(true)
                     if x == 0.0 and y == 0.0
-                        return Value.Bool((1.0 / x > 0.0) == (1.0 / y > 0.0))
-            Value.Bool(a == b)
+                        return self.vbool((1.0 / x > 0.0) == (1.0 / y > 0.0))
+            self.vbool(a == b)
         _ => return type_error("Object.{m} is not supported yet")
 
 pub fn num_of(v Value) float?
@@ -1269,19 +1279,23 @@ fn Vm.object_proto_method(mut self, m str, this_val Value, args List[Value]) Val
     match m
         "hasOwnProperty" =>
             key := to_key(a0)?
-            Value.Bool(own(to_object(this_val)?, key) != none)
+            o := to_object(this_val)?
+            if not o.lazy_proto and props_only(o, key)
+                # Found in place: no `Prop` made to be dropped.
+                return self.vbool(o.props.find(key) >= 0)
+            self.vbool(own(o, key) != none)
         "isPrototypeOf" =>
-            v := obj_of(a0) else return Value.Bool(false)
+            v := obj_of(a0) else return self.vbool(false)
             mut p := v.proto
             while is_obj(p)
                 if p == this_val
-                    return Value.Bool(true)
-                p = (obj_of(p) else return Value.Bool(false)).proto
-            Value.Bool(false)
+                    return self.vbool(true)
+                p = (obj_of(p) else return self.vbool(false)).proto
+            self.vbool(false)
         "propertyIsEnumerable" =>
             key := to_key(a0)?
-            p := own(to_object(this_val)?, key) else return Value.Bool(false)
-            Value.Bool(p.enumerable)
+            p := own(to_object(this_val)?, key) else return self.vbool(false)
+            self.vbool(p.enumerable)
         "toString" | "toLocaleString" =>
             tag := match this_val
                 Undef => "Undefined"
@@ -1458,11 +1472,11 @@ fn Vm.map_method(mut self, m str, this_val Value, args List[Value]) Value ! Thro
         "set" =>
             map_set(o, a0, arg_at(args, 1))
             this_val
-        "has" => Value.Bool(map_index(o, a0) != none)
+        "has" => self.vbool(map_index(o, a0) != none)
         "delete" =>
-            i := map_index(o, a0) else return Value.Bool(false)
+            i := map_index(o, a0) else return self.vbool(false)
             coll_remove(o, i, 2)
-            Value.Bool(true)
+            self.vbool(true)
         "clear" =>
             coll_clear(o)
             Undef
@@ -1493,11 +1507,11 @@ fn Vm.set_method(mut self, m str, this_val Value, args List[Value]) Value ! Thro
         "add" =>
             set_add(o, a0)
             this_val
-        "has" => Value.Bool(coll_find(o, a0, 1) != none)
+        "has" => self.vbool(coll_find(o, a0, 1) != none)
         "delete" =>
-            i := coll_find(o, a0, 1) else return Value.Bool(false)
+            i := coll_find(o, a0, 1) else return self.vbool(false)
             coll_remove(o, i, 1)
-            Value.Bool(true)
+            self.vbool(true)
         "clear" =>
             coll_clear(o)
             Undef
