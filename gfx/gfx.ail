@@ -8646,6 +8646,62 @@ fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     self.pend = p0
     h
 
+## Where item `it` of a column flex container at `x`, `w` wide, goes
+## across: its left edge and width. `align-items` and `align-self` place an
+## item narrower than the column, and `auto` margins on the cross axis
+## align it (CSS Flexbox 1 §8.1).
+fn Ctx.column_place(mut self, it int, st St, x float, w float, align_items str)(float, float)
+    if self.d.nodes[it].kind != Element
+        return (x, w)
+    ics := self.element_style(it)
+    mut al := align_of((ics.get("align-self") else "").trim(), align_items)
+    itag := self.d.nodes[it].tag
+    ib := box_of(itag, ics, text_style(itag, ics, st), w)
+    if ib.ml_auto and ib.mr_auto
+        al = ALIGN_CENTER
+    elif ib.ml_auto
+        al = ALIGN_END
+    elif ib.mr_auto
+        al = ALIGN_START
+    if al == ALIGN_STRETCH or w >= SHRINK_W
+        return (x, w)
+    iw := fmin(self.item_width(it, st, w), w)
+    if al == ALIGN_CENTER
+        return (x + (w - iw) / 2.0, iw)
+    if al == ALIGN_END
+        return (x + w - iw, iw)
+    (x, iw)
+
+## The border-box height each item of a column flex container gets from
+## the free height (`min_h` less the items' `heights` and gaps), or -1 for
+## an item that does not grow.
+fn Ctx.grown_heights(
+    mut self,
+    items List[int],
+    grows List[float],
+    total_grow float,
+    heights List[float],
+    gap float,
+    min_h float,
+    st St,
+    w float,
+) List[float]
+    n := items.len()
+    mut grown := [-1.0 for _ in 0..n]
+    mut sum := fmax(gap * (n - 1).to_float(), 0.0)
+    for h in heights
+        sum += h
+    free := min_h - sum
+    if free > 0.0
+        for k in 0..n
+            if grows[k] > 0.0
+                tag := self.d.nodes[items[k]].tag
+                ics := self.element_style(items[k])
+                ib := box_of(tag, ics, text_style(tag, ics, st), w)
+                share := free * grows[k] / fmax(total_grow, 1.0)
+                grown[k] = fmax(heights[k] - ib.mt - ib.mb + share, 0.0)
+    grown
+
 ## A column flex container (CSS Flexbox 1 with `flex-direction: column`):
 ## each item is blockified and stacked, `gap` apart, with no margin
 ## collapsing; `align-items` and `align-self` place items narrower than the
@@ -8674,30 +8730,37 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
     mut grown := List[float]()
     for k in 0..n
         grown.push(-1.0)
-    if min_h > 0.0 and total_grow > 0.0 and w < SHRINK_W
-        mut heights := List[float]()
-        mut sum := fmax(gap * (n - 1).to_float(), 0.0)
+    ## Growing items share the free height, so each item's height is
+    ## needed first: its height laid out at its own width (CSS Flexbox 1
+    ## §9.4, the hypothetical main size at the used cross size). The items
+    ## are laid once, and only those from the first that grows are laid
+    ## again. A first frame cut short (`cut`) measures every item apart, as
+    ## its height may depend on where it is.
+    grow_mode := min_h > 0.0 and total_grow > 0.0 and w < SHRINK_W
+    in_place := grow_mode and self.cut < 0.0
+    mut heights := List[float]()
+    mut y_starts := List[float]()
+    mut b_starts := List[int]()
+    mut l_starts := List[int]()
+    mut relaid := not in_place
+    if grow_mode and not in_place
         for it in items
-            h := self.measure_h(it, st, x, w)
-            heights.push(h)
-            sum += h
-        free := min_h - sum
-        if free > 0.0
-            for k in 0..n
-                if grows[k] > 0.0
-                    tag := self.d.nodes[items[k]].tag
-                    ics := self.element_style(items[k])
-                    ib := box_of(tag, ics, text_style(tag, ics, st), w)
-                    share := free * grows[k] / fmax(total_grow, 1.0)
-                    grown[k] = fmax(heights[k] - ib.mt - ib.mb + share, 0.0)
+            ix, iw := self.column_place(it, st, x, w, align_items)
+            heights.push(self.measure_h(it, st, ix, iw))
+        grown = self.grown_heights(items, grows, total_grow, heights, gap, min_h, st, w)
     mut o_starts := List[int]()
     mut h_starts := List[int]()
-    for k in 0..n
+    mut k := 0
+    while k < n
         item := items[k]
+        y_starts.push(self.y)
+        b_starts.push(self.boxes.len())
+        l_starts.push(self.layers.len())
         if k > 0
             self.y += gap
         o_starts.push(self.ops.len())
         h_starts.push(self.hits.len())
+        y_item := self.y
         if self.d.nodes[item].kind == Text
             strut0 := self.strut
             self.strut = st
@@ -8705,30 +8768,40 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
             self.flush(x, w, st.align)
             self.strut = strut0
         else
-            ics := self.element_style(item)
-            mut al := align_of((ics.get("align-self") else "").trim(), align_items)
-            ## `auto` margins on the cross axis align the item (CSS Flexbox 1 §8.1).
-            itag := self.d.nodes[item].tag
-            ib := box_of(itag, ics, text_style(itag, ics, st), w)
-            if ib.ml_auto and ib.mr_auto
-                al = ALIGN_CENTER
-            elif ib.ml_auto
-                al = ALIGN_END
-            elif ib.mr_auto
-                al = ALIGN_START
-            mut ix := x
-            mut iw := w
-            if al != ALIGN_STRETCH and w < SHRINK_W
-                iw = fmin(self.item_width(item, st, w), w)
-                if al == ALIGN_CENTER
-                    ix = x + (w - iw) / 2.0
-                elif al == ALIGN_END
-                    ix = x + w - iw
+            ix, iw := self.column_place(item, st, x, w, align_items)
             if grown[k] >= 0.0
                 self.force_h = grown[k]
             self.block(item, st, ix, iw)
             self.force_h = -1.0
         self.settle()
+        if not relaid
+            heights.push(self.y - y_item)
+        k += 1
+        if k == n and not relaid
+            relaid = true
+            grown = self.grown_heights(items, grows, total_grow, heights, gap, min_h, st, w)
+            mut k0 := 0
+            while k0 < n and grown[k0] < 0.0
+                k0 += 1
+            if k0 < n
+                ## Laid again from the first item that grows.
+                while self.boxes.len() > b_starts[k0]
+                    self.boxes.pop()
+                while self.layers.len() > l_starts[k0]
+                    self.layers.pop()
+                while self.ops.len() > o_starts[k0]
+                    self.ops.pop()
+                while self.hits.len() > h_starts[k0]
+                    self.hits.pop()
+                self.y = y_starts[k0]
+                self.pend = 0.0
+                while o_starts.len() > k0
+                    o_starts.pop()
+                    h_starts.pop()
+                    y_starts.pop()
+                    b_starts.pop()
+                    l_starts.pop()
+                k = k0
     used := self.y - y0
     if n > 0 and min_h > used + 0.5 and w < SHRINK_W
         free := min_h - used
@@ -8739,13 +8812,13 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
             self.lower(o_starts[0], h_starts[0], free)
             self.y += free
         elif justify == "space-between" and n > 1
-            for k in 1..n
-                self.lower(o_starts[k], h_starts[k], free / (n - 1).to_float())
+            for j in 1..n
+                self.lower(o_starts[j], h_starts[j], free / (n - 1).to_float())
             self.y += free
         elif justify == "space-around"
             self.lower(o_starts[0], h_starts[0], free / n.to_float() / 2.0)
-            for k in 1..n
-                self.lower(o_starts[k], h_starts[k], free / n.to_float())
+            for j in 1..n
+                self.lower(o_starts[j], h_starts[j], free / n.to_float())
             self.y += free - free / n.to_float() / 2.0
     self.pend = 0.0
 
@@ -11393,6 +11466,15 @@ fn color_at(s Scene, x float, y float) int
     )
     g := rect_in(grow, 0x00ff00)
     assert(g[3] > 250.0)
+    ## A centred item takes its height at its own width: the growing item
+    ## fills the rest exactly.
+    centred := test_scene(
+        "<style>body \{ margin: 0 } .f \{ display: flex; flex-direction: column; height: 300px } .n \{ width: 40px; margin: 0 auto } .g \{ flex-grow: 1; background: #00ff00 }</style><div class=f><div class=n>aa bb cc dd</div><div class=g>fill</div></div>",
+        400.0,
+    )
+    c := rect_in(centred, 0x00ff00)
+    assert(c[1] > 40.0)
+    assert_near(c[1] + c[3], 300.0, 1.0)
 
 @test fn flex_wrap_breaks_lines_with_the_row_gap()
     src := """
