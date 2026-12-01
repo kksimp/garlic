@@ -324,6 +324,17 @@ fn note_late(p ref Perf, name str)
     if p.reported and timings_on()
         io.eprint("timings: {name} {n}")
 
+## Records counter `name` as the ms since the load began, each time until
+## the load is complete (`load.complete.ms`): the last one stands. Printed
+## on its own line once the load's lines are out.
+fn note_last(p ref Perf, name str)
+    if p.counts.contains("load.complete.ms")
+        return
+    n := time.now_ms() - p.start
+    p.counts[name] = n
+    if p.reported and timings_on()
+        io.eprint("timings: {name} {n}")
+
 ## The phases `--timings` prints, in the order a load runs them.
 TIMING_PHASES := [
     "fetch.document",
@@ -351,7 +362,7 @@ fn timings_on() bool
 ## The `--timings` lines for a load that took `total` ms: the total, each
 ## phase that ran in `TIMING_PHASES` order, then the counters as counted.
 fn timing_lines(p ref Perf, total int) List[str]
-    mut out := ["timings: nav.total {total} ms"]
+    mut out := ["timings: nav.total {total} ms", "timings: start.epoch.ms {p.start}"]
     for name in TIMING_PHASES
         if ms := p.ms.get(name)
             out.push("timings: {name} {ms} ms")
@@ -3622,6 +3633,11 @@ fn Browser.serve_slice(mut self, mut live jsdom.Session)
     before := self.ld.serving.out.changes
     live.limit_time(self.ld.script_deadline())
     while not self.ld.serving.done
+        ## The document's scripts and `load` handlers ran, and no script or
+        ## module they inserted waits: what Chromium's `load` event waits
+        ## for of a page's scripts (requests and timers go on after it).
+        if self.ld.serving.wanted.len() == 0 and self.ld.serving.mods.len() == 0
+            note_late(self.perf, "scripts.in.ms")
         self.ld.serving.turn(
             mut live,
             mut self.ld.d,
@@ -3840,6 +3856,7 @@ fn Browser.scripts_done(mut self)
         next = refresh_target(d, at, true) else ""
         if next == ""
             hide_noscript(mut d)
+            note_late(self.perf, "scripts.in.ms")
             self.finish(Loaded(url: at, doc: d, js: session, out: out, status: self.ld.status))
             if self.message == ""
                 self.message = stop_note
@@ -3851,6 +3868,14 @@ fn Browser.scripts_done(mut self)
         self.ld.body = out.body
     ## The engine of a page left for the next hop goes, with its workers.
     stop_session(session)
+    ## The next hop's first frame, scripts and pictures are the load's, not
+    ## this one's (Chromium's clocks begin again at each document).
+    self.perf.counts.remove("first.frame.ms")
+    self.perf.framed = false
+    self.perf.counts.remove("scripts.in.ms")
+    self.perf.counts.remove("pictures.in.ms")
+    self.perf.counts.remove("first.picture.ms")
+    tally(self.perf, "hops", 1)
     self.ld.at = next
     self.ld.stage = LOAD_FETCH
 
@@ -3986,10 +4011,7 @@ fn Browser.pictures_for(mut self, urls List[str], far bool)
     if urls.len() == 0
         self.pics_due = false
         self.pics_left = far
-        ## The pictures near the window are in: what Chromium's `load`
-        ## event waits for (the far ones wait for a scroll here).
-        if not self.loading()
-            note_late(self.perf, "load.complete.ms")
+        self.note_pictures_in()
         return
     t0 := time.now_ms()
     nt := images.new_tally()
@@ -4012,7 +4034,14 @@ fn Browser.pictures_for(mut self, urls List[str], far bool)
     if n > 0 and not self.loading()
         ## Drawn in the frame after this step.
         note_late(self.perf, "first.picture.ms")
+        note_last(self.perf, "pictures.in.ms")
     self.stamp += 1
+
+## The window found no picture near it missing: with the load done too,
+## that is `load.complete.ms`, the end of everything the load does.
+fn Browser.note_pictures_in(mut self)
+    if not self.loading()
+        note_late(self.perf, "load.complete.ms")
 
 ## How many screens below the window's bottom, and above its top, the
 ## pictures fetched before a scroll reach: about the first two screens.
@@ -5041,6 +5070,7 @@ fn Gui.picture_step(mut self)
     if picked.urls.len() == 0
         self.b.pics_due = false
         self.b.pics_left = picked.far
+        self.b.note_pictures_in()
         return
     t0 := time.now_ms()
     f := run_job(BgJob(
@@ -5075,6 +5105,7 @@ fn Gui.send_pictures(mut self)
     if picked.urls.len() == 0
         self.b.pics_due = false
         self.b.pics_left = picked.far
+        self.b.note_pictures_in()
         return
     self.b.pic_serial = self.b.bg.next()
     self.b.bg.pictures.send(BgJob(
@@ -5132,6 +5163,8 @@ fn Gui.got_pictures(mut self, f Fetched) bool
     tally(self.b.perf, "net.retries", f.retries)
     if known > 0
         note_late(self.b.perf, "first.picture.ms")
+        ## The last batch before the load's end: `pictures.in.ms`.
+        note_last(self.b.perf, "pictures.in.ms")
     if moved
         tally(self.b.perf, "pictures.relayouts", 1)
         if self.b.loading()
@@ -6866,8 +6899,11 @@ impl app.App for Garlic
             self.pick_row = -1
         self.remember()
         ## The favicon waits until the load is done, so the first frame
-        ## doesn't wait for it.
-        if self.g.pixel and not self.g.b.loading()
+        ## doesn't wait for it; before a load that is asked for and not yet
+        ## begun there is no page to take one from (the icon's request held
+        ## the first load back and opened its connection before the load's
+        ## clock started).
+        if self.g.pixel and not self.g.b.loading() and self.load_next == ""
             t_icon := time.now_ms()
             self.g.icon = favicon.fetch(
                 self.g.b.doc,
@@ -9879,6 +9915,7 @@ fn flat(s gfx.Scene) List[str]
     )
     assert_eq(timing_lines(p, 9), [
         "timings: nav.total 9 ms",
+        "timings: start.epoch.ms 0",
         "timings: html.parse 2 ms",
         "timings: fetch.sheets 5 ms",
         "timings: requests 3",

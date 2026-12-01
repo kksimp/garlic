@@ -95,7 +95,9 @@ way the editor's screen does (ADR 0181).
 - **Timings**: `--timings` (or `GARLIC_TIMINGS=1`) prints where the last
   load's time went to standard error, one `timings: NAME VALUE` line each:
   `nav.total` (from the start of the load to the pixel layout after its
-  last step in the window, or to the end of the headless run), then the
+  last step in the window, or to the end of the headless run),
+  `start.epoch.ms` (when the load began, ms since 1970, so a log stamped
+  from outside can be read against it), then the
   phases that ran, in milliseconds, in load order (`fetch.document`,
   `html.parse`, `paint.first` (the first frame's sheets and layout, window
   only), `fetch.scripts`, `fetch.modules`, `script.run`, `fetch.replies`,
@@ -120,11 +122,20 @@ way the editor's screen does (ADR 0181).
   worked out, not kept from an earlier layout), `images` (pictures taken
   by the window's steps), `pictures.relayouts` (picture batches whose sizes
   moved the layout), `fetched.ahead` (scripts taken from the background
-  fetch), `first.picture.ms` and `load.complete.ms` (window only: from the
-  start of the load to the first picture the window took, and to the step
-  that found no picture near the window missing, the counterpart of
-  Chromium's `load` event; these come after the other lines, each on its
-  own line). Image
+  fetch), `hops` (documents the page went on to by itself; the first
+  frame, script and picture marks are the last document's), `scripts.in.ms`
+  (the document's scripts and `load` handlers ran and no script or module
+  they inserted waits), `first.picture.ms`, `pictures.in.ms` and
+  `load.complete.ms` (window only: from the start of the load to the first
+  and to the last batch of pictures the window took before the load's end,
+  and to the step that found the load done and no picture near the window
+  missing; these come after the other lines, each on its own line, the
+  last `pictures.in.ms` standing). Chromium's `load` event is nearest to
+  the later of `scripts.in.ms` and `pictures.in.ms`; `load.complete.ms`
+  also waits for what the scripts fetch, their timers and the last layout
+  (`tools/loadbench.sh` prints both against Chromium). The window asks for
+  no favicon before its first load begins: the request used to open the
+  site's connection before the load's clock started. Image
   and favicon requests are timed but not counted as `requests` (they go
   through `images` and `favicon`). Clocks are `time.now_ms`, so phases
   under a millisecond show as 0.
