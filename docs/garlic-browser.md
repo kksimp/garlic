@@ -706,7 +706,7 @@ module lays the document out in CSS pixels, with no cells:
   Variable faces are measured at the CSS weight and an optical size of the
   font size in pixels (`fvar`, `avar`, `HVAR`). A drawing operation's
   `font` is the face's family (`Liberation Sans`, `Inter SemiBold`) or
-  `web:fN[@WEIGHT]`, so the window's host draws and measures the face
+  `web:uHASH[@WEIGHT]` (a hash of the font address's path and query), so the window's host draws and measures the face
   that was measured; `--pixels-dump` writes it with `_` for spaces. Arabic
   runs are shaped for width (joining forms from GSUB, `rlig` ligatures,
   GDEF marks take no room). The window gives the host each web face its
