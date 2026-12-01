@@ -1509,34 +1509,36 @@ fn shorthand_weight(words List[str], parent int) int
 
 ## The box of element `id`, from its tag defaults and cascaded values.
 ## `box_of` for element `id` with its own style `cs` (`element_style`),
-## kept for this layout: the box depends only on those, the column width
-## and the text style's size and colours.
+## kept with the styles (`Memo`): the box depends only on those, the
+## column width and the text style's size, colours and list depth.
 fn Ctx.elem_box(mut self, id int, tag str, cs Map[str, str], st St, avail float) Bx
     lh := line_px(st)
-    mut k := self.bx_head.get(id) else -1
+    mut k := self.memo.bx_head.get(id) else -1
     while k >= 0
-        if self.bxs[k].avail == avail
-            and self.bxs[k].size == st.size
-            and self.bxs[k].lh == lh
-            and self.bxs[k].color == st.color
-            and self.bxs[k].under == st.under
-            return self.bxs[k].bx
-        k = self.bxs[k].next
+        if self.memo.bxs[k].avail == avail
+            and self.memo.bxs[k].size == st.size
+            and self.memo.bxs[k].lh == lh
+            and self.memo.bxs[k].color == st.color
+            and self.memo.bxs[k].under == st.under
+            and self.memo.bxs[k].lists == st.lists
+            return self.memo.bxs[k].bx
+        k = self.memo.bxs[k].next
     b := box_of(tag, cs, st, avail)
-    self.bxs.push(BxMemo(
+    self.memo.bxs.push(BxMemo(
         avail,
         size: st.size,
         lh,
         color: st.color,
         under: st.under,
+        lists: st.lists,
         bx: b,
-        next: self.bx_head.get(id) else -1,
+        next: self.memo.bx_head.get(id) else -1,
     ))
-    self.bx_head[id] = self.bxs.len() - 1
+    self.memo.bx_head[id] = self.memo.bxs.len() - 1
     b
 
 ## An element box `Ctx.elem_box` worked out: the column width and the text
-## style's size, line height and colours it was for, and the next one kept
+## style's size, line height, colours and list depth it was for, and the next one kept
 ## for the same node, or -1.
 struct BxMemo
     avail float
@@ -1544,6 +1546,7 @@ struct BxMemo
     lh float
     color int
     under int
+    lists int
     bx Bx
     next int
 
@@ -2548,12 +2551,6 @@ struct Ctx
     ## `2 * node + 1`.
     befores css.Sheet
     afters css.Sheet
-    ## Element boxes worked out (`Ctx.elem_box`), by node, column width and
-    ## the text style's size and colours: a box is asked for again each
-    ## time its element is measured or laid out.
-    bxs List[BxMemo]
-    ## The last of `bxs` worked out for each node.
-    bx_head Map[int, int] = {}
     ## Where a first frame's layout stops (`layout_cut`): no more block flow
     ## children once the flow is below it; -1 for the whole page. And
     ## whether it stopped.
@@ -4693,6 +4690,24 @@ fn mask_color(cs Map[str, str], st St) int?
             return k
     none
 
+## A masked `::before` or `::after` (`mask-image: url(...)` over its
+## background colour, mdn's menu chevrons and toolbar icons) as pictures
+## at `x`, `y`, `w` by `h`; none for one with no mask, colour or size.
+fn Ctx.pseudo_mask(
+    mut self,
+    pcs Map[str, str],
+    pst St,
+    x float,
+    y float,
+    w float,
+    h float,
+) List[draw.Op]
+    masked := mask_url(pcs)
+    if masked == "" or not inked(pst) or w < 1.0 or h < 1.0 or w >= SHRINK_W or self.measures > 0
+        return []
+    ink := mask_color(pcs, pst) else return []
+    self.background_pics(masked, mask_layer(pcs), pst, x, y, w, h, [0.0, 0.0, 0.0, 0.0], ink)
+
 ## `background-size`, else the size after the `/` in the `background`
 ## shorthand, lowercase; `auto` when neither gives one.
 fn background_size(cs Map[str, str]) str
@@ -5265,7 +5280,17 @@ fn Ctx.generated(mut self, id int, which int, st St)
             if (w > 0.0 or h > 0.0) and w < 1.0e6 and h < 1.0e6
                 mut a := atom_of(BOX, "", w, h, pst)
                 a.va = (pcs.get("vertical-align") else "").trim()
-                if bg := bx.bg
+                icon := self.pseudo_mask(
+                    pcs,
+                    pst,
+                    bx.ml,
+                    bx.mt,
+                    bx.width else 0.0,
+                    bx.height else 0.0,
+                )
+                if icon.len() > 0
+                    a.inner = ref Inner(ops: icon, hits: [], boxes: [])
+                elif bg := bx.bg
                     if inked(pst)
                         a.inner = ref Inner(
                             ops: [draw.Op.Rect(
@@ -5324,8 +5349,8 @@ fn Ctx.generated(mut self, id int, which int, st St)
 
 ## An empty block `::before` or `::after` with a set height (`hh`): a box
 ## of its own in the column, as tall as that and as wide as its `width`
-## (else the column), its background drawn unless it is a masked icon,
-## which the paint pass draws (mdn's footer social icons: 24 by 24).
+## (else the column), its background drawn, or for a masked icon its mask
+## picture (mdn's footer social icons: 24 by 24).
 fn Ctx.generated_box(mut self, bx Bx, pst St, pcs Map[str, str], st St, hh float)
     frame_h := if bx.border_box then 0.0 else bx.pt + bx.pb + bx.bt + bx.bb
     frame_w := if bx.border_box then 0.0 else bx.pl + bx.pr + bx.bl + bx.br
@@ -5340,6 +5365,8 @@ fn Ctx.generated_box(mut self, bx Bx, pst St, pcs Map[str, str], st St, hh float
         wide = bw + frame_w
         self.reach = fmax(self.reach, self.col_x + bx.ml + wide + bx.mr)
     masked := pcs.contains("mask-image") or pcs.contains("-webkit-mask-image")
+    if masked and wide < SHRINK_W
+        self.ops.extend(self.pseudo_mask(pcs, pst, self.col_x + bx.ml, self.y, wide, tall))
     if bg := bx.bg
         if inked(pst) and not masked and wide < SHRINK_W
             self.ops.push(draw.Op.Rect(
@@ -5478,8 +5505,13 @@ fn Ctx.pseudo_block(mut self, it int, parent St, x float, w float, h float)
         tall = h - bx.mt - bx.mb
     if mh := bx.min_height
         tall = fmax(tall, mh)
-    ## A masked one is an icon, drawn by the paint pass, not a filled box.
+    ## A masked one is an icon: its mask picture in its background colour,
+    ## not a filled box.
     masked := pcs.contains("mask-image") or pcs.contains("-webkit-mask-image")
+    if masked and tall > 0.0
+        icon := self.pseudo_mask(pcs, pst, x + bx.ml, top, fmax(w - bx.ml - bx.mr, 0.0), tall)
+        for k in 0..icon.len()
+            self.ops.insert(o_text + k, icon[k])
     if bg := bx.bg
         if inked(pst) and tall > 0.0 and not masked
             self.ops.insert(o_text, draw.Op.Rect(
@@ -5832,7 +5864,7 @@ fn percent_width(cs Map[str, str], bx Bx) float?
 fn Ctx.place_float(mut self, id int, st St, x float, w float, right bool, clear_to float)
     cs := self.element_style(id)
     fst := self.styled(id, self.d.nodes[id].tag, cs, st)
-    bx := box_of(self.d.nodes[id].tag, cs, fst, w)
+    bx := self.elem_box(id, self.d.nodes[id].tag, cs, fst, w)
     ## The measured extent already includes the left margin (the box is laid out from x = 0).
     wide := if used := percent_width(cs, bx) then fmin(used, w) else fmin(
         (if bw := bx.width then fmax(bw, bx.min_width else 0.0) + bx.ml else self.max_content(id, st) + bx.pr + bx.br)
@@ -6256,9 +6288,10 @@ fn Ctx.passes_out_of_flow(mut self, id int, cs Map[str, str]) bool
 ## out-of-flow box inside one is out of the line, CSS 2.1 §9.3.1).
 fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
     if self.unseen_box(c)
-        ## Hidden from the eye (`hidden_box`) but laid out: it keeps its
-        ## box, with nothing drawn and nothing in it (a screen reader's 1 by
-        ## 1 text, the box `getBoundingClientRect` reports).
+        ## Hidden from the eye (`hidden_box`) but laid out: it and what is
+        ## in it keep their boxes, with nothing drawn (a screen reader's 1 by
+        ## 1 text, YouTube's skip link 1000 px above the page: the boxes
+        ## `getBoundingClientRect` reports).
         o0 := self.ops.len()
         h0 := self.hits.len()
         b0 := self.boxes.len()
@@ -6269,8 +6302,7 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         mut own := List[Box]()
         for k in b0..self.boxes.len()
             b := self.boxes[k]
-            if b.node == c
-                own.push(Box(node: c, x: b.x, y: b.y, w: b.w, h: b.h, at: o0))
+            own.push(Box(node: b.node, x: b.x, y: b.y, w: b.w, h: b.h, at: o0))
         self.drop_boxes(o0, b0)
         while self.ops.len() > o0
             self.ops.pop()
@@ -6302,7 +6334,7 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         cst := self.styled(c, tag, cs, st)
         ## Percentages are of the containing block: the viewport for a
         ## fixed box (CSS 2.1 §10.1).
-        bx := box_of(tag, cs, cst, if pos == "fixed" then self.page_w else self.aw)
+        bx := self.elem_box(c, tag, cs, cst, if pos == "fixed" then self.page_w else self.aw)
         ## A percentage `top` is of the containing block's height, known
         ## once its box ends: such a box waits for the late pass, as one
         ## anchored by `bottom` does.
@@ -6378,7 +6410,7 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             self.y = oy
         if flex_static
             fcs := self.element_style(self.flex_cb)
-            fb := box_of(self.d.nodes[self.flex_cb].tag, fcs, st, ow)
+            fb := self.elem_box(self.flex_cb, self.d.nodes[self.flex_cb].tag, fcs, st, ow)
             inner_w := ow - fb.bl - fb.br - fb.pl - fb.pr
             inner_h := boxh - fb.bt - fb.bb - fb.pt - fb.pb
             tall := (bx.height else 0.0) + bx.mt + bx.mb
@@ -6668,7 +6700,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             if not inked(st0)
                 ## Nothing is drawn; the line still records its box.
                 a.node = id
-            bx0 := box_of(tag, cs, st0, w)
+            bx0 := self.elem_box(id, tag, cs, st0, w)
             self.pend = collapse(self.pend, bx0.mt)
             self.atoms.xs.push(a)
             ## A block picture is no line: no strut.
@@ -8003,7 +8035,7 @@ fn Ctx.stretch_to(mut self, item int, parent St, w float, tall float) float
         or tag == "video"
         or tag == "canvas"
         return -1.0
-    bx := box_of(tag, cs, text_style(tag, cs, parent), w)
+    bx := self.elem_box(item, tag, cs, text_style(tag, cs, parent), w)
     mut want := tall - bx.mt - bx.mb
     if m := bx.max_height
         want = fmin(want, m)
@@ -8236,7 +8268,7 @@ fn Ctx.item_width(mut self, it int, st St, w float) float
         return self.max_content(it, st)
     tag := self.d.nodes[it].tag
     ics := self.element_style(it)
-    ib := box_of(tag, ics, text_style(tag, ics, st), w)
+    ib := self.elem_box(it, tag, ics, text_style(tag, ics, st), w)
     ## `max-width` and then `min-width` limit the border box (CSS 2.1
     ## §10.4).
     mut bw := self.item_border_w(it, st, w, tag, ics, ib)
@@ -8271,7 +8303,7 @@ fn Ctx.item_min_width(mut self, it int, st St, w float) float
         return self.min_content(it, st)
     tag := self.d.nodes[it].tag
     ics := self.element_style(it)
-    ib := box_of(tag, ics, text_style(tag, ics, st), w)
+    ib := self.elem_box(it, tag, ics, text_style(tag, ics, st), w)
     if ib.width != none or tag == "svg" or tag == "img"
         return self.item_width(it, st, w)
     self.min_content(it, st) + ib.pr + ib.br + ib.mr
@@ -8355,7 +8387,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
         tag := self.d.nodes[it].tag
         ics := self.element_style(it)
         ist := text_style(tag, ics, st)
-        ib := box_of(tag, ics, ist, w)
+        ib := self.elem_box(it, tag, ics, ist, w)
         extra := ib.ml + ib.mr + ib.bl + ib.br + ib.pl + ib.pr
         autos.push((if ib.ml_auto then 1 else 0, if ib.mr_auto then 1 else 0))
         fx := flex_of(ics)
@@ -8646,6 +8678,62 @@ fn Ctx.measure_h(mut self, it int, st St, x float, w float) float
     self.pend = p0
     h
 
+## Where item `it` of a column flex container at `x`, `w` wide, goes
+## across: its left edge and width. `align-items` and `align-self` place an
+## item narrower than the column, and `auto` margins on the cross axis
+## align it (CSS Flexbox 1 §8.1).
+fn Ctx.column_place(mut self, it int, st St, x float, w float, align_items str)(float, float)
+    if self.d.nodes[it].kind != Element
+        return (x, w)
+    ics := self.element_style(it)
+    mut al := align_of((ics.get("align-self") else "").trim(), align_items)
+    itag := self.d.nodes[it].tag
+    ib := self.elem_box(it, itag, ics, text_style(itag, ics, st), w)
+    if ib.ml_auto and ib.mr_auto
+        al = ALIGN_CENTER
+    elif ib.ml_auto
+        al = ALIGN_END
+    elif ib.mr_auto
+        al = ALIGN_START
+    if al == ALIGN_STRETCH or w >= SHRINK_W
+        return (x, w)
+    iw := fmin(self.item_width(it, st, w), w)
+    if al == ALIGN_CENTER
+        return (x + (w - iw) / 2.0, iw)
+    if al == ALIGN_END
+        return (x + w - iw, iw)
+    (x, iw)
+
+## The border-box height each item of a column flex container gets from
+## the free height (`min_h` less the items' `heights` and gaps), or -1 for
+## an item that does not grow.
+fn Ctx.grown_heights(
+    mut self,
+    items List[int],
+    grows List[float],
+    total_grow float,
+    heights List[float],
+    gap float,
+    min_h float,
+    st St,
+    w float,
+) List[float]
+    n := items.len()
+    mut grown := [-1.0 for _ in 0..n]
+    mut sum := fmax(gap * (n - 1).to_float(), 0.0)
+    for h in heights
+        sum += h
+    free := min_h - sum
+    if free > 0.0
+        for k in 0..n
+            if grows[k] > 0.0
+                tag := self.d.nodes[items[k]].tag
+                ics := self.element_style(items[k])
+                ib := self.elem_box(items[k], tag, ics, text_style(tag, ics, st), w)
+                share := free * grows[k] / fmax(total_grow, 1.0)
+                grown[k] = fmax(heights[k] - ib.mt - ib.mb + share, 0.0)
+    grown
+
 ## A column flex container (CSS Flexbox 1 with `flex-direction: column`):
 ## each item is blockified and stacked, `gap` apart, with no margin
 ## collapsing; `align-items` and `align-self` place items narrower than the
@@ -8674,30 +8762,37 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
     mut grown := List[float]()
     for k in 0..n
         grown.push(-1.0)
-    if min_h > 0.0 and total_grow > 0.0 and w < SHRINK_W
-        mut heights := List[float]()
-        mut sum := fmax(gap * (n - 1).to_float(), 0.0)
+    ## Growing items share the free height, so each item's height is
+    ## needed first: its height laid out at its own width (CSS Flexbox 1
+    ## §9.4, the hypothetical main size at the used cross size). The items
+    ## are laid once, and only those from the first that grows are laid
+    ## again. A first frame cut short (`cut`) measures every item apart, as
+    ## its height may depend on where it is.
+    grow_mode := min_h > 0.0 and total_grow > 0.0 and w < SHRINK_W
+    in_place := grow_mode and self.cut < 0.0
+    mut heights := List[float]()
+    mut y_starts := List[float]()
+    mut b_starts := List[int]()
+    mut l_starts := List[int]()
+    mut relaid := not in_place
+    if grow_mode and not in_place
         for it in items
-            h := self.measure_h(it, st, x, w)
-            heights.push(h)
-            sum += h
-        free := min_h - sum
-        if free > 0.0
-            for k in 0..n
-                if grows[k] > 0.0
-                    tag := self.d.nodes[items[k]].tag
-                    ics := self.element_style(items[k])
-                    ib := box_of(tag, ics, text_style(tag, ics, st), w)
-                    share := free * grows[k] / fmax(total_grow, 1.0)
-                    grown[k] = fmax(heights[k] - ib.mt - ib.mb + share, 0.0)
+            ix, iw := self.column_place(it, st, x, w, align_items)
+            heights.push(self.measure_h(it, st, ix, iw))
+        grown = self.grown_heights(items, grows, total_grow, heights, gap, min_h, st, w)
     mut o_starts := List[int]()
     mut h_starts := List[int]()
-    for k in 0..n
+    mut k := 0
+    while k < n
         item := items[k]
+        y_starts.push(self.y)
+        b_starts.push(self.boxes.len())
+        l_starts.push(self.layers.len())
         if k > 0
             self.y += gap
         o_starts.push(self.ops.len())
         h_starts.push(self.hits.len())
+        y_item := self.y
         if self.d.nodes[item].kind == Text
             strut0 := self.strut
             self.strut = st
@@ -8705,30 +8800,40 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
             self.flush(x, w, st.align)
             self.strut = strut0
         else
-            ics := self.element_style(item)
-            mut al := align_of((ics.get("align-self") else "").trim(), align_items)
-            ## `auto` margins on the cross axis align the item (CSS Flexbox 1 §8.1).
-            itag := self.d.nodes[item].tag
-            ib := box_of(itag, ics, text_style(itag, ics, st), w)
-            if ib.ml_auto and ib.mr_auto
-                al = ALIGN_CENTER
-            elif ib.ml_auto
-                al = ALIGN_END
-            elif ib.mr_auto
-                al = ALIGN_START
-            mut ix := x
-            mut iw := w
-            if al != ALIGN_STRETCH and w < SHRINK_W
-                iw = fmin(self.item_width(item, st, w), w)
-                if al == ALIGN_CENTER
-                    ix = x + (w - iw) / 2.0
-                elif al == ALIGN_END
-                    ix = x + w - iw
+            ix, iw := self.column_place(item, st, x, w, align_items)
             if grown[k] >= 0.0
                 self.force_h = grown[k]
             self.block(item, st, ix, iw)
             self.force_h = -1.0
         self.settle()
+        if not relaid
+            heights.push(self.y - y_item)
+        k += 1
+        if k == n and not relaid
+            relaid = true
+            grown = self.grown_heights(items, grows, total_grow, heights, gap, min_h, st, w)
+            mut k0 := 0
+            while k0 < n and grown[k0] < 0.0
+                k0 += 1
+            if k0 < n
+                ## Laid again from the first item that grows.
+                while self.boxes.len() > b_starts[k0]
+                    self.boxes.pop()
+                while self.layers.len() > l_starts[k0]
+                    self.layers.pop()
+                while self.ops.len() > o_starts[k0]
+                    self.ops.pop()
+                while self.hits.len() > h_starts[k0]
+                    self.hits.pop()
+                self.y = y_starts[k0]
+                self.pend = 0.0
+                while o_starts.len() > k0
+                    o_starts.pop()
+                    h_starts.pop()
+                    y_starts.pop()
+                    b_starts.pop()
+                    l_starts.pop()
+                k = k0
     used := self.y - y0
     if n > 0 and min_h > used + 0.5 and w < SHRINK_W
         free := min_h - used
@@ -8739,13 +8844,13 @@ fn Ctx.flex_column(mut self, id int, st St, cs Map[str, str], x float, w float, 
             self.lower(o_starts[0], h_starts[0], free)
             self.y += free
         elif justify == "space-between" and n > 1
-            for k in 1..n
-                self.lower(o_starts[k], h_starts[k], free / (n - 1).to_float())
+            for j in 1..n
+                self.lower(o_starts[j], h_starts[j], free / (n - 1).to_float())
             self.y += free
         elif justify == "space-around"
             self.lower(o_starts[0], h_starts[0], free / n.to_float() / 2.0)
-            for k in 1..n
-                self.lower(o_starts[k], h_starts[k], free / n.to_float())
+            for j in 1..n
+                self.lower(o_starts[j], h_starts[j], free / n.to_float())
             self.y += free - free / n.to_float() / 2.0
     self.pend = 0.0
 
@@ -9455,6 +9560,17 @@ fn Ctx.justified(mut self, it int, st St, span float, justify_items str) List[fl
     v0 := (self.element_style(it).get("justify-self") else "").trim()
     v := if v0 == "" or v0 == "auto" then justify_items.trim() else v0
     if justify_shift(v, span, span) < 0.0
+        ## Auto margins take the free space before alignment does, so the
+        ## item fits its content (CSS Grid 1 §11.2): mdn's top banner's
+        ## `margin-right: auto` button is 118 px, not its 545 px column.
+        cs := self.element_style(it)
+        bx := box_of(self.d.nodes[it].tag, cs, st, span)
+        if (bx.ml_auto or bx.mr_auto) and bx.width == none
+            fit := fmin(self.item_width(it, st, span), span)
+            free := fmax(span - fit, 0.0)
+            at := if bx.ml_auto
+                and bx.mr_auto then free / 2.0 else (if bx.ml_auto then free else 0.0)
+            return [at, fit]
         return [0.0, span]
     fit := fmin(self.item_width(it, st, span), span)
     [fmax(justify_shift(v, span, fit), 0.0), fit]
@@ -9541,22 +9657,46 @@ fn Ctx.grid_pass(
                     tspan += widths[c]
                 tfit := self.justified(items[k], st, tspan, justify_items)
                 mut want := -1.0
+                mut tarea := -1.0
+                mut talign := ALIGN_START
                 if has
                     mut area := gaps[0] * (tb[1] - tb[0]).to_float()
                     for rr in tb[0]..tb[1] + 1
                         if rr < fixed.len()
                             area += fmax(fixed[rr], 0.0)
                     self.cb_h = area
+                    tarea = area
                     if self.d.nodes[items[k]].kind == Element and self.measuring == 0
                         sv := (self.element_style(items[k]).get("align-self") else "").trim()
-                        if align_of(sv, align_items) == ALIGN_STRETCH
+                        talign = align_of(sv, align_items)
+                        if talign == ALIGN_STRETCH
                             want = self.stretch_to(items[k], st, tfit[1], area)
                 self.y = y_row
                 self.pend = 0.0
                 self.force_h = want
+                o0 := self.ops.len()
+                h0 := self.hits.len()
+                b0 := self.boxes.len()
                 self.lay_item(items[k], st, x + offsets[tb[2]] + tfit[0], tfit[1])
                 self.force_h = -1.0
                 self.settle()
+                ## `center` and `end` place an item spanning rows in its
+                ## area as in one row (CSS Grid 1 §11.4): mdn's top banner
+                ## button sits in the middle of its two rows.
+                if tarea >= 0.0 and (talign == ALIGN_CENTER or talign == ALIGN_END)
+                    room := tarea - (self.y - y_row)
+                    if room > 0.0
+                        dy := if talign == ALIGN_CENTER then room / 2.0 else room
+                        self.shift_ranges(
+                            o0,
+                            self.ops.len(),
+                            h0,
+                            self.hits.len(),
+                            b0,
+                            self.boxes.len(),
+                            dy,
+                        )
+                        self.y += dy
                 tall_end.push(self.y)
                 tall_row.push(tb[1])
             self.cb_h = -1.0
@@ -9757,7 +9897,7 @@ fn Ctx.table_cols(mut self, g Grid, st St, gap float) Cols
         rst := self.row_style(g.rows[cell.row], st)
         tag := self.d.nodes[cell.node].tag
         cs := self.element_style(cell.node)
-        bx := box_of(tag, cs, text_style(tag, cs, rst), 2.0 * SHRINK_W)
+        bx := self.elem_box(cell.node, tag, cs, text_style(tag, cs, rst), 2.0 * SHRINK_W)
         mut lo := self.min_content(cell.node, rst) + bx.pr + bx.br
         mut hi := fmax(self.max_content(cell.node, rst) + bx.pr + bx.br, lo)
         if sw := bx.width
@@ -9879,7 +10019,7 @@ fn Ctx.fixed_cols(mut self, id int, g Grid, st St, room float) List[float]?
         cs := self.element_style(cell.node)
         if (cs.get("width") else "auto").trim() == "auto"
             continue
-        bx := box_of(tag, cs, text_style(tag, cs, st), room)
+        bx := self.elem_box(cell.node, tag, cs, text_style(tag, cs, st), room)
         cw := bx.width else continue
         end := (cell.col + cell.cols).min(n)
         for k in cell.col..end
@@ -10061,7 +10201,7 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
         c0 := g.cells[0].node
         tag0 := self.d.nodes[c0].tag
         cs0 := self.element_style(c0)
-        b0 := box_of(tag0, cs0, text_style(tag0, cs0, st), w)
+        b0 := self.elem_box(c0, tag0, cs0, text_style(tag0, cs0, st), w)
         gap_x = 0.0 - b0.br
         gap_y = 0.0 - b0.bb
         edge_x = 0.0
@@ -10101,7 +10241,7 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
             tag := self.d.nodes[cell.node].tag
             cs := self.element_style(cell.node)
             cst := self.styled(cell.node, tag, cs, rst)
-            bx := box_of(tag, cs, cst, cw)
+            bx := self.elem_box(cell.node, tag, cs, cst, cw)
             mut bg_slot := -1
             if inked(cst) and (bx.bg != none or rbx.bg != none)
                 bg_slot = self.ops.len()
@@ -10172,7 +10312,7 @@ fn Ctx.finish_cell(mut self, l Laid, g Grid, st St, top float, tall float)
     tag := self.d.nodes[cell.node].tag
     cs := self.element_style(cell.node)
     cst := self.styled(cell.node, tag, cs, rst)
-    bx := box_of(tag, cs, cst, l.w)
+    bx := self.elem_box(cell.node, tag, cs, cst, l.w)
     mut va := (cs.get("vertical-align") else "").trim()
     if va == ""
         va = (rcs.get("vertical-align") else "middle").trim()
@@ -10333,9 +10473,41 @@ struct Memo
     ## The `::before` and `::after` values (`Ctx.gen_fill`), kept by the
     ## same rule as the styles: by `2 * node` and `2 * node + 1`.
     gens Map[int, Map[str, str]]
+    ## Element boxes worked out (`Ctx.elem_box`), by node, column width and
+    ## the text style: a box is asked for again each time its element is
+    ## measured or laid out, and in the next layout while its style is kept.
+    bxs List[BxMemo]
+    ## The last of `bxs` worked out for each node.
+    bx_head Map[int, int]
+
+## Drops the element boxes no node reaches any more (`bx_head`).
+fn Memo.bxs_compact(mut self)
+    mut out := List[BxMemo]()
+    for id in self.bx_head.keys()
+        mut chain := List[int]()
+        mut k := self.bx_head[id]
+        while k >= 0
+            chain.push(k)
+            k = self.bxs[k].next
+        mut next := -1
+        for j in chain.reversed()
+            b := self.bxs[j]
+            out.push(BxMemo(
+                avail: b.avail,
+                size: b.size,
+                lh: b.lh,
+                color: b.color,
+                under: b.under,
+                lists: b.lists,
+                bx: b.bx,
+                next,
+            ))
+            next = out.len() - 1
+        self.bx_head[id] = next
+    self.bxs = out
 
 fn no_memo() ref Memo
-    ref Memo(key: "", fps: [], subs: [], cascades: {}, styles: {}, gens: {})
+    ref Memo(key: "", fps: [], subs: [], cascades: {}, styles: {}, gens: {}, bxs: [], bx_head: {})
 
 ## No kept cascades.
 pub fn no_cascades() Cascades
@@ -10428,10 +10600,19 @@ pub fn layout_shared(
         for k in m.gens.keys()
             if not keep.contains(k / 2)
                 m.gens.remove(k)
+        mut dropped := false
+        for id in m.bx_head.keys()
+            if not keep.contains(id)
+                m.bx_head.remove(id)
+                dropped = true
+        if dropped
+            m.bxs_compact()
     else
         m.cascades = {}
         m.styles = {}
         m.gens = {}
+        m.bxs = []
+        m.bx_head = {}
     base := base_style(all.book)
     mut c := new_ctx(d, url, width, height, all, sizes, meas, editing, m, base, cut)
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
@@ -10590,7 +10771,6 @@ fn new_ctx(
         clamp: -1,
         befores: all.pseudo_of("::before"),
         afters: all.pseudo_of("::after"),
-        bxs: [],
         cut,
         root_px: 16.0,
         spaced_w: {},
@@ -10936,6 +11116,37 @@ fn rect_index(s Scene, want int) int
     ## (The textarea is 46 px with its padding; the input's 38 px inside
     ## its border centre a 25.6 px line.)
     assert_near(text_at(s, "Mid")[1], 56.0, 1.5)
+
+@test fn masked_pseudo_elements_draw_their_icons()
+    ## mdn's menu chevrons: an `::after` of a flex button, a 24 px picture
+    ## at `mask-size: cover` in a 20 px box; and an inline-block `::before`.
+    src := "<style>body \{ margin: 0; color: #ff0000 } b \{ display: flex } b::after \{ content: ''; background-color: currentcolor; width: 20px; height: 20px; mask-image: url(i.svg); mask-size: cover } i::before \{ content: ''; display: inline-block; background-color: #0000ff; width: 20px; height: 20px; mask-image: url(i.svg); mask-size: cover }</style><b>Menu</b><i>x</i>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///i.svg"] = [24, 24, 1]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut pics := List[str]()
+    mut sides := List[float]()
+    for op in s.ops
+        match op
+            Pic(_, _, w, h, at) =>
+                pics.push(at)
+                sides.push(w)
+                sides.push(h)
+            _ => continue
+    assert_eq(pics, [
+        images.mask_key("file:///i.svg", 0xff0000),
+        images.mask_key("file:///i.svg", 0x0000ff),
+    ])
+    assert_eq(sides, [20.0, 20.0, 20.0, 20.0])
+
+@test fn a_grid_items_auto_margins_and_centring_over_two_rows()
+    ## mdn's top banner: a `margin-right: auto` button fits its content,
+    ## and an item spanning both rows is centred in them.
+    src := "<style>body \{ margin: 0 } .g \{ display: grid; grid-template-areas: 'a b c' 'a b d'; grid-template-columns: 100px 200px 50px; align-items: center } .b \{ grid-area: b; margin-right: auto; background: #ff0000; height: 20px } .c \{ grid-area: c; height: 30px } .d \{ grid-area: d; height: 30px }</style><div class=g><div class=b>Go</div><div class=c></div><div class=d></div></div>"
+    r := rect_in(test_scene(src, 400.0), 0xff0000)
+    assert_eq(r[0], 100.0)
+    assert(r[2] < 100.0)
+    assert_near(r[1], 20.0, 0.5)
 
 @test fn z_index_and_order_take_a_calc()
     ## `calc(var(--eb, 100) + 1)` is 101, over the form's 100 (DuckDuckGo).
@@ -11393,6 +11604,15 @@ fn color_at(s Scene, x float, y float) int
     )
     g := rect_in(grow, 0x00ff00)
     assert(g[3] > 250.0)
+    ## A centred item takes its height at its own width: the growing item
+    ## fills the rest exactly.
+    centred := test_scene(
+        "<style>body \{ margin: 0 } .f \{ display: flex; flex-direction: column; height: 300px } .n \{ width: 40px; margin: 0 auto } .g \{ flex-grow: 1; background: #00ff00 }</style><div class=f><div class=n>aa bb cc dd</div><div class=g>fill</div></div>",
+        400.0,
+    )
+    c := rect_in(centred, 0x00ff00)
+    assert(c[1] > 40.0)
+    assert_near(c[1] + c[3], 300.0, 1.0)
 
 @test fn flex_wrap_breaks_lines_with_the_row_gap()
     src := """
@@ -11924,6 +12144,14 @@ fn box_with_id(src str, width float, want str) List[float]
         if (d.attr(b.node, "id") else "") == want
             return [b.x, b.y, b.w, b.h]
     []
+
+@test fn what_is_in_a_box_hidden_off_the_page_keeps_its_box()
+    ## YouTube's skip link: Chromium's `getBoundingClientRect` gives the
+    ## button in the box 1000 px above the page its place too.
+    src := "<body style='margin:0'><div style='position:absolute;top:-1000px;left:16px'><b id=want style='display:flex;width:128px;height:40px'><i>Skip</i></b></div><p>next</p></body>"
+    assert_eq(box_with_id(src, 400.0, "want"), [16.0, -1000.0, 128.0, 40.0])
+    s := test_scene(src, 400.0)
+    assert_eq(text_at(s, "Skip").len(), 0)
 
 @test fn a_css_number_is_finite()
     assert(css_float("nan") == none)

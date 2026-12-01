@@ -61,6 +61,9 @@ pub struct Vm
     ## The script calls in progress when `trace` is on, outermost first, for
     ## the stack an error records (`stack_text`).
     pub calls List[str]
+    ## Why the tree walker runs what it runs now, for GARLIC_TREE_COUNT: a
+    ## refused function's reason, or a fallback node's kind ("" outside).
+    pub tree_why str
     ## Beside each of `calls` (a function's own name): the function object
     ## (the global object for none), whose given `name` a frame shows when
     ## it has no name of its own (`frame_name`, only when a stack is made),
@@ -126,6 +129,11 @@ pub struct Vm
     pub computed fn(int, str, List[Mutation]) Map[str, str]
     ## How much of `mutations` `computed` has been given.
     pub computed_seen int
+    ## `display_of`'s answers from `computed` by node, valid while
+    ## `display_gen` is `dom_gen` and `display_muts` the log's length.
+    pub displays Map[int, str]
+    pub display_gen int
+    pub display_muts int
     ## Custom property `--name` of an element in the browser's styles by
     ## node, "" when none (`getPropertyValue` on a computed style; not in
     ## `computed`, which would copy hundreds per question on some pages).
@@ -254,6 +262,8 @@ pub struct Vm
     pub v_true Value
     ## `typeof`'s answers, made once (`type_of_value`).
     pub typeofs List[Value]
+    ## `style_key`'s answers by CSS property name.
+    pub camel_keys Map[str, str]
     ## `this` of a sloppy call with none: the global object.
     pub v_global Value
     ## Each installed code's places and sizes, META ints a row (exec.ail).
@@ -896,6 +906,8 @@ pub fn Vm.run_program(mut self, prog syntax.Program) Value ! Thrown
             self.bc.refused += 1
             if self.bc.debug
                 io.eprint("bytecode: refused a script: {err.why}")
+            if self.bc.tree_count
+                self.tree_why = "script {err.why}"
     mut last := Value.Undef
     for s in prog.body
         f := self.exec(s, self.global_env)?
@@ -948,6 +960,9 @@ fn has_label(labels List[str]?, l str) bool
 fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Thrown
     # `tick`, written out: this runs for every statement.
     self.step_count += 1
+    if self.bc.tree_count
+        k := if self.tree_why == "" then "other" else self.tree_why
+        self.bc.tree_steps[k] = (self.bc.tree_steps.get(k) else 0) + 1
     if self.step_count > self.step_limit and self.step_limit > 0
         return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
     if self.step_count % DEADLINE_STEPS == 0
@@ -1548,19 +1563,24 @@ fn Vm.eval_tagged(
     if had := self.template_objects.get(site)
         strings = had
     else
-        mut cooked := List[Value]()
-        mut raws := List[Value]()
-        for q in quasis
-            cooked.push(if c := q.cooked then Value.Str(c) else Undef)
-            raws.push(Value.Str(q.raw))
-        strings = array(cooked)
-        if so := obj_of(strings)
-            so.props.set("raw", hidden(array(raws)))
+        strings = Obj(self.template_object(quasis))
         self.template_objects[site] = strings
     mut args := [strings]
     for x in exprs
         args.push(self.eval(x, env)?)
     self.call_named(target.f, target.this_val, args, tag)
+
+## A new strings array of a tagged template (§13.2.8.4 GetTemplateObject):
+## the cooked strings, with the raw ones as its `raw`.
+fn Vm.template_object(mut self, quasis List[syntax.Quasi]) ref JsObject
+    mut cooked := List[Value]()
+    mut raws := List[Value]()
+    for q in quasis
+        cooked.push(if c := q.cooked then Value.Str(c) else Undef)
+        raws.push(Value.Str(q.raw))
+    so := self.object_of("Array", self.proto_of("Array"), cooked)
+    so.props.set("raw", hidden(array(raws)))
+    so
 
 fn Vm.eval_array(mut self, items List[syntax.Expr?], env ref Env) Value ! Thrown
     mut out := List[Value]()
@@ -2322,7 +2342,7 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
             mut all := bound_args
             all.extend(args)
             self.call(target, bound_this, all)
-        Closure(fc, scope, home, _, info, _) =>
+        Closure(fc, scope, home, _, info, slot) =>
             if info != none
                 name := fc.f.name else "anonymous"
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
@@ -2330,19 +2350,53 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
                 if code.resumable
                     return self.bc_start_resumable(o, fc.f, code, scope, home, this_val, args)
                 return self.bc_call(o, code, scope, home, this_val, args, Undef)
-            env := self.function_env(o, fc.f, scope, home, this_val, Undef)
-            if fc.f.is_gen or fc.f.is_async
-                # An async function runs to its first `await` now: count it.
-                saved := self.call_depth
-                if saved >= self.max_depth
-                    return self.range_error("Maximum call stack size exceeded")
-                self.call_depth += 1
-                r := start_resumable(o, fc.f, env, args) else err
-                    self.call_depth = saved
-                    return err
-                self.call_depth = saved
-                return r
-            self.run_body(fc.f, env, args)
+            if self.bc.tree_count
+                return self.call_tree_counted(o, fc.f, slot, scope, home, this_val, args)
+            self.call_tree(o, fc.f, scope, home, this_val, args)
+
+## `call_tree` for GARLIC_TREE_COUNT, with why the function runs there; out
+## of `call`, whose frame each nested call repeats.
+fn Vm.call_tree_counted(
+    mut self,
+    o ref JsObject,
+    f syntax.Func,
+    slot ref FnSlot,
+    scope ref Env,
+    home Value,
+    this_val Value,
+    args List[Value],
+) Value ! Thrown
+    why := self.tree_why
+    self.tree_why = "fn {if self.bc.on then slot.why else "off"}"
+    r := self.call_tree(o, f, scope, home, this_val, args) else err
+        self.tree_why = why
+        return err
+    self.tree_why = why
+    r
+
+## A closure's call on the tree walker.
+fn Vm.call_tree(
+    mut self,
+    o ref JsObject,
+    f syntax.Func,
+    scope ref Env,
+    home Value,
+    this_val Value,
+    args List[Value],
+) Value ! Thrown
+    env := self.function_env(o, f, scope, home, this_val, Undef)
+    if f.is_gen or f.is_async
+        # An async function runs to its first `await` now: count it.
+        saved := self.call_depth
+        if saved >= self.max_depth
+            return self.range_error("Maximum call stack size exceeded")
+        self.call_depth += 1
+        r := start_resumable(o, f, env, args) else err
+            self.call_depth = saved
+            return err
+        self.call_depth = saved
+        return r
+    self.run_body(f, env, args)
 
 ## A function's scope for one call (§10.2.1.1 PrepareForOrdinaryCall,
 ## §10.2.1.2 OrdinaryCallBindThis).

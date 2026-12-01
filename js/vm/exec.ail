@@ -11,6 +11,10 @@ pub struct BcState
     pub refused int
     ## Print why each function was refused (GARLIC_BC_DEBUG).
     pub debug bool
+    ## Count the statements the tree walker runs, by why it runs them
+    ## (`Vm.tree_why`), printed with the profile (GARLIC_TREE_COUNT).
+    pub tree_count bool
+    pub tree_steps Map[str, int]
     ## The slots of functions the tree walker makes, by source position,
     ## length and strictness (`bc_slot_of`): its closures share one code.
     slot_at Map[str, int]
@@ -23,6 +27,8 @@ pub fn new_bc_state() ref BcState
         compiled: 0,
         refused: 0,
         debug: env.get("GARLIC_BC_DEBUG") != none,
+        tree_count: env.get("GARLIC_TREE_COUNT") != none,
+        tree_steps: Map[str, int](),
         slot_at: Map[str, int](),
         slot_text: [],
         slots: [],
@@ -1779,7 +1785,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 if self.bc.debug
                     fe := self.lv_code.exprs[self.bc_ops[pc + 2]]
                     io.eprint("bcfallback {syntax.expr_kind(fe)} {syntax.line_of(syntax.expr_pos(fe))}:{syntax.col_of(syntax.expr_pos(fe))} {self.lv_code.name}")
-                if v := self.eval(self.lv_code.exprs[self.bc_ops[pc + 2]], self.lv_env)
+                if v := self.bc_fallback_expr(self.lv_code.exprs[self.bc_ops[pc + 2]])
                     self.lv_regs[base + self.bc_ops[pc + 1]] = v
                     pc += 3
                 else err
@@ -1789,7 +1795,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             62 =>
                 if self.bc.debug
                     io.eprint("bcfallback stmt {self.lv_code.name}")
-                if flow := self.exec(self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]], self.lv_env)
+                if flow := self.bc_fallback_stmt(self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]])
                     match flow
                         Ret(v) =>
                             self.lv_ret = v
@@ -2172,6 +2178,13 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 else err
                     self.lv_pending = err
                     throwing = true
+            # TEMPLATEOBJ d ic x
+            110 =>
+                ic := self.lv_ics + self.bc_ops[pc + 2]
+                if self.bc_ic_kind[ic] == 0
+                    self.bc_template_fill(ic, self.bc_ops[pc + 3])
+                self.lv_regs[base + self.bc_ops[pc + 1]] = Obj(self.bc_ic_holder[ic])
+                pc += 4
             # FLATTEN r
             106 =>
                 r := base + self.bc_ops[pc + 1]
@@ -2522,3 +2535,44 @@ fn Vm.bind_pattern_ok(mut self, p syntax.Pat, v Value, env ref Env, mode str) bo
 ## function is a block of its own.
 fn Vm.vbool(self, b bool) Value
     if b then self.v_true else self.v_false
+
+## Fill cache `ic` with the strings array of tagged template `exprs[x]` of
+## the running code (TEMPLATEOBJ); out of `bc_loop`, whose frame each
+## nested call repeats.
+fn Vm.bc_template_fill(mut self, ic int, x int)
+    match self.lv_code.exprs[x]
+        Tagged(_, quasis, _, _) =>
+            self.bc_ic_holder[ic] = self.template_object(quasis)
+            self.bc_ic_kind[ic] = 1
+        Num | Str | Big | Template | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | PrivName | Yield | Await => _ := 0
+
+## A fallback expression (EVALEXPR) on the tree walker, counted for
+## GARLIC_TREE_COUNT; out of `bc_loop`, whose frame each nested call repeats.
+fn Vm.bc_fallback_expr(mut self, e syntax.Expr) Value ! Thrown
+    if not self.bc.tree_count
+        return self.eval(e, self.lv_env)
+    why := self.tree_why
+    self.tree_fallback("expr {syntax.expr_kind(e)}")
+    v := self.eval(e, self.lv_env) else err
+        self.tree_why = why
+        return err
+    self.tree_why = why
+    v
+
+## A fallback statement (EXECSTMT) on the tree walker, as `bc_fallback_expr`.
+fn Vm.bc_fallback_stmt(mut self, s syntax.Stmt) Flow ! Thrown
+    if not self.bc.tree_count
+        return self.exec(s, self.lv_env)
+    why := self.tree_why
+    self.tree_fallback("stmt {syntax.stmt_kind(s)}")
+    f := self.exec(s, self.lv_env) else err
+        self.tree_why = why
+        return err
+    self.tree_why = why
+    f
+
+## GARLIC_TREE_COUNT: a fallback node `why` starts on the tree walker.
+fn Vm.tree_fallback(mut self, why str)
+    self.tree_why = why
+    rk := "{why} (runs)"
+    self.bc.tree_steps[rk] = (self.bc.tree_steps.get(rk) else 0) + 1
