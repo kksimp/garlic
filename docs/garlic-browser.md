@@ -414,7 +414,8 @@ way the editor's screen does (ADR 0181).
   only when its subtree or styles changed and it reaches nothing outside
   itself (`<use>`, `url()`). `GARLIC_RELAYOUT=check` lays every layout out
   both ways and prints `relayout: same` or what differs (element boxes,
-  operations, links, estimates); `GARLIC_RELAYOUT=off` lays every block
+  operations, links, estimates; a top may differ by float rounding, under
+  a millionth of a pixel); `GARLIC_RELAYOUT=off` lays every block
   afresh; `GARLIC_SEGWHY=1` says why each block was not kept or replayed.
   A layout after the first, in instructions (frozen pages, 2026-12-01):
   BBC News 284 M to 167 M, Stack Overflow 3.45 G to 2.70 G, Reddit 4.29 G

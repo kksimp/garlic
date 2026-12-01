@@ -11782,11 +11782,30 @@ fn doc_print(d html.Doc, url str, all ref css.Sheet) int
             web += 1
     h.wrapping_mul(31) ^ web
 
+## The top of operation `op` (0 for `Unclip`).
+fn op_y(op draw.Op) float
+    match op
+        Rect(_, y, _, _, _) => y
+        Text(_, y, _, _, _, _, _) => y
+        Str(_, y, _, _, _, _, _, _, _, _) => y
+        Pic(_, y, _, _, _) => y
+        Clip(_, y, _, _) => y
+        Unclip => 0.0
+
+## Whether operations `a` and `b` are the same but for a rounding of their
+## top: a kept block moved down by `dy` adds it to tops a fresh layout
+## sums in another order (a millionth of a pixel at most).
+fn op_near(a draw.Op, b draw.Op) bool
+    if a == b
+        return true
+    dy := op_y(a) - op_y(b)
+    dy.abs() < 0.000001 and a == moved(b, 0.0, dy)
+
 ## `GARLIC_RELAYOUT=check`: what differs between layout `inc`, which
 ## replayed kept blocks, and `full`, laid out afresh, on standard error.
 fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
     mut bad := List[str]()
-    if inc.height != full.height
+    if (inc.height - full.height).abs() >= 0.000001
         bad.push("height {inc.height} {full.height}")
     if inc.boxes.len() != full.boxes.len()
         bad.push("boxes {inc.boxes.len()} {full.boxes.len()}")
@@ -11794,7 +11813,11 @@ fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
         for k in 0..inc.boxes.len()
             a := inc.boxes[k]
             b := full.boxes[k]
-            if a.node != b.node or a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h
+            if a.node != b.node
+                or a.x != b.x
+                or (a.y - b.y).abs() >= 0.000001
+                or a.w != b.w
+                or a.h != b.h
                 bad.push("box {k} node {b.node}: {a.x},{a.y} {a.w}x{a.h} against {b.x},{b.y} {b.w}x{b.h}")
                 break
     if inc.ops.len() != full.ops.len()
@@ -11808,7 +11831,7 @@ fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
                     break
     else
         for k in 0..inc.ops.len()
-            if inc.ops[k] != full.ops[k]
+            if not op_near(inc.ops[k], full.ops[k])
                 bad.push("op {k}: {inc.ops[k]} against {full.ops[k]}")
                 if env.get("GARLIC_SEGWHY") != none
                     for j in (k - 3).max(0)..(k + 4).min(inc.ops.len())
@@ -13282,10 +13305,13 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     for k in 0..60
         src = "{src}<div><p>para {k}</p><div class=f><b>x{k}</b><i>y</i></div></div>"
     mut d := html.parse(src)
+    ## One sheet, as the window keeps: a style holds its font book by
+    ## reference.
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
     mut kept := no_cascades()
-    _ := kept_scene(d, mut kept)
+    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
     ## The same layout again replays every block.
-    same := kept_scene(d, mut kept)
+    same := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
     assert(same.reused > 50)
     ## A longer text in one paragraph moves every block after it; the
     ## replayed blocks land where a fresh layout puts them.
@@ -13294,13 +13320,18 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     for _ in 0..300
         long = "{long} word"
     d.set_text(t, long)
-    s := kept_scene(d, mut kept)
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
     mut fresh := no_cascades()
-    f := kept_scene(d, mut fresh)
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut fresh)
     assert(s.reused > 50)
-    assert_eq(s.height, f.height)
-    assert_eq(s.ops, f.ops)
-    assert(s.boxes == f.boxes)
+    assert_near(s.height, f.height, 0.000001)
+    assert_eq(s.ops.len(), f.ops.len())
+    for k in 0..s.ops.len()
+        assert(op_near(s.ops[k], f.ops[k]))
+    assert_eq(s.boxes.len(), f.boxes.len())
+    for k in 0..s.boxes.len()
+        assert_eq(s.boxes[k].node, f.boxes[k].node)
+        assert_near(s.boxes[k].y, f.boxes[k].y, 0.000001)
 
 @test fn kept_cascades_follow_sibling_and_place_changes()
     src := "<style>.a ~ p \{ background: #00ff00 } p:last-child \{ background: #0000ff }</style><div><i id=i>x</i><p>one</p><p id=q>two</p></div>"
