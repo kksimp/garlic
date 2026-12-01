@@ -7089,6 +7089,7 @@ fn Ctx.kept_extent(mut self, id int, st St, col float) float
     if self.seg_debug
         mut why := "new"
         if kept := self.memo.intrinsics.get(id)
+            why = "new column"
             for k in kept
                 if k.col == col
                     why = self.intrinsic_fits(k, id, st, item)
@@ -7296,9 +7297,12 @@ fn Ctx.extent(mut self, id int, st St, col float) float
             Unclip => if edges.len() > 0
                 edges.pop()
             Text(_, _, _, _, _, _, _) => extent = extent
-    self.drop_boxes(o0, b0)
-    ## Every layer the measure made, wherever it begins: a box laid out
-    ## after a positioned one that drew nothing begins before it.
+    ## Its boxes, and every layer the measure made, wherever it begins: a
+    ## box laid out after a positioned one that drew nothing begins before
+    ## it. The layers before it stay, though one that drew nothing begins
+    ## where the measure did (`drop_boxes` would take it).
+    while self.boxes.len() > b0
+        self.boxes.pop()
     while self.layers.len() > l0
         self.layers.pop()
     while self.ops.len() > o0
@@ -8324,7 +8328,9 @@ fn Ctx.seg_ok(mut self, id int, w0 float) bool
 fn Ctx.seg_why(mut self, id int, w0 float) str
     if not self.segs_on
         return "off"
-    if self.cut >= 0.0 or self.measures > 0 or self.measuring > 0
+    if self.cut >= 0.0
+        return "cut"
+    if self.measures > 0 or self.measuring > 0
         return "measure"
     if self.measured >= 0 or w0 >= SHRINK_W or w0 < 1.0
         return "measured"
@@ -8429,12 +8435,16 @@ fn Ctx.seg_fits(mut self, at int, id int, parent St, x0 float, w0 float) str
     if m.segs[at].doc != self.seg_doc
         return "document"
     if m.segs[at].x0 != x0 or m.segs[at].w0 != w0 or m.segs[at].pend != self.pend
+        if self.seg_debug
+            return "column {self.d.nodes[id].tag} x {m.segs[at].x0} {x0} w {m.segs[at].w0} {w0} pend {m.segs[at].pend} {self.pend} item {self.in_flex_or_grid(id)}"
         return "column"
     if m.segs[at].adjoining != self.adjoining or m.segs[at].rtl != self.rtl
         return "flow"
     if m.segs[at].cb_h != self.cb_h
         or m.segs[at].col_x != self.col_x
         or m.segs[at].col_w != self.col_w
+        if self.seg_debug
+            return "containing block {self.d.nodes[id].tag} cb_h {m.segs[at].cb_h} {self.cb_h} col {m.segs[at].col_x} {self.col_x} {m.segs[at].col_w} {self.col_w}"
         return "containing block"
     if m.segs[at].force_h != self.force_h or m.segs[at].force_w != self.force_w
         return "forced size"
@@ -8507,8 +8517,11 @@ fn Ctx.seg_replay(mut self, id int, parent St, x0 float, w0 float) bool
     if dy == 0.0
         self.ops.extend(m.segs[at].ops)
     else
+        ## A placeholder `no_op` stays where a fresh layout leaves it.
+        blank := no_op()
         for k in 0..m.segs[at].ops.len()
-            self.ops.push(moved(m.segs[at].ops[k], 0.0, dy))
+            op := m.segs[at].ops[k]
+            self.ops.push(if op == blank then op else moved(op, 0.0, dy))
     for k in 0..m.segs[at].svg_keys.len()
         if not self.svgs.contains(m.segs[at].svg_keys[k])
             self.svgs[m.segs[at].svg_keys[k]] = m.segs[at].svgs[k]
@@ -8719,10 +8732,19 @@ fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
         layers,
     )
     ## Two kept per flex or grid item: a grid lays its items out twice, the
-    ## second time in their rows' heights. Other blocks keep one: what is
-    ## kept is marked again by every collection.
+    ## second time in their rows' heights; and two for a block laid out
+    ## again in another containing block height or forced size (what is in
+    ## such an item). Other blocks keep one: what is kept is marked again
+    ## by every collection.
     m := self.memo
-    if not item
+    mut twice := item
+    if k := m.seg_at.get(id)
+        twice = twice
+            or m.segs[k].cb_h != cb_h
+            or m.segs[k].force_h != force_h
+            or m.segs[k].force_w != force_w
+            or m.seg_alt.contains(id)
+    if not twice
         if at := m.seg_at.get(id)
             m.segs[at] = seg
         else
@@ -12012,6 +12034,8 @@ pub fn layout_shared(
             kept = Cascades(memo: m, calls: 0)
             return last
     mut scene := lay_page(d, url, width, height, all, sizes, meas, editing, m, cut, segs, lps, doc)
+    if segs and env.get("GARLIC_SEGWHY") != none
+        io.eprint("seglayout done {time.now_ms() - t0} ms")
     if segs and mode == "check"
         t1 := time.now_ms()
         full := lay_page(d, url, width, height, all, sizes, meas, editing, m, cut, false, lps, doc)
@@ -12052,6 +12076,8 @@ fn lay_page(
     c.lps = lps
     c.seg_doc = doc
     c.seg_debug = segs and env.get("GARLIC_SEGWHY") != none
+    if c.seg_debug
+        io.eprint("seglayout cut {cut} nodes {d.nodes.len()} kept {m.segs.len()}")
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
     ## the page is light, whatever the system's scheme. The root's cascade
@@ -14614,10 +14640,25 @@ pub struct Styler
     ## What each element passes down of `SHOWN_INHERITED`: a question
     ## walks no ancestors.
     passed Map[int, Map[str, str]]
+    ## The rules each `<style>` parsed to, shared with the window's builds.
+    parsed ref css.ParseKeep
 
 ## A `Styler` for `d` at `url` with its linked sheets `sheet`, in a window
 ## `w` by `h` CSS pixels with a dark or light colour scheme.
 pub fn styler(d html.Doc, url str, sheet css.Sheet, w float, h float, dark bool) Styler
+    styler_kept(d, url, sheet, w, h, dark, ref css.no_parse_keep())
+
+## `styler`, keeping the rules its builds parse in `parsed`, which other
+## builds of the document's sheet share (`css.append_document_kept`).
+pub fn styler_kept(
+    d html.Doc,
+    url str,
+    sheet css.Sheet,
+    w float,
+    h float,
+    dark bool,
+    parsed ref css.ParseKeep,
+) Styler
     Styler(
         d,
         url,
@@ -14633,6 +14674,7 @@ pub fn styler(d html.Doc, url str, sheet css.Sheet, w float, h float, dark bool)
         built: 0,
         spent_ms: 0,
         passed: {},
+        parsed,
     )
 
 ## The most time a page's questions may spend building styles again after
@@ -14714,7 +14756,10 @@ fn Styler.ctx(mut self) ref Ctx?
         self.stale = false
         self.sheets = false
         self.built = self.d.nodes.len()
-        all := ref page_sheet(self.d, self.sheet, self.w, self.h, self.dark)
+        mut built := self.sheet
+        css.append_document_kept(mut built, self.d, self.parsed)
+        css.select_size(mut built, self.w.to_int().max(1), self.h.to_int().max(1), self.dark)
+        all := ref built
         mut made := new_ctx(
             self.d,
             self.url,

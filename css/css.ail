@@ -2864,6 +2864,71 @@ pub fn document_sheet(d html.Doc) Sheet
 ## come out as `append` gives them: a rule's order is its place in
 ## `all.rules`, and a layer is declared in `all.layers` by name.
 pub fn append_document(mut all Sheet, d html.Doc)
+    append_document_kept(mut all, d, ref no_parse_keep())
+
+## The rules each sheet source parsed to, by what the source holds
+## (`source_key`), kept by the callers between the builds of a document's
+## sheet and shared: a page whose scripts add one `<style>` parses only
+## that one, once for the window and its scripts' styles.
+pub struct ParseKeep
+    by Map[str, Parsed] = {}
+
+## A source's rules parsed on their own: orders from 0, and layer indexes
+## into `layers`, the names of the layers it declares in their order.
+struct Parsed
+    rules List[Rule]
+    layers List[str]
+
+## An empty `ParseKeep`.
+pub fn no_parse_keep() ParseKeep
+    ParseKeep()
+
+## What source `s` holds: its media, text and inserted rules, or the key of
+## its adopted sheets.
+fn source_key(d html.Doc, s Source) str
+    if s.adopted
+        return "a\u{0}{adopted_key(d, s.node)}"
+    "s\u{0}{d.attr(s.node, "media") else ""}\u{0}{d.text(s.node)}\u{0}{d.attr(s.node, "data-garlic-rules") else ""}"
+
+## The rules of source `s`, parsed on their own.
+fn source_rules(d html.Doc, s Source) Parsed
+    mut rules := List[Rule]()
+    mut layers := List[str]()
+    if s.adopted
+        sc := Nest(media: "", layer: -1, layer_name: "", parent: "", start: 0)
+        text := d.attr(s.node, ADOPTED) else ""
+        rules_of(strip_comments(text).chars(), sc, mut rules, mut layers)
+    else
+        style_rules(d, s.node, mut rules, mut layers)
+    Parsed(rules, layers)
+
+## Appends the parsed rules `p` to `all` as parsing them in place would:
+## orders after the rules already there, and each layer declared in order
+## into `all.layers`, an anonymous one named by its place there (`@layer`
+## in `at_block`).
+fn append_parsed(mut all Sheet, p Parsed)
+    from := all.rules.len()
+    mut at := List[int]()
+    mut anon := Map[str, str]()
+    for i in 0..p.layers.len()
+        mut name := p.layers[i]
+        if name.starts_with("#anonymous")
+            top := name.split(".")[0]
+            if top == name and top == "#anonymous{i}"
+                anon[top] = "#anonymous{all.layers.len()}"
+            if now := anon.get(top)
+                name = "{now}{name.slice(top.len(), name.len())}"
+        at.push(declare_layer(name, mut all.layers))
+    for r in p.rules
+        mut moved := r
+        moved.order = r.order + from
+        if r.layer >= 0
+            moved.layer = at[r.layer]
+        all.rules.push(moved)
+
+## `append_document`, taking the rules of a source whose contents `keep`
+## has seen from there.
+pub fn append_document_kept(mut all Sheet, d html.Doc, keep ref ParseKeep)
     base := all.rules.len()
     mut shares := Map[int, int]()
     srcs := sources(d)
@@ -2900,20 +2965,21 @@ pub fn append_document(mut all Sheet, d html.Doc)
                 shares[root] = had
             else
                 first[joined] = root
+    ## Only the sources of this build stay kept.
+    mut used := Map[str, Parsed]()
     for n in 0..srcs.len()
         root := scopes[n]
         if root >= 0 and shares.contains(root)
             continue
         from := all.rules.len()
-        if srcs[n].adopted
-            sc := Nest(media: "", layer: -1, layer_name: "", parent: "", start: 0)
-            text := d.attr(srcs[n].node, ADOPTED) else ""
-            rules_of(strip_comments(text).chars(), sc, mut all.rules, mut all.layers)
-        else
-            style_rules(d, srcs[n].node, mut all.rules, mut all.layers)
+        key := source_key(d, srcs[n])
+        parsed := keep.by.get(key) else source_rules(d, srcs[n])
+        append_parsed(mut all, parsed)
+        used[key] = parsed
         if root >= 0
             for k in from..all.rules.len()
                 all.rules[k].scope = root
+    keep.by = used
     for root in shares.keys()
         all.shares[root] = shares[root]
     file_all(mut all, base)
@@ -2931,6 +2997,43 @@ fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
     rules_of(strip_comments(d.text(s)).chars(), sc, mut rules, mut layers)
     if added := d.attr(s, "data-garlic-rules")
         rules_of(added.chars(), sc, mut rules, mut layers)
+
+## Two sheets' rules and layers are the same, in the same order.
+fn same_sheets(a Sheet, b Sheet) bool
+    if a.rules.len() != b.rules.len() or a.layers != b.layers
+        return false
+    for k in 0..a.rules.len()
+        x := a.rules[k]
+        y := b.rules[k]
+        if x.order != y.order or x.layer != y.layer or x.media != y.media or x.scope != y.scope
+            return false
+        if x.decls.len() != y.decls.len() or x.selector.parts.len() != y.selector.parts.len()
+            return false
+    true
+
+@test fn kept_parses_build_the_sheet_a_fresh_parse_does()
+    styles := [
+        r"<style>p { color: red } @layer a { b { color: blue } }</style>",
+        r"<style>@layer { i { color: green } @layer x { u { color: navy } } } @layer a, c;</style>",
+        r"<style media=print>@layer c { s { color: gray } } @layer { q { color: teal } }</style>",
+        r"<style>p { color: red } @layer a { b { color: blue } }</style>",
+    ]
+    base := parse(r"@layer c { a { color: red } } @layer { em { color: black } }", 0)
+    keep := ref no_parse_keep()
+    mut src := styles.join("")
+    for round in 0..3
+        d := html.parse("<!doctype html><html><head>{src}</head><body><p>x</p></body></html>")
+        ## Parsed in place, as before sources were kept.
+        mut fresh := base
+        for src_at in sources(d)
+            style_rules(d, src_at.node, mut fresh.rules, mut fresh.layers)
+        mut kept := base
+        append_document_kept(mut kept, d, keep)
+        assert(same_sheets(fresh, kept))
+        assert(kept.layers.len() >= 5)
+        ## A script changes one source and adds another.
+        added := r"<style>@layer { b { color: red } }</style>"
+        src = "{styles[1]}{styles[0]}{added}{styles[2]}{round}"
 
 ## Tests: run with `ail test garlic.ail` (this module's `@test` functions
 ## are picked up with the program's).
