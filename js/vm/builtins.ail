@@ -56,6 +56,8 @@ pub fn new_vm_with(cache Preludes) Vm
         prof: {},
         prof_on: false,
         cca_id: -1,
+        fcall_id: -1,
+        fapply_id: -1,
         step_limit: 0,
         deadline: 0,
         timed_out: false,
@@ -321,6 +323,10 @@ fn Vm.setup(mut self)
         configurable: true,
     ))
     self.methods(func_proto, "Function.prototype", "call:1 apply:2 bind:1 toString:0")
+    if fcall := obj_of(func_proto.props.at("call").value)
+        self.fcall_id = fcall.id
+    if fapply := obj_of(func_proto.props.at("apply").value)
+        self.fapply_id = fapply.id
 
     array_ctor := self.constructor("Array", 1)
     self.methods(array_ctor, "Array", "isArray:1 of:0 from:1")
@@ -488,14 +494,12 @@ pub fn native_is_ctor(name str) bool
 ## so a call tests no prefixes: the group (0 for the names `native` matches
 ## itself) and the name after the group's prefix.
 pub struct NativeRoutes
-    pub group Map[str, int]
-    pub rest Map[str, str]
+    by Map[str, NativeRoute]
     ## The same for `dom.` natives (dom.ail `dom_route`).
-    pub dom_group Map[str, int]
-    pub dom_rest Map[str, str]
+    dom_by Map[str, DomRoute]
 
 pub fn new_native_routes() ref NativeRoutes
-    ref NativeRoutes(group: {}, rest: {}, dom_group: {}, dom_rest: {})
+    ref NativeRoutes(by: {}, dom_by: {})
 
 struct NativeRoute
     group int
@@ -667,18 +671,20 @@ fn Vm.native_body(
     args List[Value],
     new_target Value,
 ) Value ! Thrown
-    tick()?
-    # The group is found once per name (native_route); the names matched
-    # one by one below are group 0.
-    mut group := self.routes.group.get(name) else -1
-    if group < 0
-        route := native_route(name)
-        group = route.group
-        self.routes.group[name] = route.group
-        self.routes.rest[name] = route.rest
-    if group > 0
-        rest := self.routes.rest[name]
-        return self.native_group(group, rest, name, f, this_val, args, new_target)
+    nx := self.step_count + 1
+    if nx.bit_and(DEADLINE_STEPS - 1) != 0 and (self.step_limit <= 0 or nx <= self.step_limit)
+        # `tick` with nothing to stop at, with no call.
+        self.step_count = nx
+    else
+        tick()?
+    # The group is found once per name (native_route), with the rest of the
+    # name in the same lookup; the names matched one by one below are group 0.
+    mut route := self.routes.by.get(name) else NativeRoute(group: -1, rest: "")
+    if route.group < 0
+        route = native_route(name)
+        self.routes.by[name] = route
+    if route.group > 0
+        return self.native_group(route.group, route.rest, name, f, this_val, args, new_target)
     a0 := arg_at(args, 0)
     match name
         "Function.prototype" => Undef

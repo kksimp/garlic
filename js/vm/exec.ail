@@ -206,9 +206,13 @@ fn Vm.bc_env(
 fn layout_vars(code ref BCode, l int) Vars
     if code.layouts[l].names.xs.len() == 0
         return no_vars()
-    # One copy of the template; a table built here would be copied again
-    # into its cell.
-    Vars(t: ref code.layouts[l].tmpl)
+    # One copy of the template (a table built here would be copied again
+    # into its cell); its flags, when a binding has a dead zone or is
+    # constant, are a cell of their own.
+    t := ref code.layouts[l].tmpl
+    if t.flags != none
+        t.flags = copy_flags(t.flags)
+    Vars(t: t)
 
 ## `this` as a function of `code` sees it (§10.2.1.2 OrdinaryCallBindThis).
 fn Vm.bc_this(self, code ref BCode, this_val Value) Value
@@ -1370,6 +1374,12 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                                 done = true
                             Undef | Null | Bool | Str | Big | Sym | Obj => done = false
                     Undef | Null | Bool | Str | Big | Sym | Obj => done = false
+                if not done and op >= 25
+                    # `==`, `!=` and string comparisons that run no code.
+                    r := cmp_fast(op, a, b)
+                    if r >= 0
+                        self.lv_regs[base + self.bc_ops[pc + 1]] = if r == 1 then self.v_true else self.v_false
+                        done = true
                 if done
                     pc += 4
                 else
@@ -1553,12 +1563,17 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     self.lv_regs[base + self.bc_ops[pc + 1]] = v
                     pc += 5
                 else
-                    if v := self.call(fv, self.lv_regs[f + 1], self.reg_args(f + 2, argc))
-                        self.lv_regs[base + self.bc_ops[pc + 1]] = v
-                        pc += 5
-                    else err
-                        self.lv_pending = err
-                        throwing = true
+                    nb := self.fcall_enter(fv, f, argc, base, pc + 5, self.bc_ops[pc + 1])
+                    if nb >= 0
+                        base = nb
+                        pc = self.lv_cs
+                    else
+                        if v := self.call(fv, self.lv_regs[f + 1], self.reg_args(f + 2, argc))
+                            self.lv_regs[base + self.bc_ops[pc + 1]] = v
+                            pc += 5
+                        else err
+                            self.lv_pending = err
+                            throwing = true
             # CALLSPREAD d f n
             47 =>
                 f := base + self.bc_ops[pc + 2]
@@ -1779,24 +1794,30 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             # TICK x
             63 =>
                 self.step_count += 1
-                if self.prof_on and self.step_count % DEADLINE_STEPS == 0
-                    self.prof_sample()
-                if self.step_limit > 0 and self.step_count > self.step_limit
-                    self.lv_pending = Thrown(
-                        value: Undef,
-                        text: "step limit of {self.step_limit} reached",
-                        limit: true,
-                    )
-                    throwing = true
-                elif self.deadline > 0
-                    and self.step_count % DEADLINE_STEPS == 0
-                    and self.past_deadline()
-                    self.lv_pending = self.time_limit()
-                    throwing = true
-                else
+                if self.step_count.bit_and(DEADLINE_STEPS - 1) != 0 and (self.step_limit <= 0 or self.step_count <= self.step_limit)
+                    # Not a statement the limit, the deadline or the profile stops at.
                     if self.trace
                         self.cur_stmt = self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]]
                     pc += 2
+                else
+                    if self.prof_on and self.step_count % DEADLINE_STEPS == 0
+                        self.prof_sample()
+                    if self.step_limit > 0 and self.step_count > self.step_limit
+                        self.lv_pending = Thrown(
+                            value: Undef,
+                            text: "step limit of {self.step_limit} reached",
+                            limit: true,
+                        )
+                        throwing = true
+                    elif self.deadline > 0
+                        and self.step_count % DEADLINE_STEPS == 0
+                        and self.past_deadline()
+                        self.lv_pending = self.time_limit()
+                        throwing = true
+                    else
+                        if self.trace
+                            self.cur_stmt = self.bc_stmts[self.lv_ss + self.bc_ops[pc + 1]]
+                        pc += 2
             # THROW s
             64 =>
                 self.lv_pending = self.thrown(self.lv_regs[base + self.bc_ops[pc + 1]])
@@ -2064,6 +2085,10 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                                     res = if yes then 1 else 2
                                 Undef | Null | Bool | Str | Big | Sym | Obj => res = 0
                         Undef | Null | Bool | Str | Big | Sym | Obj => res = 0
+                    if res == 0
+                        r := cmp_fast(jcmp_op(kind), a, b)
+                        if r >= 0
+                            res = if r == 1 then 1 else 2
                 if res == 0
                     if v := self.binary(jcmp_text(kind), a, b)
                         res = if truthy(v) then 1 else 2
@@ -2240,6 +2265,76 @@ fn Vm.num(self, x float) Value
             return self.bc_nums[i]
     Value.Num(x)
 
+## `g.call(t, ...args)` of compiled `g` from compiled code: `g`'s frame
+## pushed in this loop, as a call of `g` with `this` `t` and the arguments
+## one register on, with no native run and no loop inside it. The new
+## frame's base, or -1 for the native call.
+fn Vm.fcall_enter(mut self, fv Value, f int, argc int, base int, ret_pc int, dst int) int
+    fo := obj_of(fv) else return -1
+    apply := fo.id == self.fapply_id
+    if fo.id != self.fcall_id and not apply or not self.fcall_ok()
+        return -1
+    # `apply`'s arguments: none, or an array's or `arguments`' items
+    # (`iterate`, holes undefined); anything else takes the native's way.
+    mut items := List[Value]()
+    if apply and argc > 1
+        a1 := self.lv_regs[f + 3]
+        if not is_nullish(a1)
+            lo := own_list(a1) else return -1
+            items = dense_elems(lo)
+    to := obj_of(self.lv_regs[f + 1]) else return -1
+    tc := to.call else return -1
+    mut callee := none
+    mut cscope := self.lv_env
+    mut chome := Value.Undef
+    match tc
+        Closure(_, scope, home, _, _, slot) =>
+            if slot.state == SLOT_READY
+                callee = slot.code
+            elif slot.state == SLOT_NEW
+                callee = self.bc_code(to)
+            cscope = scope
+            chome = home
+        Native | Bound => return -1
+    nc := callee else return -1
+    if nc.slow_call
+        return -1
+    # The native counts its statement, as `native_body` does.
+    self.step_count += 1
+    nb := self.bc_enter(
+        nc,
+        to,
+        cscope,
+        chome,
+        if argc > 0 then self.lv_regs[f + 2] else Value.Undef,
+        f + 1,
+        if apply then 0 elif argc > 1 then argc - 1 else 0,
+        base,
+        ret_pc,
+        dst,
+        false,
+    )
+    if apply
+        # The parameters, as `bc_enter` binds them from registers.
+        np := nc.nparams
+        for i in 0..np
+            if i < items.len()
+                self.lv_regs[nb + i] = items[i]
+        if nc.needs_args
+            self.lv_args = items
+    # Inside, the depth is what the native's call gives (`native`).
+    self.call_depth += NATIVE_DEPTH
+    nb
+
+## Whether `Function.prototype.call` may push its callee's frame in the
+## loop: its statement is not the one the step limit, the deadline or the
+## profile stops at, and the depth the native would reach is allowed.
+fn Vm.fcall_ok(self) bool
+    nx := self.step_count + 1
+    if nx % DEADLINE_STEPS == 0 or (self.step_limit > 0 and nx > self.step_limit)
+        return false
+    self.call_depth + NATIVE_DEPTH < self.max_depth
+
 ## `Num(n)` for a count, shared when small.
 ## `s.charCodeAt(i)` for the built-in on ASCII text and an index inside
 ## it, without an argument list or the native dispatch; none for any other
@@ -2267,6 +2362,61 @@ fn Vm.int_num(self, n int) Value
     if n >= 0 and n < NUM_CACHE
         return self.bc_nums[n]
     Value.Num(n.to_float())
+
+## JCMP's kind as its comparison op (`cmp_fast`): < > <= >= === !== == !=.
+fn jcmp_op(kind int) int
+    25 + kind
+
+## `a OP b` for OP one of LT GT LE GE EQ NE (and SEQ SNE through JCMP)
+## when it runs no code and converts nothing: 1 true, 0 false, -1 when
+## `binary` must answer. Loose equality (§7.2.14) of null, undefined,
+## strings, booleans and two objects; comparison (§7.2.13) of two strings.
+fn cmp_fast(op int, a Value, b Value) int
+    if op == 29 or op == 30
+        return if strict_eq(a, b) == (op == 29) then 1 else 0
+    if op == 31 or op == 32
+        eq := loose_eq_fast(a, b)
+        if eq < 0
+            return -1
+        return if (eq == 1) == (op == 31) then 1 else 0
+    x := str_of(a) else return -1
+    y := str_of(b) else return -1
+    yes := match op
+        25 => x < y
+        26 => y < x
+        27 => not (y < x)
+        _ => not (x < y)
+    if yes then 1 else 0
+
+## IsLooselyEqual (§7.2.14) when no conversion runs: 1, 0, or -1 for
+## `loose_eq`. `document.all` equals null and undefined (§B.3.6.2).
+fn loose_eq_fast(a Value, b Value) int
+    match a
+        Undef | Null =>
+            match b
+                Undef | Null => 1
+                Bool | Num | Str | Big | Sym => 0
+                Obj(o) => if is_dda(o) then 1 else 0
+        Str(x) =>
+            match b
+                Str(y) => if x == y then 1 else 0
+                Undef | Null => 0
+                Bool | Num | Big | Sym | Obj => -1
+        Bool(x) =>
+            match b
+                Bool(y) => if x == y then 1 else 0
+                Undef | Null => 0
+                Num | Str | Big | Sym | Obj => -1
+        Num =>
+            match b
+                Undef | Null => 0
+                Bool | Num | Str | Big | Sym | Obj => -1
+        Obj(o) =>
+            match b
+                Obj => if strict_eq(a, b) then 1 else 0
+                Undef | Null => if is_dda(o) then 1 else 0
+                Bool | Num | Str | Big | Sym => -1
+        Big | Sym => -1
 
 fn jcmp_text(kind int) str
     match kind
