@@ -83,6 +83,9 @@ pub struct ImportJob
     kind str
     promise ref JsObject
     report bool
+    ## An `import()`: while the document loads, it runs only in a task
+    ## after the `load` event (`import_expr`).
+    dynamic bool = false
 
 pub struct ModState
     mods Map[str, ref ModRec]
@@ -648,6 +651,13 @@ fn Vm.mod_try_job(mut self, job ImportJob) bool
                 ))
                 self.ask_early(u)
         return false
+    ## An `import()` target's fetch ends in a task of its own (HTML §8.1.4.2
+    ## "fetch a single module script" runs in parallel), and `import()`
+    ## does not delay the `load` event (§8.4.1.1): Chromium runs MDN's
+    ## chunks after `load`, which came 1.5 s later in Garlic while they ran
+    ## from a microtask of `index.js` because their sources were at hand.
+    if job.dynamic and ready_state != "complete"
+        return false
     if linked := self.mod_link(job.key)
         linked
     else err
@@ -820,10 +830,25 @@ pub fn Vm.import_expr(mut self, arg syntax.Expr?, opts syntax.Expr?, env ref Env
         kind: job_kind,
         promise: promise,
         report: false,
+        dynamic: true,
     )
     # The module loads and runs in a later job, never inside this call.
     modules.jobs.push(job)
     microtasks.push(closure_native("Module.kick", Undef, [], 0))
+    if ready_state != "complete"
+        ## While the document loads the microtask only asks for what is
+        ## missing (`mod_try_job`); the graph runs in a task, which comes
+        ## after `load`.
+        timer_seq += 1
+        timers.push(Timer(
+            id: timer_seq,
+            due: clock_ms,
+            seq: timer_seq,
+            callback: closure_native("Module.kick", Undef, [], 0),
+            args: [],
+            every: 0.0,
+            level: 0,
+        ))
     Obj(promise)
 
 pub fn Vm.module_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
