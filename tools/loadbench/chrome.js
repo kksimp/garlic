@@ -22,12 +22,13 @@
 // With DETAIL_DIR, NAME.ROUND.requests.json gets every request: start, end, kind, method, url.
 // Recorded network (tools/loadbench.sh --replay): with LOADBENCH_REPLAY=DIR every request is
 // answered from DIR/NAME/net/ (Garlic's GARLIC_RECORD format, images/replay.ail: by the SHA-256
-// of "METHOD URL\nBODY", else of "METHOD URL\n") after LOADBENCH_DELAY ms (0) plus its bytes at
+// of "METHOD URL\nBODY", else of "METHOD URL\n", else the first of the address's shape: `near`,
+// below) after LOADBENCH_DELAY ms (0) plus its bytes at
 // LOADBENCH_MBPS megabits a second (none when 0), as GARLIC_REPLAY_DELAY and GARLIC_REPLAY_MBPS
 // do for Garlic; one never recorded fails as a refused connection, WebSockets and service
 // workers are refused, and the page clock starts at DIR/NAME/clock.txt and Math.random is seeded
 // (Garlic's replay does both), so the page asks for what it asked for when recorded. Each row
-// gets replay: {hits, misses}. With LOADBENCH_RECORD=DIR the answers DIR/NAME/net/ has already
+// gets replay: {hits, misses, near, missed: the first 40 misses}. With LOADBENCH_RECORD=DIR the answers DIR/NAME/net/ has already
 // (Garlic's recording, made first) are given at once, and what it lacks goes to the network
 // and is added (the first answer kept). Both run headless.
 const { chromium } = require('playwright');
@@ -49,20 +50,48 @@ function decoded(body, enc) {
   return out;
 }
 const keyOf = (method, url, body) => crypto.createHash('sha256').update(`${method} ${url}\n${body}`).digest('hex');
-// The recorded answer to a request: {status, headers, body} or {error}, else null.
-function recorded(dir, method, url, post) {
+// The address with each run of ASCII letters and digits that holds a digit made '#' (beacons
+// carry times, random numbers and fresh ids): images/replay.ail's url_shape, the same rule.
+const urlShape = url => url.replace(/[A-Za-z0-9]+/g, run => /[0-9]/.test(run) ? '#' : run);
+// The first recorded request (by file name) of the method and the address's shape, as
+// images/replay.ail's near_key: only when nothing else matched. Per recording, read once.
+const shapes = new Map();
+function nearKey(dir, method, url) {
+  if (!shapes.has(dir)) {
+    const m = new Map();
+    let names = [];
+    try { names = fs.readdirSync(`${dir}/net`).filter(n => n.endsWith('.meta')).sort(); } catch (e) {}
+    for (const n of names) {
+      const head = fs.readFileSync(`${dir}/net/${n}`, 'utf8').split('\n')[0];
+      const at = head.indexOf(' ');
+      if (at < 0) continue;
+      const k = `${head.slice(0, at)} ${urlShape(head.slice(at + 1))}`;
+      if (!m.has(k)) m.set(k, n.slice(0, -5));
+    }
+    shapes.set(dir, m);
+  }
+  return shapes.get(dir).get(`${method} ${urlShape(url)}`) || null;
+}
+// The recorded answer to a request: {status, headers, body} or {error}, else null; by shape
+// (`near`) only when replaying, so a recording still keeps what it lacks.
+function recorded(dir, method, url, post, byShape) {
   // The site's own address may be recorded with or without the slash of an empty path.
   const alt = /^https?:\/\/[^/]+\/$/.test(url) ? url.slice(0, -1) : url;
   let key = keyOf(method, url, post || '');
   if (!fs.existsSync(`${dir}/net/${key}.meta`)) key = keyOf(method, url, '');
   if (!fs.existsSync(`${dir}/net/${key}.meta`)) key = keyOf(method, alt, '');
+  let near = false;
+  if (byShape && !fs.existsSync(`${dir}/net/${key}.meta`)) {
+    const k = nearKey(dir, method, url);
+    if (k) { key = k; near = true; }
+  }
   let meta;
   try { meta = fs.readFileSync(`${dir}/net/${key}.meta`, 'utf8'); } catch (e) { return null; }
   const headers = {};
   let status = 0, enc = '';
   for (const line of meta.split('\n')) {
     if (line.startsWith('status ')) status = +line.slice(7);
-    else if (line.startsWith('error ')) return { error: line.slice(6) };
+    else if (line.startsWith('error ')) return { error: line.slice(6), near };
     else if (line.startsWith('h ')) {
       const at = line.indexOf(': ', 2);
       if (at < 0) continue;
@@ -76,7 +105,7 @@ function recorded(dir, method, url, post) {
   }
   let body = Buffer.alloc(0);
   try { body = fs.readFileSync(`${dir}/net/${key}.body`); } catch (e) {}
-  return { status, headers, body: enc ? decoded(body, enc) : body, sent: body.length };
+  return { status, headers, body: enc ? decoded(body, enc) : body, sent: body.length, near };
 }
 // Keeps what Chromium got for a request the recording lacked, under both keys, unless kept.
 async function keep(dir, req, resp) {
@@ -144,13 +173,16 @@ const fixedClock = t0 => `(() => {
         await ctx.routeWebSocket(/.*/, ws => ws.close());
         await ctx.route('**/*', async route => {
           const q = route.request();
-          const got = recorded(recDir, q.method(), q.url(), q.postData());
+          const got = recorded(recDir, q.method(), q.url(), q.postData(), !!replayDir);
           if (!got) {
             stats.misses++;
+            // The first misses by name, to see what the recording lacks.
+            if ((stats.missed = stats.missed || []).length < 40) stats.missed.push(`${q.method()} ${q.url().slice(0, 200)}`);
             if (replayDir) return route.abort('connectionrefused');
             return route.continue();
           }
           stats.hits++;
+          if (got.near) stats.near = (stats.near || 0) + 1;
           if (replayDir) {
             // The bytes as recorded, as Garlic's replay counts them.
             const wait = delay + (mbps > 0 && got.sent ? Math.floor(got.sent / (mbps * 125)) : 0);

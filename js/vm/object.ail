@@ -105,9 +105,44 @@ pub fn dense_elems(o ref JsObject) List[Value]
         out.push(unhole(o.elems[i]))
     out
 
+## Items 0 to `length` of an array-like (§7.3.18 CreateListFromArrayLike).
+fn Vm.array_like_items(mut self, v Value) List[Value] ! Thrown
+    n := as_index(to_number(self.get(v, "length")?)?) else 0
+    mut out := List[Value]()
+    for i in 0..n
+        out.push(self.get(v, "{i}")?)
+    out
+
 ## The built-in prototype for `name` ("Object", "Array", ...).
 pub fn Vm.proto_of(self, name str) Value
     protos.get(name) else Null
+
+## The class of an `arguments` object whose `length` no longer follows its
+## elements: a write of `length`, a new index past it, or `length` deleted.
+## Its `length` and indexes are then ordinary properties (§10.4.4.6
+## CreateUnmappedArgumentsObject: `length` is a data property of its own).
+pub ARGS_PLAIN := "PlainArguments"
+
+## Whether writing `key` would part an `arguments` object's `length` from
+## its elements.
+fn args_break(o ref JsObject, key str) bool
+    if key == "length"
+        return true
+    if not starts_with_digit(key)
+        return false
+    i := index_of_key(key) else return false
+    i >= o.elems.len()
+
+## Makes `o`'s elements and `length` ordinary properties (`ARGS_PLAIN`).
+fn Vm.plain_arguments(mut self, o ref JsObject)
+    n := o.elems.len()
+    for i in 0..n
+        if not is_holey(o) or not is_hole(o.elems[i])
+            o.props.put("{i}", data(o.elems[i]), self.root_shape)
+    o.props.put("length", hidden(Num(n.to_float())), self.root_shape)
+    o.elems = []
+    set_holey(o, false)
+    o.class = ARGS_PLAIN
 
 fn is_array_like(o ref JsObject) bool
     o.class == "Array" or o.class == "Arguments"
@@ -364,6 +399,8 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
         and dom.len() > 0
         and is_event_handler_name(key)
         handler_set(if o.class == "Node" then (node_id(Obj(o)) else -1) else -1, key)
+    if o.class == "Arguments" and args_break(o, key)
+        self.plain_arguments(o)
     if is_array_like(o)
         if i := index_of_key(key)
             if i >= MAX_DENSE
@@ -399,6 +436,8 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
 pub fn Vm.define(mut self, o ref JsObject, key str, p Prop) ! Thrown
     if o.lazy_proto
         self.made_prototype(o)
+    if o.class == "Arguments" and args_break(o, key)
+        self.plain_arguments(o)
     if is_array_like(o) and not p.accessor
         if index_of_key(key) != none or key == "length"
             self.set_own(o, key, p.value)?
@@ -427,6 +466,8 @@ pub fn Vm.delete(mut self, o ref JsObject, key str) bool
         self.made_prototype(o)
     if is_frozen(o)
         return false
+    if o.class == "Arguments" and key == "length"
+        self.plain_arguments(o)
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
@@ -578,6 +619,8 @@ pub fn Vm.iterate(mut self, v Value) List[Value] ! Thrown
         Obj(o) =>
             if is_array_like(o)
                 return dense_elems(o)
+            if o.class == ARGS_PLAIN
+                return self.array_like_items(v)
             if o.class == "Set"
                 return o.elems
             if o.class == "Map"
@@ -588,14 +631,9 @@ pub fn Vm.iterate(mut self, v Value) List[Value] ! Thrown
                 return o.elems[i.min(o.elems.len())..]
             if items := drain_iterator(v)?
                 return items
-            len := self.get(v, "length")?
-            if len == Undef
+            if self.get(v, "length")? == Undef
                 return type_error("{self.describe(v)} is not iterable")
-            n := as_index(to_number(len)?) else 0
-            mut out := List[Value]()
-            for i in 0..n
-                out.push(self.get(v, "{i}")?)
-            out
+            self.array_like_items(v)
         Undef | Null | Bool | Num => type_error("{self.describe(v)} is not iterable")
 
 ## A short description of a value for error messages.
