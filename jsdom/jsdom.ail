@@ -93,6 +93,12 @@ pub struct Session
     ## to the page's requests (`Vm.net_hold`), 0 when they did not: the
     ## answers' turns run the timers on to it.
     waited float
+    ## The nodes the replayed changes touched since `take_touched`
+    ## (`touched_node`), when `track_touched` asked for them; `touched_all`
+    ## when there were too many to keep.
+    track bool = false
+    touched Set[int] = Set[int]()
+    touched_all bool = false
 
 ## `Session.phase`: the parser's scripts; the held-back (`defer`, module)
 ## scripts; the load's timers; done.
@@ -346,7 +352,21 @@ fn Session.collect(mut self, mut d html.Doc) Outcome
     )
     self.console = self.machine.console_out.len()
     self.machine.canvas_flush()
-    out.changes = replay(mut d, self.machine.mutations[self.changes..])
+    log := self.machine.mutations[self.changes..]
+    if self.track and not self.touched_all
+        for m in log
+            t := touched_node(d, m)
+            if t >= 0
+                self.touched.add(t)
+            apply(mut d, m)
+        if self.touched.len() > MAX_TOUCHED
+            self.touched_all = true
+            self.touched = Set[int]()
+        out.changes = log.len()
+    else
+        if self.track and log.len() > 0
+            self.touched_all = true
+        out.changes = replay(mut d, log)
     self.changes = self.machine.mutations.len()
     d.focused = self.machine.active
     for r in self.machine.host_requests[self.requests..]
@@ -885,31 +905,66 @@ impl vm.HtmlParser for PageParser
 ## Apply the engine's log to `d`; new nodes get the same ids in both trees.
 pub fn replay(mut d html.Doc, log List[vm.Mutation]) int
     for m in log
-        match m.op
-            "create" => d.create(m.name)
-            "create_text" => d.create_text(m.value)
-            "create_comment" => d.create_comment(m.value)
-            "append" => d.append(m.parent, m.node)
-            "insert_before" => d.insert_before(m.parent, m.node, m.before)
-            "detach" => d.detach(m.node)
-            "attach_shadow" => d.attach_shadow(m.parent, m.node)
-            "define" => d.defined.add(m.name)
-            "set_text" => d.set_text(m.node, m.value)
-            "set_attr" => d.set_attr(m.node, m.name, m.value)
-            "remove_attr" => d.remove_attr(m.node, m.name)
-            "adopt_sheets" =>
-                d.set_attr(m.node, "data-garlic-adopted-key", m.name)
-                d.set_attr(m.node, "data-garlic-adopted", m.value)
-            "set_value" =>
-                if m.name == "checked"
-                    if m.value == "on"
-                        d.set_attr(m.node, "checked", "")
-                    else
-                        d.remove_attr(m.node, "checked")
-                else
-                    d.set_attr(m.node, "value", m.value)
-            _ => d.mark(m.node)
+        apply(mut d, m)
     log.len()
+
+## The most nodes `Session.take_touched` keeps; more say "all".
+MAX_TOUCHED := 4096
+
+## The node of `d` that change `m` (not yet applied) shows on: the element
+## or text node it changes, the node it inserts, the parent it takes a node
+## out of; -1 for a node made and not yet placed.
+pub fn touched_node(d html.Doc, m vm.Mutation) int
+    match m.op
+        "create" | "create_text" | "create_comment" | "define" => -1
+        "append" | "insert_before" => m.node
+        "attach_shadow" => m.parent
+        "detach" =>
+            if m.node >= 0 and m.node < d.nodes.len()
+                d.nodes[m.node].parent
+            else
+                -1
+        _ => m.node
+
+## Tells the session to keep the nodes its changes touch (`take_touched`).
+pub fn Session.track_touched(mut self)
+    self.track = true
+
+## The nodes the changes replayed since the last call touched
+## (`touched_node`), and whether there were too many to list (then the
+## list is empty and every node counts as touched).
+pub fn Session.take_touched(mut self)(List[int], bool)
+    all := self.touched_all
+    got := self.touched.to_list()
+    self.touched = Set[int]()
+    self.touched_all = false
+    (got, all)
+
+fn apply(mut d html.Doc, m vm.Mutation)
+    match m.op
+        "create" => d.create(m.name)
+        "create_text" => d.create_text(m.value)
+        "create_comment" => d.create_comment(m.value)
+        "append" => d.append(m.parent, m.node)
+        "insert_before" => d.insert_before(m.parent, m.node, m.before)
+        "detach" => d.detach(m.node)
+        "attach_shadow" => d.attach_shadow(m.parent, m.node)
+        "define" => d.defined.add(m.name)
+        "set_text" => d.set_text(m.node, m.value)
+        "set_attr" => d.set_attr(m.node, m.name, m.value)
+        "remove_attr" => d.remove_attr(m.node, m.name)
+        "adopt_sheets" =>
+            d.set_attr(m.node, "data-garlic-adopted-key", m.name)
+            d.set_attr(m.node, "data-garlic-adopted", m.value)
+        "set_value" =>
+            if m.name == "checked"
+                if m.value == "on"
+                    d.set_attr(m.node, "checked", "")
+                else
+                    d.remove_attr(m.node, "checked")
+            else
+                d.set_attr(m.node, "value", m.value)
+        _ => d.mark(m.node)
 
 # ---- Tests -----------------------------------------------------------------
 
