@@ -89,6 +89,10 @@ pub struct Session
     budget float
     until float
     tasks int
+    ## The load's timer goal when its timers stopped to wait for answers
+    ## to the page's requests (`Vm.net_hold`), 0 when they did not: the
+    ## answers' turns run the timers on to it.
+    waited float
 
 ## `Session.phase`: the parser's scripts; the held-back (`defer`, module)
 ## scripts; the load's timers; done.
@@ -209,6 +213,7 @@ pub fn begin(
         budget: budget_ms,
         until: 0.0,
         tasks: 0,
+        waited: 0.0,
     )
 
 ## Whether the page's load (`begin`) still has pieces to run.
@@ -269,10 +274,13 @@ fn Session.load_piece(mut self)
         self.cursor += 1
         self.machine.load_deferred(h)
         return
-    if self.tasks >= LOAD_TASKS or not self.machine.timer_due(self.until)
+    to := self.machine.net_hold(self.until)
+    if self.tasks >= LOAD_TASKS or not self.machine.timer_due(to)
+        if to < self.until and self.tasks < LOAD_TASKS and self.machine.timer_due(self.until)
+            self.waited = self.until
         self.phase = PHASE_DONE
         return
-    self.machine.run_event_loop(self.until, 1)
+    self.machine.run_event_loop(to, 1)
     self.tasks += 1
 
 ## Adds what a later call reported to `self`, as one call reporting both
@@ -410,15 +418,26 @@ pub fn Session.workers_poll(mut self, mut d html.Doc, budget_ms float) Outcome
 ## callbacks run, then timers and microtasks that became due.
 pub fn Session.reply(mut self, mut d html.Doc, id int, json str, budget_ms float) Outcome
     self.machine.net_deliver(id, json)
-    self.machine.run_event_loop(self.machine.clock_ms + budget_ms, 10000)
+    self.answered_timers(budget_ms)
     self.collect(mut d)
+
+## The timers after an answer: those due within `budget_ms`, or, when the
+## load's stopped to wait for answers, on to the load's goal; none due
+## after the next request still waiting may answer (`Vm.net_hold`).
+fn Session.answered_timers(mut self, budget_ms float)
+    mut to := self.machine.clock_ms + budget_ms
+    if self.waited > to
+        to = self.waited
+    self.machine.run_event_loop(self.machine.net_hold(to), 10000)
+    if self.machine.net_sent.len() == 0
+        self.waited = 0.0
 
 ## The browser's answer for module `url` (see `Outcome.mods`): its source
 ## `text`, or `ok` false when it could not be fetched. The imports waiting
 ## for it go on, then timers and microtasks that became due.
 pub fn Session.module(mut self, mut d html.Doc, url str, text str, ok bool, budget_ms float) Outcome
     self.machine.module_arrived(url, text, ok)
-    self.machine.run_event_loop(self.machine.clock_ms + budget_ms, 10000)
+    self.answered_timers(budget_ms)
     self.collect(mut d)
 
 ## The browser's answer for classic script `url` that element `node` asked
@@ -445,7 +464,7 @@ pub fn Session.script(
             self.machine.run_microtasks()
     if node >= 0 and node < self.machine.dom.len()
         self.fire_plain(node, if ok then "load" else "error")
-    self.machine.run_event_loop(self.machine.clock_ms + budget_ms, 10000)
+    self.answered_timers(budget_ms)
     self.collect(mut d)
 
 ## Fires a `type_name` event that does not bubble at node `id`, as a
@@ -1167,3 +1186,24 @@ fn ascii_of(s str) List[int]
     assert_eq(first.console, ["ro 1280"])
     s.0.measure([[sec.to_float(), 0.0, 0.0, 1280.0, 42.0]], 0.0)
     assert_eq(s.0.idle(mut d, 100.0).console, List[str]())
+
+## The load's timers wait for the answers to the page's requests: a
+## timeout set after a request fires after its answer, as a browser's
+## network answers before a 15 s timer, and the timers the wait held back
+## run once the answer came.
+@test fn timers_wait_for_the_answers_to_the_pages_requests()
+    page := [
+        "<script>",
+        "const t0 = Date.now();",
+        "fetch('/data').then(r => r.text()).then(t => console.log('answer', t, Date.now() - t0 < 1000));",
+        "setTimeout(() => console.log('timer 50'), 50);",
+        "setTimeout(() => console.log('timer 15000'), 15000);",
+        "</script>",
+    ].join("")
+    mut d := html.parse(page)
+    mut s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 30000.0, 0, no_pool())
+    assert_eq(s.1.console, ["timer 50"])
+    assert_eq(s.1.asks.len(), 1)
+    json := "\{\"status\":200,\"statusText\":\"OK\",\"headers\":\{},\"url\":\"https://example.test/data\",\"body\":\"hi\"}"
+    out := s.0.reply(mut d, s.1.asks[0].id, json, 1000.0)
+    assert_eq(out.console, ["answer hi true", "timer 15000"])
