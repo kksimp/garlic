@@ -19,6 +19,9 @@ use draw
 use page
 use images
 use fonts
+use std.env
+use std.io
+use std.time
 
 ## The screen rectangle of a link, in page pixels.
 pub struct Hit
@@ -59,6 +62,11 @@ pub struct Scene
     ## Background pictures the layout would draw once their size is known
     ## (not in `sizes` yet), by address: fetch them and lay out again.
     pub wants List[str]
+    ## Selector cascades worked out (`Cascades.calls`), and the blocks the
+    ## layout replayed and kept for the next (`Ctx.seg_replay`).
+    pub calls int = 0
+    pub reused int = 0
+    pub kept int = 0
     ## Whether the layout stopped below `layout_cut`'s line: the page as far
     ## as the window and a little more, for a first frame.
     pub cut bool = false
@@ -2543,8 +2551,6 @@ struct Layer
 struct Ctx
     d html.Doc
     svgs Map[str, images.Bitmap]
-    ## This layout's inline SVG pictures by `svg_print` (`Memo.svg_bits`).
-    svg_kept Map[str, images.Bitmap]
     ## Background pictures whose size is not known yet (`Scene.wants`).
     wants List[str]
     ## Shared with the caller (`layout_shared`): a sheet stored by value
@@ -2730,6 +2736,24 @@ struct Ctx
     key_text str = "-1.0|0||"
     styled_parent List[St] = []
     styled_out List[St] = []
+    ## Incremental relayout (`Ctx.seg_replay`): whether blocks are kept and
+    ## replayed, each node's `lay_prints` number, the document's own
+    ## (`seg_doc`), how many picture sizes were read and measured widths
+    ## missed, the runs estimated, and the blocks replayed and kept.
+    segs_on bool = false
+    lps List[int] = []
+    seg_doc int = 0
+    pic_reads int = 0
+    meas_misses int = 0
+    ests List[Probe] = []
+    segs_used int = 0
+    segs_made int = 0
+    oof_kids int = 0
+    ## `GARLIC_SEGWHY` is set: say why each block was laid out afresh.
+    seg_debug bool = false
+    ## The keys of `spaced_w` in the order they were set, for `seg_capture`.
+    spaced_log List[int] = []
+    sub_prints Map[int, int] = {}
 
 CONTROLS := {"button", "input", "select", "textarea"}
 
@@ -2949,7 +2973,17 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
     if bordered
         css.compose_borders(mut out)
     self.memo.styles[id] = out
+    self.memo.style_hs[id] = map_print(out)
     out
+
+## A number for style map `m`, its entries in order, with its low bit set
+## when it is `display: none` (`Ctx.sub_print`).
+fn map_print(m Map[str, str]) int
+    mut h := 0
+    for k in m.keys()
+        h = fold(fold(h, k), m[k])
+    none_bit := if (m.get("display") else "").trim() == "none" then 1 else 0
+    (h & -2) | none_bit
 
 ## `v` with each `env(name, fallback)` replaced (CSS Environment Variables
 ## 1 §3): a window with no notch or bars has every `safe-area-inset-*` and
@@ -3743,6 +3777,11 @@ fn Ctx.tw(mut self, text str, size float, bold bool, italic bool, font str) floa
     key := self.key_of(text, size, bold, italic, font)
     if w := self.meas.get(key)
         return w
+    if self.segs_on
+        ## A block kept with this run is laid out again once it is measured.
+        self.meas_misses += 1
+        if text != ""
+            self.ests.push(Probe(text, size, bold, italic, font))
     if w := self.widths.get(key)
         return w
     if text != "" and not self.probed.contains(key)
@@ -4355,6 +4394,7 @@ fn Ctx.emit_line(
                     ))
                     if a.st.ls != 0.0 or a.st.wsp != 0.0
                         self.spaced_w[self.ops.len() - 1] = (cx, text.trim_end(), ink_w)
+                        self.spaced_log.push(self.ops.len() - 1)
                 if a.st.href != ""
                     self.hits.push(Hit(
                         x: cx,
@@ -4614,6 +4654,7 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
     pic_attr := if tag
         == "canvas" then "data-garlic-pixels" else (if video then "poster" else "src")
     mut src_q := self.d.attr(id, pic_attr)
+    self.pic_reads += 1
     if pic_attr == "src"
         src_q = images.fitted_source(self.d, id, self.url, self.pics)
     if src_q == none and not video
@@ -4822,6 +4863,7 @@ fn Ctx.background_pics(
 ) List[draw.Op]
     at := if raw.starts_with("data:") then raw else page.resolve(self.url, raw)
     src := if ink >= 0 then images.mask_key(at, ink) else at
+    self.pic_reads += 1
     nat := self.pics.get(at) else
         if self.wants.len() < MAX_WANTS and not self.wants.contains(at)
             self.wants.push(at)
@@ -5253,13 +5295,11 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
         w = 0.0
         h = 0.0
     key := "svg:{id}:{w.round().to_int()}x{h.round().to_int()}:{st.color.to_hex()}"
-    mut pk := ""
-    if not self.svgs.contains(key)
-        pk = self.svg_print(id, key)
-        if pk != ""
-            if bm := self.memo.svg_bits.get(pk)
-                self.svgs[key] = bm
-                self.svg_kept[pk] = bm
+    ## Drawn again only when its subtree or styles changed.
+    pr := if self.segs_on and self.self_contained(id) then self.sub_print(id) else 0
+    if pr != 0 and not self.svgs.contains(key) and (self.memo.svg_ps.get(key) else 0) == pr
+        if kept := self.memo.svg_bms.get(key)
+            self.svgs[key] = kept
     if not self.svgs.contains(key)
         bm := images.svg_render_styled(
             self.d,
@@ -5275,8 +5315,9 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
                 return atom_of(IMAGE, "", w, h, st)
             return none
         self.svgs[key] = bm
-        if pk != ""
-            self.svg_kept[pk] = bm
+        if pr != 0
+            self.memo.svg_bms[key] = bm
+            self.memo.svg_ps[key] = pr
     mut a := atom_of(IMAGE, "", w, h, st)
     a.src = key
     a.inner = ref Inner(ops: self.svg_texts(id, w, h, st), hits: [], boxes: [])
@@ -5291,32 +5332,6 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
     a.w = w + sane(bx.ml + bx.bl + bx.pl + bx.mr + bx.br + bx.pr)
     a.h = h + a.oy + sane(bx.mb + bx.bb + bx.pb)
     a
-
-## What inline `<svg>` `id`'s picture `key` (its size and ink) is drawn
-## from, for `Memo.svg_bits`: the `prints` numbers of its subtree, which
-## are unchanged with its ancestors, attributes and elements, and so its
-## cascaded values (kept by the same rule as `Memo.styles`); with `:has()`
-## its parent's whole subtree too. "" when the layout keeps no numbers.
-fn Ctx.svg_print(self, id int, key str) str
-    ## By index: the numbers are a list the page's length, and naming it
-    ## would copy it at every picture.
-    n := self.memo.fps.len()
-    if self.memo.key == "" or id >= n or self.memo.fps[id] == 0
-        return ""
-    mut h := self.memo.fps[id]
-    mut stack := [id]
-    while stack.len() > 0
-        p := stack.pop() else break
-        kids := self.d.nodes[p].children.len()
-        for j in 0..kids
-            c := self.d.nodes[p].children[j]
-            if c >= 0 and c < n
-                h = h.wrapping_mul(1099511628211) ^ self.memo.fps[c]
-                stack.push(c)
-    up := self.d.nodes[id].parent
-    if up >= 0 and up < self.memo.subs.len()
-        h = h.wrapping_mul(1099511628211) ^ self.memo.subs[up]
-    "{key}:{h}"
 
 ## The `<text>` elements of inline `<svg>` `id`, drawn `w` by `h`, as text
 ## operations from its top left (SVG 2 §11.4): each at its `x` and
@@ -5483,7 +5498,7 @@ fn Ctx.inline(mut self, id int, parent St, avail float)
                     ast.lh_px = 0.0
                     ast.lh_zero = false
                 self.add_text(alt, ast)
-            elif images.fitted_source(self.d, id, self.url, self.pics) != none
+            elif self.picture_known(id)
                 ## A picture not (yet) known with no text for it is an empty
                 ## box on its line, which still has its strut (HTML §15.4.1).
                 self.atoms.xs.push(atom_of(IMAGE, "", 0.0, 0.0, st))
@@ -5808,6 +5823,7 @@ fn Ctx.gen_fill(mut self, id int, which int) int
             if v != INVALID_VAR
                 pcs[k] = v
     self.memo.gens[key] = pcs
+    self.memo.gen_hs[key] = map_print(pcs)
     key
 
 ## The flex item a container `id`'s `::before` (`which` 0) or `::after` (1)
@@ -6044,13 +6060,23 @@ fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     bx := box_of(tag, cs, st, avail, self.memo.parses)
     mut wide := 0.0
     if bw := bx.width
-        wide = fmax(bw, bx.min_width else 0.0) + bx.ml + bx.mr
+        wide = fmin(fmax(bw, bx.min_width else 0.0) + bx.ml + bx.mr, avail)
     else
         wide = fmax(
             self.max_content(id, parent) + bx.pr + bx.br,
             (bx.min_width else 0.0) + bx.ml,
         ) + bx.mr
-    wide = fmin(wide, avail)
+        if wide > avail
+            ## Shrink-to-fit is at least the min-content width (CSS 2.1
+            ## §10.3.9): a `nowrap` button in a narrow column overflows it
+            ## whole, its right padding and border with it, rather than
+            ## clipping its text (Stack Overflow's "Ask Question").
+            mut least := self.min_content(id, parent) + bx.pr + bx.br + bx.mr
+            ## Its `max-width` still caps it (DuckDuckGo's `max-width:
+            ## 100%` titles end in an ellipsis inside the column).
+            if m := bx.max_width
+                least = fmin(least, m + bx.ml + bx.mr)
+            wide = fmin(wide, fmax(avail, least))
     o0 := self.ops.len()
     b0 := self.boxes.len()
     h0 := self.hits.len()
@@ -6310,6 +6336,12 @@ fn lowered(op draw.Op, dy float) draw.Op
         Pic(x, y, w, h, src) => draw.Op.Pic(x, y: y + dy, w, h, src)
         Clip(x, y, w, h) => draw.Op.Clip(x, y: y + dy, w, h)
         Unclip => draw.Op.Unclip
+
+## Whether `<img>` `id` has a source to draw, as `images.fitted_source`
+## picks it with the sizes known (a read of them, `pic_reads`).
+fn Ctx.picture_known(mut self, id int) bool
+    self.pic_reads += 1
+    images.fitted_source(self.d, id, self.url, self.pics) != none
 
 ## Operation `op` moved right by `dx` and down by `dy`.
 fn moved(op draw.Op, dx float, dy float) draw.Op
@@ -6711,6 +6743,9 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
         ## anchored by `bottom` does.
         top_pc := (cs.get("top") else "").contains("%") and not pos.starts_with("f")
         fixed := pos == "fixed"
+        ## Placed against its containing block or the window, perhaps again
+        ## by a late pass from outside the block it is in (`seg_capture`).
+        self.oof_kids += 1
         ## A fixed box's containing block is the viewport, known from the
         ## start: it is laid out in the first pass, a `bottom` against the
         ## window's height (CSS 2.1 §10.1).
@@ -7083,8 +7118,19 @@ fn Ctx.intrinsic(mut self, id int, st St) float
     self.tw(html.collapse(text), st.size, st.bold, st.italic, font_of(st))
 
 ## Lays out block `id` inside a column from `x`, `w` wide, with the
-## parent's text style `parent`.
+## parent's text style `parent`: again from what the last layout kept of
+## it when nothing it reads changed (`Ctx.seg_replay`), else afresh, kept
+## for the next layout when it can be (`seg_ok`).
 fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
+    if not self.seg_ok(id, w0)
+        self.block_laid(id, parent, x0, w0)
+        return
+    if self.seg_replay(id, parent, x0, w0)
+        return
+    self.seg_capture(id, parent, x0, w0)
+
+## `block`, laid out afresh.
+fn Ctx.block_laid(mut self, id int, parent St, x0 float, w0 float)
     forced := self.force_h
     self.force_h = -1.0
     forced_w := self.force_w
@@ -7899,6 +7945,452 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
     sc := scale_of(cs.get("transform") else "")
     if positioned or tf.4 or sc.0 != 1.0 or sc.1 != 1.0
         self.placed(id, cs, bx, tf, left, top, border_w, o_box, h_box, b_box, measuring)
+
+# ---- Incremental relayout ------------------------------------------------------
+#
+# A window lays a page out many times while it loads (scripts, pictures,
+# measured text): 15 to 22 times on YouTube and BBC News. Most blocks are
+# the same each time. A block that `seg_ok` allows is kept as it was laid
+# out (`Seg`: its operations, links, element boxes, floats, and what it left
+# of the flow), and the next layout replays it, moved down to where it now
+# starts, when nothing it read has changed: its subtree (`lay_prints`), the
+# state of the flow where it starts, the pictures' sizes when it drew one,
+# the measured text widths when it estimated one (Chromium's NeedsLayout
+# bits, found by comparing instead of marking). `GARLIC_RELAYOUT=check`
+# lays every page out both ways and reports a difference; `off` lays every
+# block afresh.
+
+## What a layout kept of block `node` (`Ctx.seg_capture`).
+struct Seg
+    node int
+    ## The block's `lay_prints` number and the document's (`Ctx.seg_doc`).
+    lp int
+    doc int
+    ## The flow where it started; what it kept is where it was laid out,
+    ## its operations' indexes (`Box.at`, `spaced_at`) from 0.
+    x0 float
+    w0 float
+    parent St
+    strut St
+    y0 float
+    pend float
+    adjoining bool
+    ## `first_y` (-1: none); only whether it is set counts.
+    first float
+    cb_h float
+    force_h float
+    force_w float
+    item bool
+    col_x float
+    col_w float
+    flex_row bool
+    rtl bool
+    ## What it left: where the flow ends and its state.
+    y_out float
+    pend_out float
+    adjoining_out bool
+    first_out float
+    first_base float
+    last_base float
+    reach float
+    indent float
+    ops List[draw.Op]
+    svg_keys List[str]
+    svgs List[images.Bitmap]
+    hits List[Hit]
+    boxes List[Box]
+    floats List[Float]
+    wants List[str]
+    ## The text runs it estimated (`Ctx.tw`), asked of the host again.
+    ests List[Probe]
+    spaced_at List[int]
+    spaced List[(float, str, float)]
+    ## Whether it read a picture's size, or a measured width that was not
+    ## there, and how many there were then.
+    pics bool
+    sizes_n int
+    meas bool
+    meas_n int
+
+## The displays of the blocks `seg_ok` allows ("": the caller found a block).
+SEG_DISPLAYS := {"", "block", "flow-root", "flex", "grid"}
+
+## Tags `block` always lays out afresh: the root, pictures, tables, form
+## controls, list items (their markers count), and `hr`.
+SEG_NEVER := {
+    "html",
+    "body",
+    "svg",
+    "img",
+    "canvas",
+    "video",
+    "table",
+    "hr",
+    "input",
+    "select",
+    "textarea",
+    "button",
+    "li",
+    "iframe",
+}
+
+## Whether block `id`, `w0` wide, may be kept and replayed: a block in the
+## normal flow with no float around it, nothing pending on the line, out of
+## any measure, and in place (not positioned, floated, transformed, or a
+## flex or grid item), so what it lays out moves with where it starts and
+## nothing else.
+fn Ctx.seg_ok(mut self, id int, w0 float) bool
+    r := self.seg_why(id, w0)
+    if self.seg_debug
+        io.eprint("segwhy {r}")
+    r == ""
+
+fn Ctx.seg_why(mut self, id int, w0 float) str
+    if not self.segs_on
+        return "off"
+    if self.cut >= 0.0 or self.measures > 0 or self.measuring > 0
+        return "measure"
+    if self.measured >= 0 or w0 >= SHRINK_W or w0 < 1.0
+        return "measured"
+    if self.abs_cb_h >= 0.0 or self.clear_y >= 0.0
+        return "forced"
+    if self.bare or self.clamp > 0 or self.indent != 0.0 or self.marker != ""
+        return "bare"
+    if self.atoms.xs.len() > 0
+        return "atoms"
+    if self.floats.len() > 0
+        return "floats"
+    if self.deferred.len() > 0
+        return "deferred"
+    if id < 0 or id >= self.lps.len() or self.d.nodes[id].kind != Element
+        return "kind"
+    if SEG_NEVER.contains(self.d.nodes[id].tag)
+        return "tag"
+    cs := self.element_style(id)
+    display := (cs.get("display") else "").trim()
+    if not SEG_DISPLAYS.contains(display)
+        return "display {display}"
+    pos := (cs.get("position") else "").trim()
+    if pos != "" and pos != "static"
+        return "pos"
+    fl := (cs.get("float") else "").trim()
+    if fl != "" and fl != "none"
+        return "float"
+    tv := (cs.get("transform") else "").trim()
+    if tv != "" and tv != "none"
+        return "transform"
+    if column_count(cs) > 1
+        return "cols"
+    ""
+
+## `GARLIC_SEGWHY`: why a kept block was laid out afresh.
+fn Ctx.seg_miss(mut self, why str)
+    if self.seg_debug
+        io.eprint("segmiss {why}")
+
+## Node `id`'s `lay_prints` number folded with the resolved styles and
+## `::before` and `::after` values of each element in its subtree that
+## shows (not under `display: none`): an equal number means the subtree
+## lays out the same from the same start.
+fn Ctx.sub_print(mut self, id int) int
+    if v := self.sub_prints.get(id)
+        return v
+    mut h := self.lps[id]
+    mut shows := true
+    if self.d.nodes[id].kind == Element and self.d.nodes[id].tag != "#document"
+        if not self.memo.style_hs.contains(id)
+            _ := self.element_style(id)
+        sp := self.memo.style_hs.get(id) else 0
+        h = h.wrapping_mul(31) ^ sp
+        shows = (sp & 1) == 0
+        for which in 0..2
+            g := self.gen_fill(id, which)
+            if g >= 0
+                h = h.wrapping_mul(31) ^ (self.memo.gen_hs.get(g) else (which + 1))
+    if shows
+        for j in 0..self.d.nodes[id].children.len()
+            c := self.d.nodes[id].children[j]
+            if c >= 0 and c < self.lps.len()
+                h = h.wrapping_mul(1099511628211) ^ self.sub_print(c)
+        sh := self.d.nodes[id].shadow
+        if sh >= 0 and sh < self.lps.len()
+            h = h.wrapping_mul(1099511628211) ^ self.sub_print(sh) ^ 7
+    self.sub_prints[id] = h
+    h
+
+## Whether element `id`'s subtree draws only from itself: no `<use>`,
+## `<image>` or `<foreignObject>`, and no `url()` in an attribute or a
+## style, which could reach an element elsewhere in the document.
+fn Ctx.self_contained(mut self, id int) bool
+    mut stack := [id]
+    while stack.len() > 0
+        n := stack.pop() else break
+        if self.d.nodes[n].kind != Element
+            continue
+        tag := self.d.nodes[n].tag
+        if tag == "use" or tag == "image" or tag == "foreignObject"
+            return false
+        for a in self.d.nodes[n].attrs
+            if a.value.contains("url(")
+                return false
+        cs := self.element_style(n)
+        for k in cs.keys()
+            if cs[k].contains("url(")
+                return false
+        for c in self.d.nodes[n].children
+            stack.push(c)
+    true
+
+## Why kept block `at` cannot stand for block `id` laid out now from
+## `x0`, `w0` wide in style `parent` ("" when it can): its subtree, the
+## flow where it starts, or what it read, has changed.
+fn Ctx.seg_fits(mut self, at int, id int, parent St, x0 float, w0 float) str
+    m := self.memo
+    if m.segs[at].lp != self.sub_print(id)
+        return "subtree"
+    if m.segs[at].doc != self.seg_doc
+        return "document"
+    if m.segs[at].x0 != x0 or m.segs[at].w0 != w0 or m.segs[at].pend != self.pend
+        return "column"
+    if m.segs[at].adjoining != self.adjoining or m.segs[at].rtl != self.rtl
+        return "flow"
+    if m.segs[at].cb_h != self.cb_h
+        or m.segs[at].col_x != self.col_x
+        or m.segs[at].col_w != self.col_w
+        return "containing block"
+    if m.segs[at].force_h != self.force_h or m.segs[at].force_w != self.force_w
+        return "forced size"
+    if m.segs[at].item != self.in_flex_or_grid(id) or m.segs[at].flex_row != self.flex_row
+        return "item"
+    ## Only whether a margin has settled yet in the unboxed block around
+    ## counts: a settle inside sets `first_y` then (`Ctx.settle`).
+    if (m.segs[at].first < 0.0) != (self.first_y < 0.0)
+        return "margin"
+    ## Moved by whole pixels only, so what was rounded rounds the same.
+    moved_by := self.y - m.segs[at].y0
+    if moved_by != moved_by.round()
+        return "fraction"
+    if m.segs[at].pics and m.segs[at].sizes_n != self.pics.len()
+        return "pictures"
+    if m.segs[at].meas and m.segs[at].meas_n != self.meas.len()
+        ## Laid out afresh only when the host has measured a run it
+        ## estimated since.
+        for k in 0..m.segs[at].ests.len()
+            if self.meas.contains(self.key_of(
+                m.segs[at].ests[k].text,
+                m.segs[at].ests[k].size,
+                m.segs[at].ests[k].bold,
+                m.segs[at].ests[k].italic,
+                m.segs[at].ests[k].font,
+            ))
+                return "measured"
+    if m.segs[at].parent != parent or m.segs[at].strut != self.strut
+        return "style"
+    ""
+
+## Lays block `id` out again from what the last layout kept of it, when
+## nothing it read has changed; false when it must be laid out afresh.
+fn Ctx.seg_replay(mut self, id int, parent St, x0 float, w0 float) bool
+    mut at := -1
+    mut why := ""
+    if k := self.memo.seg_at.get(id)
+        why = self.seg_fits(k, id, parent, x0, w0)
+        if why == ""
+            at = k
+    if at < 0
+        if k := self.memo.seg_alt.get(id)
+            if self.seg_fits(k, id, parent, x0, w0) == ""
+                at = k
+    if at < 0
+        if why != ""
+            self.seg_miss(why)
+        return false
+    m := self.memo
+    ## Kept where it was laid out, it moves by whole pixels (none when it
+    ## starts where it did), so the numbers are those a fresh layout gives.
+    dy := self.y - m.segs[at].y0
+    o_new := self.ops.len()
+    if dy == 0.0
+        self.ops.extend(m.segs[at].ops)
+    else
+        for k in 0..m.segs[at].ops.len()
+            self.ops.push(moved(m.segs[at].ops[k], 0.0, dy))
+    for k in 0..m.segs[at].svg_keys.len()
+        if not self.svgs.contains(m.segs[at].svg_keys[k])
+            self.svgs[m.segs[at].svg_keys[k]] = m.segs[at].svgs[k]
+    for k in 0..m.segs[at].hits.len()
+        mut h := m.segs[at].hits[k]
+        h.y += dy
+        self.hits.push(h)
+    for k in 0..m.segs[at].boxes.len()
+        mut b := m.segs[at].boxes[k]
+        b.y += dy
+        b.at += o_new
+        self.boxes.push(b)
+    for k in 0..m.segs[at].floats.len()
+        mut f := m.segs[at].floats[k]
+        f.y += dy
+        self.floats.push(f)
+    for k in 0..m.segs[at].wants.len()
+        want := m.segs[at].wants[k]
+        if self.wants.len() < MAX_WANTS and not self.wants.contains(want)
+            self.wants.push(want)
+    for k in 0..m.segs[at].ests.len()
+        pr := m.segs[at].ests[k]
+        key := self.key_of(pr.text, pr.size, pr.bold, pr.italic, pr.font)
+        if not self.probed.contains(key)
+            self.probed.add(key)
+            self.probes.push(pr)
+        self.ests.push(pr)
+    for k in 0..m.segs[at].spaced_at.len()
+        self.spaced_w[m.segs[at].spaced_at[k] + o_new] = m.segs[at].spaced[k]
+        self.spaced_log.push(m.segs[at].spaced_at[k] + o_new)
+    if m.segs[at].pics
+        self.pic_reads += 1
+    if m.segs[at].meas
+        self.meas_misses += 1
+    if m.segs[at].first_base >= 0.0
+        self.first_base = m.segs[at].first_base + dy
+    if m.segs[at].last_base >= 0.0
+        self.last_base = m.segs[at].last_base + dy
+    if m.segs[at].reach > self.reach
+        self.reach = m.segs[at].reach
+    self.indent = m.segs[at].indent
+    self.pend = m.segs[at].pend_out
+    self.adjoining = m.segs[at].adjoining_out
+    if self.first_y < 0.0 and m.segs[at].first_out >= 0.0
+        self.first_y = m.segs[at].first_out + dy
+    self.y = m.segs[at].y_out + dy
+    self.segs_used += 1
+    true
+
+## Lays block `id` afresh and keeps it for the next layout, unless it
+## reached outside itself: a positioned box (`layers`, stacked with the
+## page's), an absolute or fixed one (placed against an outer block or the
+## window, and again by a late pass from outside), a float waiting on a
+## margin, a stop at `layout_cut`'s line.
+fn Ctx.seg_capture(mut self, id int, parent St, x0 float, w0 float)
+    y0 := self.y
+    pend := self.pend
+    adjoining := self.adjoining
+    first := self.first_y
+    cb_h := self.cb_h
+    rtl := self.rtl
+    strut := self.strut
+    force_h := self.force_h
+    force_w := self.force_w
+    fb := self.first_base
+    lb := self.last_base
+    o0 := self.ops.len()
+    h0 := self.hits.len()
+    b0 := self.boxes.len()
+    w_0 := self.wants.len()
+    e0 := self.ests.len()
+    pics0 := self.pic_reads
+    meas0 := self.meas_misses
+    l0 := self.layers.len()
+    sp0 := self.spaced_log.len()
+    fx0 := self.oof_kids
+    item := self.in_flex_or_grid(id)
+    self.block_laid(id, parent, x0, w0)
+    if self.oof_kids != fx0
+        or self.layers.len() != l0
+        or (first >= 0.0 and self.first_y != first)
+        or self.stopped
+        or self.deferred.len() > 0
+        or self.atoms.xs.len() > 0
+        or self.marker != ""
+        or self.ops.len() < o0
+        or self.hits.len() < h0
+        or self.boxes.len() < b0
+        return
+    mut spaced_at := List[int]()
+    mut spaced := List[(float, str, float)]()
+    for j in sp0..self.spaced_log.len()
+        k := self.spaced_log[j]
+        if k >= o0 and k < self.ops.len()
+            if e := self.spaced_w.get(k)
+                spaced_at.push(k - o0)
+                spaced.push(e)
+    mut boxes := self.boxes.slice(b0, self.boxes.len())
+    for k in 0..boxes.len()
+        boxes[k].at -= o0
+    ## The inline SVG pictures it draws, wherever they were first drawn.
+    mut svg_keys := List[str]()
+    mut svgs := List[images.Bitmap]()
+    for k in o0..self.ops.len()
+        match self.ops[k]
+            Pic(_, _, _, _, src) =>
+                if src.starts_with("svg:") and not svg_keys.contains(src)
+                    if bm := self.svgs.get(src)
+                        svg_keys.push(src)
+                        svgs.push(bm)
+            Rect | Text | Str | Clip | Unclip => continue
+    seg := Seg(
+        node: id,
+        lp: self.sub_print(id),
+        doc: self.seg_doc,
+        x0,
+        w0,
+        parent,
+        strut,
+        y0,
+        pend,
+        adjoining,
+        first,
+        cb_h,
+        force_h,
+        force_w,
+        item,
+        col_x: self.col_x,
+        col_w: self.col_w,
+        flex_row: self.flex_row,
+        rtl,
+        y_out: self.y,
+        pend_out: self.pend,
+        adjoining_out: self.adjoining,
+        first_out: self.first_y,
+        first_base: if self.first_base != fb then self.first_base else -1.0,
+        last_base: if self.last_base != lb then self.last_base else -1.0,
+        reach: self.reach,
+        indent: self.indent,
+        ops: self.ops.slice(o0, self.ops.len()),
+        svg_keys,
+        svgs,
+        hits: self.hits.slice(h0, self.hits.len()),
+        boxes,
+        floats: self.floats,
+        wants: self.wants.slice(w_0, self.wants.len()),
+        ests: self.ests.slice(e0, self.ests.len()),
+        spaced_at,
+        spaced,
+        pics: self.pic_reads > pics0,
+        sizes_n: self.pics.len(),
+        meas: self.meas_misses > meas0,
+        meas_n: self.meas.len(),
+    )
+    ## Two kept per flex or grid item: a grid lays its items out twice, the
+    ## second time in their rows' heights. Other blocks keep one: what is
+    ## kept is marked again by every collection.
+    m := self.memo
+    if not item
+        if at := m.seg_at.get(id)
+            m.segs[at] = seg
+        else
+            m.seg_at[id] = m.segs.len()
+            m.segs.push(seg)
+    elif at := m.seg_alt.get(id)
+        m.segs[at] = seg
+        m.seg_alt[id] = m.seg_at[id]
+        m.seg_at[id] = at
+    elif at := m.seg_at.get(id)
+        m.seg_alt[id] = at
+        m.seg_at[id] = m.segs.len()
+        m.segs.push(seg)
+    else
+        m.seg_at[id] = m.segs.len()
+        m.segs.push(seg)
+    self.segs_made += 1
 
 ## The right edge of the text and pictures operations from `o0` on draw,
 ## short of the far side of a measuring column (as `Ctx.extent` reads them,
@@ -10957,9 +11449,18 @@ struct Memo
     ## Cascades shared between elements matching the same rules, kept by
     ## the same rule as `cascades`.
     shared ref css.Shared
-    ## The last layout's inline SVG pictures by `svg_print`: an unchanged
-    ## drawing is not rasterised again in every layout (reddit: 820 a load).
-    svg_bits Map[str, images.Bitmap]
+    ## The blocks kept for incremental relayout (`Seg`): by node, the
+    ## last kept and the one before (`seg_alt`).
+    segs List[Seg] = []
+    seg_at Map[int, int] = {}
+    seg_alt Map[int, int] = {}
+    ## `map_print` of each style in `styles` and `gens`, by the same keys.
+    style_hs Map[int, int] = {}
+    gen_hs Map[int, int] = {}
+    ## Inline SVG pictures drawn by an earlier layout, by `Ctx.svgs` key,
+    ## with the `Ctx.sub_print` of the `<svg>` they were drawn from.
+    svg_bms Map[str, images.Bitmap] = {}
+    svg_ps Map[str, int] = {}
 
 ## Drops the element boxes no node reaches any more (`bx_head`).
 fn Memo.bxs_compact(mut self)
@@ -10999,7 +11500,6 @@ fn no_memo() ref Memo
         bx_head: {},
         parses: no_parses(),
         shared: css.no_shared(),
-        svg_bits: {},
     )
 
 ## No kept cascades.
@@ -11090,9 +11590,15 @@ pub fn layout_shared(
         for id in m.styles.keys()
             if not keep.contains(id)
                 m.styles.remove(id)
+        for id in m.style_hs.keys()
+            if not keep.contains(id)
+                m.style_hs.remove(id)
         for k in m.gens.keys()
             if not keep.contains(k / 2)
                 m.gens.remove(k)
+        for k in m.gen_hs.keys()
+            if not keep.contains(k / 2)
+                m.gen_hs.remove(k)
         mut dropped := false
         for id in m.bx_head.keys()
             if not keep.contains(id)
@@ -11107,13 +11613,61 @@ pub fn layout_shared(
         m.bxs = []
         m.bx_head = {}
         m.shared = css.no_shared()
-        m.svg_bits = {}
-    ## This layout's sheet and numbers, read by `svg_print` as it lays out.
+        m.style_hs = {}
+        m.gen_hs = {}
+        ## The kept blocks and SVG pictures stay: they are checked against
+        ## the styles worked out now (`Ctx.sub_print`), so a page whose
+        ## scripts add a `<style>` keeps the blocks it does not restyle.
+        if key == ""
+            m.segs = []
+            m.seg_at = {}
+            m.seg_alt = {}
+            m.svg_bms = {}
+            m.svg_ps = {}
+    ## Incremental relayout (`Ctx.seg_replay`): on unless
+    ## `GARLIC_RELAYOUT=off`, for a layout that keeps its memo, with no
+    ## field being typed into; `check` also lays the page out afresh and
+    ## reports where the two differ.
+    mode := env.get("GARLIC_RELAYOUT") else ""
+    segs := key != "" and mode != "off" and editing < 0
+    lps := if segs then lay_prints(d) else List[int]()
+    doc := if segs then doc_print(d, url, all) else 0
+    t0 := time.now_ms()
+    mut scene := lay_page(d, url, width, height, all, sizes, meas, editing, m, cut, segs, lps, doc)
+    if segs and mode == "check"
+        t1 := time.now_ms()
+        full := lay_page(d, url, width, height, all, sizes, meas, editing, m, cut, false, lps, doc)
+        relayout_check(scene, full, t1 - t0, time.now_ms() - t1)
     m.key = key
     m.fps = fps
     m.subs = subs
+    kept = Cascades(memo: m, calls: scene.calls)
+    scene
+
+## One layout of `d` for `layout_shared`, with memo `m`, keeping and
+## replaying blocks when `segs` (`lps` and `doc` are `lay_prints` and
+## `doc_print`).
+fn lay_page(
+    d html.Doc,
+    url str,
+    width float,
+    height float,
+    all ref css.Sheet,
+    sizes Map[str, List[int]],
+    meas Map[str, float],
+    editing int,
+    m ref Memo,
+    cut float,
+    segs bool,
+    lps List[int],
+    doc int,
+) Scene
     base := base_style(all.book)
     mut c := new_ctx(d, url, width, height, all, sizes, meas, editing, m, base, cut)
+    c.segs_on = segs
+    c.lps = lps
+    c.seg_doc = doc
+    c.seg_debug = segs and env.get("GARLIC_SEGWHY") != none
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
     ## the page is light, whatever the system's scheme. The root's cascade
@@ -11137,8 +11691,6 @@ pub fn layout_shared(
     c.col_w = col
     c.block(0, st, 0.0, col)
     c.settle()
-    m.svg_bits = c.svg_kept
-    kept = Cascades(memo: m, calls: c.calls)
     Scene(
         ops: stacked(c.ops, c.layers),
         hits: c.hits,
@@ -11149,7 +11701,153 @@ pub fn layout_shared(
         bits: c.svgs,
         wants: c.wants,
         cut: c.stopped,
+        calls: c.calls,
+        reused: c.segs_used,
+        kept: c.segs_made,
     )
+
+## Each node's number for incremental relayout: its kind, type,
+## attributes and text folded with its children's and shadow tree's
+## numbers, so an equal number means a subtree nothing in has changed. What
+## the subtree's styles read from outside it is `Ctx.sub_print`'s.
+fn lay_prints(d html.Doc) List[int]
+    n := d.nodes.len()
+    mut lp := [0 for _ in 0..n]
+    if n == 0
+        return lp
+    mut order := List[int]()
+    mut seen := [false for _ in 0..n]
+    mut raw := [false for _ in 0..n]
+    mut stack := [0]
+    seen[0] = true
+    while stack.len() > 0
+        p := stack.pop() else break
+        order.push(p)
+        tag := d.nodes[p].tag
+        rawp := d.nodes[p].kind == Element and (tag == "script" or tag == "style")
+        for j in 0..d.nodes[p].children.len()
+            c := d.nodes[p].children[j]
+            if c >= 0 and c < n and not seen[c]
+                seen[c] = true
+                raw[c] = rawp
+                stack.push(c)
+        sh := d.nodes[p].shadow
+        if sh >= 0 and sh < n and not seen[sh]
+            seen[sh] = true
+            stack.push(sh)
+    mut k := order.len() - 1
+    while k >= 0
+        p := order[k]
+        mut h := 0
+        kind := d.nodes[p].kind
+        if kind == Text and raw[p]
+            ## Script and style text lays nothing out (styles reach the
+            ## layout through `Memo.style_hs`), and it is long: its length
+            ## stands for it.
+            h = h.wrapping_mul(31) + 2 + d.nodes[p].text.len()
+        elif kind == Text
+            h = fold(h.wrapping_mul(31) + 2, d.nodes[p].text)
+        elif kind == Element
+            h = fold(h.wrapping_mul(31) + 3, d.nodes[p].tag)
+            for a in 0..d.nodes[p].attrs.len()
+                h = fold(fold(h, d.nodes[p].attrs[a].name), d.nodes[p].attrs[a].value)
+        else
+            h = h.wrapping_mul(31) ^ 5
+        for j in 0..d.nodes[p].children.len()
+            c := d.nodes[p].children[j]
+            if c >= 0 and c < n
+                h = h.wrapping_mul(1099511628211) ^ lp[c]
+        sh := d.nodes[p].shadow
+        if sh >= 0 and sh < n
+            h = h.wrapping_mul(1099511628211) ^ lp[sh] ^ 7
+        lp[p] = if h == 0 then 1 else h
+        k -= 1
+    lp
+
+## The document's own state a layout reads besides its nodes and their
+## styles: its address, quirks, the picture density and the web fonts
+## loaded.
+fn doc_print(d html.Doc, url str, all ref css.Sheet) int
+    ## Links and pictures resolve against the address.
+    mut h := fold(fold(0, url), d.doctype)
+    h = h.wrapping_mul(31) ^ (if d.quirks then 1 else 0)
+    h = fold(h, "{d.density}")
+    ## The web fonts loaded; the book also takes faces from disk, and
+    ## weights of a variable web font (`web:f3@700`), as text asks for
+    ## them, which changes no width.
+    mut web := 0
+    for k in 0..all.book.faces.len()
+        name := all.book.faces[k].name
+        if name.starts_with("web:") and not name.contains("@")
+            web += 1
+    h.wrapping_mul(31) ^ web
+
+## The top of operation `op` (0 for `Unclip`).
+fn op_y(op draw.Op) float
+    match op
+        Rect(_, y, _, _, _) => y
+        Text(_, y, _, _, _, _, _) => y
+        Str(_, y, _, _, _, _, _, _, _, _) => y
+        Pic(_, y, _, _, _) => y
+        Clip(_, y, _, _) => y
+        Unclip => 0.0
+
+## Whether operations `a` and `b` are the same but for a rounding of their
+## top: a kept block moved down by `dy` adds it to tops a fresh layout
+## sums in another order (a millionth of a pixel at most).
+fn op_near(a draw.Op, b draw.Op) bool
+    if a == b
+        return true
+    dy := op_y(a) - op_y(b)
+    dy.abs() < 0.000001 and a == moved(b, 0.0, dy)
+
+## `GARLIC_RELAYOUT=check`: what differs between layout `inc`, which
+## replayed kept blocks, and `full`, laid out afresh, on standard error.
+fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
+    mut bad := List[str]()
+    if (inc.height - full.height).abs() >= 0.000001
+        bad.push("height {inc.height} {full.height}")
+    if inc.boxes.len() != full.boxes.len()
+        bad.push("boxes {inc.boxes.len()} {full.boxes.len()}")
+    else
+        for k in 0..inc.boxes.len()
+            a := inc.boxes[k]
+            b := full.boxes[k]
+            if a.node != b.node
+                or a.x != b.x
+                or (a.y - b.y).abs() >= 0.000001
+                or a.w != b.w
+                or a.h != b.h
+                bad.push("box {k} node {b.node}: {a.x},{a.y} {a.w}x{a.h} against {b.x},{b.y} {b.w}x{b.h}")
+                break
+    if inc.ops.len() != full.ops.len()
+        bad.push("ops {inc.ops.len()} {full.ops.len()}")
+        if env.get("GARLIC_SEGWHY") != none
+            for k in 0..inc.ops.len().min(full.ops.len())
+                if inc.ops[k] != full.ops[k]
+                    for j in (k - 2).max(0)..(k + 3).min(inc.ops.len())
+                        io.eprint("  inc {j} {inc.ops[j]}")
+                        io.eprint("  new {j} {full.ops[j]}")
+                    break
+    else
+        for k in 0..inc.ops.len()
+            if not op_near(inc.ops[k], full.ops[k])
+                bad.push("op {k}: {inc.ops[k]} against {full.ops[k]}")
+                if env.get("GARLIC_SEGWHY") != none
+                    for j in (k - 3).max(0)..(k + 4).min(inc.ops.len())
+                        io.eprint("  inc {j} {inc.ops[j]}")
+                        io.eprint("  new {j} {full.ops[j]}")
+                break
+    if inc.hits != full.hits
+        bad.push("hits")
+    if inc.probes.len() != full.probes.len()
+        bad.push("probes {inc.probes.len()} {full.probes.len()}")
+    if inc.wants.len() != full.wants.len()
+        bad.push("wants {inc.wants.len()} {full.wants.len()}")
+    if bad.len() == 0
+        io.eprint("relayout: same, {inc.reused} reused, {inc.kept} kept, {inc_ms} ms against {full_ms}")
+    else
+        io.eprint("relayout: DIFFERS, {inc.reused} reused: {bad.join("; ")}")
 
 ## The text style a page starts from: 16 px, the browser's ink, the
 ## sheet's font `book`.
@@ -11203,7 +11901,6 @@ fn new_ctx(
     Ctx(
         d,
         svgs: {},
-        svg_kept: {},
         wants: [],
         sheet: all,
         prep: css.prepare(d),
@@ -12603,6 +13300,39 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     assert(kept.calls * 20 < first)
     assert_eq(rect_in(s, 0xff0000).len(), 4)
 
+@test fn a_relayout_replays_the_blocks_a_change_leaves_alone()
+    mut src := "<style>body \{ margin: 0 } .f \{ display: flex } .f > b \{ flex: 1 }</style>"
+    for k in 0..60
+        src = "{src}<div><p>para {k}</p><div class=f><b>x{k}</b><i>y</i></div></div>"
+    mut d := html.parse(src)
+    ## One sheet, as the window keeps: a style holds its font book by
+    ## reference.
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    mut kept := no_cascades()
+    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    ## The same layout again replays every block.
+    same := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    assert(same.reused > 50)
+    ## A longer text in one paragraph moves every block after it; the
+    ## replayed blocks land where a fresh layout puts them.
+    t := d.nodes[d.all("p")[20]].children[0]
+    mut long := "a much longer paragraph"
+    for _ in 0..300
+        long = "{long} word"
+    d.set_text(t, long)
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    mut fresh := no_cascades()
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut fresh)
+    assert(s.reused > 50)
+    assert_near(s.height, f.height, 0.000001)
+    assert_eq(s.ops.len(), f.ops.len())
+    for k in 0..s.ops.len()
+        assert(op_near(s.ops[k], f.ops[k]))
+    assert_eq(s.boxes.len(), f.boxes.len())
+    for k in 0..s.boxes.len()
+        assert_eq(s.boxes[k].node, f.boxes[k].node)
+        assert_near(s.boxes[k].y, f.boxes[k].y, 0.000001)
+
 @test fn kept_cascades_follow_sibling_and_place_changes()
     src := "<style>.a ~ p \{ background: #00ff00 } p:last-child \{ background: #0000ff }</style><div><i id=i>x</i><p>one</p><p id=q>two</p></div>"
     mut d := html.parse(src)
@@ -12627,7 +13357,7 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     mut kept := no_cascades()
     s0 := kept_scene(d, mut kept)
     assert_eq(s0.bits.len(), 1)
-    assert_eq(kept.memo.svg_bits.len(), 1)
+    assert_eq(kept.memo.svg_bms.len(), 1)
     s1 := kept_scene(d, mut kept)
     assert_eq(s1.bits.values()[0].data, s0.bits.values()[0].data)
     r := d.first("rect") else
@@ -12636,7 +13366,7 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     d.set_attr(r, "fill", "#0000ff")
     s2 := kept_scene(d, mut kept)
     assert(s2.bits.values()[0].data != s0.bits.values()[0].data)
-    assert_eq(kept.memo.svg_bits.len(), 1)
+    assert_eq(kept.memo.svg_bms.len(), 1)
 
 @test fn a_generated_flex_item_before_a_shrinking_one_keeps_the_floors_in_step()
     src := "<style>.f \{ display: flex; width: 60px } .f::before \{ content: 'ab' }</style><div class=f><span>aaaaaaaa bbbbbbbbbb cccccccc</span></div>"

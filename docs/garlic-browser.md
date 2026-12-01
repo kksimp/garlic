@@ -386,6 +386,48 @@ way the editor's screen does (ADR 0181).
   document's `changed` list (a node is listed once per load, and the window
   lays out fresh copies of the load's tree), and Blink-style invalidation
   sets per attribute (more code than the gain at this size).
+- **Incremental relayout** (`gfx` "Incremental relayout", `Seg`): a
+  window lays a page out 15 to 22 times while it loads, and most blocks
+  are the same each time. A block flow, flex or grid container (not the
+  root, a table, a list item, a form control, a picture, a positioned,
+  floated or transformed box, nor anything laid out while measuring) is
+  kept after it is laid out: its operations, links, element boxes, floats,
+  inline SVG pictures, and the flow it left (the y, pending margin,
+  baselines, reach). The next layout with the same sheet and window size
+  replays it, moved down by a whole number of pixels to where it now
+  starts, when nothing it read changed. Dirty blocks are found by comparing
+  rather than marking (Chromium's NeedsLayout bits are set by every
+  mutation; Garlic's window lays out fresh copies of the load's tree, so
+  there is no mutation log to read): a number per node (`lay_prints`:
+  type, attributes, text, children; script and style text by length only)
+  folded with the resolved styles of the subtree and its `::before` and
+  `::after` (`Ctx.sub_print`); the document's doctype, quirks, density and
+  web fonts; the flow where the block starts (x, width, pending margin,
+  whether its top margin adjoins, direction, containing block height and
+  column, forced flex or grid size, the parent's and strut's styles);
+  and, when the block read them, the pictures' sizes or a text width
+  estimated before the host measured it. A block that placed a positioned,
+  absolute or fixed box, left a float or a list marker waiting, or was
+  cut off by a first frame is laid afresh each time. Flex and grid items
+  keep two versions (a grid lays its items out twice); other blocks one,
+  since every collection marks what is kept. An inline SVG is drawn again
+  only when its subtree or styles changed and it reaches nothing outside
+  itself (`<use>`, `url()`). `GARLIC_RELAYOUT=check` lays every layout out
+  both ways and prints `relayout: same` or what differs (element boxes,
+  operations, links, estimates; a top may differ by float rounding, under
+  a millionth of a pixel); `GARLIC_RELAYOUT=off` lays every block
+  afresh; `GARLIC_SEGWHY=1` says why each block was not kept or replayed.
+  A layout after the first, in instructions (frozen pages, 2026-12-01):
+  BBC News 284 M to 167 M, Stack Overflow 3.45 G to 2.70 G, Reddit 4.29 G
+  to 4.20 G (its cost is in positioned boxes). Window loads replayed from
+  recordings, `layout.pixels` over the load, mean of four: BBC News 1,340
+  to 1,030 ms, YouTube 635 to 581 ms, Hacker News 120 to 102 ms. Rejected: a mutation log (the window's tree is a
+  new copy per layout, and the cascade's per-node numbers already find the
+  changes); keeping positioned boxes (their stacking layers are sorted
+  with the page's, and a late pass places them again from outside);
+  nested blocks sharing one copy of their operations (a parent shifts its
+  children's operations after they are kept, so a shared copy would need
+  comparing anyway).
 - **Style sharing across layouts**: the page's sheet (linked sheets plus
   `<style>` rules, all indexed) is built once per style version: the linked
   sheets' generation and a hash of every `<style>` element's `media`, text
