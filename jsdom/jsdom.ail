@@ -99,6 +99,19 @@ pub struct Session
     owed Set[int] = Set[int]()
     owed_seen int = 0
     load_owed bool = false
+    ## Sources the browser is still fetching, by engine address
+    ## (`hold_for`): a script that needs one waits for it. While
+    ## `more_coming`, a module whose graph reaches a source not at hand
+    ## waits too (the browser is still finding its imports).
+    pending Set[str] = Set[str]()
+    more_coming bool = false
+    ## Async scripts passed over because their source was pending: each
+    ## runs once it is in, before `load` (HTML §4.12.1.1).
+    asyncs List[int] = []
+    ## Whether the last piece waited for a source instead of running
+    ## (`blocked`), and the static imports of each module seen, by address.
+    stalled bool = false
+    imports Map[str, List[str]] = {}
 
 ## `Session.phase`: the parser's scripts; the held-back (`defer`, module)
 ## scripts; the load's timers; done.
@@ -278,6 +291,98 @@ pub fn Session.run_timers(mut self, mut d html.Doc, budget_ms float) Outcome
     self.machine.run_event_loop(self.machine.net_hold(self.machine.now_ms() + budget_ms), 10000)
     self.collect(mut d)
 
+## Tells the load which script sources the browser is still fetching
+## (`pending`, by engine address) and whether it may still find more
+## (`more`: the imports of the page's modules not looked for yet). The
+## load runs what it has and waits for the rest (`load_piece`).
+pub fn Session.hold_for(mut self, pending Set[str], more bool)
+    self.pending = pending
+    self.more_coming = more
+
+## Hands the load script sources that came (by engine address).
+pub fn Session.add_sources(mut self, more Map[str, str])
+    for k in more.keys()
+        self.machine.external_scripts[k] = more[k]
+        self.pending.remove(k)
+
+## Whether the load stopped to wait for a source (`hold_for`).
+pub fn Session.blocked(self) bool
+    self.stalled
+
+## The address of parser script `s`'s source when it is still on its
+## way and the parser must not run `s` yet: a classic script with `src`
+## and no `defer` (a module or a deferred one is held back by
+## `Vm.load_script` and waits in `held_waits`).
+fn Session.parser_wait(self, s int) str?
+    if self.pending.len() == 0
+        return none
+    src := self.machine.attr_of(s, "src") else return none
+    if (self.machine.attr_of(s, "type") else "").to_lower().trim() == "module"
+        return none
+    if self.machine.attr_of(s, "defer") != none
+        return none
+    u := self.machine.resolve_url(src)
+    if self.pending.contains(u) then u else none
+
+## Runs the first async script passed over whose source came; whether
+## one ran.
+fn Session.async_ready(mut self) bool
+    for k in 0..self.asyncs.len()
+        s := self.asyncs[k]
+        src := self.machine.attr_of(s, "src") else ""
+        if not self.pending.contains(self.machine.resolve_url(src))
+            self.asyncs.remove_at(k)
+            if not self.machine.stopped
+                self.machine.load_deferred(s)
+            return true
+    false
+
+## Whether held-back script `h` waits for a source: a deferred classic
+## script whose source is pending, or a module whose graph reaches a
+## pending source, or, while more may come (`more_coming`), one not at
+## hand (HTML §8.1.4.2: a module runs once its whole graph is fetched).
+fn Session.held_waits(mut self, h int) bool
+    if self.pending.len() == 0 and not self.more_coming
+        return false
+    src := self.machine.attr_of(h, "src")
+    if (self.machine.attr_of(h, "type") else "").to_lower().trim() != "module"
+        u := src else return false
+        return self.pending.contains(self.machine.resolve_url(u))
+    base := self.machine.location_href.split("#")[0]
+    mut queue := List[str]()
+    if u := src
+        queue.push(self.machine.resolve_url(u))
+    else
+        queue.extend(self.imports_of("", self.machine.text_content(h), base))
+    mut seen := Set[str]()
+    while queue.len() > 0
+        u := queue.pop() else break
+        if u == "" or not seen.add(u)
+            continue
+        if self.pending.contains(u)
+            return true
+        text := self.machine.external_scripts.get(u) else
+            if self.more_coming
+                return true
+            continue
+        queue.extend(self.imports_of(u, text, u))
+    false
+
+## The static imports of module `key` (source `text`), resolved from
+## `base` through the page's import map, kept by `key` ("" keeps none).
+fn Session.imports_of(mut self, key str, text str, base str) List[str]
+    if key != ""
+        if got := self.imports.get(key)
+            return got
+    mut out := List[str]()
+    for spec in import_specifiers(text)
+        u := self.machine.module_specifier(spec, base)
+        if u != "" and not out.contains(u)
+            out.push(u)
+    if key != ""
+        self.imports[key] = out
+    out
+
 ## Runs the next pieces of the page's load (`begin`) and replays what they
 ## changed into `d`: at least one piece, then more until `slice_ms` of wall
 ## time has passed or `max_pieces` have run (0 for no limit on either), and
@@ -297,14 +402,22 @@ pub fn Session.load_some(mut self, mut d html.Doc, slice_ms int, max_pieces int)
             break
         was := self.phase
         self.load_piece()
+        if self.stalled
+            break
         pieces += 1
         ## The caller hears of the `load` event before any timer runs.
         if was == PHASE_HELD and self.phase == PHASE_TIMERS
             break
     self.collect(mut d)
 
-## One piece of the load, in `Vm.load_page`'s order.
+## One piece of the load, in `Vm.load_page`'s order. A script whose
+## source the browser is still fetching (`hold_for`) is not run: the
+## piece stalls (`blocked`) until it comes, except an async one, which
+## the parser passes over and which runs when it comes, before `load`.
 fn Session.load_piece(mut self)
+    self.stalled = false
+    if self.phase != PHASE_TIMERS and self.phase != PHASE_DONE and self.async_ready()
+        return
     if self.phase == PHASE_PARSER
         if self.cursor >= self.order.len()
             self.machine.load_parsed()
@@ -315,11 +428,25 @@ fn Session.load_piece(mut self)
             self.phase = PHASE_DONE
             return
         s := self.order[self.cursor]
+        if self.parser_wait(s) != none
+            if self.machine.attr_of(s, "async") != none
+                self.asyncs.push(s)
+                self.cursor += 1
+            else
+                self.stalled = true
+            return
         self.cursor += 1
         if self.machine.load_script(s)
             self.held.push(s)
         return
     if self.phase == PHASE_HELD
+        if self.cursor >= self.held.len() and self.asyncs.len() > 0
+            ## `load` waits for the async scripts still to come.
+            self.stalled = true
+            return
+        if self.cursor < self.held.len() and self.held_waits(self.held[self.cursor])
+            self.stalled = true
+            return
         if self.cursor >= self.held.len()
             self.machine.load_dom_ready()
             self.note_owed()
@@ -1050,6 +1177,43 @@ pub fn replay(mut d html.Doc, log List[vm.Mutation]) int
         ["https://p.test/dir/a.js", "https://x.test/m.js"],
     )
     assert_eq(import_specifiers("import \"unclosed"), List[str]())
+
+@test fn a_script_whose_source_is_on_its_way_waits_and_an_async_one_runs_when_it_comes()
+    page := [
+        "<script>var log = ['a']</script><script async src=/x.js></script>",
+        "<script src=/b.js></script><script>log.push('c')</script>",
+        "<script type=module src=/m.js></script>",
+        "<script>addEventListener('load', function () \{ console.log(log.join()) })</script>",
+    ].join("")
+    mut d := html.parse(page)
+    mut s := begin(d, "https://p.test/", {}, {}, 0.0, "UTC", 0.0, 0, no_pool())
+    mut wait := Set[str]()
+    for u in [
+        "https://p.test/x.js",
+        "https://p.test/b.js",
+        "https://p.test/m.js",
+        "https://p.test/dep.js",
+    ]
+        wait.add(u)
+    s.hold_for(wait, true)
+    mut out := s.load_some(mut d, 0, 0)
+    assert(s.blocked())
+    s.add_sources({"https://p.test/b.js": "log.push('b')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    ## The module waits for its own source, then for the import it names.
+    assert(s.blocked())
+    s.add_sources({"https://p.test/m.js": "import './dep.js'; log.push('m')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    assert(s.blocked())
+    s.add_sources({"https://p.test/dep.js": "log.push('d')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    ## `load` waits for the async script.
+    assert(s.blocked())
+    assert_eq(out.console, List[str]())
+    s.add_sources({"https://p.test/x.js": "log.push('x')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    assert(not s.blocked())
+    assert_eq(out.console, ["a,b,c,d,m,x"])
 
 ## The console of `script` in a page engine whose preludes come from
 ## `cache`, with WebGL installed on first touch (`lazy`) or at once.
