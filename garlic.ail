@@ -169,12 +169,24 @@ struct Browser
     dump_w float = 0.0
     pic_serial int
     pixel_ms int
+    ## The background picture batches on their way (`Gui.send_pictures`,
+    ## `Browser.send_early_pictures`), by serial, and their addresses.
+    pic_wait Map[int, List[str]] = {}
+    pic_flying Set[str] = Set[str]()
+    ## The bytes of pictures an early batch brought that are not decoded
+    ## yet (`send_early_pictures`), by address.
+    raws Map[str, bytes] = {}
     ## The web fonts on their way in the background (`web_fonts`): the
     ## job's serial (0 for none) and the `@font-face` rules that name them.
     font_serial int = 0
     font_urls List[str] = []
     font_faces List[css.FontFace] = []
     font_users Map[str, List[int]] = {}
+    ## 0 while the window makes a load's first frame, else 1: lanes parse
+    ## scripts only once it is out (`wait_gate`). Copies share it.
+    gate Gate
+    ## Whether the text cells wait to be laid out (`ready_cells`).
+    cells_stale bool = false
 
 ## A page as it was left: its tree, style sheets and place.
 struct Kept
@@ -539,6 +551,12 @@ struct Want
     creds bool = true
     ## Its Fetch mode and destination (`walk_on`).
     meta str = "no-cors script"
+    ## A script the lane parses once it is in (`parsed_in_lane`): the
+    ## process's parsed scripts, and whether it is a module.
+    parse vm.Preludes? = none
+    module bool = false
+    ## The window's first-frame gate (`wait_gate`).
+    gate Gate? = none
 
 ## A `Walked` for a request no lane got to (a lane that trapped).
 fn not_fetched(url str) Walked
@@ -663,10 +681,43 @@ fn text_lane(
                 nt,
             )
             trace_net(w.method, w.url, got, t0)
+            parsed_in_lane(w, got)
         else
             got = file_walk(w.url)
         with out as mut results
             results[i] = got
+
+## Parses the script `w` asked for from what it got, `got`, into the
+## process's parsed scripts (`vm.Preludes.script`), as Chromium parses a
+## script on another thread while it downloads: the engine that runs it
+## later finds the tree by its text and does not parse it on the window's
+## thread. A script that does not parse is left for the engine, which
+## reports the error when it runs it.
+fn parsed_in_lane(w Want, got Walked)
+    p := w.parse else return
+    if got.failure != "" or got.status != 200 or got.text == ""
+        return
+    wait_gate(w.gate)
+    _ := p.script(got.text, w.module) else return
+
+## Waits while `gate` is 0: the window's first frame of a load is being
+## made (`Browser.gate`), at most `GATE_MS`. A parse allocates, and every
+## collection stops the window's thread too (mem.gc.2), so parsing beside
+## the first paint delayed it (YouTube's first frame about 300 ms later).
+fn wait_gate(gate Gate?)
+    g := gate else return
+    nap := Channel[int](1)
+    t0 := time.now_ms()
+    while g.cell.load() == 0 and time.now_ms() - t0 < GATE_MS
+        _ := nap.recv_for(5)
+
+## The window's first-frame gate: an `Atomic` in a struct, which an
+## optional field can hold.
+struct Gate
+    cell Atomic[int]
+
+## The longest a lane waits for the first frame before it parses.
+GATE_MS := 3000
 
 # ---- Fetching in the background (the window) ---------------------------------
 #
@@ -683,8 +734,8 @@ fn text_lane(
 # a load that was left are dropped.
 
 ## A background fetch: the page's scripts (`kind` 0, `wants`), a batch of
-## pictures (`kind` 1, `urls`) or its web fonts (`kind` 2, `urls`) for the
-## page `from`, with the jar as it was.
+## pictures (`kind` 1, `urls`), its web fonts (`kind` 2, `urls`) or its
+## favicon (`kind` 3, `urls`) for the page `from`, with the jar as it was.
 struct BgJob
     serial int
     kind int
@@ -692,6 +743,11 @@ struct BgJob
     urls List[str]
     from str
     cj jar.Jar
+    ## Pictures: asked for before the layout (`send_early_pictures`), so
+    ## only their sizes are read and their bytes come back undecoded; and
+    ## bytes such a batch brought, decoded now instead of fetched.
+    early bool = false
+    raws Map[str, bytes] = {}
 
 ## What a background fetch got: per want for scripts, and for pictures
 ## their sizes and decoded bitmaps (`images.prefetch_list`).
@@ -705,6 +761,11 @@ struct Fetched
     retries int
     ## Web fonts (`kind` 2): the bytes at each of `urls`.
     fonts List[images.Fetched] = []
+    ## Their tables, read in the background (`fonts.web_tables`), by index
+    ## into `fonts`: WOFF2's Brotli costs the window's thread nothing.
+    font_tables Map[int, fonts.Tables] = {}
+    ## Pictures of an early batch (`BgJob.early`): their bytes, undecoded.
+    raws Map[str, bytes] = {}
 
 ## The window's background fetches: a queue of script jobs and one of
 ## picture jobs, each emptied by a `fetcher` task, what came back, and the
@@ -765,7 +826,39 @@ fn Background.give(self, rest List[Fetched])
 ## tells the window, until `jobs` closes.
 fn fetcher(jobs Channel[BgJob], done Mutex[List[Fetched]], inbox app.Inbox)
     for job in jobs
+        if job.kind == 1 and job.urls.len() > 1
+            picture_lanes(job, done, inbox)
+            continue
         got := run_job(job)
+        cell := done
+        with cell as mut v
+            v.push(got)
+        inbox.post(app.external("fetched", ""))
+
+## A batch of pictures (`job`, `kind` 1) fetched and decoded side by side,
+## each handed to the window as it comes (its own `Fetched` and `fetched`
+## event), so the first picture is not held for the batch's slowest
+## (BBC News: a 1536 px WebP decodes for a few hundred ms).
+fn picture_lanes(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox)
+    n := job.urls.len()
+    queue := Channel[int](n)
+    for k in 0..n
+        queue.send(k)
+    queue.close()
+    g := TaskGroup()
+    for _ in 0..n.min(images.LANES)
+        g.add(spawn picture_lane(job, queue, done, inbox))
+    g.wait_all() else return
+
+## One lane of `picture_lanes` (a task).
+fn picture_lane(job BgJob, queue Channel[int], done Mutex[List[Fetched]], inbox app.Inbox)
+    for i in queue
+        mut one := job
+        one.urls = [job.urls[i]]
+        one.raws = {}
+        if raw := job.raws.get(job.urls[i])
+            one.raws[job.urls[i]] = raw
+        got := run_job(one)
         cell := done
         with cell as mut v
             v.push(got)
@@ -780,8 +873,19 @@ fn run_job(job BgJob) Fetched
     if job.kind == 0
         mut cj := job.cj
         walked = fetch_many(job.wants, mut cj, new_perf())
+    elif job.kind == 3
+        ## The favicon (`Garlic.update`).
+        for at in job.urls
+            if raw := images.load(at, image_options(), job.from, job.cj)
+                if bm := favicon.decode(raw)
+                    bits[at] = bm
     elif job.kind == 2
-        fonts := images.fetch_bytes(job.urls, job.from, job.cj, font_options())
+        got := images.fetch_bytes(job.urls, job.from, job.cj, font_options())
+        mut font_tables := Map[int, fonts.Tables]()
+        for j in 0..got.len()
+            if got[j].ok
+                if t := fonts.web_tables(got[j].data)
+                    font_tables[j] = t
         return Fetched(
             serial: job.serial,
             kind: 2,
@@ -790,12 +894,43 @@ fn run_job(job BgJob) Fetched
             sizes,
             bits,
             retries,
-            fonts,
+            fonts: got,
+            font_tables,
+        )
+    elif job.early
+        ## Sizes only: a picture is decoded once the layout puts it near
+        ## the window, as Chromium decodes only what it paints.
+        nt := images.new_tally()
+        mut raws := Map[str, bytes]()
+        for at in job.urls
+            raw := images.fetch_raw(at, image_options(), job.from, job.cj, nt) else
+                sizes[at] = [0, 0]
+                continue
+            images.take_raw(raw, at, false, mut sizes, mut bits)
+            if (sizes.get(at) else [0, 0])[0] > 0
+                raws[at] = raw
+        return Fetched(
+            serial: job.serial,
+            kind: 1,
+            walked,
+            urls: job.urls,
+            sizes,
+            bits,
+            retries: nt.retries(),
+            raws,
         )
     else
         nt := images.new_tally()
-        images.prefetch_list(job.urls, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
+        fetch := [u for u in job.urls if not job.raws.contains(u)]
+        for u in job.urls
+            if raw := job.raws.get(u)
+                images.take_raw(raw, u, true, mut sizes, mut bits)
+        images.prefetch_list(fetch, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
         retries = nt.retries()
+        if trace_net_on()
+            for at in job.urls
+                dims := sizes.get(at) else [0, 0]
+                io.eprint(if dims[0] * dims[1] == 0 then "net: image failed {at}" else "net: image {dims[0]}x{dims[1]} {at}")
     Fetched(serial: job.serial, kind: job.kind, walked, urls: job.urls, sizes, bits, retries)
 
 ## A file read as a `Walked`.
@@ -1380,7 +1515,7 @@ fn Browser.web_fonts(mut self)
     got := images.fetch_bytes(urls, self.url, self.cj, font_options())
     spent(self.perf, "fetch.fonts", t0)
     tally(self.perf, "fonts", urls.len())
-    self.add_fonts(urls, got, faces, users)
+    self.add_fonts(urls, got, {}, faces, users)
 
 ## Adds the web fonts `got` at `urls` to the book: the `@font-face` rules
 ## `faces` that name each address (`users`) take the face it gives.
@@ -1388,20 +1523,23 @@ fn Browser.add_fonts(
     mut self,
     urls List[str],
     got List[images.Fetched],
+    tables Map[int, fonts.Tables],
     faces List[css.FontFace],
     users Map[str, List[int]],
 )
     for j in 0..urls.len().min(got.len())
         rules := users.get(urls[j]) else continue
         f := faces[rules[0]]
-        k := if got[j].ok then self.book.add_web(
+        name := "web:f{self.book.faces.len()}"
+        k := if not got[j].ok then -1 else if t := tables.get(j) then self.book.add_web_tables(
+            t,
             got[j].data,
             f.family,
-            "web:f{self.book.faces.len()}",
+            name,
             f.weight_lo,
             f.weight_hi,
             f.italic,
-        ) else -1
+        ) else self.book.add_web(got[j].data, f.family, name, f.weight_lo, f.weight_hi, f.italic)
         self.book.remember(urls[j], k)
         for r in rules[1..rules.len()]
             self.book.reuse(k, faces[r].family)
@@ -2004,6 +2142,13 @@ struct Loading
     pre_since int
     pre_got bool
     pre Map[str, Walked]
+    ## The page's `<link rel=preload as=script>` batch (`send_preloads`):
+    ## its serial, the addresses still on their way and what came.
+    preload_serial int = 0
+    ## The first pictures wait for the first frame (`Garlic.update`).
+    early_due bool = false
+    preload_wait Set[str] = Set[str]()
+    preloaded Map[str, Walked] = {}
     ## `--pixels-dump`: the page's linked sheets the layouts during the load
     ## use (`Browser.lay_for_scripts`), how many there were, when the last
     ## ended and what it cost (ms); the sheet sized for the dump and the
@@ -2135,6 +2280,18 @@ fn script_addresses(d html.Doc, at str) List[str]
                 urls.push(u)
     urls
 
+## The addresses of the page's `<script type=module src>`s and module
+## preloads, by fetch address, so a lane parses each as a module.
+fn module_addresses(d html.Doc, at str) Set[str]
+    mut out := Set[str]()
+    for s in d.all("script")
+        if (d.attr(s, "type") else "").to_lower().trim() == "module"
+            if src := d.attr(s, "src")
+                out.add(page.resolve(page.base_of(d, at), src))
+    for u in preload_addresses(d, at)
+        out.add(u)
+    out
+
 ## The `<link rel=modulepreload>` addresses of a page with module scripts
 ## (the first level of its module graph, `prefetch_module_graph`), as
 ## `fetch_gots` is asked for them.
@@ -2263,6 +2420,10 @@ struct Serving
     wire Wire? = none
     arrived Map[int, Walked] = {}
     sent Set[int] = Set[int]()
+    ## The inserted scripts and modules sent to the lanes, by `ahead_key`,
+    ## and the process's parsed scripts their lanes parse them into.
+    keys_sent Set[str] = Set[str]()
+    parse vm.Preludes? = none
     flying int = 0
     serial int = 0
     work int
@@ -2313,8 +2474,17 @@ fn Serving.turn(
     if self.done or self.work >= MAX_REPLIES
         self.done = true
         return
-    self.send_asks(at, cj)
+    self.send_asks(at, cj, cache)
     self.take_arrived()
+    ## The next inserted script or module is still on its way: nothing
+    ## runs before it, as before (the page sees the same order).
+    if self.wanted.len() > 0 and self.late < MAX_LATE_SCRIPTS
+        if self.in_flight("s {local_url(self.wanted[0].url)}")
+            self.wait_wire(perf)
+            return
+    elif self.mods.len() > 0 and self.in_flight("m {self.mods[0]}")
+        self.wait_wire(perf)
+        return
     self.replay_in_order(perf)
     pick := self.ready_ask()
     ## The batch is network waiting too: it moves the scripts' deadline on.
@@ -2335,6 +2505,7 @@ fn Serving.turn(
         if w := self.ahead.get("s {u}")
             pre[u] = w
             self.ahead.remove("s {u}")
+        self.keys_sent.remove("s {u}")
         src := if u.starts_with("data:") then data_text(u) else script_got(
             u,
             at,
@@ -2365,6 +2536,7 @@ fn Serving.turn(
             perf,
         ) else module_source(want, at, mut cj, perf)
         self.ahead.remove("m {want}")
+        self.keys_sent.remove("m {want}")
         spent(perf, "fetch.modules", t0)
         self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
@@ -2499,11 +2671,15 @@ struct WireJob
     id int
     want Want
     cj jar.Jar
+    ## An inserted script's or a module's `ahead_key` ("s URL", "m URL"),
+    ## "" for an ask.
+    key str = ""
 
 struct WireDone
     serial int
     id int
     walked Walked
+    key str = ""
 
 WIRE_LANES := 16
 
@@ -2543,12 +2719,45 @@ fn wire_lane(jobs Channel[WireJob], done Channel[WireDone])
             images.new_tally(),
         )
         trace_net(w.method, w.url, got, t0)
-        done.send(WireDone(serial: job.serial, id: job.id, walked: got))
+        parsed_in_lane(w, got)
+        done.send(WireDone(serial: job.serial, id: job.id, walked: got, key: job.key))
 
 ## Sends the asks not sent yet to the lanes, with the jar as it is now.
 ## An ask that is not a web request stays to be answered in turn.
-fn Serving.send_asks(mut self, at str, cj jar.Jar)
+fn Serving.send_asks(mut self, at str, cj jar.Jar, cache Map[str, Cached])
     wire := self.wire else return
+    ## The scripts the page inserted and the modules it imports, each sent
+    ## as soon as it is asked for and parsed in its lane; `turn` still
+    ## runs them in the order asked, each once it is in.
+    now := time.now_ms()
+    for k in 0..self.wanted.len().min(MAX_LATE_SCRIPTS - self.late)
+        u := local_url(self.wanted[k].url)
+        key := "s {u}"
+        if self.keys_sent.contains(key) or self.ahead.contains(key) or not web_url(u)
+            continue
+        if h := cache.get(u)
+            if h.fresh_until > now
+                continue
+        self.send_keyed(wire, key, Want(url: u, from: at, cond: {}, parse: self.parse), cj)
+    for m in self.mods
+        u := local_url(m)
+        key := "m {m}"
+        if self.keys_sent.contains(key) or self.ahead.contains(key) or not web_url(u)
+            continue
+        self.send_keyed(
+            wire,
+            key,
+            Want(
+                url: u,
+                from: at,
+                cond: cors_headers(at, u),
+                creds: origin_of(at) == origin_of(u),
+                meta: "cors script",
+                parse: self.parse,
+                module: true,
+            ),
+            cj,
+        )
     for ask in self.asks
         if self.sent.contains(ask.id) or not web_url(ask.url)
             continue
@@ -2558,6 +2767,18 @@ fn Serving.send_asks(mut self, at str, cj jar.Jar)
         self.sent.add(ask.id)
         self.flying += 1
         wire.jobs.send(WireJob(serial: self.serial, id: ask.id, want, cj))
+
+## Sends `want`, an inserted script or a module under `key`, to the lanes.
+fn Serving.send_keyed(mut self, wire Wire, key str, want Want, cj jar.Jar)
+    if self.serial == 0
+        self.serial = wire.next()
+    self.keys_sent.add(key)
+    self.flying += 1
+    wire.jobs.send(WireJob(serial: self.serial, id: 0, want, cj, key))
+
+## Whether the script or module under `key` is on its way in the lanes.
+fn Serving.in_flight(self, key str) bool
+    self.keys_sent.contains(key) and not self.ahead.contains(key)
 
 ## Takes the replies the lanes have brought back so far.
 fn Serving.take_arrived(mut self)
@@ -2569,7 +2790,10 @@ fn Serving.take_arrived(mut self)
 fn Serving.keep(mut self, got WireDone)
     if got.serial != self.serial or self.serial == 0
         return
-    self.arrived[got.id] = got.walked
+    if got.key != ""
+        self.ahead[got.key] = got.walked
+    else
+        self.arrived[got.id] = got.walked
     self.flying -= 1
 
 ## Waits up to `WIRE_WAIT_MS` for a reply; the wait moves the scripts'
@@ -2620,10 +2844,13 @@ fn Serving.fetch_ahead(
     now := time.now_ms()
     mut wants := List[Want]()
     mut keys := List[str]()
+    ## With lanes (`Wire`) the scripts and modules went there
+    ## (`send_asks`): nothing waits here.
+    wired := if _ := self.wire then true else false
     for k in 0..self.wanted.len().min(MAX_LATE_SCRIPTS - self.late)
         u := local_url(self.wanted[k].url)
         key := "s {u}"
-        if self.ahead.contains(key) or keys.contains(key) or not web_url(u)
+        if wired or self.ahead.contains(key) or keys.contains(key) or not web_url(u)
             continue
         if h := cache.get(u)
             if h.fresh_until > now
@@ -2633,7 +2860,7 @@ fn Serving.fetch_ahead(
     for m in self.mods
         u := local_url(m)
         key := "m {m}"
-        if self.ahead.contains(key) or keys.contains(key) or not web_url(u)
+        if wired or self.ahead.contains(key) or keys.contains(key) or not web_url(u)
             continue
         keys.push(key)
         wants.push(Want(
@@ -2643,7 +2870,6 @@ fn Serving.fetch_ahead(
             creds: origin_of(at) == origin_of(u),
             meta: "cors script",
         ))
-    wired := if _ := self.wire then true else false
     for ask in self.asks
         key := "a {ask.id}"
         if wired
@@ -3074,6 +3300,7 @@ fn Browser.empty(url str, width int, height int) Browser
         bg: no_background(),
         pic_serial: 0,
         pixel_ms: 0,
+        gate: Gate(cell: Atomic(1)),
     )
     b
 
@@ -3091,8 +3318,25 @@ fn Browser.whole_sheet(mut self) str
         tally(self.perf, "sheet.builds", 1)
     key
 
+## Lays out the text cells the pixel window left for later (`finish`), for
+## what reads the page model: keys, clicks on controls, an agent's tools
+## and watches.
+fn Browser.ready_cells(mut self)
+    if not self.cells_stale
+        return
+    self.cells_stale = false
+    t0 := time.now_ms()
+    self.lay_cells()
+    spent(self.perf, "layout.cells", t0)
+
+## The page's text, as the text cells give it (`ready_cells`).
+fn Browser.cells_text(mut self) str
+    self.ready_cells()
+    self.pg.text()
+
 ## Lays the text cells out with the page's sheet for their width.
 fn Browser.lay_cells(mut self)
+    self.cells_stale = false
     key := "{self.whole_sheet()}:{self.width}"
     if key != self.cell_key
         self.cell_sheet = page.for_cells(self.whole, self.width)
@@ -3247,9 +3491,17 @@ fn Browser.pump(mut self)
 
 ## Gives the page's scripts the layout's element boxes, so they can measure.
 fn Browser.measure(mut self, boxes List[gfx.Box], top float)
-    mut s := self.js else return
-    s.measure([[b.node.to_float(), b.x, b.y, b.w, b.h] for b in boxes], top)
-    self.js = s
+    rows := [[b.node.to_float(), b.x, b.y, b.w, b.h] for b in boxes]
+    if s0 := self.js
+        mut s := s0
+        s.measure(rows, top)
+        self.js = s
+    elif self.ld.paint
+        ## The window's load: its scripts measure the window's layout, and
+        ## IntersectionObserver answers from it (`await_layout`).
+        mut live := self.ld.live else return
+        live.measure(rows, top)
+        self.ld.live = live
 
 ## Hands the page's scripts the window's page area (`window.innerWidth` and
 ## the root element's `clientWidth`) and the laid-out page's height.
@@ -3262,9 +3514,14 @@ fn Browser.viewport(
     screen_w float,
     screen_h float,
 )
-    mut s := self.js else return
-    s.viewport(w, h, dpr, page_height, screen_w, screen_h)
-    self.js = s
+    if s0 := self.js
+        mut s := s0
+        s.viewport(w, h, dpr, page_height, screen_w, screen_h)
+        self.js = s
+    elif self.ld.paint
+        mut live := self.ld.live else return
+        live.viewport(w, h, dpr, page_height, screen_w, screen_h)
+        self.ld.live = live
 
 ## Switches the system colour scheme the page sees to dark (`dark`) or
 ## light: its scripts are told, and the next frame lays it out again.
@@ -3368,6 +3625,8 @@ fn Browser.load(mut self, target str, method str, body str)
     self.ld.via = self.refer
     self.ld.reload = self.reloading
     self.ld.paint = self.stepped
+    if self.stepped
+        self.gate.cell.store(0)
     self.reloading = false
     self.refer = ""
     if self.stepped
@@ -3446,7 +3705,9 @@ fn Browser.send_scripts(mut self)
     if not self.bg.on
         return
     at := self.ld.at
-    mut urls := script_addresses(self.ld.d, at)
+    classic := script_addresses(self.ld.d, at)
+    modules := module_addresses(self.ld.d, at)
+    mut urls := classic
     urls.extend(preload_addresses(self.ld.d, at))
     now := time.now_ms()
     mut wants := List[Want]()
@@ -3459,7 +3720,15 @@ fn Browser.send_scripts(mut self)
         if h := have
             if h.fresh_until > now
                 continue
-        wants.push(Want(url: u, from: at, cond: cond_headers(have, u)))
+        wants.push(Want(
+            url: u,
+            from: at,
+            cond: cond_headers(have, u),
+            parse: self.workers.preludes,
+            module: modules.contains(u),
+            gate: self.gate,
+        ))
+    self.send_preloads(seen, now)
     if wants.len() == 0
         return
     self.ld.serial = self.bg.next()
@@ -3473,6 +3742,177 @@ fn Browser.send_scripts(mut self)
         from: at,
         cj: self.cj,
     ))
+
+## Fetches the page's linked sheets (`sheet_links`) in lanes of their own
+## and keeps them in `ld.sheets` as `prefetch_sheets` does.
+fn Browser.sheets_first(mut self)
+    at := self.ld.at
+    now := time.now_ms()
+    mut wants := List[Want]()
+    for u in sheet_links(self.ld.d, at)
+        if self.ld.sheets.contains(u) or not web_url(u)
+            continue
+        have := self.cache.get(u)
+        if h := have
+            if h.fresh_until > now
+                continue
+        wants.push(Want(url: u, from: at, cond: cond_headers(have, u), meta: "no-cors style"))
+    out := Mutex([not_fetched(w.url) for w in wants])
+    t0 := time.now_ms()
+    g := TaskGroup()
+    if wants.len() > 0
+        g.add(spawn sheet_lanes(wants, self.cj, out))
+    g.wait_all() else return
+    got := out.get()
+    mut pre := Map[str, Walked]()
+    for k in 0..wants.len().min(got.len())
+        pre[wants[k].url] = got[k]
+    urls := [w.url for w in wants]
+    texts := fetch_gots_with(urls, at, "no-cors style", mut self.cj, mut self.cache, self.perf, pre)
+    for k in 0..urls.len()
+        self.ld.sheets[urls[k]] = if texts[k].ok then texts[k].text else ""
+        tally(self.perf, "sheets", 1)
+    spent(self.perf, "fetch.sheets", t0)
+
+## The fetch lanes of `Browser.sheets_first` (a task): what each of
+## `wants` got, into `out`.
+fn sheet_lanes(wants List[Want], cj jar.Jar, out Mutex[List[Walked]])
+    got := fetch_lanes(wants, cj, new_perf())
+    with out as mut v
+        v = got
+
+## The addresses of the linked sheets `prefetch_sheets` asks for first, in
+## document order, with its filters and cap.
+fn sheet_links(d html.Doc, url str) List[str]
+    mut nodes := List[int]()
+    style_nodes(d, 0, mut nodes)
+    mut out := List[str]()
+    mut seen := Set[str]()
+    for l in nodes
+        if d.nodes[l].tag == "style"
+            continue
+        rel := (d.attr(l, "rel") else "").to_lower().split(" ")
+        media := (d.attr(l, "media") else "").trim()
+        if not rel.contains("stylesheet") or rel.contains("alternate") or not media_fits(media)
+            continue
+        if d.attr(l, "disabled") != none
+            continue
+        href := d.attr(l, "href") else continue
+        u := page.resolve(page.base_of(d, url), href)
+        if seen.contains(u) or seen.len() >= MAX_SHEETS
+            continue
+        seen.add(u)
+        out.push(u)
+    out
+
+## Sends the page's `<link rel=preload as=script>` addresses that are not
+## its parser's scripts (`sent`) to the background as their own batch, so
+## the parser's scripts do not wait for them, as Chromium's preload scanner
+## asks for them; a script the page inserts later takes its answer
+## (`Loading.preloaded`). A preload with `crossorigin` is left out: its
+## answer is for a CORS request, which an inserted classic script is not.
+fn Browser.send_preloads(mut self, sent Set[str], now int)
+    d := self.ld.d
+    base := page.base_of(d, self.ld.at)
+    mut wants := List[Want]()
+    mut seen := sent
+    for l in d.all("link")
+        rel := (d.attr(l, "rel") else "").to_lower().split(" ")
+        if not rel.contains("preload") or (d.attr(l, "as") else "").to_lower().trim() != "script"
+            continue
+        if d.attr(l, "crossorigin") != none or inert(d, l)
+            continue
+        href := d.attr(l, "href") else continue
+        u := page.resolve(base, href)
+        if not web_url(u) or not seen.add(u)
+            continue
+        if h := self.cache.get(u)
+            if h.fresh_until > now
+                continue
+        wants.push(Want(
+            url: u,
+            from: self.ld.at,
+            cond: {},
+            parse: self.workers.preludes,
+            gate: self.gate,
+        ))
+    if wants.len() == 0
+        return
+    self.ld.preload_serial = self.bg.next()
+    for w in wants
+        self.ld.preload_wait.add(w.url)
+    self.bg.scripts.send(BgJob(
+        serial: self.ld.preload_serial,
+        kind: 0,
+        wants,
+        urls: [w.url for w in wants],
+        from: self.ld.at,
+        cj: self.cj,
+    ))
+    tally(self.perf, "preloads", wants.len())
+
+## Sends the first `PICTURE_LIST` pictures of the parsed page to the
+## background as it is parsed, as Chromium's preload scanner asks for them:
+## the `<img>` elements in document order whose source is chosen as the
+## layout chooses it (`images.picture_key`), not `loading=lazy`, not inside
+## `<noscript>` (markup for browsers without scripts) or `<template>`, and
+## not known already. The rest wait for the layout (`Gui.send_pictures`).
+fn Browser.send_early_pictures(mut self)
+    if not self.bg.on or not self.lazy_pics
+        return
+    d := self.ld.d
+    base := page.base_of(d, self.ld.at)
+    mut urls := List[str]()
+    mut seen := Set[str]()
+    for id in d.all("img")
+        if urls.len() >= PICTURE_LIST
+            break
+        if images.lazy_img(d, id) or inert(d, id)
+            continue
+        at := images.picture_key(d, id, base, self.sizes) else continue
+        if not web_url(at)
+            or self.sizes.contains(at)
+            or self.pic_flying.contains(at)
+            or not seen.add(at)
+            continue
+        urls.push(at)
+    if urls.len() == 0
+        return
+    self.send_picture_batch(urls, true)
+    tally(self.perf, "pictures.early", urls.len())
+
+## Sends the pictures at `urls` to the background as one batch: `early`
+## for their sizes and bytes only (`run_job`); else decoded, from the
+## bytes an early batch kept (`raws`) or fetched.
+fn Browser.send_picture_batch(mut self, urls List[str], early bool)
+    serial := self.bg.next()
+    self.pic_wait[serial] = urls
+    mut raws := Map[str, bytes]()
+    for u in urls
+        self.pic_flying.add(u)
+        if raw := self.raws.get(u)
+            raws[u] = raw
+    self.bg.pictures.send(BgJob(
+        serial,
+        kind: 1,
+        wants: [],
+        urls,
+        from: self.url,
+        cj: self.cj,
+        early,
+        raws,
+    ))
+
+## Whether node `id` is inside a `<noscript>` or `<template>` element, whose
+## content a browser with scripting on does not fetch for.
+fn inert(d html.Doc, id int) bool
+    mut n := d.nodes[id].parent
+    while n > 0
+        t := d.nodes[n].tag
+        if t == "noscript" or t == "template"
+            return true
+        n = d.nodes[n].parent
+    false
 
 ## Whether the load waits for its scripts from the background.
 fn Browser.waiting(self) bool
@@ -3498,7 +3938,7 @@ fn Browser.got_fonts(mut self, f Fetched) bool
         return false
     self.font_serial = 0
     self.font_urls = []
-    self.add_fonts(f.urls, f.fonts, self.font_faces, self.font_users)
+    self.add_fonts(f.urls, f.fonts, f.font_tables, self.font_faces, self.font_users)
     self.font_faces = []
     self.font_users = {}
     note_late(self.perf, "fonts.ms")
@@ -3510,6 +3950,16 @@ fn Browser.got_fonts(mut self, f Fetched) bool
 
 ## Keeps `f` when it is this load's scripts; says whether it was.
 fn Browser.got_scripts(mut self, f Fetched) bool
+    if f.kind == 0 and f.serial == self.ld.preload_serial and f.serial != 0
+        ## The preloaded scripts: kept for the scripts the page inserts.
+        self.ld.preload_serial = 0
+        for k in 0..f.urls.len().min(f.walked.len())
+            u := f.urls[k]
+            self.ld.preload_wait.remove(u)
+            self.ld.preloaded[u] = f.walked[k]
+            if self.ld.stage == LOAD_SERVE
+                self.ld.serving.ahead["s {u}"] = f.walked[k]
+        return true
     if f.kind != 0 or f.serial != self.ld.serial or not self.ld.pre_sent or self.ld.pre_got
         return false
     for k in 0..f.urls.len().min(f.walked.len())
@@ -3543,6 +3993,14 @@ fn Browser.fetch_step(mut self)
         ))
         return
     self.ld.hops += 1
+    ## Picture batches still on their way are the last document's, and so
+    ## are the pictures fetched early and never decoded: forgotten, sizes
+    ## too, so a page that shows them asks for them again.
+    self.pic_wait = {}
+    self.pic_flying = Set[str]()
+    for k in self.raws.keys()
+        self.sizes.remove(k)
+    self.raws = {}
     t_doc := time.now_ms()
     got := fetch_got(
         self.ld.at,
@@ -3628,6 +4086,12 @@ fn Browser.script_step(mut self)
     live.custom_styles(|id, name| styles.custom(id, name))
     if env.args().contains("--js-prof")
         live.profile()
+    if self.ld.paint
+        ## The window lays the page out while it loads and hands each
+        ## layout to its scripts (`Browser.measure`), so an
+        ## IntersectionObserver reports what the window shows, as
+        ## Chromium's, not every target as intersecting.
+        live.await_layout()
     if self.dump_w > 0.0
         live.await_layout()
         self.ld.run_sheet = linked
@@ -3681,6 +4145,14 @@ fn Browser.load_run_step(mut self)
     if not live.loading()
         self.ld.serving = serving(self.ld.out)
         self.ld.serving.wire = self.wire
+        self.ld.serving.parse = self.workers.preludes
+        ## Preloaded scripts the page may insert: those that came, and
+        ## those still on their way, which `turn` waits for rather than
+        ## asking for them again.
+        for u in self.ld.preloaded.keys()
+            self.ld.serving.ahead["s {u}"] = self.ld.preloaded[u]
+        for u in self.ld.preload_wait
+            self.ld.serving.keys_sent.add("s {u}")
         self.ld.stage = LOAD_SERVE
     self.ld.live = live
     self.paint_progress()
@@ -3781,6 +4253,29 @@ fn Browser.serve_slice(mut self, mut live jsdom.Session)
             self.ld.changed = true
         if self.ld.serving.done and self.ld.serving.work < MAX_REPLIES
             self.ld.serving.done = false
+    elif self.ld.paint and live.take_io_queued() > 0
+        ## In the window, the reports the window's layouts queued
+        ## (`Browser.measure`) run now: a frame of page time, when they are
+        ## due (`Vm.observer_due`). A report that changes nothing and asks
+        ## for nothing does not keep the load's scripts going (YouTube's
+        ## ran into their time limit, 1 to 2 s later).
+        live.limit_time(self.ld.script_deadline())
+        more := live.idle(mut self.ld.d, IO_FRAME_MS)
+        live.limit_time(0)
+        self.ld.serving.take(more)
+        if more.changes > 0
+            self.ld.changed = true
+        busy := more.changes > 0
+            or more.asks.len() > 0
+            or more.sockets.len() > 0
+            or more.mods.len() > 0
+            or more.missing.len() > 0
+        if busy and self.ld.serving.done and self.ld.serving.work < MAX_REPLIES
+            self.ld.serving.done = false
+
+## The page time after a layout in which its IntersectionObserver reports
+## are due (`Vm.observer_due`: a frame, 17 ms).
+IO_FRAME_MS := 17.0
 
 ## `--pixels-dump`: lays out the page as the scripts have left it so far
 ## and hands them the boxes (`jsdom.Session.measure`), as the window does
@@ -3989,6 +4484,8 @@ fn Browser.scripts_done(mut self)
     ## this one's (Chromium's clocks begin again at each document).
     self.perf.counts.remove("first.frame.ms")
     self.perf.framed = false
+    if self.ld.paint
+        self.gate.cell.store(0)
     self.perf.counts.remove("scripts.in.ms")
     self.perf.counts.remove("pictures.in.ms")
     self.perf.counts.remove("first.picture.ms")
@@ -4008,6 +4505,10 @@ fn Browser.first_paint(mut self)
         hush.apply(mut shown)
     self.url = self.ld.at
     self.doc = shown
+    ## Everything the document names is asked for before the first layout,
+    ## as Chromium's preload scanner does: the render-blocking sheets first,
+    ## then the scripts and the first pictures, which go to the background.
+    self.sheets_first()
     self.sheet = linked_sheets(
         self.doc,
         self.url,
@@ -4019,9 +4520,15 @@ fn Browser.first_paint(mut self)
     )
     self.sheet.book = self.book
     self.web_fonts()
-    ## The render-blocking sheets first, alone; the scripts come while the
-    ## first frame is laid out and drawn.
+    ## The scripts are asked for once the sheets are in and parsed, as
+    ## Chromium puts sheets first: asked beside them, their lanes held the
+    ## threads the sheets' requests waited for, and their allocations
+    ## stopped the window's thread for the GC while it parsed the sheets
+    ## (Apple's first frame 444 against 383 ms replayed). The first
+    ## pictures follow the first frame (`early_due`): fetched and sized
+    ## during its layout, they delayed it too (BBC 183 against 132 ms).
     self.send_scripts()
+    self.ld.early_due = true
     self.sheet_gen += 1
     if self.cells
         t_cells := time.now_ms()
@@ -4076,9 +4583,16 @@ fn Browser.finish(mut self, loaded Loaded)
     self.sheet.book = self.book
     self.web_fonts()
     self.sheet_gen += 1
-    t_cells := time.now_ms()
-    self.lay_cells()
-    spent(self.perf, "layout.cells", t_cells)
+    if self.cells
+        t_cells := time.now_ms()
+        self.lay_cells()
+        spent(self.perf, "layout.cells", t_cells)
+    else
+        ## The pixel window draws `gfx` scenes: the text cells (the page
+        ## model) are laid out when something reads them (`ready_cells`),
+        ## not at the end of every load (reddit: 1.7 s).
+        self.pg = untitled_page(self.doc, self.url, self.width)
+        self.cells_stale = true
     self.stamp += 1
     if self.ld.painted
         ## Where the reader scrolled to while the scripts ran.
@@ -4270,6 +4784,7 @@ fn edit_text(text str, key str) str?
 
 ## Handles a key; false when the browser should close.
 fn Browser.key(mut self, key str, alt bool, shift bool) bool
+    self.ready_cells()
     match self.prompt
         Url(text) =>
             self.prompt = Status
@@ -4336,6 +4851,7 @@ fn Browser.target(self, id int) page.Box?
 ## edits a text field (in the window), submits with a button, toggles a
 ## check box, chooses a radio button.
 fn Browser.activate(mut self, id int)
+    self.ready_cells()
     b := self.target(id) else
         self.message = "node {id} has no action"
         return
@@ -4468,6 +4984,7 @@ fn Browser.editing(self) int
 
 ## Moves select `id` to its next option, wrapping round.
 fn Browser.cycle(mut self, id int)
+    self.ready_cells()
     mut opts := List[int]()
     for o in self.doc.all("option")
         if self.doc.within(o, id)
@@ -4907,6 +5424,7 @@ fn look_answer(sc screen.Screen, a Json) str
 ## refuses sites it doesn't permit, holds an action that sends data until
 ## it is repeated with `confirm`, and logs every call.
 fn Browser.tool(mut self, mut g Guard, name str, a Json) str
+    self.ready_cells()
     g.log.push("{name} {a.str("url") else (a.str("do") else (a.str("text") else ""))}")
     if name == "open" and not g.permits(a.str("url") else "")
         return "refused: the agent may not open `{a.str("url") else ""}`; allowed sites: {g.allow.join(", ")}"
@@ -5108,6 +5626,12 @@ struct Gui
     pics_top float
     ## Whether the host has reported the page area's size (a `Resize`).
     sized bool
+    ## Whether pictures came before the load's first frame (`got_pictures`).
+    pics_early bool = false
+    ## Pictures that came after the load in a shape their room did not
+    ## have, and when the page was last laid out for them (`got_pictures`).
+    pics_moved bool = false
+    pics_laid int = 0
 
 fn Gui.new(b Browser, w float, h float, cell_w float, cell_h float) Gui
     mut g := Gui(
@@ -5185,6 +5709,8 @@ fn Gui.picture_step(mut self)
     self.pics_top = self.top
     picked := self.pictures_near(PICTURE_BATCH)
     if picked.urls.len() == 0
+        if self.partial
+            return
         self.b.pics_due = false
         self.b.pics_left = picked.far
         self.b.note_pictures_in()
@@ -5206,6 +5732,10 @@ fn Gui.picture_step(mut self)
 ## lanes take at once.
 PICTURE_LIST := 16
 
+## The background tasks that fetch picture batches (and web fonts and the
+## favicon), so batches go side by side.
+PICTURE_FETCHERS := 3
+
 ## With a background (`Browser.bg`), sends the next batch of pictures near
 ## the window to it, once the page's first frame is laid out and while no
 ## batch is on its way; `got_pictures` takes them, between script slices
@@ -5213,26 +5743,28 @@ PICTURE_LIST := 16
 fn Gui.send_pictures(mut self)
     if not self.pixel or not self.b.lazy_pics or not self.b.bg.on
         return
-    if not self.b.pics_due or self.b.pic_serial != 0 or self.scene_url != self.b.url
+    if not self.b.pics_due or self.scene_url != self.b.url
         return
-    if self.b.loading() and not self.b.ld.painted
+    ## Until the window lays out the load's first frame (`ld.laid`) its
+    ## scene is the page before, and nothing in it is near.
+    if self.b.loading() and not (self.b.ld.painted and self.b.ld.laid)
+        return
+    ## Batches go side by side (`PICTURE_FETCHERS`), each without the
+    ## pictures already on their way.
+    if self.b.pic_wait.len() >= PICTURE_FETCHERS
         return
     self.pics_top = self.top
     picked := self.pictures_near(PICTURE_LIST)
     if picked.urls.len() == 0
+        ## A layout cut short leaves the pictures below it to the whole one
+        ## (`Garlic.update`), which may put them near.
+        if self.b.pic_wait.len() > 0 or self.partial
+            return
         self.b.pics_due = false
         self.b.pics_left = picked.far
         self.b.note_pictures_in()
         return
-    self.b.pic_serial = self.b.bg.next()
-    self.b.bg.pictures.send(BgJob(
-        serial: self.b.pic_serial,
-        kind: 1,
-        wants: [],
-        urls: picked.urls,
-        from: self.b.url,
-        cj: self.b.cj,
-    ))
+    self.b.send_picture_batch(picked.urls, false)
 
 ## Keeps the pictures of batch `f` when it is the one on its way, and says
 ## whether it was. The page is laid out again only when a picture's room
@@ -5240,9 +5772,26 @@ fn Gui.send_pictures(mut self)
 ## `height` it reserved) is drawn there, so the scene stays. During a load
 ## that relayout waits for the next repaint (`paint_progress`).
 fn Gui.got_pictures(mut self, f Fetched) bool
-    if f.kind != 1 or f.serial != self.b.pic_serial
+    if f.kind != 1
         return false
-    self.b.pic_serial = 0
+    if urls := self.b.pic_wait.get(f.serial)
+        ## A batch comes a picture at a time (`picture_lanes`).
+        left := [u for u in urls if not f.urls.contains(u)]
+        if left.len() == 0
+            self.b.pic_wait.remove(f.serial)
+        else
+            self.b.pic_wait[f.serial] = left
+        for u in f.urls
+            self.b.pic_flying.remove(u)
+            ## Decoded (or found not to be): its bytes are not kept.
+            if not f.raws.contains(u)
+                self.b.raws.remove(u)
+        for k in f.raws.keys()
+            self.b.raws[k] = f.raws[k]
+    elif f.serial == self.b.pic_serial and f.serial != 0
+        self.b.pic_serial = 0
+    else
+        return false
     mut shapes := Map[str, float]()
     for op in self.scene.ops
         match op
@@ -5278,22 +5827,39 @@ fn Gui.got_pictures(mut self, f Fetched) bool
         self.b.bits[k] = f.bits[k]
     tally(self.b.perf, "images", f.urls.len())
     tally(self.b.perf, "net.retries", f.retries)
-    if known > 0
-        note_late(self.b.perf, "first.picture.ms")
-        ## The last batch before the load's end: `pictures.in.ms`.
-        note_last(self.b.perf, "pictures.in.ms")
+    if f.bits.len() > 0 and known > 0
+        ## A picture that came before the first frame is drawn with it
+        ## (`Garlic.update` notes it then).
+        if self.b.perf.framed or not self.b.loading()
+            note_late(self.b.perf, "first.picture.ms")
+            ## The last batch before the load's end: `pictures.in.ms`.
+            note_last(self.b.perf, "pictures.in.ms")
+        else
+            self.pics_early = true
     ## Each picture's batch as the window takes it, for the load benchmark's
-    ## like-for-like `load` (tools/loadbench.sh).
+    ## like-for-like `load` (tools/loadbench.sh); an early batch's pictures
+    ## (sized, not decoded) when they are decoded.
     if timings_on() and not self.b.perf.counts.contains("load.complete.ms")
         n := time.now_ms() - self.b.perf.start
         for at in f.urls
-            io.eprint("timings: picture.in {n} {at}")
+            if not f.raws.contains(at)
+                io.eprint("timings: picture.in {n} {at}")
     if moved
-        tally(self.b.perf, "pictures.relayouts", 1)
         if self.b.loading()
+            tally(self.b.perf, "pictures.relayouts", 1)
             self.b.ld.changed = true
         else
-            self.b.stamp += 1
+            self.pics_moved = true
+    ## Pictures come one at a time: after the load the page is laid out
+    ## again once its batches are in, or at most every `REPAINT_MS`.
+    now := time.now_ms()
+    if self.pics_moved
+        and not self.b.loading()
+        and (self.b.pic_wait.len() == 0 or now - self.pics_laid >= REPAINT_MS)
+        tally(self.b.perf, "pictures.relayouts", 1)
+        self.pics_moved = false
+        self.pics_laid = now
+        self.b.stamp += 1
     true
 
 ## Pictures `Gui.pictures_near` chose, and whether others wait for a scroll.
@@ -5328,11 +5894,18 @@ fn Gui.pictures_near(self, limit int) Picked
     mut seen := Set[str]()
     for id in self.b.doc.all("img")
         at := images.picture_key(self.b.doc, id, base, self.b.sizes) else continue
-        if self.b.sizes.contains(at) or not seen.add(at)
+        if (self.b.sizes.contains(at) and not self.b.raws.contains(at))
+            or self.b.pic_flying.contains(at)
+            or not seen.add(at)
             continue
         mut near := false
         if y := tops.get(at)
             near = near_view(y, (ends.get(at) else y) - y, self.top, self.area_h)
+        elif self.partial and not box_top.contains(id) and images.lazy_img(self.b.doc, id)
+            ## A lazy picture with no box of its own in a layout cut short
+            ## lies below the cut: it waits for the whole layout, as
+            ## Chromium fetches one only near the viewport.
+            near = false
         else
             mut n := id
             mut hit := false
@@ -5350,7 +5923,10 @@ fn Gui.pictures_near(self, limit int) Picked
             out.push(at)
     ## Background pictures the layout asked for (`Scene.wants`).
     for at in self.scene.wants
-        if out.len() < limit and not self.b.sizes.contains(at) and seen.add(at)
+        if out.len() < limit
+            and (not self.b.sizes.contains(at) or self.b.raws.contains(at))
+            and not self.b.pic_flying.contains(at)
+            and seen.add(at)
             out.push(at)
     Picked(urls: out, far: far)
 
@@ -6026,6 +6602,12 @@ fn Gui.id_marks(self) List[draw.Op]
             ))
     out
 
+## Whether event `ev` may scroll the page.
+fn may_scroll(ev app.Event) bool
+    match ev.kind
+        Scroll | Key => true
+        _ => false
+
 ## The native window as a `std.app` app (docs/design/garlic-browser.md,
 ## "Native window"): Chromium-style chrome (`chrome`) above the page, with the
 ## status as a bubble over the page's bottom-left corner.
@@ -6271,7 +6853,7 @@ fn Garlic.watch_tool(mut self, name str, args Json) str
                 args.str("contains") else "",
                 (args.num("every") else 30.0).to_int(),
                 self.seconds,
-                if url == "" then self.g.b.pg.text() else watched_text(url),
+                if url == "" then self.g.b.cells_text() else watched_text(url),
             )
             self.next_watch += 1
             self.watches.push(w)
@@ -6334,7 +6916,7 @@ fn Garlic.tick(mut self)
         if self.watches[k].url == "" and self.g.b.loading() and not self.g.b.cells
             continue
         text := if self.watches[k].url
-            == "" then self.g.b.pg.text() else watched_text(self.watches[k].url)
+            == "" then self.g.b.cells_text() else watched_text(self.watches[k].url)
         change := self.watches[k].look(text, self.seconds)
         if change != ""
             self.events.push(change)
@@ -6674,6 +7256,10 @@ fn Garlic.load_step(mut self)
 ## batch that was left goes.
 fn Garlic.take_fetched(mut self)
     for f in self.g.b.bg.take()
+        if f.kind == 3
+            for k in f.bits.keys()
+                self.icons[k] = f.bits[k]
+            continue
         if self.g.b.got_scripts(f) or self.g.got_pictures(f) or self.g.b.got_fonts(f)
             continue
         for k in 0..self.tabs.len()
@@ -6840,8 +7426,12 @@ impl app.App for Garlic
 
     fn update(mut self, ev app.Event)
         ## The rest of a page whose first frame showed only its top is laid
-        ## out before anything else, so the page's scripts measure it whole.
-        if self.g.partial
+        ## out before anything else once the load is done, or for a scroll
+        ## or a key, which may go past the top. While the load runs its
+        ## scripts measure their own layouts, never the window's, so the
+        ## scripts' first slice does not wait for a whole layout (the next
+        ## one comes when they change the page, `paint_progress`).
+        if self.g.partial and (not self.g.b.loading() or may_scroll(ev))
             self.g.partial = false
             self.g.scene_stamp = -1
             self.g.refresh()
@@ -7028,13 +7618,30 @@ impl app.App for Garlic
         ## clock started).
         if self.g.pixel and not self.g.b.loading() and self.load_next == ""
             t_icon := time.now_ms()
-            self.g.icon = favicon.fetch(
-                self.g.b.doc,
-                self.g.b.url,
-                self.g.b.cj,
-                image_options(),
-                mut self.icons,
-            )
+            if self.g.b.bg.on
+                ## Fetched in the background (`run_job`), so the pictures'
+                ## next batch does not wait for it.
+                at := favicon.url_of(self.g.b.doc, page.base_of(self.g.b.doc, self.g.b.url))
+                if at != "" and not self.icons.contains(at)
+                    self.icons[at] = images.Bitmap(w: 0, h: 0, data: "", svg: "")
+                    self.g.b.bg.pictures.send(BgJob(
+                        serial: self.g.b.bg.next(),
+                        kind: 3,
+                        wants: [],
+                        urls: [at],
+                        from: self.g.b.url,
+                        cj: self.g.b.cj,
+                    ))
+                self.g.icon = if at != ""
+                    and (if bm := self.icons.get(at) then bm.w > 0 else false) then at else ""
+            else
+                self.g.icon = favicon.fetch(
+                    self.g.b.doc,
+                    self.g.b.url,
+                    self.g.b.cj,
+                    image_options(),
+                    mut self.icons,
+                )
             spent(self.g.b.perf, "fetch.favicon", t_icon)
             if self.g.icon != "" and not self.icon_sent.contains(self.g.icon)
                 self.icon_fresh.add(self.g.icon)
@@ -7044,6 +7651,15 @@ impl app.App for Garlic
             self.g.b.perf,
             (self.g.b.ld.painted or not self.g.b.loading()) and self.g.scene_stamp == self.g.b.stamp,
         )
+        if self.g.b.perf.framed or not self.g.b.loading()
+            self.g.b.gate.cell.store(1)
+            if self.g.b.ld.early_due
+                self.g.b.ld.early_due = false
+                self.g.b.send_early_pictures()
+        if self.g.pics_early and self.g.b.perf.framed
+            self.g.pics_early = false
+            note_late(self.g.b.perf, "first.picture.ms")
+            note_last(self.g.b.perf, "pictures.in.ms")
         ## A load's timings once its first pixel layout is done, before the
         ## frame goes out.
         report_timings(self.g.b.perf)
@@ -7290,8 +7906,11 @@ fn app_main(
     a.g.b.bg = bg
     steps := TaskGroup()
     steps.add(spawn step_poster(kick, inbox))
-    steps.add(spawn fetcher(bg.scripts, bg.done, inbox))
-    steps.add(spawn fetcher(bg.pictures, bg.done, inbox))
+    ## Two for scripts: the preloads (`send_preloads`) beside the parser's.
+    for _ in 0..2
+        steps.add(spawn fetcher(bg.scripts, bg.done, inbox))
+    for _ in 0..PICTURE_FETCHERS
+        steps.add(spawn fetcher(bg.pictures, bg.done, inbox))
     window_main(mut a, attached, sites, inbox) else err
         kick.close()
         bg.scripts.close()
@@ -10701,6 +11320,44 @@ fn pic_box(op draw.Op) List[float]
         assert_eq(a.g.b.sizes["file://{dir}/gray8.png"], [37, 29])
         assert_eq(a.g.b.stamp - before, case.1)
         assert(a.g.b.perf.counts.contains("first.picture.ms"))
+
+@test fn early_pictures_are_the_documents_eager_images_in_order()
+    mut b := Browser.empty("https://a.test/p", 100, 32)
+    b.bg = new_background()
+    b.lazy_pics = true
+    b.url = "https://a.test/p"
+    b.ld.at = b.url
+    b.ld.d = html.parse("<img src=a.png><img src=b.png loading=lazy><noscript><img src=c.png></noscript><template><img src=d.png></template><img src=a.png><img src=\"data:image/png;base64,AA\"><img src=e.png>")
+    b.send_early_pictures()
+    job := b.bg.pictures.try_recv() else
+        assert(false)
+        return
+    assert_eq(job.urls, ["https://a.test/a.png", "https://a.test/e.png"])
+    assert(job.early)
+    assert(b.pic_flying.contains("https://a.test/e.png"))
+    ## Asked for once: a second scan finds them on their way.
+    b.send_early_pictures()
+    if _ := b.bg.pictures.try_recv()
+        assert(false)
+
+@test fn preloaded_scripts_go_in_a_batch_of_their_own()
+    mut b := Browser.empty("https://a.test/p", 100, 32)
+    b.bg = new_background()
+    b.url = "https://a.test/p"
+    b.ld.at = b.url
+    b.ld.d = html.parse("<link rel=preload as=script href=/late.js><link rel=preload as=script href=/x.js crossorigin><link rel=preload as=style href=/s.css><script src=/main.js></script><link rel=preload as=script href=/main.js>")
+    b.send_scripts()
+    ## The preloads first, in a batch the parser's scripts do not wait for.
+    pre := b.bg.scripts.try_recv() else
+        assert(false)
+        return
+    main := b.bg.scripts.try_recv() else
+        assert(false)
+        return
+    assert_eq(pre.urls, ["https://a.test/late.js"])
+    assert_eq(pre.serial, b.ld.preload_serial)
+    assert_eq(main.urls, ["https://a.test/main.js"])
+    assert(b.ld.preload_wait.contains("https://a.test/late.js"))
 
 @test fn script_requests_fetched_ahead_answer_as_sent_alone()
     ask := jsdom.Ask(

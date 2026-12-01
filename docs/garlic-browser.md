@@ -164,11 +164,21 @@ way the editor's screen does (ADR 0181).
   sends a frame after each, handling the clicks, scrolls and keys that came
   meanwhile before the next: (1) the document is fetched and parsed, its
   style sheets fetched, its scripts sent to the background fetch, and it is
-  laid out with `<noscript>` hidden: this frame is the first paint (the
-  first page of a window waits for the host's page size, not laid out
-  first at a guessed one, and lays out only the page's top, two windows
-  deep, with the rest laid out at the next update (`gfx.layout_cut`); the
-  pixel window lays the text cells out only in (5)); each sheet is parsed
+  laid out with `<noscript>` hidden: this frame is the first paint. As
+  Chromium's preload scanner does, step (1) asks for everything the parsed
+  document names before the first layout, sheets first: the sheets in fetch
+  lanes, then, once they are in and parsed, the parser scripts (with
+  `<link rel=preload as=script>` in a batch of its own), and once the
+  first frame is out the first sixteen eager `<img>`s (fetched and sized,
+  not decoded until the layout puts them near the window). The script lanes parse what they
+  fetch (`parsed_in_lane`, into the shared `vm.Preludes`), but only once the
+  first frame is out (`Gate`, or after 3 s): their allocations stop the
+  window thread at a GC. The first page of a window waits for the host's
+  page size, not laid out first at a guessed one, and lays out only the
+  page's top, two windows deep, with the rest laid out once the load is
+  done or a scroll or key may need it (`gfx.layout_cut`); the pixel window
+  lays the text cells out only when an agent or a key reads them
+  (`Browser.ready_cells`). Each sheet is parsed
   once per load and its `@font-face` rules read once; (2) its scripts come from the background (the step waits for the
   `fetched` event, not blocking the window), its modules are fetched and
   its engine started; (3) its load runs in slices of about 40 ms
@@ -179,8 +189,11 @@ way the editor's screen does (ADR 0181).
   `Serving.fetch_ahead`); a refresh or a script navigation is another (1)
   to (4); (5) the page as the scripts left it is laid out with its sheets
   (the ones (1) fetched are not fetched again); then the favicon. From the
-  first frame on, the pictures near the window go to the background a
-  batch of sixteen at a time and are taken between script slices; a batch
+  first frame on, the pictures near the window go to the background in
+  batches of sixteen, three side by side (`PICTURE_FETCHERS`), each picture
+  taken as it comes; a lazy one below a first frame that was cut short
+  waits for the whole layout, and the load's pictures are not done until it
+  is laid out; a batch
   lays the page out again only when a picture's shape differs from the room
   it was drawn in (during the load, with the next repaint). Until a picture arrives its `<img>` keeps the room its `width` and
   `height` (or CSS) give, drawn as a light placeholder, and one with neither
@@ -353,10 +366,11 @@ way the editor's screen does (ADR 0181).
   after every slice that changed the page (Wikipedia's Web_browser
   1.7 s against 1.4 s replayed, 1.2 s with no layouts; X 4.8 s against
   4.3 s), for answers no script asked for.
-- **Background fetches** (the window): two tasks (`fetcher`) take jobs from
-  two queues, the page's scripts (with its module preloads) once its
-  render-blocking sheets are in, and the pictures near the window once its first frame
-  is laid out, and post a `fetched` event when one is done
+- **Background fetches** (the window): tasks (`fetcher`, two for scripts,
+  three for pictures) take jobs from two queues, the page's scripts (with
+  its module preloads) as the document is parsed, and the pictures (its
+  first eager ones at parse, then those near the window once its first frame
+  is laid out), and post a `fetched` event when one is done
   (`Garlic.take_fetched`). A job carries plain values (a copy of the jar);
   the window applies cookies and cache entries in document order, as a
   side-by-side batch does (`fetch_gots_with`). Results carry their load's
