@@ -72,6 +72,7 @@ UNDRAWN_TAGS := ["script", "style", "template", "noscript", "head", "meta", "lin
 ## `getBoundingClientRect` and friends.
 pub fn Vm.measure(mut self, boxes List[List[float]], scroll float)
     rects = {}
+    change_gen += 1
     for b in boxes
         rects[b[0].to_int()] = [b[1], b[2], b[3], b[4]]
     scroll_y = scroll
@@ -107,6 +108,7 @@ pub fn Vm.viewport(
 )
     changed := view_set and (w != view_w or h != view_h or dpr != view_dpr)
     view_w = w
+    change_gen += 1
     view_h = h
     view_dpr = dpr
     page_h = page_height
@@ -308,23 +310,47 @@ fn Vm.count_text(self, id int)(int, bool)
 ## or an ancestor is hidden (the `hidden` attribute, `display: none` in its
 ## style) or it is not in the document, else the width of the nearest
 ## ancestor with a box, else the viewport's.
-fn Vm.unmeasured_width(self, id int) float
+fn Vm.unmeasured_width(mut self, id int) float
+    # Kept while the tree, its attributes and the layout stand still:
+    # scripts ask for many boxes in a row (BBC: 113,000, each a walk up 26
+    # ancestors), and every element passed on the way has the same answer.
+    key := dom_gen + change_gen
+    if widths_key != key
+        widths = {}
+        widths_key = key
+    if had := widths.get(id)
+        return had
+    mut path := List[int]()
     mut e := id
     mut first := true
-    while e > 0
+    mut w := -1.0
+    while e > 0 and w < 0.0
+        if not first
+            if had := widths.get(e)
+                w = had
+                break
         if dom[e].kind == 1
             if not first
                 if r := rects.get(e)
-                    return r[2]
+                    w = r[2]
+                    break
             if self.attr_of(e, "hidden") != none
-                return 0.0
-            style := (self.attr_of(e, "style") else "").to_lower().replace(" ", "")
-            if style.contains("display:none")
-                return 0.0
+                w = 0.0
+                break
+            style := self.attr_of(e, "style") else ""
+            if style != "" and style.to_lower().replace(" ", "").contains("display:none")
+                w = 0.0
+                break
+        path.push(e)
         first = false
         p := dom[e].parent
         e = if p >= 0 then p else (shadow_hosts.get(e) else -1)
-    if e == 0 then view_w else 0.0
+    if w < 0.0
+        w = if e == 0 then view_w else 0.0
+    for n in path
+        widths[n] = w
+    widths[id] = w
+    w
 
 ## A new empty document: node 0.
 pub fn Vm.dom_reset(mut self)
@@ -352,6 +378,7 @@ pub fn Vm.dom_create(mut self, tag str, kind int, text str) int
     id
 
 fn Vm.dom_log(mut self, op str, node int, parent int, before int, name str, value str)
+    change_gen += 1
     if recording
         mutations.push(Mutation(
             op: op,
@@ -690,9 +717,25 @@ pub fn Vm.script_arrived(mut self, s int, url str, source str)
 
 ## `id` and its descendants with the tag, in document order.
 pub fn Vm.descendants_by_tag(self, id int, tag str) List[int]
+    tl := self.tag_lists
+    if tl.gen != dom_gen
+        tl.gen = dom_gen
+        tl.lists = {}
+    key := "{id} {tag}"
+    if got := tl.lists.get(key)
+        return got
     mut out := List[int]()
     self.walk_tag(id, tag, mut out)
+    tl.lists[key] = out
     out
+
+## `descendants_by_tag`'s lists by "NODE TAG", as browsers keep a live
+## collection: they hold while `dom_gen` is `gen` (every tree change bumps
+## it; tags never change), so `document.baseURI` and the like do not walk
+## the whole page per call (apple: 1,800 walks, 3% of its load).
+pub struct TagLists
+    gen int
+    lists Map[str, List[int]]
 
 fn Vm.walk_tag(self, id int, tag str, mut out List[int])
     if dom[id].kind == 1 and (tag == "*" or dom[id].tag == tag)
@@ -3533,8 +3576,8 @@ fn split_top(text str, sep char) List[str]
     out
 
 fn Vm.matches_selector(self, id int, groups List[List[Compound]]) bool
-    for chain in groups
-        if self.match_chain(id, chain, chain.len() - 1)
+    for g in 0..groups.len()
+        if self.match_chain(id, groups[g], groups[g].len() - 1)
             return true
     false
 
@@ -3583,24 +3626,28 @@ fn Vm.match_compound(self, id int, c Compound) bool
         return false
     if c.tag != "" and c.tag != dom[id].tag
         return false
-    for want in c.ids
-        if self.attr_of(id, "id") != want
+    # By index: a `for` over a list copies it, and `attrs` deeply.
+    for i in 0..c.ids.len()
+        if self.attr_of(id, "id") != c.ids[i]
             return false
     if c.classes.len() > 0
         cls := self.classes_of(id)
-        for want in c.classes
-            if not cls.contains(want)
+        for i in 0..c.classes.len()
+            if not cls.contains(c.classes[i])
                 return false
-    for t in c.attrs
-        v := self.attr_of(id, t[0]) else return false
-        ok := match t[1]
+    for i in 0..c.attrs.len()
+        name := c.attrs[i][0]
+        op := c.attrs[i][1]
+        want := c.attrs[i][2]
+        v := self.attr_of(id, name) else return false
+        ok := match op
             "" => true
-            "=" => v == t[2]
-            "~=" => v.split(" ").contains(t[2])
-            "^=" => t[2] != "" and v.starts_with(t[2])
-            "$=" => t[2] != "" and v.ends_with(t[2])
-            "*=" => t[2] != "" and v.contains(t[2])
-            _ => v == t[2] or v.starts_with("{t[2]}-")
+            "=" => v == want
+            "~=" => v.split(" ").contains(want)
+            "^=" => want != "" and v.starts_with(want)
+            "$=" => want != "" and v.ends_with(want)
+            "*=" => want != "" and v.contains(want)
+            _ => v == want or v.starts_with("{want}-")
         if not ok
             return false
     for i in 0..c.pseudos.len()

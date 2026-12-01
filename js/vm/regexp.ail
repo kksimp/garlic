@@ -85,6 +85,17 @@ fn translate(pattern str, flags str) str
 ## (with its program and tables) is only ever passed by `ref`, never copied.
 pub struct RegexCache
     pub at Map[str, ref Matcher]
+    ## The code units of the string searched last by any pattern, which
+    ## every `Matcher` shares: pages test one string against many patterns.
+    pub units ref UnitsMemo
+
+pub struct UnitsMemo
+    text str
+    us List[int]
+    ready bool
+
+pub fn new_regex_cache() ref RegexCache
+    ref RegexCache(at: {}, units: ref UnitsMemo(text: "", us: [], ready: false))
 
 ## Patterns kept at most; past it the cache starts again empty.
 REGEX_CACHE_MAX := 2000
@@ -126,6 +137,7 @@ fn Vm.compile_matcher(mut self, src str, fl str) ref Matcher ! Thrown
             bt_text: "",
             bt_units: [],
             bt_ready: false,
+            shared: self.rx.units,
         )
     bp := bt_compile(src, fl)
     ref Matcher(
@@ -143,6 +155,7 @@ fn Vm.compile_matcher(mut self, src str, fl str) ref Matcher ! Thrown
         bt_text: "",
         bt_units: [],
         bt_ready: false,
+        shared: self.rx.units,
     )
 
 ## A compiled pattern: std.regex when it can run it, else the backtracker
@@ -167,6 +180,7 @@ pub struct Matcher
     bt_text str
     bt_units List[int]
     bt_ready bool
+    shared ref UnitsMemo
 
 struct RegexParts
     o ref JsObject
@@ -216,17 +230,13 @@ fn find_in(m ref Matcher, sub Subject, from int) Found?
         return none
     if m.use_bt
         if not m.bt_ready or m.bt_text != sub.s
-            m.bt_units = if sub.bmp then units(sub.s) else sub.us
-            m.bt_text = sub.s
-            m.bt_ready = true
+            bt_subject(m, sub)
         c2 := bt_find_units(m.bt, m.bt_units, from) else return none
         return Found(start: c2.start, end: c2.end, groups: c2.groups, named: c2.named)
     # Case folding beyond ASCII differs between the engines: ASCII text only then.
     if m.bt_try and (not m.bt.icase or (sub.bmp and sub.s.len() == sub.n))
         if not m.bt_ready or m.bt_text != sub.s
-            m.bt_units = if sub.bmp then units(sub.s) else sub.us
-            m.bt_text = sub.s
-            m.bt_ready = true
+            bt_subject(m, sub)
         mut st := BtState(steps: 0, limit: 2000 + 4 * (sub.n - from), over: false)
         got := bt_search(m.bt, m.bt_units, from, mut st)
         if not st.over
@@ -243,6 +253,22 @@ fn find_in(m ref Matcher, sub Subject, from int) Found?
     before := unit_len(tail.slice(0, c.start))
     len := unit_len(tail.slice(c.start, c.end))
     Found(start: from + before, end: from + before + len, groups: groups, named: c.named)
+
+## Make `sub` the backtracker's subject, in code units: the ones the last
+## pattern made when it searched the same string.
+fn bt_subject(m ref Matcher, sub Subject)
+    sh := m.shared
+    if not sub.bmp
+        m.bt_units = sub.us
+    elif sh.ready and sh.text == sub.s
+        m.bt_units = sh.us
+    else
+        m.bt_units = units(sub.s)
+        sh.text = sub.s
+        sh.us = m.bt_units
+        sh.ready = true
+    m.bt_text = sub.s
+    m.bt_ready = true
 
 ## Code units `a` to `b` of `s` as a string.
 fn unit_slice(sub Subject, a int, b int) str
@@ -491,20 +517,33 @@ fn Vm.regexp_replace(mut self, rv Value, s str, replacement Value, all bool) Val
     p := self.regexp_parts(rv)?
     if all and not p.global
         return type_error("replaceAll must be called with a global RegExp")
-    us := units(s)
+    callable := is_callable(replacement)
+    # ToString of a replacement string comes before the search (§22.2.6.11
+    # step 7), once.
+    rep := if callable then "" else to_string(replacement)?
     found := if p.global then all_matches(
         p.re,
         s,
     ) else (if f := find_from(p.re, s, 0) then [f] else List[Found]())
     if p.global
         set_own(p.o, "lastIndex", Num(0.0))?
+    if found.len() == 0
+        return Value.Str(s)
+    # ASCII text is sliced where it stands; other text through its code
+    # units, converted once.
+    ascii := is_ascii_text(s)
+    us := if ascii then List[int]() else units(s)
     names := group_names(plain_string(p.o, "source") else "")
+    # The text before and after a match only when `$`` or `$'` asks for it:
+    # each is a copy of most of the string.
+    wants_before := rep.contains("$`")
+    wants_after := rep.contains("$'")
     mut out := List[str]()
     mut last := 0
     for f in found
-        out.push(from_units(us[last..f.start]))
-        matched := from_units(us[f.start..f.end])
-        if is_callable(replacement)
+        out.push(if ascii then s.slice(last, f.start) else from_units(us[last..f.start]))
+        matched := if ascii then s.slice(f.start, f.end) else from_units(us[f.start..f.end])
+        if callable
             mut cargs := [Value.Str(matched)]
             for g in f.groups
                 cargs.push(if t := g then Value.Str(t) else Undef)
@@ -514,13 +553,17 @@ fn Vm.regexp_replace(mut self, rv Value, s str, replacement Value, all bool) Val
                 cargs.push(self.named_groups(f, names))
             out.push(to_string(call(replacement, Undef, cargs)?)?)
         else
-            out.push(expand_replacement(
-                expand_named(to_string(replacement)?, f.named, names.len() > 0),
-                matched,
-                from_units(us[0..f.start]),
-                from_units(us[f.end..]),
-                f.groups,
-            ))
+            r := expand_named(rep, f.named, names.len() > 0)
+            if not r.contains("$")
+                out.push(r)
+            else
+                mut before := ""
+                mut after := ""
+                if wants_before
+                    before = if ascii then s.slice(0, f.start) else from_units(us[0..f.start])
+                if wants_after
+                    after = if ascii then s.slice(f.end, s.len()) else from_units(us[f.end..])
+                out.push(expand_replacement(r, matched, before, after, f.groups))
         last = f.end
-    out.push(from_units(us[last..]))
+    out.push(if ascii then s.slice(last, s.len()) else from_units(us[last..]))
     Value.Str(out.join(""))

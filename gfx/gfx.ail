@@ -2680,6 +2680,9 @@ struct Ctx
     ## height (CSS 2.1 §10.8.1). Not in quirks mode, where a line of only
     ## pictures or boxes is as tall as they are (Quirks Mode §3.3).
     strut St
+    ## The document is in quirks or limited-quirks mode, where that line
+    ## height quirk applies (Quirks Mode §3.3).
+    line_quirk bool
     ## The baselines of the first and the last line laid out since they were
     ## reset to -1 (`box_atom`: an inline box's baseline).
     first_base float
@@ -3185,6 +3188,42 @@ fn Ctx.subst_at(mut self, v str, mine int, owner int) str
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
     if out.contains(INVALID_VAR)
         return INVALID_VAR
+    out
+
+## `v` with each `var(--name, ...)` whose name `own` sets replaced by that
+## value (itself substituted the same way), the others left for
+## `Ctx.subst_at`.
+fn own_vars(v str, own Map[str, str]) str
+    if own.len() == 0 or not v.contains("var(")
+        return v
+    mut out := v
+    mut from := 0
+    mut guard := 0
+    while guard < 64
+        guard += 1
+        rest := out.slice(from, out.chars().len())
+        rel := rest.find("var(") else break
+        at := from + rel
+        cs := out.chars()
+        mut depth := 1
+        mut k := at + 4
+        mut comma := -1
+        while k < cs.len() and depth > 0
+            if cs[k] == '('
+                depth += 1
+            elif cs[k] == ')'
+                depth -= 1
+            elif cs[k] == ',' and depth == 1 and comma < 0
+                comma = k
+            k += 1
+        if depth != 0
+            break
+        stop := if comma >= 0 then comma else k - 1
+        name := out.slice(at + 4, stop).trim()
+        if val := own.get(name)
+            out = "{out.slice(0, at)}{val}{out.slice(k, cs.len())}"
+        else
+            from = at + 4
     out
 
 fn Ctx.is_block(mut self, id int, cs Map[str, str]) bool
@@ -4202,7 +4241,7 @@ fn Ctx.emit_line(
     mut total := 0.0
     mut asc := 0.0
     mut desc := 0.0
-    if self.d.doctype != ""
+    if not self.line_quirk
         strut := atom_of(WORD, "", 0.0, line_px(self.strut), self.strut)
         asc = atom_asc(strut)
         desc = strut.h - asc
@@ -5148,6 +5187,8 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
             h = if self.cb_h >= 0.0 then (length(v, st.size, self.cb_h) else h) else 0.0
         else
             h = length(v, st.size, avail) else h
+    w_set := w > 0.0
+    h_set := h > 0.0
     if w <= 0.0 or h <= 0.0
         vb := self.d.attr(id, "viewBox") else ""
         parts := [p for p in vb.replace(",", " ").split(" ") if p != ""]
@@ -5166,6 +5207,31 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
         else
             w = vw
             h = vh
+    ## `min-width`, `max-width` and `max-height` as for a picture, the
+    ## side not given following the ratio (CSS 2.1 §10.4, §10.7): the
+    ## Wikipedia banner's 565 by 128 logo with `max-width: 100px`.
+    ratio := if w > 0.0 and h > 0.0 then w / h else 0.0
+    if v := cs.get("max-width")
+        if not (self.measures > 0 and v.contains("%"))
+            if mw := length(v, st.size, avail)
+                if w > mw
+                    if not h_set and ratio > 0.0
+                        h = mw / ratio
+                    w = mw
+    if v := cs.get("min-width")
+        if not v.contains("%")
+            if mn := length(v, st.size, avail)
+                if w < mn
+                    if not h_set and ratio > 0.0
+                        h = mn / ratio
+                    w = mn
+    if v := cs.get("max-height")
+        if not v.contains("%")
+            if mh := length(v, st.size, 0.0)
+                if h > mh
+                    if not w_set and ratio > 0.0
+                        w = mh * ratio
+                    h = mh
     ## Within its column, but whole in a measure: a min-content width
     ## holds an 18 px icon (mdn's filter button in a `min-content` track).
     if self.measures == 0
@@ -5680,10 +5746,16 @@ fn Ctx.gen_fill(mut self, id int, which int) int
         self.befores,
         self.prep,
     ) else css.cascade_rules(self.d, id, self.afters, self.prep)
+    ## Custom properties the pseudo-element sets itself are its own (mdn's
+    ## sidebar chevrons size themselves from `--calc-width-height`).
+    mut own := Map[str, str]()
+    for k in r.keys()
+        if k.starts_with("--")
+            own[k] = r[k]
     for k in r.keys()
         if not k.starts_with("--")
             v := rem_px(
-                viewport_px(self.subst_at(r[k], -1, owner), self.view_w, self.view_h),
+                viewport_px(self.subst_at(own_vars(r[k], own), -1, owner), self.view_w, self.view_h),
                 self.root_px,
             )
             if v != INVALID_VAR
@@ -9877,7 +9949,18 @@ fn Ctx.grid_rows(
         mut extra := 0.0
         if cb0 >= 0.0 and n > 0 and (ac == "" or ac == "normal" or ac == "stretch")
             extra = fmax(cb0 - used, 0.0) / n.to_float()
-        if not pct and not raised and extra < 0.5
+        ## `align-content` moves the rows in a taller container (CSS Box
+        ## Alignment 3 §5.1): BBC's story cards centre their text grid.
+        mut lead := 0.0
+        if cb0 > used and n > 0
+            free := cb0 - used
+            if ac == "center"
+                or ac == "safe center"
+                or (n == 1 and (ac == "space-around" or ac == "space-evenly"))
+                lead = free / 2.0
+            elif ac == "end" or ac == "flex-end" or ac == "safe end"
+                lead = free
+        if not pct and not raised and extra < 0.5 and lead < 0.5
             break
         for h in heights
             fixed.push(if h >= 0.0 then h + extra else h)
@@ -9886,7 +9969,7 @@ fn Ctx.grid_rows(
             self.ops.pop()
         while self.hits.len() > h0
             self.hits.pop()
-        self.y = y_start
+        self.y = y_start + lead
         self.pend = 0.0
         pass += 1
     self.cb_h = cb0
@@ -11127,6 +11210,7 @@ fn new_ctx(
         layers: [],
         calls: 0,
         strut: base,
+        line_quirk: d.quirks or d.limited_quirks(),
         first_base: -1.0,
         last_base: -1.0,
         clamp: -1,
@@ -11521,6 +11605,12 @@ fn rect_index(s Scene, want int) int
     s := test_scene(src, 400.0)
     assert_eq(rect_in(s, 0xff0000), [127.0, 8.0, 8.0, 5.0])
     assert_eq(rect_in(s, 0x0000ff), [5.0, 28.0, 390.0, 2.0])
+
+@test fn a_pseudo_element_reads_the_custom_properties_it_sets()
+    ## mdn's sidebar chevrons: `--calc-width-height` set on the `::before`
+    ## from the page's `--sidebar-list-indent-chevron`.
+    src := "<style>body \{ margin: 0 } .s \{ --ind: 1rem } .s b::before \{ --mr: calc(var(--ind) * 0.25); --wh: calc(var(--ind) - var(--mr)); content: ''; display: inline-block; width: var(--wh); height: var(--wh); background: #ff0000 }</style><div class=s><b>x</b></div>"
+    assert_eq(rect_in(test_scene(src, 400.0), 0xff0000)[2], 12.0)
 
 @test fn a_grid_items_auto_margins_and_centring_over_two_rows()
     ## mdn's top banner: a `margin-right: auto` button fits its content,
@@ -12895,6 +12985,44 @@ fn box_with_id(src str, width float, want str) List[float]
     assert(text_at(test_scene(body, 400.0), "after")[1] < 14.0)
     small := "<!doctype html><body style='margin: 0'><div style='line-height: 20px'><span style='font-size: 8px; line-height: 8px'>tiny</span></div><div>after</div>"
     assert(text_at(test_scene(small, 400.0), "after")[1] >= 18.0)
+
+@test fn align_content_centres_a_grids_rows_in_its_height()
+    ## BBC's story cards: `display: grid; align-content: center; height: 100%`.
+    src := "<!doctype html><body style='margin: 0'><div style='height: 200px'><div style='display: grid; align-content: ALIGN; height: 100%'><div style='height: 50px'>mid</div></div></div><div>after</div>"
+    assert_near(text_at(test_scene(src.replace("ALIGN", "center"), 800.0), "mid")[1], 76.0, 1.5)
+    assert_near(text_at(test_scene(src.replace("ALIGN", "end"), 800.0), "mid")[1], 151.0, 1.5)
+    assert_near(text_at(test_scene(src.replace("ALIGN", "start"), 800.0), "mid")[1], 1.0, 1.5)
+    assert_near(text_at(test_scene(src.replace("ALIGN", "center"), 800.0), "after")[1], 201.0, 1.5)
+
+@test fn an_svgs_max_width_scales_it_down_with_its_view_box()
+    ## The Wikipedia banner's footer logo: 565 by 128 in its viewBox, held
+    ## to 100 px wide, in a flex row and in a block.
+    logo := "<svg style='max-width: 100px' viewBox='0 0 565 128'><path d='M0 0h565v128H0z'/></svg>"
+    s := test_scene(
+        "<!doctype html><body style='margin: 0'><div style='width: 800px'>{logo}</div><div>after</div>",
+        1000.0,
+    )
+    assert(text_at(s, "after")[1] < 40.0)
+    f := test_scene(
+        "<!doctype html><body style='margin: 0'><div style='display: flex; width: 800px'>{logo}<div>x</div></div><div>after</div>",
+        1000.0,
+    )
+    assert(text_at(f, "x")[0] < 130.0)
+    assert(text_at(f, "after")[1] < 40.0)
+
+@test fn a_limited_quirks_line_has_no_strut_without_its_blocks_text()
+    ## An XHTML 1.0 Transitional page is in limited-quirks mode, where the
+    ## line height quirk applies too: the line of a span's text is as tall
+    ## as the span's line height.
+    xt := "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">"
+    small := "<body style='margin: 0'><div style='line-height: 20px'><span style='font-size: 8px; line-height: 8px'>tiny</span></div><div>after</div>"
+    assert(text_at(test_scene("{xt}{small}", 400.0), "after")[1] < 14.0)
+    assert(
+        text_at(
+            test_scene("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\">{small}", 400.0),
+            "after",
+        )[1] >= 18.0,
+    )
 
 @test fn vertical_align_places_pictures_on_the_line()
     pic := "<img width=10 height=40 src=a.png"
