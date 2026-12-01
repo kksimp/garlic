@@ -1098,6 +1098,138 @@ DARK_CANVAS := 0x121212
 DARK_INK := 0xffffff
 RULE := 0x9a9a9a
 
+## The values `box_in` read before, by their text: a box's lengths and
+## borders repeat across the elements of a page, and parsing them (a
+## `calc()` from a custom property most of all) costs more than finding
+## them. A text is kept with the font size and width it was read at, each
+## 0 when the text cannot depend on it (no font-relative unit, no
+## percentage), in chains like `Memo.bxs`.
+struct Parses
+    texts List[ParseText]
+    text_at Map[str, int]
+    lens List[LenRead]
+    borders List[BorderRead]
+    sideses List[SidesRead]
+
+## A text `Parses` read: whether it can depend on the font size (`em`,
+## `rem`, `ex` or `ch`) and on the width (a percentage), and the last read
+## of each kind (-1: none).
+struct ParseText
+    font bool
+    pct bool
+    len int
+    border int
+    sides int
+
+struct LenRead
+    size float
+    rel float
+    v float?
+    next int
+
+struct BorderRead
+    size float
+    ink int
+    under int
+    w float
+    c int
+    next int
+
+struct SidesRead
+    size float
+    rel float
+    v(float, float, float, float, bool, bool)
+    next int
+
+fn no_parses() ref Parses
+    ref Parses(texts: [], text_at: {}, lens: [], borders: [], sideses: [])
+
+## The most reads `Parses` keeps of one text and kind: a percentage read
+## at many widths is parsed again past them.
+PARSE_CHAIN := 16
+
+## The most texts `Parses` keeps before it starts again.
+PARSES_KEPT := 50000
+
+## The place of text `v` in `texts`, added if need be.
+fn Parses.text(mut self, v str) int
+    if at := self.text_at.get(v)
+        return at
+    if self.texts.len() > PARSES_KEPT
+        self.texts = []
+        self.text_at = {}
+        self.lens = []
+        self.borders = []
+        self.sideses = []
+    l := v.to_lower()
+    self.texts.push(ParseText(
+        font: l.contains("em") or l.contains("ex") or l.contains("ch"),
+        pct: v.contains("%"),
+        len: -1,
+        border: -1,
+        sides: -1,
+    ))
+    self.text_at[v] = self.texts.len() - 1
+    self.texts.len() - 1
+
+## `length`, read before or now.
+fn Parses.len_of(mut self, v str, size0 float, rel0 float) float?
+    t := self.text(v)
+    size := if self.texts[t].font then size0 else 0.0
+    rel := if self.texts[t].pct then rel0 else 0.0
+    mut k := self.texts[t].len
+    mut steps := 0
+    while k >= 0
+        steps += 1
+        if self.lens[k].size == size and self.lens[k].rel == rel
+            return self.lens[k].v
+        k = self.lens[k].next
+    if steps >= PARSE_CHAIN
+        return length(v, size0, rel0)
+    x := length(v, size0, rel0)
+    self.lens.push(LenRead(size, rel, v: x, next: self.texts[t].len))
+    self.texts[t].len = self.lens.len() - 1
+    x
+
+## `border_part`, read before or now.
+fn Parses.border_of(mut self, v str, size0 float, ink int, under int)(float, int)
+    t := self.text(v)
+    size := if self.texts[t].font then size0 else 0.0
+    mut k := self.texts[t].border
+    mut steps := 0
+    while k >= 0
+        steps += 1
+        if self.borders[k].size == size
+            and self.borders[k].ink == ink
+            and self.borders[k].under == under
+            return (self.borders[k].w, self.borders[k].c)
+        k = self.borders[k].next
+    if steps >= PARSE_CHAIN
+        return border_part(v, size0, ink, under)
+    x := border_part(v, size0, ink, under)
+    self.borders.push(BorderRead(size, ink, under, w: x.0, c: x.1, next: self.texts[t].border))
+    self.texts[t].border = self.borders.len() - 1
+    x
+
+## `sides`, read before or now.
+fn Parses.sides_of(mut self, v str, size0 float, rel0 float)(float, float, float, float, bool, bool)
+    t := self.text(v)
+    size := if self.texts[t].font then size0 else 0.0
+    rel := if self.texts[t].pct then rel0 else 0.0
+    mut k := self.texts[t].sides
+    mut steps := 0
+    while k >= 0
+        steps += 1
+        if self.sideses[k].size == size and self.sideses[k].rel == rel
+            return self.sideses[k].v
+        k = self.sideses[k].next
+    if steps >= PARSE_CHAIN
+        return sides(v, size0, rel0)
+    x := sides(v, size0, rel0)
+    self.sideses.push(SidesRead(size, rel, v: x, next: self.texts[t].sides))
+    self.texts[t].sides = self.sideses.len() - 1
+    x
+
 ## `border` and `border-*` values: width (default 3px for a named style)
 ## and color.
 fn border_part(v str, size float, ink int, under int)(float, int)
@@ -1323,6 +1455,11 @@ fn text_style_in(tag str, cs Map[str, str], parent St, href str?, node int, alt 
             st.align = if st.rtl then "left" else "right"
     if l := cs.get("line-height")
         line_height(l, mut st)
+    elif CONTROLS.contains(tag) and not cs.contains("font")
+        ## The UA sheet's `font` on form controls sets `line-height:
+        ## normal`; they do not inherit it (HTML §15.5.4, Chromium's
+        ## `font: -webkit-small-control`): Wikipedia's "hide" buttons.
+        line_height("normal", mut st)
     if va := cs.get("vertical-align")
         t := va.trim()
         if t == "super"
@@ -1523,7 +1660,7 @@ fn Ctx.elem_box(mut self, id int, tag str, cs Map[str, str], st St, avail float)
             and self.memo.bxs[k].lists == st.lists
             return self.memo.bxs[k].bx
         k = self.memo.bxs[k].next
-    b := box_of(tag, cs, st, avail)
+    b := box_of(tag, cs, st, avail, self.memo.parses)
     self.memo.bxs.push(BxMemo(
         avail,
         size: st.size,
@@ -1550,15 +1687,15 @@ struct BxMemo
     bx Bx
     next int
 
-fn box_of(tag str, cs Map[str, str], st St, avail float) Bx
+fn box_of(tag str, cs Map[str, str], st St, avail float, pc ref Parses) Bx
     ## The values are borrowed unless an `lh` unit needs them rewritten:
     ## `with_lh` returning them unchanged would copy them.
     if needs_lh(cs)
-        return box_in(tag, with_lh(cs, st), st, avail)
-    box_in(tag, cs, st, avail)
+        return box_in(tag, with_lh(cs, st), st, avail, pc)
+    box_in(tag, cs, st, avail, pc)
 
 ## `box_of` with the `lh` units of `cs` already in pixels.
-fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
+fn box_in(tag str, cs Map[str, str], st St, avail float, pc ref Parses) Bx
     mut b := Bx(
         bg: none,
         mt: 0.0,
@@ -1643,7 +1780,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
         b.ml = 8.0
         b.mr = 8.0
     if v := cs.get("margin")
-        m := sides(v, size, avail)
+        m := pc.sides_of(v, size, avail)
         b.mt = m.0
         b.mr = m.1
         b.mb = m.2
@@ -1653,10 +1790,10 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
     ## `auto` top and bottom margins are 0 in a flow (CSS 2.1 §10.6.3).
     for name in ["margin-top", "margin-block-start", "margin-block"]
         if v := cs.get(name)
-            b.mt = length(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mt)
+            b.mt = pc.len_of(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mt)
     for name in ["margin-bottom", "margin-block-end", "margin-block"]
         if v := cs.get(name)
-            b.mb = length(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mb)
+            b.mb = pc.len_of(v, size, avail) else (if v.trim() == "auto" then 0.0 else b.mb)
     ## An `auto` side margin is 0 until free space is shared out (CSS 2.1
     ## §10.3.3), not the tag's default (`body`'s 8px).
     for name in ["margin-left", "margin-inline-start", "margin-inline"]
@@ -1666,7 +1803,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
                 b.ml = 0.0
             else
                 b.ml_auto = false
-                b.ml = length(v, size, avail) else b.ml
+                b.ml = pc.len_of(v, size, avail) else b.ml
     for name in ["margin-right", "margin-inline-end", "margin-inline"]
         if v := cs.get(name)
             if v.trim() == "auto"
@@ -1674,25 +1811,25 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
                 b.mr = 0.0
             else
                 b.mr_auto = false
-                b.mr = length(v, size, avail) else b.mr
+                b.mr = pc.len_of(v, size, avail) else b.mr
     if v := cs.get("padding")
-        p := sides(v, size, avail)
+        p := pc.sides_of(v, size, avail)
         b.pt = p.0
         b.pr = p.1
         b.pb = p.2
         b.pl = p.3
     if v := cs.get("padding-top")
-        b.pt = length(v, size, avail) else b.pt
+        b.pt = pc.len_of(v, size, avail) else b.pt
     if v := cs.get("padding-bottom")
-        b.pb = length(v, size, avail) else b.pb
+        b.pb = pc.len_of(v, size, avail) else b.pb
     for name in ["padding-left", "padding-inline-start", "padding-inline"]
         if v := cs.get(name)
-            b.pl = length(v, size, avail) else b.pl
+            b.pl = pc.len_of(v, size, avail) else b.pl
     for name in ["padding-right", "padding-inline-end", "padding-inline"]
         if v := cs.get(name)
-            b.pr = length(v, size, avail) else b.pr
+            b.pr = pc.len_of(v, size, avail) else b.pr
     if v := cs.get("border")
-        p := border_part(v, size, st.color, st.under)
+        p := pc.border_of(v, size, st.color, st.under)
         b.bt = p.0
         b.br = p.0
         b.bb = p.0
@@ -1702,7 +1839,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
             b.bcolor = p.1
             b.bcolors = [p.1, p.1, p.1, p.1]
     if v := cs.get("border-width")
-        m := sides(v, size, avail)
+        m := pc.sides_of(v, size, avail)
         b.bt = m.0
         b.br = m.1
         b.bb = m.2
@@ -1722,7 +1859,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
             ]
             b.bcolor = cols[0]
     if v := cs.get("border-top")
-        p := border_part(v, size, st.color, st.under)
+        p := pc.border_of(v, size, st.color, st.under)
         b.bt = p.0
         if p.1 == CLEAR_BORDER
             b.bclear = b.bclear | 1
@@ -1732,7 +1869,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
                 b.bcolor = p.1
             b.bcolors[0] = p.1
     if v := cs.get("border-bottom")
-        p := border_part(v, size, st.color, st.under)
+        p := pc.border_of(v, size, st.color, st.under)
         b.bb = p.0
         if p.1 == CLEAR_BORDER
             b.bclear = b.bclear | 4
@@ -1742,7 +1879,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
                 b.bcolor = p.1
             b.bcolors[2] = p.1
     if v := cs.get("border-left")
-        p := border_part(v, size, st.color, st.under)
+        p := pc.border_of(v, size, st.color, st.under)
         b.bl = p.0
         if p.1 == CLEAR_BORDER
             b.bclear = b.bclear | 8
@@ -1752,7 +1889,7 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
                 b.bcolor = p.1
             b.bcolors[3] = p.1
     if v := cs.get("border-right")
-        p := border_part(v, size, st.color, st.under)
+        p := pc.border_of(v, size, st.color, st.under)
         b.br = p.0
         if p.1 == CLEAR_BORDER
             b.bclear = b.bclear | 2
@@ -1782,10 +1919,10 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
     ## Measuring (avail >= SHRINK_W): a percentage of the huge column means nothing.
     if v := cs.get("width")
         if not (avail >= SHRINK_W and v.trim().ends_with("%"))
-            b.width = length(v, size, avail)
+            b.width = pc.len_of(v, size, avail)
     if v := cs.get("max-width")
         if not (avail >= SHRINK_W and v.trim().ends_with("%"))
-            b.max_width = length(v, size, avail)
+            b.max_width = pc.len_of(v, size, avail)
     if v := cs.get("border-radius")
         ## The horizontal radii, before any `/` (CSS Backgrounds 3 §5.1):
         ## one to four, top left first, clockwise.
@@ -1803,24 +1940,24 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
     if v := cs.get("position")
         b.pos = v.trim()
     if v := cs.get("top")
-        b.top = length(v, size, avail)
+        b.top = pc.len_of(v, size, avail)
     if v := cs.get("right")
-        b.right = length(v, size, avail)
+        b.right = pc.len_of(v, size, avail)
     if v := cs.get("left")
-        b.left = length(v, size, avail)
+        b.left = pc.len_of(v, size, avail)
     if v := cs.get("bottom")
-        b.bottom = length(v, size, avail)
+        b.bottom = pc.len_of(v, size, avail)
     if v := cs.get("float")
         b.float_side = v.trim()
     if v := cs.get("height")
-        b.height = length(v, size, 0.0)
+        b.height = pc.len_of(v, size, 0.0)
     if v := cs.get("min-height")
-        b.min_height = length(v, size, 0.0)
+        b.min_height = pc.len_of(v, size, 0.0)
     if v := cs.get("max-height")
-        b.max_height = length(v, size, 0.0)
+        b.max_height = pc.len_of(v, size, 0.0)
     if v := cs.get("min-width")
         if not (avail >= SHRINK_W and v.trim().ends_with("%"))
-            b.min_width = length(v, size, avail)
+            b.min_width = pc.len_of(v, size, avail)
     if v := cs.get("aspect-ratio")
         b.aspect = ratio_of(v)
     if v := cs.get("inset")
@@ -1837,13 +1974,13 @@ fn box_in(tag str, cs Map[str, str], st St, avail float) Bx
             elif n >= 4
                 four = [ts[0], ts[1], ts[2], ts[3]]
             if cs.get("top") == none
-                b.top = length(four[0], size, avail)
+                b.top = pc.len_of(four[0], size, avail)
             if cs.get("right") == none
-                b.right = length(four[1], size, avail)
+                b.right = pc.len_of(four[1], size, avail)
             if cs.get("bottom") == none
-                b.bottom = length(four[2], size, avail)
+                b.bottom = pc.len_of(four[2], size, avail)
             if cs.get("left") == none
-                b.left = length(four[3], size, avail)
+                b.left = pc.len_of(four[3], size, avail)
     ## `width`, `height` and their limits size the content box unless
     ## `box-sizing: border-box` (CSS Sizing 3 §4.4); buttons and selects are
     ## border-box in the UA sheet (HTML §15.5.4).
@@ -2512,6 +2649,10 @@ struct Ctx
     ## (CSS Sizing 3 §5: out-of-flow boxes do not contribute).
     measuring int
     out_of_flow List[int]
+    ## While a width is measured: the operation ranges of boxes with a
+    ## negative right margin, and the right edge each adds to the measure
+    ## (`Ctx.extent` reads what they draw no further).
+    caps List[Cap]
     ## Where the next block's border edge must start at the earliest: the
     ## bottom of the floats it clears (`clear`), or -1.
     clear_y float
@@ -2865,10 +3006,11 @@ fn Ctx.wide_value(mut self, id int, k str, t str) str?
         return css.initial_value(k)
     if inh and k == "font-size"
         return "1em"
-    if inh and (k == "font-weight" or k == "font-style" or k == "color")
+    ## `line-height: inherit` is kept, so a form control's own `normal`
+    ## (`text_style_in`) gives way to it (x's `font: inherit` buttons).
+    if inh and (k == "font-weight" or k == "font-style" or k == "color" or k == "line-height")
         return "inherit"
-    if inh
-        and (k == "line-height" or k == "letter-spacing" or k == "word-spacing" or k == "text-indent")
+    if inh and (k == "letter-spacing" or k == "word-spacing" or k == "text-indent")
         return none
     mut p := self.d.flat_parent(id)
     mut guard := 0
@@ -2902,7 +3044,7 @@ fn Ctx.used_dark(mut self, id int) bool
 fn Ctx.cascaded(mut self, id int) Map[str, str]
     if cached := self.memo.cascades.get(id)
         return cached
-    r := self.sheet.cascade_of(self.d, id, self.prep)
+    r := self.sheet.cascade_shared(self.d, id, self.prep, self.memo.shared)
     self.calls += 1
     self.memo.cascades[id] = r
     r
@@ -3043,6 +3185,42 @@ fn Ctx.subst_at(mut self, v str, mine int, owner int) str
         out = "{out.slice(0, at)}{val}{out.slice(close + 1, cs.len())}"
     if out.contains(INVALID_VAR)
         return INVALID_VAR
+    out
+
+## `v` with each `var(--name, ...)` whose name `own` sets replaced by that
+## value (itself substituted the same way), the others left for
+## `Ctx.subst_at`.
+fn own_vars(v str, own Map[str, str]) str
+    if own.len() == 0 or not v.contains("var(")
+        return v
+    mut out := v
+    mut from := 0
+    mut guard := 0
+    while guard < 64
+        guard += 1
+        rest := out.slice(from, out.chars().len())
+        rel := rest.find("var(") else break
+        at := from + rel
+        cs := out.chars()
+        mut depth := 1
+        mut k := at + 4
+        mut comma := -1
+        while k < cs.len() and depth > 0
+            if cs[k] == '('
+                depth += 1
+            elif cs[k] == ')'
+                depth -= 1
+            elif cs[k] == ',' and depth == 1 and comma < 0
+                comma = k
+            k += 1
+        if depth != 0
+            break
+        stop := if comma >= 0 then comma else k - 1
+        name := out.slice(at + 4, stop).trim()
+        if val := own.get(name)
+            out = "{out.slice(0, at)}{val}{out.slice(k, cs.len())}"
+        else
+            from = at + 4
     out
 
 fn Ctx.is_block(mut self, id int, cs Map[str, str]) bool
@@ -4429,9 +4607,9 @@ fn Ctx.image_atom(mut self, id int, cs Map[str, str], st St, avail0 float, edges
     at := if src == "" then "" else page.resolve(self.url, src)
     ## On a line, the picture's margin, border and padding are part of its
     ## box (CSS 2.1 §10.3.2, §10.6.2); a block picture's are the block's.
-    mut bx := box_of(tag, cs, st, avail0)
+    mut bx := box_of(tag, cs, st, avail0, self.memo.parses)
     if not edges
-        bx = box_of("", Map[str, str](), st, avail0)
+        bx = box_of("", Map[str, str](), st, avail0, self.memo.parses)
     hsum := sane(bx.ml + bx.bl + bx.pl + bx.mr + bx.br + bx.pr)
     avail := fmax(avail0 - hsum, 0.0)
     nat := self.pics.get(at) else [0, 0]
@@ -4561,11 +4739,32 @@ pub fn css_url(v str) str
     while i < cs.len() and cs[i].is_space()
         i += 1
     if i < cs.len() and (cs[i] == '"' or cs[i] == '\'')
+        ## A string: a backslash escapes the next character, or names one
+        ## in hex (CSS Syntax 3 §4.3.5, §4.3.7): Wikipedia's mask icons are
+        ## `url("data:image/svg+xml;utf8,<svg xmlns=\"...\">")`.
         q := cs[i]
+        mut out := List[char]()
         mut j := i + 1
         while j < cs.len() and cs[j] != q
+            if cs[j] == '\\' and j + 1 < cs.len()
+                mut n := 0
+                mut k := j + 1
+                while k < cs.len() and k - j <= 6 and "0123456789abcdefABCDEF".contains("{cs[k]}")
+                    n = n * 16 + ("0123456789abcdef".find("{cs[k]}".to_lower()) else 0)
+                    k += 1
+                if k > j + 1
+                    out.push(if n == 0 or n > 0x10ffff then '\u{fffd}' else (char.from_code(n) else '\u{fffd}'))
+                    if k < cs.len() and cs[k].is_space()
+                        k += 1
+                    j = k
+                    continue
+                if cs[j + 1] != '\n'
+                    out.push(cs[j + 1])
+                j += 2
+                continue
+            out.push(cs[j])
             j += 1
-        return cs[i + 1..j].join("")
+        return out.join("")
     mut j := i
     while j < cs.len() and cs[j] != ')'
         c := cs[j]
@@ -4708,11 +4907,26 @@ fn Ctx.pseudo_mask(
     ink := mask_color(pcs, pst) else return []
     self.background_pics(masked, mask_layer(pcs), pst, x, y, w, h, [0.0, 0.0, 0.0, 0.0], ink)
 
+## The layer of the list `v` (a `background-*` value, layers split at
+## commas) that goes with the first `url()` picture of `background-image`,
+## the one `background_pics` draws (CSS Backgrounds 3 §2.2): DuckDuckGo's
+## logo is `url(...)` over a `linear-gradient()`, sized `auto 36px, auto`.
+## A shorter list repeats.
+fn url_layer(cs Map[str, str], v str) str
+    layers := top_commas(v)
+    mut k := 0
+    imgs := top_commas(cs.get("background-image") else (cs.get("background") else ""))
+    for i in 0..imgs.len()
+        if imgs[i].contains("url(")
+            k = i
+            break
+    layers[k % layers.len()].trim()
+
 ## `background-size`, else the size after the `/` in the `background`
 ## shorthand, lowercase; `auto` when neither gives one.
 fn background_size(cs Map[str, str]) str
     if v := cs.get("background-size")
-        return v.trim().to_lower()
+        return url_layer(cs, v).to_lower()
     mut out := List[str]()
     mut after := false
     for t in tokens((cs.get("background") else "").to_lower())
@@ -4756,7 +4970,7 @@ fn tiles(start float, step float, room float) List[float]
 ## repeats across and down; `repeat` when none is given.
 fn background_repeat(cs Map[str, str])(bool, bool)
     v := cs.get("background-repeat") else (cs.get("background") else "")
-    ts := tokens(v.to_lower())
+    ts := tokens(url_layer(cs, v).to_lower())
     if ts.contains("no-repeat")
         return (false, false)
     if ts.contains("repeat-x")
@@ -4773,7 +4987,7 @@ fn background_repeat(cs Map[str, str])(bool, bool)
 fn background_position(cs Map[str, str], size float, fw float, fh float)(float, float)
     mut words := List[str]()
     if v := cs.get("background-position")
-        words = tokens(v.to_lower())
+        words = tokens(url_layer(cs, v).to_lower())
     else
         ## The shorthand: the position is the keywords and lengths before
         ## a `/` (which starts the size).
@@ -4893,13 +5107,16 @@ fn Ctx.styled_field(self, a0 Atom, id int, cs Map[str, str], st St, avail float,
     kind := (self.d.attr(id, "type") else "text").trim().to_lower()
     text := tag == "textarea"
         or (tag == "input" and not {"checkbox", "radio", "button", "submit", "reset", "image", "file", "range", "color", "hidden"}.contains(kind))
-    if not text or id == self.editing
+    ## A `select` takes the page's border and background too (ddg's
+    ## `border: none; background: none` region and time menus), not its size.
+    if (not text and tag != "select") or id == self.editing
         return a
-    bx := box_of(tag, cs, st, avail)
-    if block
+    bx := box_of(tag, cs, st, avail, self.memo.parses)
+    if text and block
         a.w = avail
-    elif w := bx.width
-        a.w = fmax(w, 0.0)
+    elif text
+        if w := bx.width
+            a.w = fmax(w, 0.0)
     if any_side(cs, "border-", "")
         or any_side(cs, "border-", "-width")
         or any_side(cs, "border-", "-style")
@@ -5016,7 +5233,7 @@ fn Ctx.svg_atom(mut self, id int, cs Map[str, str], st St, avail float, edges bo
         return a
     ## Inline, its `vertical-align`, margins, borders and padding, as an
     ## `<img>`'s (CSS 2.1 §10.8.1, §8.1); a block one's are its box's.
-    bx := box_of("svg", cs, st, avail)
+    bx := box_of("svg", cs, st, avail, self.memo.parses)
     a.va = (cs.get("vertical-align") else "").trim()
     a.ox = sane(bx.ml + bx.bl + bx.pl)
     a.oy = sane(bx.mt + bx.bt + bx.pt)
@@ -5267,7 +5484,7 @@ fn Ctx.generated(mut self, id int, which int, st St)
         return
     side := (pcs.get("float") else "none").trim()
     pst := text_style("", pcs, st)
-    bx := box_of("", pcs, pst, self.col_w)
+    bx := box_of("", pcs, pst, self.col_w, self.memo.parses)
     if side != "none"
         if text == "" and (side == "left" or side == "right")
             self.generated_float(bx, pst, side == "right")
@@ -5346,6 +5563,72 @@ fn Ctx.generated(mut self, id int, which int, st St)
         mut end := atom_of(PAD, "", trail, line_px(pst), pst)
         end.glue = text != ""
         self.atoms.xs.push(end)
+
+## Element `id`'s empty absolutely positioned `::before` and `::after`
+## (decorations: ddg's menu chevrons, underlines, overlays), placed in its
+## padding box (`x`, `y`, `w`, `h` its border box, `bx` its edges) by
+## `left`/`right`/`top`/`bottom` and their own `width` and `height`, or by
+## two opposite offsets (CSS 2.1 §10.3.7, §10.6.4): the background colour,
+## the background picture and a mask icon. The element is their containing
+## block, so it is positioned.
+fn Ctx.abs_pseudos(mut self, id int, st St, x float, y float, w float, h float, bx Bx)
+    if self.measures > 0 or w >= SHRINK_W
+        return
+    for which in 0..2
+        key := self.gen_fill(id, which)
+        if key < 0 or not self.memo.gens[key].contains("content")
+            continue
+        pcs := self.memo.gens[key]
+        if (pcs.get("position") else "").trim() != "absolute"
+            continue
+        content := pcs.get("content") else continue
+        text := content_text(content, self.d, id) else continue
+        if text.trim() != "" or (pcs.get("display") else "").trim() == "none" or hidden_box(pcs)
+            continue
+        pst := text_style("", pcs, st)
+        if not inked(pst)
+            continue
+        px := x + bx.bl
+        py := y + bx.bt
+        pw := fmax(w - bx.bl - bx.br, 0.0)
+        ph := fmax(h - bx.bt - bx.bb, 0.0)
+        pb := box_of("", pcs, pst, pw, self.memo.parses)
+        l := length((pcs.get("left") else "auto").trim(), pst.size, pw)
+        r := length((pcs.get("right") else "auto").trim(), pst.size, pw)
+        t := length((pcs.get("top") else "auto").trim(), pst.size, ph)
+        b := length((pcs.get("bottom") else "auto").trim(), pst.size, ph)
+        mut bw := pb.width else -1.0
+        if bw < 0.0
+            if l != none and r != none
+                bw = pw - (l else 0.0) - (r else 0.0) - pb.ml - pb.mr
+        mut bh := pb.height else -1.0
+        if bh < 0.0
+            if t != none and b != none
+                bh = ph - (t else 0.0) - (b else 0.0) - pb.mt - pb.mb
+        if bw < 1.0 or bh < 1.0 or bw >= SHRINK_W
+            continue
+        bxx := if lv := l then px
+            + lv
+            + pb.ml else (if rv := r then px + pw - rv - pb.mr - bw else px + pb.ml)
+        byy := if tv := t then py
+            + tv
+            + pb.mt else (if bv := b then py + ph - bv - pb.mb - bh else py + pb.mt)
+        if bg := pb.bg
+            self.ops.push(draw.Op.Rect(x: bxx, y: byy, w: bw, h: bh, color: tint(bg, pst)))
+        raw := background_url(pcs)
+        if raw != ""
+            self.ops.extend(self.background_pics(
+                raw,
+                pcs,
+                pst,
+                bxx,
+                byy,
+                bw,
+                bh,
+                [0.0, 0.0, 0.0, 0.0],
+                -1,
+            ))
+        self.ops.extend(self.pseudo_mask(pcs, pst, bxx, byy, bw, bh))
 
 ## An empty block `::before` or `::after` with a set height (`hh`): a box
 ## of its own in the column, as tall as that and as wide as its `width`
@@ -5433,10 +5716,16 @@ fn Ctx.gen_fill(mut self, id int, which int) int
         self.befores,
         self.prep,
     ) else css.cascade_rules(self.d, id, self.afters, self.prep)
+    ## Custom properties the pseudo-element sets itself are its own (mdn's
+    ## sidebar chevrons size themselves from `--calc-width-height`).
+    mut own := Map[str, str]()
+    for k in r.keys()
+        if k.starts_with("--")
+            own[k] = r[k]
     for k in r.keys()
         if not k.starts_with("--")
             v := rem_px(
-                viewport_px(self.subst_at(r[k], -1, owner), self.view_w, self.view_h),
+                viewport_px(self.subst_at(own_vars(r[k], own), -1, owner), self.view_w, self.view_h),
                 self.root_px,
             )
             if v != INVALID_VAR
@@ -5485,7 +5774,7 @@ fn Ctx.pseudo_block(mut self, it int, parent St, x float, w float, h float)
     p := pseudo_of(it)
     pcs := self.gen_style(p.0, p.1)
     pst := text_style("", pcs, parent)
-    bx := box_of("", pcs, pst, w)
+    bx := box_of("", pcs, pst, w, self.memo.parses)
     text := content_text(pcs.get("content") else "", self.d, p.0) else ""
     top := self.y + bx.mt
     self.y = top + bx.bt + bx.pt
@@ -5675,7 +5964,7 @@ fn styled_control(cs Map[str, str]) bool
 fn Ctx.box_atom(mut self, id int, parent St, cs Map[str, str], avail float) Atom
     tag := self.d.nodes[id].tag
     st := self.styled(id, tag, cs, parent)
-    bx := box_of(tag, cs, st, avail)
+    bx := box_of(tag, cs, st, avail, self.memo.parses)
     mut wide := 0.0
     if bw := bx.width
         wide = fmax(bw, bx.min_width else 0.0) + bx.ml + bx.mr
@@ -5825,7 +6114,12 @@ fn Ctx.flow_child(mut self, c int, st St, x float, w float)
                     clear_to = fmax(clear_to, f.y + f.h)
         if (side == "left" or side == "right") and n.tag != "img"
             self.flush(x, w, st.align)
-            self.place_float(c, st, x, w, side == "right", clear_to)
+            ## Measured in a column too wide to wrap, a right float goes
+            ## beside the line like a left one: its width adds to the
+            ## max-content width (CSS Sizing 3 §5.1) instead of lying past
+            ## `SHRINK_W` (wikipedia's floated "show" toggle in a header).
+            right := side == "right" and not (self.measures > 0 and w >= SHRINK_W)
+            self.place_float(c, st, x, w, right, clear_to)
         elif self.is_block(c, cs)
             self.flush(x, w, st.align)
             ## Clearance puts the block's border edge just below the floats,
@@ -6430,7 +6724,7 @@ fn Ctx.absolute_kid(mut self, c int, st St, late bool, boxh float)
             ## §10.3.7), by `align-items` in a column, `justify-content`
             ## in a row (ddg's card icons: `top: -60px`, centred).
             fcs := self.element_style(self.flex_cb)
-            fb := box_of(self.d.nodes[self.flex_cb].tag, fcs, st, ow)
+            fb := box_of(self.d.nodes[self.flex_cb].tag, fcs, st, ow, self.memo.parses)
             room_x := ow - fb.bl - fb.br - fb.pl - fb.pr - wide
             ai := (cs.get("align-self") else "auto").trim()
             al := if ai == "auto" or ai == "" then (fcs.get("align-items") else "").trim() else ai
@@ -6562,6 +6856,7 @@ fn Ctx.extent(mut self, id int, st St, col float) float
     self.floats = []
     self.deferred = []
     oof0 := self.out_of_flow.len()
+    caps0 := self.caps.len()
     self.measuring += 1
     self.measures += 1
     measured0 := self.measured
@@ -6591,8 +6886,19 @@ fn Ctx.extent(mut self, id int, st St, col float) float
         r += 2
     while self.out_of_flow.len() > oof0
         self.out_of_flow.pop()
+    ## Each operation's cap from the boxes with a negative right margin.
+    mut capped := List[float]()
+    if self.caps.len() > caps0
+        capped = [1.0e12 for _ in o0..self.ops.len()]
+        for c in caps0..self.caps.len()
+            for k in self.caps[c].o0..self.caps[c].o1.min(self.ops.len())
+                if k >= o0
+                    capped[k - o0] = fmin(capped[k - o0], self.caps[c].at)
+        while self.caps.len() > caps0
+            self.caps.pop()
     for k in o0..self.ops.len()
-        cut := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
+        cut0 := if edges.len() > 0 then edges[edges.len() - 1] else 1.0e12
+        cut := if capped.len() > 0 then fmin(cut0, capped[k - o0]) else cut0
         ## An out-of-flow box's clips open and close inside its range.
         if skip.contains(k)
             continue
@@ -6654,6 +6960,36 @@ fn Ctx.uncaptioned_width(mut self, id int, st St) float?
     if not captioned or wide <= 0.0
         return none
     wide
+
+## Whether element `id`, `display` `display`, is a CSS table laid out as a
+## table (CSS 2.1 §17.2): `table` or `inline-table` with rows (or row
+## groups) and nothing else but captions and columns in it. Other children
+## would need anonymous table boxes, so such a box stays a block.
+fn Ctx.css_table(mut self, id int, display str) bool
+    d := display.trim()
+    if (d != "table" and d != "inline-table") or self.d.nodes[id].tag == "table"
+        return false
+    mut rows := 0
+    for c in self.d.nodes[id].children
+        k := self.d.nodes[c].kind
+        if k == Text
+            if self.d.nodes[c].text.trim() != ""
+                return false
+            continue
+        if k != Element or not self.visible(c)
+            continue
+        cd := (self.element_style(c).get("display") else "").trim()
+        if cd == "table-row"
+            or cd == "table-row-group"
+            or cd == "table-header-group"
+            or cd == "table-footer-group"
+            rows += 1
+        elif cd != "none"
+            and cd != "table-caption"
+            and cd != "table-column"
+            and cd != "table-column-group"
+            return false
+    rows > 0
 
 ## Whether element `id` is a flex or grid item: its parent is a flex or
 ## grid container.
@@ -6884,7 +7220,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.reach = fmax(self.reach, left + mw - bx.pr - bx.br)
         elif mw > (set_w else (if measuring then 0.0 else inner_w))
             set_w = mw
-    is_table := tag == "table"
+    is_table := tag == "table" or self.css_table(id, display)
     if is_table
         ## A table is as wide as its columns want, at most its column's
         ## width; at least its columns' minimum (CSS 2.1 §17.5.2.2).
@@ -7056,7 +7392,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.strut = no_strut(st)
             self.flush(content_x, content_w, st.align)
             self.strut = strut0
-    elif tag == "table"
+    elif is_table
         self.table(id, st, content_x, content_w)
     elif FLOW_FLEX.contains(display)
         inner_h := (bx.height else 0.0) - bx.pt - bx.pb - bx.bt - bx.bb
@@ -7180,6 +7516,10 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                     self.lower(clip_at, h_in, (top + hh - self.y) / 2.0)
                 self.y = top + hh
         if mh := bx.min_height
+            ## Its content sits in the middle of a `min-height` too
+            ## (Wikipedia's donation buttons, `display: block` and 48 px).
+            if tag == "button" and bx.height == none and top + mh > self.y + 0.5
+                self.lower(clip_at, h_in, (top + mh - self.y) / 2.0)
             self.y = fmax(self.y, top + mh)
         ## A box that cuts its overflow ends at its set height, and at most
         ## at its `max-height`; the rest is cut off below (CSS 2.1 §10.7).
@@ -7203,6 +7543,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.aw = border_w
             self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
             self.absolutes(id, st, true, bottom - top)
+            self.abs_pseudos(id, st, left, top, border_w, bottom - top, bx)
             self.ax = saved_ax
             self.holder = saved_holder
             self.ay = saved_ay
@@ -7444,6 +7785,7 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
             self.aw = border_w
             self.ah = if hh := bx.height then hh - bx.bt - bx.bb else -1.0
             self.absolutes(id, st, true, fmax(self.y - top, 0.0))
+            self.abs_pseudos(id, st, left, top, border_w, fmax(self.y - top, 0.0), bx)
             self.ax = saved_ax
             self.holder = saved_holder
             self.ay = saved_ay
@@ -7456,10 +7798,15 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.reach = fmax(outer_reach, fmin(self.reach, left + border_w + bx.mr))
     if framed
         inner := fmax(self.reach, self.ops_right(o_start))
-        self.reach = fmax(outer_reach, if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0)
+        mut own := if inner > 0.0 then inner + bx.pr + bx.br + bx.mr else 0.0
         if set_w != none
             ## Its used width (`max-width` capped it) with its right margin.
-            self.reach = fmax(self.reach, left + border_w + bx.mr)
+            own = fmax(own, left + border_w + bx.mr)
+        self.reach = fmax(outer_reach, own)
+        if bx.mr < 0.0
+            ## A negative right margin pulls the box's margin edge in over
+            ## what it draws: that edge is what it adds to the measure.
+            self.caps.push(Cap(o0: o_start, o1: self.ops.len(), at: own))
     self.boxes.push(Box(
         node: id,
         x: left,
@@ -8314,7 +8661,9 @@ fn Ctx.item_min_width(mut self, it int, st St, w float) float
 ## wide (CSS Flexbox 1 §9.2).
 fn Ctx.item_content(mut self, it int, st St, ib Bx) float
     mc := self.max_content(it, st)
-    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 then 0.5 else 0.0)
+    ## Half a pixel of slack for measured text; a whole-pixel measure is of
+    ## boxes and pictures, which take none (wikipedia's 32 px menu button).
+    mc + ib.pr + ib.br + ib.mr + (if mc > 0.0 and mc != mc.round() then 0.5 else 0.0)
 
 ## A row flex container (CSS Flexbox 1 §9, one pass): each item's base size
 ## is its `flex-basis`, else its width, else its content; lines break when
@@ -8356,7 +8705,7 @@ fn Ctx.flex(mut self, id int, st St, cs Map[str, str], x float, w float, min_h f
             p := pseudo_of(it)
             pcs := self.gen_style(p.0, p.1)
             pst := text_style("", pcs, st)
-            pb := box_of("", pcs, pst, w)
+            pb := box_of("", pcs, pst, w, self.memo.parses)
             frame := pb.ml + pb.mr + pb.bl + pb.br + pb.pl + pb.pr
             text := content_text(pcs.get("content") else "", self.d, p.0) else ""
             mut size := frame
@@ -8863,6 +9212,12 @@ TRACK_AUTO := 2
 MIN_TRACK := 2.0e9
 ## The most tracks a `repeat()` makes, and the most rows an item spans.
 MAX_TRACKS := 1000
+
+## A range of operations measured no further right than `at` (`Ctx.caps`).
+struct Cap
+    o0 int
+    o1 int
+    at float
 
 ## One column track of a grid template: a fixed width, a share of the free
 ## space (`fr`), or sized by its content (`auto`, `min-content`,
@@ -9386,6 +9741,22 @@ fn justify_shift(v str, span float, fit float) float
         "end" | "self-end" | "flex-end" | "right" | "safe end" | "last baseline" => span - fit
         _ => -1.0
 
+## The least height of each row track of `grid-template-rows` (or of the
+## rows before the `/` of a `grid-template` with no areas): a length, or
+## the first value of a `minmax()`; 0 for a content-sized or `fr` row, and
+## for a percentage, which has no definite height to be of here.
+fn row_floors(cs Map[str, str], st St) List[float]
+    mut spec := (cs.get("grid-template-rows") else "").trim()
+    shorthand := cs.get("grid-template") else ""
+    if spec == ""
+        and shorthand.contains("/")
+        and not shorthand.contains("'")
+        and not shorthand.contains("\"")
+        spec = shorthand.slice(0, shorthand.find("/") else 0).trim()
+    if spec == "" or spec == "none" or spec.contains("repeat(")
+        return []
+    [track_min(one_track(t, st.size, SHRINK_W)) for t in track_words(spec)]
+
 fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
     items := self.items(id)
     gaps := box_gaps(cs, st.size, w)
@@ -9428,6 +9799,7 @@ fn Ctx.grid(mut self, id int, st St, cs Map[str, str], x float, w float)
         (cs.get("justify-content") else "").trim(),
         cs.get("align-content") else "",
         grid_justify_items(cs),
+        row_floors(cs, st),
     )
 
 ## Lays out placed grid items a row at a time: column widths from
@@ -9450,6 +9822,7 @@ fn Ctx.grid_rows(
     justify str,
     align_content str,
     justify_items str,
+    floors List[float],
 )
     gap := gaps[1]
     content := self.track_content(items, cells, tracks, st, w)
@@ -9507,7 +9880,7 @@ fn Ctx.grid_rows(
     mut pass := 0
     while pass < 2
         self.cb_h = -1.0
-        heights := self.grid_pass(
+        laid := self.grid_pass(
             items,
             cells,
             widths,
@@ -9523,6 +9896,17 @@ fn Ctx.grid_rows(
         )
         if pass == 1 or self.measuring > 0
             break
+        ## A row is at least its track's least size (`100px`,
+        ## `minmax(420px, max-content)`: Wikipedia's donation banner).
+        mut raised := false
+        mut heights := List[float]()
+        for r in 0..laid.len()
+            f := if r < floors.len() then floors[r] else 0.0
+            if laid[r] >= 0.0 and f > laid[r] + 0.5
+                heights.push(f)
+                raised = true
+            else
+                heights.push(laid[r])
         mut used := 0.0
         mut n := 0
         for r in 0..heights.len()
@@ -9535,7 +9919,7 @@ fn Ctx.grid_rows(
         mut extra := 0.0
         if cb0 >= 0.0 and n > 0 and (ac == "" or ac == "normal" or ac == "stretch")
             extra = fmax(cb0 - used, 0.0) / n.to_float()
-        if not pct and extra < 0.5
+        if not pct and not raised and extra < 0.5
             break
         for h in heights
             fixed.push(if h >= 0.0 then h + extra else h)
@@ -9564,7 +9948,7 @@ fn Ctx.justified(mut self, it int, st St, span float, justify_items str) List[fl
         ## item fits its content (CSS Grid 1 §11.2): mdn's top banner's
         ## `margin-right: auto` button is 118 px, not its 545 px column.
         cs := self.element_style(it)
-        bx := box_of(self.d.nodes[it].tag, cs, st, span)
+        bx := box_of(self.d.nodes[it].tag, cs, st, span, self.memo.parses)
         if (bx.ml_auto or bx.mr_auto) and bx.width == none
             fit := fmin(self.item_width(it, st, span), span)
             free := fmax(span - fit, 0.0)
@@ -9767,6 +10151,7 @@ fn Ctx.grid_areas(
         (cs.get("justify-content") else "").trim(),
         cs.get("align-content") else "",
         grid_justify_items(cs),
+        row_floors(cs, st),
     )
 
 ## One cell of a table's grid: its node, first row and column, and how
@@ -9872,11 +10257,12 @@ fn Ctx.row_style(mut self, r int, st St) St
     text_style("tr", self.element_style(r), s)
 
 ## `border-spacing` (horizontal, vertical) of a table with cascaded values
-## `cs`: 2px by default (HTML §15.3.8), none when borders collapse.
-fn table_spacing(cs Map[str, str], size float) List[float]
+## `cs`: 2px by default for a `<table>` (HTML §15.3.8), 0 for a CSS table
+## (`tag` another element, CSS 2.1 §17.6.1), none when borders collapse.
+fn table_spacing(cs Map[str, str], size float, tag str) List[float]
     if (cs.get("border-collapse") else "").trim() == "collapse"
         return [0.0, 0.0]
-    ts := tokens((cs.get("border-spacing") else "2px").trim())
+    ts := tokens((cs.get("border-spacing") else (if tag == "table" then "2px" else "0")).trim())
     h := if ts.len() > 0 then (length(ts[0], size, 0.0) else 2.0) else 2.0
     v := if ts.len() > 1 then (length(ts[1], size, 0.0) else h) else h
     [h, v]
@@ -10007,7 +10393,7 @@ fn Ctx.fixed_cols(mut self, id int, g Grid, st St, room float) List[float]?
         span := span_of(self.d.attr(c, "span"), 1000).max(1)
         cs := self.element_style(c)
         if (cs.get("width") else "auto").trim() != "auto"
-            bx := box_of("col", cs, text_style("col", cs, st), room)
+            bx := box_of("col", cs, text_style("col", cs, st), room, self.memo.parses)
             if cw := bx.width
                 for k in at..(at + span).min(n)
                     set[k] = fmax(cw, 0.0)
@@ -10125,7 +10511,7 @@ fn Ctx.table_pref(mut self, id int, st St, cs Map[str, str])(float, float)
     g := self.grid_of(id)
     if g.ncols == 0
         return (0.0, 0.0)
-    sp := table_spacing(cs, st.size)
+    sp := table_spacing(cs, st.size, self.d.nodes[id].tag)
     c := self.table_cols(g, st, sp[0])
     frame := sp[0] * (g.ncols + 1).to_float()
     mut lo := frame
@@ -10191,7 +10577,7 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
     if g.rows.len() == 0
         return
     collapsed := (tcs.get("border-collapse") else "").trim() == "collapse"
-    sp := table_spacing(tcs, st.size)
+    sp := table_spacing(tcs, st.size, self.d.nodes[id].tag)
     mut gap_x := sp[0]
     mut gap_y := sp[1]
     mut edge_x := sp[0]
@@ -10227,7 +10613,7 @@ fn Ctx.table(mut self, id int, st St, x float, w float)
         row := g.rows[r]
         rst := self.row_style(row, st)
         rcs := self.element_style(row)
-        rbx := box_of("tr", rcs, rst, w)
+        rbx := box_of("tr", rcs, rst, w, self.memo.parses)
         tops.push(y)
         mut rh := rbx.height else 0.0
         while next < g.cells.len() and g.cells[next].row == r
@@ -10326,7 +10712,7 @@ fn Ctx.finish_cell(mut self, l Laid, g Grid, st St, top float, tall float)
         if b.node == cell.node
             self.boxes[k] = Box(node: b.node, x: b.x, y: top, w: b.w, h: tall, at: b.at)
     if l.bg_slot >= 0
-        rbx := box_of("tr", rcs, rst, l.w)
+        rbx := box_of("tr", rcs, rst, l.w, self.memo.parses)
         mut fill := rbx.bg
         if own := bx.bg
             fill = own
@@ -10479,6 +10865,10 @@ struct Memo
     bxs List[BxMemo]
     ## The last of `bxs` worked out for each node.
     bx_head Map[int, int]
+    parses ref Parses
+    ## Cascades shared between elements matching the same rules, kept by
+    ## the same rule as `cascades`.
+    shared ref css.Shared
 
 ## Drops the element boxes no node reaches any more (`bx_head`).
 fn Memo.bxs_compact(mut self)
@@ -10507,7 +10897,18 @@ fn Memo.bxs_compact(mut self)
     self.bxs = out
 
 fn no_memo() ref Memo
-    ref Memo(key: "", fps: [], subs: [], cascades: {}, styles: {}, gens: {}, bxs: [], bx_head: {})
+    ref Memo(
+        key: "",
+        fps: [],
+        subs: [],
+        cascades: {},
+        styles: {},
+        gens: {},
+        bxs: [],
+        bx_head: {},
+        parses: no_parses(),
+        shared: css.no_shared(),
+    )
 
 ## No kept cascades.
 pub fn no_cascades() Cascades
@@ -10613,6 +11014,7 @@ pub fn layout_shared(
         m.gens = {}
         m.bxs = []
         m.bx_head = {}
+        m.shared = css.no_shared()
     base := base_style(all.book)
     mut c := new_ctx(d, url, width, height, all, sizes, meas, editing, m, base, cut)
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
@@ -10757,6 +11159,7 @@ fn new_ctx(
         capping: {},
         measuring: 0,
         out_of_flow: [],
+        caps: [],
         clear_y: -1.0,
         adjoining: false,
         deferred: [],
@@ -11139,6 +11542,34 @@ fn rect_index(s Scene, want int) int
     ])
     assert_eq(sides, [20.0, 20.0, 20.0, 20.0])
 
+@test fn a_picture_layer_over_a_gradient_takes_its_own_size_and_place()
+    ## DuckDuckGo's logo: `no-repeat center/auto 36px url(...)` over a
+    ## `linear-gradient()`, the picture 120 px square in a 58 by 60 box.
+    src := "<body style='margin:0'><a style='display:block;width:58px;height:60px;background:no-repeat center/auto 36px url(l.svg),linear-gradient(transparent, transparent)'></a></body>"
+    mut sizes := Map[str, List[int]]()
+    sizes["file:///l.svg"] = [120, 120, 1]
+    s := layout_with(html.parse(src), "file:///x.html", 400.0, css.parse("", 0), sizes)
+    mut at := List[float]()
+    for op in s.ops
+        match op
+            Pic(x, y, w, h, _) => at = [x, y, w, h]
+            _ => continue
+    assert_eq(at, [11.0, 12.0, 36.0, 36.0])
+
+@test fn an_absolute_pseudo_element_draws_in_its_positioned_element()
+    ## ddg's menu chevron: `position: absolute; right: 10px; top: 50%` in a
+    ## relative box; and one stretched by `left` and `right`.
+    src := "<style>body \{ margin: 0 } .f \{ position: relative; width: 145px; height: 20px } .f::after \{ content: ''; position: absolute; right: 10px; top: 50%; margin-top: -2px; width: 8px; height: 5px; background-color: #ff0000 } .g \{ position: relative; height: 10px } .g::before \{ content: ''; position: absolute; left: 5px; right: 5px; bottom: 0; height: 2px; background: #0000ff }</style><div class=f>a</div><div class=g></div>"
+    s := test_scene(src, 400.0)
+    assert_eq(rect_in(s, 0xff0000), [127.0, 8.0, 8.0, 5.0])
+    assert_eq(rect_in(s, 0x0000ff), [5.0, 28.0, 390.0, 2.0])
+
+@test fn a_pseudo_element_reads_the_custom_properties_it_sets()
+    ## mdn's sidebar chevrons: `--calc-width-height` set on the `::before`
+    ## from the page's `--sidebar-list-indent-chevron`.
+    src := "<style>body \{ margin: 0 } .s \{ --ind: 1rem } .s b::before \{ --mr: calc(var(--ind) * 0.25); --wh: calc(var(--ind) - var(--mr)); content: ''; display: inline-block; width: var(--wh); height: var(--wh); background: #ff0000 }</style><div class=s><b>x</b></div>"
+    assert_eq(rect_in(test_scene(src, 400.0), 0xff0000)[2], 12.0)
+
 @test fn a_grid_items_auto_margins_and_centring_over_two_rows()
     ## mdn's top banner: a `margin-right: auto` button fits its content,
     ## and an item spanning both rows is centred in them.
@@ -11512,6 +11943,46 @@ fn color_at(s Scene, x float, y float) int
     assert_eq(color_at(s, 235.5, 0.5), 0xc6c6c6)
     assert_eq(color_at(s, 299.5, 0.5), -1)
     assert_eq(color_at(s, 237.5, 0.5), 0xd3d3d3)
+
+@test fn a_block_button_centres_its_content_in_its_min_height()
+    ## Wikipedia's donation buttons: `display: block; min-height: 48px`,
+    ## the amount in the middle (HTML §15.5.4).
+    src := "<style>body \{ margin: 0 } button \{ display: block; width: 100px; min-height: 48px; padding: 0; border: 0 } i \{ display: inline-block; width: 20px; height: 20px; background: #ff0000 }</style><button><i></i></button>"
+    icon := rect_in(test_scene(src, 400.0), 0xff0000)
+    assert_eq(icon.len(), 4)
+    assert_near(icon[1], 14.0, 2.0)
+
+@test fn a_grid_row_is_at_least_its_tracks_least_size()
+    ## Wikipedia's donation banner: `minmax(420px, max-content)` rows, the
+    ## sidebar spanning both, the message centring its content in 420 px.
+    src := "<style>body \{ margin: 0 } .g \{ display: grid; grid-template-columns: auto 100px; grid-template-rows: minmax(120px, max-content) auto; grid-template-areas: 'main side' 'foot side' } .m \{ grid-area: main; display: flex; flex-direction: column; justify-content: center } .s \{ grid-area: side } .f \{ grid-area: foot; height: 30px } i \{ display: block; height: 20px; background: #ff0000 } .r \{ display: grid; grid-template-rows: 50px } b \{ display: block; height: 10px; background: #0000ff }</style><div class=g><div class=m><i></i></div><div class=s>side</div><div class=f id=want></div></div><div class=r><div></div></div><b></b>"
+    s := test_scene(src, 400.0)
+    assert_eq(rect_in(s, 0xff0000)[1], 50.0)
+    assert_eq(box_with_id(src, 400.0, "want")[1], 120.0)
+    assert_eq(rect_in(s, 0x0000ff)[1], 200.0)
+
+@test fn a_button_does_not_inherit_its_line_height()
+    ## Wikipedia's "hide" buttons: 12 px text in a `line-height: 1.6`
+    ## page is a 14 px line, as the UA sheet's `font` makes it.
+    src := "<body style='margin:0;line-height:1.6;font-size:14px'><button id=want style='font-size:12px;padding:4px 8px;border:0;background:#eeeeee'>hide</button></body>"
+    b := box_with_id(src, 400.0, "want")
+    assert(b[3] < 24.0)
+
+@test fn a_css_table_of_rows_lays_its_cells_side_by_side()
+    ## Wikipedia's portal box: a `ul` table, `li` rows, `span` cells, no
+    ## spacing (CSS 2.1 §17.2, §17.6.1).
+    src := "<body style='margin:0'><ul style='display:table;margin:0;padding:0'><li style='display:table-row'><span style='display:table-cell'>aaa</span><span id=want style='display:table-cell'>bbb</span></li></ul></body>"
+    b := box_with_id(src, 400.0, "want")
+    assert_eq(b[1], 0.0)
+    assert(b[0] > 10.0 and b[0] < 40.0)
+    ## Anything but rows in it would need anonymous boxes: it stays a block.
+    mixed := "<body style='margin:0'><div style='display:table'><p style='margin:0'>p</p><span id=want style='display:table-cell'>c</span></div></body>"
+    assert_eq(box_with_id(mixed, 400.0, "want")[0], 0.0)
+
+@test fn a_button_with_line_height_inherit_keeps_the_pages()
+    ## x's buttons: `font: inherit` keeps the page's 20 px line.
+    src := "<body style='margin:0;line-height:20px;font-size:15px'><style>button \{ font: inherit; padding: 0; border: 0 }</style><button><p id=want style='margin:0'>Sign up</p></button></body>"
+    assert_eq(box_with_id(src, 400.0, "want")[3], 20.0)
 
 @test fn justify_content_center_overflows_both_sides_of_a_narrow_row()
     src := "<body style='margin: 0'><div style='display: flex; justify-content: center; width: 40px; height: 40px; padding: 0 16px; box-sizing: border-box'><div style='flex: none; width: 24px; height: 24px; background: #ff0000'></div></div></body>"
@@ -12093,6 +12564,8 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     assert_eq(s.wants, ["file:///new.png"])
     assert_eq(css_url("url( \"a b.png\" ) no-repeat"), "a b.png")
     assert_eq(css_url("url( a.png )"), "a.png")
+    assert_eq(css_url("url(\"data:x,<svg a=\\\"1\\\"/>\")"), "data:x,<svg a=\"1\"/>")
+    assert_eq(css_url("url('\\41 b')"), "Ab")
     assert_eq(css_url("url(data:image/svg+xml;utf8,<svg x='1'/>)"), "")
     assert_eq(css_url("url(a b.png)"), "")
 
@@ -12947,7 +13420,9 @@ fn Styler.passed_by(mut self, cx ref Ctx, id int) Map[str, str]
         st := cx.element_style(id)
         for k in SHOWN_INHERITED
             if v := st.get(k)
-                out[k] = v
+                ## `inherit` passes on what it inherited.
+                if v.trim() != "inherit"
+                    out[k] = v
     self.passed[id] = out
     out
 
@@ -13017,3 +13492,18 @@ fn Styler.font_px(mut self, cx ref Ctx, id int) float
     s.d.append(host, banner)
     s.changed(true)
     assert(s.computed(banner, "div").get("display") == "none")
+
+@test fn a_negative_right_margin_and_a_whole_pixel_box_measure_as_chromium()
+    ## Wikipedia's menu button: a 32 px box in a block with -6 px side
+    ## margins adds 20 px to a shrink-to-fit width, and a flex item holding
+    ## only boxes takes no text slack.
+    floated := "<body style='margin:0'><div id=want style='float:left'><div style='margin:0 -6px'><span style='display:inline-block;width:32px;height:32px'></span></div></div></body>"
+    assert_eq(box_with_id(floated, 400.0, "want")[2], 20.0)
+    item := "<body style='margin:0'><div style='display:flex'><nav id=want><span style='display:inline-block;width:32px;height:32px'></span></nav></div></body>"
+    assert_eq(box_with_id(item, 400.0, "want")[2], 32.0)
+
+@test fn a_right_float_adds_its_width_to_a_shrink_to_fit_box()
+    ## Wikipedia's collapsible table header: the floated "show" toggle
+    ## sits beside the header's text, so the cell is as wide as both.
+    src := "<body style='margin:0'><div id=want style='float:left'><span style='float:right;display:block;width:50px;height:10px'></span><span style='display:inline-block;width:30px;height:10px'></span></div></body>"
+    assert_eq(box_with_id(src, 400.0, "want")[2], 80.0)
