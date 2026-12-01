@@ -61,6 +61,12 @@ pub struct Compound
     pub pseudos List[str]
     pub nots List[Neg]
     pub alts List[Alts]
+    ## The ancestor-filter bits of its type, ids and classes (`key_lo`,
+    ## `key_hi`), set when a sheet files the rule (`add_needs`); an element
+    ## whose own bits (`Matcher.own_lo`) lack one cannot match. Zero tests
+    ## nothing.
+    pub lo int = 0
+    pub hi int = 0
 
 ## `[name]` (`op` empty) or `[name op value]` with `op` one of `=`, `~=`,
 ## `|=`, `^=`, `$=`, `*=`.
@@ -709,6 +715,10 @@ fn add_needs(mut s Sheet)
         bits := need_bits(s.rules[k].selector)
         s.need.push(bits[0])
         s.need.push(bits[1])
+        for j in 0..s.rules[k].selector.parts.len()
+            own := own_bits(s.rules[k].selector.parts[j])
+            s.rules[k].selector.parts[j].lo = own[0]
+            s.rules[k].selector.parts[j].hi = own[1]
 
 ## Files rule `k` of `s` under its rightmost compound's id, first class or
 ## type, or else under the keys of its first `:is()`/`:where()` list
@@ -1918,7 +1928,8 @@ fn plain_name(word str) bool
 ## end, and the ancestor filter: two 64-bit words with the bits of every
 ## ancestor's type, id and classes (`key_bits`), so a rule whose selector
 ## needs an ancestor that is not there is dropped without walking up
-## (the Bloom filter of Blink and WebKit). `ok[id]` is false for a node
+## (the Bloom filter of Blink and WebKit); `own_lo` and `own_hi` hold the
+## element's own bits, tested against a compound's (`Compound.lo`). `ok[id]` is false for a node
 ## the root does not reach; matching it reads the tree.
 pub struct Matcher
     ok List[bool]
@@ -1929,10 +1940,23 @@ pub struct Matcher
     rpos List[int]
     lo List[int]
     hi List[int]
+    own_lo List[int]
+    own_hi List[int]
 
 ## A matcher that knows no element, so every test reads the tree.
 fn no_matcher() Matcher
-    Matcher(ok: [], ids: [], classes: [], prev: [], pos: [], rpos: [], lo: [], hi: [])
+    Matcher(
+        ok: [],
+        ids: [],
+        classes: [],
+        prev: [],
+        pos: [],
+        rpos: [],
+        lo: [],
+        hi: [],
+        own_lo: [],
+        own_hi: [],
+    )
 
 ## The `Matcher` of `d`, from one walk down from the root.
 pub fn prepare(d html.Doc) Matcher
@@ -1946,6 +1970,8 @@ pub fn prepare(d html.Doc) Matcher
         rpos: [1 for _ in 0..n],
         lo: [0 for _ in 0..n],
         hi: [0 for _ in 0..n],
+        own_lo: [0 for _ in 0..n],
+        own_hi: [0 for _ in 0..n],
     )
     if n == 0
         return m
@@ -1959,16 +1985,20 @@ pub fn prepare(d html.Doc) Matcher
         mut lo := m.lo[p]
         mut hi := m.hi[p]
         if p > 0 and d.nodes[p].kind == html.Kind.Element
-            lo = lo | key_lo(d.nodes[p].tag)
-            hi = hi | key_hi(d.nodes[p].tag)
+            mut own_lo := key_lo(d.nodes[p].tag)
+            mut own_hi := key_hi(d.nodes[p].tag)
             if m.ids[p] != ""
                 key := "#{m.ids[p]}"
-                lo = lo | key_lo(key)
-                hi = hi | key_hi(key)
+                own_lo = own_lo | key_lo(key)
+                own_hi = own_hi | key_hi(key)
             for cls in m.classes[p]
                 key := ".{cls}"
-                lo = lo | key_lo(key)
-                hi = hi | key_hi(key)
+                own_lo = own_lo | key_lo(key)
+                own_hi = own_hi | key_hi(key)
+            m.own_lo[p] = own_lo
+            m.own_hi[p] = own_hi
+            lo = lo | own_lo
+            hi = hi | own_hi
         mut count := 0
         mut last := -1
         for c in d.nodes[p].children
@@ -2005,6 +2035,22 @@ fn key_lo(key str) int
 ## The filter bit of `key` in the high word.
 fn key_hi(key str) int
     1 << ((hash.hash64(key) >> 6) & 63)
+
+## The filter bits of compound `c`'s type, ids and classes, [low, high]:
+## what an element's own bits (`Matcher.own_lo`) must hold for it to match.
+fn own_bits(c Compound) List[int]
+    mut lo := 0
+    mut hi := 0
+    if c.tag != ""
+        lo = key_lo(c.tag)
+        hi = key_hi(c.tag)
+    for x in c.ids
+        lo = lo | key_lo("#{x}")
+        hi = hi | key_hi("#{x}")
+    for x in c.classes
+        lo = lo | key_lo(".{x}")
+        hi = hi | key_hi(".{x}")
+    [lo, hi]
 
 ## The ancestor-filter bits selector `s` needs, [low, high]: the type, ids
 ## and classes of each compound that must hold on an ancestor of the
@@ -2229,6 +2275,10 @@ fn simple_ok(
 fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
     if d.nodes[id].kind != html.Kind.Element
         return false
+    ## Most tries fail on the type or a class: the element's own filter
+    ## bits say so without comparing a string.
+    if known(m, id) and ((m.own_lo[id] & c.lo) != c.lo or (m.own_hi[id] & c.hi) != c.hi)
+        return false
     if not simple_ok(d, m, id, c.tag, c.ids, c.classes, c.attrs, c.pseudos)
         return false
     ## By index, and the selectors passed in place: a `for` over the
@@ -2317,9 +2367,13 @@ fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
     if op == "part"
         host := part_host(d, id)
         return host >= 0 and matches_from(d, m, host, s, k - 1)
+    ## The compound's own filter bits skip most ancestors with no call.
+    lo := s.parts[k - 1].lo
+    hi := s.parts[k - 1].hi
     while p > 0
-        if matches_from(d, m, p, s, k - 1)
-            return true
+        if not known(m, p) or ((m.own_lo[p] & lo) == lo and (m.own_hi[p] & hi) == hi)
+            if matches_from(d, m, p, s, k - 1)
+                return true
         p = d.nodes[p].parent
     false
 
@@ -2338,29 +2392,19 @@ fn candidates(d html.Doc, m Matcher, id int, sheet Sheet, scopes List[int]) List
 ## The rules of `sheet.idx[at]` element `id` may match, onto `out`.
 fn index_candidates(d html.Doc, m Matcher, id int, sheet Sheet, at int, mut out List[int])
     if known(m, id)
-        ## By index, not `for k in` the sheet's lists: a `for` over a list
-        ## the loop's calls could reach copies it first.
+        ## Each list is passed on, not indexed through the map per rule
+        ## (a lookup hashes the key), nor bound (`get` would copy it).
         lo := m.lo[id]
         hi := m.hi[id]
-        for j in 0..sheet.idx[at].general.len()
-            if fits(sheet, sheet.idx[at].general[j], lo, hi)
-                out.push(sheet.idx[at].general[j])
-        if m.ids[id] != "" and sheet.idx[at].by_id.contains(m.ids[id])
-            for j in 0..sheet.idx[at].by_id[m.ids[id]].len()
-                k := sheet.idx[at].by_id[m.ids[id]][j]
-                if fits(sheet, k, lo, hi)
-                    out.push(k)
+        push_fitting(sheet, sheet.idx[at].general, lo, hi, mut out)
+        if m.ids[id] != ""
+            if sheet.idx[at].by_id.contains(m.ids[id])
+                push_fitting(sheet, sheet.idx[at].by_id[m.ids[id]], lo, hi, mut out)
         for c in 0..m.classes[id].len()
             if sheet.idx[at].by_class.contains(m.classes[id][c])
-                for j in 0..sheet.idx[at].by_class[m.classes[id][c]].len()
-                    k := sheet.idx[at].by_class[m.classes[id][c]][j]
-                    if fits(sheet, k, lo, hi)
-                        out.push(k)
+                push_fitting(sheet, sheet.idx[at].by_class[m.classes[id][c]], lo, hi, mut out)
         if sheet.idx[at].by_tag.contains(d.nodes[id].tag)
-            for j in 0..sheet.idx[at].by_tag[d.nodes[id].tag].len()
-                k := sheet.idx[at].by_tag[d.nodes[id].tag][j]
-                if fits(sheet, k, lo, hi)
-                    out.push(k)
+            push_fitting(sheet, sheet.idx[at].by_tag[d.nodes[id].tag], lo, hi, mut out)
         return
     for k in sheet.idx[at].general
         out.push(k)
@@ -2375,6 +2419,13 @@ fn index_candidates(d html.Doc, m Matcher, id int, sheet Sheet, at int, mut out 
                     out.push(k)
     if sheet.idx[at].by_tag.contains(d.nodes[id].tag)
         for k in sheet.idx[at].by_tag[d.nodes[id].tag]
+            out.push(k)
+
+## The rules `ks` whose ancestor-filter bits (`fits`) the words `lo` and
+## `hi` hold, onto `out`.
+fn push_fitting(sheet Sheet, ks List[int], lo int, hi int, mut out List[int])
+    for k in ks
+        if fits(sheet, k, lo, hi)
             out.push(k)
 
 ## Whether the ancestor filter words `lo` and `hi` hold every bit rule `k`
@@ -2447,6 +2498,9 @@ pub fn Sheet.cascade_shared(self, d html.Doc, id int, m Matcher, sh ref Shared) 
     mut best := Map[str, int]()
     mut out := Map[str, str]()
     if at := sh.at.get(key)
+        ## The weights are only read for a `style` attribute.
+        if not has_attr(d, id, "style")
+            return sh.outs[at]
         best = sh.bests[at]
         out = sh.outs[at]
     else
@@ -3299,3 +3353,23 @@ fn hex_val(s str) int
     assert(in_range(fs[0].range, 0x41))
     assert(in_range(fs[0].range, 0x4a0))
     assert(not in_range(fs[0].range, 0x3000))
+
+@test fn css_a_compound_filter_skips_elements_without_its_type_and_classes()
+    ## The own filter bits of each compound (`Compound.lo`) reject an
+    ## element or ancestor that lacks its type, id or classes, and agree
+    ## with the tests that read the tree.
+    sheet := parse(
+        "div.a span \{ color: red } div.a.b > p span \{ color: blue } #x .c \{ color: green } p.c \{ width: 1px }",
+        0,
+    )
+    d := html.parse("<div class='a b'><p><span>1</span></p></div><div class=a id=x><span class=c>2</span><p class='c d'>3</p></div>")
+    m := prepare(d)
+    spans := d.all("span")
+    assert_eq(cascade_with(d, spans[0], sheet, m)["color"], "blue")
+    assert_eq(cascade_with(d, spans[1], sheet, m)["color"], "green")
+    p := d.all("p")[1]
+    assert_eq(cascade_with(d, p, sheet, m)["color"], "green")
+    assert_eq(cascade_with(d, p, sheet, m)["width"], "1px")
+    assert(cascade_with(d, d.all("p")[0], sheet, m).get("width") == none)
+    for id in [spans[0], spans[1], p]
+        assert_eq(cascade_with(d, id, sheet, m)["color"], cascade(d, id, sheet)["color"])
