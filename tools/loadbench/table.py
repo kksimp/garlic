@@ -3,7 +3,7 @@
 
 GARLIC_TXT lines are `NAME ROUND KEY VALUE` (first.frame.ms, first.drawn.ms, nav.total,
 scripts.in.ms, pictures.in.ms, load.complete.ms, peak.rss.mb, cpu.ms, hops, js.stopped, replay.miss,
-fault, timeout). Medians per site; ratio = Garlic / Chromium. Three pairs (tools/loadbench.sh
+replay.near, fault, timeout). Medians per site; ratio = Garlic / Chromium. Three pairs (tools/loadbench.sh
 says what each is): paint (fcp against first.drawn.ms), load and done (quiet against
 load.complete.ms); `strict` is done over Chromium's load event. A site whose headless rows are
 400 or more takes its HEADFUL_JSONL rows. A site in EXCLUDE_TXT (tools/parity/exclude.txt), or
@@ -226,6 +226,10 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
         c_miss = med([(r.get("replay") or {}).get("misses") for r in rows if "replay" in r])
         g_miss = med(gs["replay.miss"].values())
         miss = "-" if c_miss is None and g_miss is None else f"{fmt(c_miss)}/{fmt(g_miss)}"
+        c_near = med([(r.get("replay") or {}).get("near", 0) for r in rows if "replay" in r])
+        g_near = med(gs["replay.near"].values())
+        if c_near or g_near:
+            note.append(f"near C/G {fmt(c_near)}/{fmt(g_near)}")
         rs = {"paint": ratio(gp, cfcp), "load": ratio(gl, cl), "done": ratio(gd, cquiet), "strict": ratio(gd, cload)}
         if ok:
             for k, v in rs.items():
@@ -240,6 +244,7 @@ def main(cpath, gpath, spath, hpath="", xpath="", out=""):
         summary["sites"][n] = {"ok": ok, "c_paint": cfcp, "g_paint": gp, "c_load": cl, "g_load": gl,
                                "c_load_raw": cload, "g_load_raw": gl_raw, "c_quiet": cquiet, "g_done": gd,
                                "far": far, "c_only": c_only, "g_only": g_only, "c_miss": c_miss, "g_miss": g_miss,
+                               "c_near": c_near, "g_near": g_near,
                                "g_rss": rss, "g_cpu": cpu, "ratios": rs,
                                "g_script_run": med(gs["script.run"].values()), "g_script_parse": med(gs["script.parse"].values()),
                                "g_script_compile": med(gs["script.compile"].values()), "g_js_steps": med(gs["js.steps"].values())}

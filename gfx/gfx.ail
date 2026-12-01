@@ -67,6 +67,8 @@ pub struct Scene
     pub calls int = 0
     pub reused int = 0
     pub kept int = 0
+    ## Intrinsic widths it took from the last layout (`Ctx.kept_extent`).
+    pub widths int = 0
     ## Whether the layout stopped below `layout_cut`'s line: the page as far
     ## as the window and a little more, for a first frame.
     pub cut bool = false
@@ -2754,6 +2756,12 @@ struct Ctx
     ## How many absolute boxes a late pass is laying out around the block:
     ## what is in one is laid afresh (`seg_why`).
     oof_depth int = 0
+    ## Intrinsic widths taken from the last layout, and measured and kept.
+    intrinsics_used int = 0
+    intrinsics_made int = 0
+    ## The widths `contents` (0), `mins` (1) and `naturals` (2) took, in
+    ## order: a kept width puts back those its measure worked out.
+    measure_log List[(int, int, float)] = []
     ## `GARLIC_SEGWHY` is set: say why each block was laid out afresh.
     seg_debug bool = false
     ## The keys of `spaced_w` in the order they were set, for `seg_capture`.
@@ -6981,9 +6989,11 @@ fn Ctx.max_content(mut self, id int, st St) float
             self.font_name(st),
         )
         self.contents[id] = w
+        self.measure_log.push((0, id, w))
         return w
-    extent := self.extent(id, st, 2.0 * SHRINK_W)
+    extent := self.kept_extent(id, st, 2.0 * SHRINK_W)
     self.contents[id] = extent
+    self.measure_log.push((0, id, extent))
     extent
 
 ## Collapsed text `t` without the spaces at its ends; a no-break space
@@ -7004,9 +7014,195 @@ fn trim_spaces(t str) str
 fn Ctx.min_content(mut self, id int, st St) float
     if cached := self.mins.get(id)
         return cached
-    extent := self.extent(id, st, 1.0)
+    extent := self.kept_extent(id, st, 1.0)
     self.mins[id] = extent
+    self.measure_log.push((1, id, extent))
     extent
+
+## What a layout kept of a min-content or max-content width
+## (`Ctx.kept_extent`): the width and what it was measured from, as `Seg`
+## keeps a block.
+struct Intrinsic
+    col float
+    w float
+    lp int
+    doc int
+    st St
+    strut St
+    cb_h float
+    force_h float
+    force_w float
+    item bool
+    flex_row bool
+    rtl bool
+    col_x float
+    col_w float
+    pics bool
+    sizes_n int
+    meas bool
+    meas_n int
+    ests List[Probe]
+    fonts List[FontUse]
+    ## What its measure left behind: the widths of the nodes inside it
+    ## (`Ctx.measure_log`) and the background pictures it wants.
+    widths List[(int, int, float)]
+    wants List[str]
+
+## `Ctx.extent` of element `id` in measuring column `col`, kept across
+## layouts (`Memo.intrinsics`): a flex or grid container measures its
+## items' min-content and max-content widths on every layout, and they
+## change only when what they were measured from does (Chromium keeps them
+## on the layout box until it is marked dirty).
+fn Ctx.kept_extent(mut self, id int, st St, col float) float
+    if not self.segs_on or self.cut >= 0.0 or self.d.nodes[id].kind != Element
+        return self.extent(id, st, col)
+    item := self.in_flex_or_grid(id)
+    if kept := self.memo.intrinsics.get(id)
+        for k in kept
+            if k.col == col and self.intrinsic_fits(k, id, st, item) == ""
+                for pr in k.ests
+                    key := self.key_of(pr.text, pr.size, pr.bold, pr.italic, pr.font)
+                    if not self.probed.contains(key)
+                        self.probed.add(key)
+                        self.probes.push(pr)
+                    self.ests.push(pr)
+                if k.pics
+                    self.pic_reads += 1
+                if k.meas
+                    self.meas_misses += 1
+                for f in k.fonts
+                    self.note_font(f.family, f.weight, f.italic, f.icon, f.face)
+                self.font_face = -2
+                for e in k.widths
+                    if e.0 == 0 and not self.contents.contains(e.1)
+                        self.contents[e.1] = e.2
+                    elif e.0 == 1 and not self.mins.contains(e.1)
+                        self.mins[e.1] = e.2
+                    elif e.0 == 2 and not self.naturals.contains(e.1)
+                        self.naturals[e.1] = e.2
+                    self.measure_log.push(e)
+                for want in k.wants
+                    if self.wants.len() < MAX_WANTS and not self.wants.contains(want)
+                        self.wants.push(want)
+                self.intrinsics_used += 1
+                return k.w
+    if self.seg_debug
+        mut why := "new"
+        if kept := self.memo.intrinsics.get(id)
+            for k in kept
+                if k.col == col
+                    why = self.intrinsic_fits(k, id, st, item)
+        io.eprint("widthmiss {why}")
+    pics0 := self.pic_reads
+    meas0 := self.meas_misses
+    e0 := self.ests.len()
+    f0 := (self.font_log.len() - 1).max(0)
+    strut := self.strut
+    cb_h := self.cb_h
+    force_h := self.force_h
+    force_w := self.force_w
+    flex_row := self.flex_row
+    rtl := self.rtl
+    col_x := self.col_x
+    col_w := self.col_w
+    m0 := self.measure_log.len()
+    w0 := self.wants.len()
+    w := self.extent(id, st, col)
+    mut fonts := List[FontUse]()
+    if st.book.on
+        fonts.push(FontUse(
+            family: st.family,
+            weight: st.weight,
+            italic: st.italic,
+            icon: "",
+            face: st.face,
+        ))
+        fonts.push(FontUse(
+            family: strut.family,
+            weight: strut.weight,
+            italic: strut.italic,
+            icon: "",
+            face: strut.face,
+        ))
+    mut seen := Set[int]()
+    for j in f0..self.font_log.len()
+        k := self.font_log[j]
+        if not seen.contains(k)
+            seen.add(k)
+            fonts.push(self.font_uses[k])
+    got := Intrinsic(
+        col,
+        w,
+        lp: self.sub_print(id),
+        doc: self.seg_doc,
+        st,
+        strut,
+        cb_h,
+        force_h,
+        force_w,
+        item,
+        flex_row,
+        rtl,
+        col_x,
+        col_w,
+        pics: self.pic_reads > pics0,
+        sizes_n: self.pics.len(),
+        meas: self.meas_misses > meas0,
+        meas_n: self.meas.len(),
+        ests: self.ests.slice(e0, self.ests.len()),
+        fonts,
+        widths: self.measure_log.slice(m0, self.measure_log.len()),
+        wants: self.wants.slice(w0.min(self.wants.len()), self.wants.len()),
+    )
+    ## One per column (min-content and max-content) per element, the
+    ## newest.
+    mut list := self.memo.intrinsics.get(id) else List[Intrinsic]()
+    mut put := false
+    for k in 0..list.len()
+        if list[k].col == col
+            list[k] = got
+            put = true
+    if not put
+        list.push(got)
+    self.memo.intrinsics[id] = list
+    self.intrinsics_made += 1
+    w
+
+## Why kept width `k` cannot stand for element `id` measured now in style
+## `st` ("" when it can): as `seg_fits`, its subtree, the state it was
+## measured in or what it read has changed.
+fn Ctx.intrinsic_fits(mut self, k Intrinsic, id int, st St, item bool) str
+    if k.lp != self.sub_print(id) or k.doc != self.seg_doc
+        return "subtree"
+    if k.cb_h != self.cb_h
+        or k.force_h != self.force_h
+        or k.force_w != self.force_w
+        or k.item != item
+        or k.flex_row != self.flex_row
+        or k.rtl != self.rtl
+        or k.col_x != self.col_x
+        or k.col_w != self.col_w
+        return "state"
+    if not same_but_face(k.st, st) or not same_but_face(k.strut, self.strut)
+        return "style"
+    if k.pics and k.sizes_n != self.pics.len()
+        return "pictures"
+    if k.meas and k.meas_n != self.meas.len()
+        for pr in k.ests
+            if self.meas.contains(self.key_of(pr.text, pr.size, pr.bold, pr.italic, pr.font))
+                return "measured"
+    if st.book.on
+        for f in k.fonts
+            now := if f.icon
+                == "" then st.book.face_for(f.family, f.weight, f.italic) else st.book.icon_face(
+                    f.family,
+                    f.weight,
+                    f.italic,
+                    f.icon,
+                )
+            if now != f.face
+                return "fonts"
+    ""
 
 ## The right edge of what node `id` draws laid out in a column from 0, `w`
 ## wide: its text, pictures, boxes and the element boxes it records. The
@@ -7129,6 +7325,7 @@ fn Ctx.natural_width(mut self, id int, st St, col float) float
     w := self.extent(id, st, col)
     self.capping.remove(id)
     self.naturals[id] = w
+    self.measure_log.push((2, id, w))
     w
 
 ## The width of a `display: table` element's children other than its
@@ -11617,6 +11814,9 @@ struct Memo
     ## layout from the same inputs is that one again.
     last Scene? = none
     last_in int = 0
+    ## Min-content and max-content widths kept across layouts
+    ## (`Ctx.kept_extent`), by element.
+    intrinsics Map[int, List[Intrinsic]] = {}
 
 ## Drops the element boxes no node reaches any more (`bx_head`).
 fn Memo.bxs_compact(mut self)
@@ -11780,6 +11980,7 @@ pub fn layout_shared(
             m.seg_alt = {}
             m.svg_bms = {}
             m.svg_ps = {}
+            m.intrinsics = {}
     ## Incremental relayout (`Ctx.seg_replay`): on unless
     ## `GARLIC_RELAYOUT=off`, for a layout that keeps its memo, with no
     ## field being typed into; `check` also lays the page out afresh and
@@ -11886,6 +12087,7 @@ fn lay_page(
         cut: c.stopped,
         calls: c.calls,
         reused: c.segs_used,
+        widths: c.intrinsics_used,
         kept: c.segs_made,
     )
 
@@ -12047,7 +12249,7 @@ fn relayout_check(inc Scene, full Scene, inc_ms int, full_ms int)
     if inc.wants.len() != full.wants.len()
         bad.push("wants {inc.wants.len()} {full.wants.len()}")
     if bad.len() == 0
-        io.eprint("relayout: same, {inc.reused} reused, {inc.kept} kept, {inc_ms} ms against {full_ms}")
+        io.eprint("relayout: same, {inc.reused} reused, {inc.kept} kept, {inc.widths} widths, {inc_ms} ms against {full_ms}")
     else
         io.eprint("relayout: DIFFERS, {inc.reused} reused: {bad.join("; ")}")
 
@@ -13501,6 +13703,27 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     s := kept_scene(d, mut kept)
     assert(kept.calls * 20 < first)
     assert_eq(rect_in(s, 0xff0000).len(), 4)
+
+@test fn a_relayout_keeps_the_intrinsic_widths_a_change_leaves_alone()
+    mut src := "<style>body \{ margin: 0 } .f \{ display: flex } .f > div \{ flex: 0 1 auto }</style><p id=t>top</p>"
+    for k in 0..20
+        src = "{src}<div class=f><div><b>item {k}</b> more words</div><div id=s{k}>side {k}</div></div>"
+    mut d := html.parse(src)
+    all := page_sheet(d, css.parse("", 0), 800.0, 600.0, false)
+    mut kept := no_cascades()
+    _ := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    ## A new text in each row's second item lays the row out again; its
+    ## first item's widths are the kept ones.
+    for n in d.all("div")
+        if (d.attr(n, "id") else "").starts_with("s")
+            d.set_text(d.nodes[n].children[0], "the other side")
+    s := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut kept)
+    mut fresh := no_cascades()
+    f := layout_kept(d, "file:///t.html", 800.0, 600.0, all, "t", {}, {}, -1, mut fresh)
+    assert(s.widths >= 20)
+    assert_eq(s.ops.len(), f.ops.len())
+    for k in 0..s.ops.len()
+        assert(op_near(s.ops[k], f.ops[k]))
 
 @test fn a_relayout_replays_the_blocks_a_change_leaves_alone()
     mut src := "<style>body \{ margin: 0 } .f \{ display: flex } .f > b \{ flex: 1 }</style>"
