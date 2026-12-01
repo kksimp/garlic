@@ -55,6 +55,9 @@ pub struct Vm
     pub root_shape ref Shape
     ## The shape of a function's own `length` and `name` (`fn_props`).
     pub fn_shape ref Shape?
+    ## A class constructor's and its prototype's (`class_props`).
+    pub class_shape ref Shape?
+    pub class_proto_shape ref Shape?
     ## The shape of every RegExp object (`make_regexp`), once one is made.
     pub rx_shape ref Shape?
     pub call_depth int
@@ -2310,6 +2313,35 @@ fn Vm.fn_props(mut self, length Value, name Value) ref PropTable
     self.fn_shape = sh
     prop_table2(sh, length, name)
 
+## A class's explicit `constructor` method: the last, as the parser keeps
+## at most one.
+fn class_ctor(c syntax.Class) syntax.Func?
+    mut i := c.members.len() - 1
+    while i >= 0
+        if c.members[i].kind == "constructor"
+            if f := c.members[i].f
+                return f
+        i -= 1
+    none
+
+## A class constructor's own `length`, `name` and `prototype` (`make_class`).
+fn Vm.class_props(mut self, length Value, name Value, proto Value) ref PropTable
+    sh := self.class_shape else
+        made := shape_child(shape_child(shape_child(self.root_shape, "length", CONFIGURABLE), "name", CONFIGURABLE), "prototype", 0)
+        self.class_shape = made
+        made
+    t := prop_table2(sh, length, name)
+    t.push(proto)
+    t
+
+## A class prototype's own `constructor`, hidden (`make_class`).
+fn Vm.class_proto_props(mut self, ctor Value) ref PropTable
+    sh := self.class_proto_shape else
+        made := shape_child(self.root_shape, "constructor", WRITABLE + CONFIGURABLE)
+        self.class_proto_shape = made
+        made
+    prop_table1(sh, ctor)
+
 ## The number of parameters before the first default or rest (§15.1.5).
 fn param_count(f syntax.Func) int
     mut n := 0
@@ -2615,7 +2647,9 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         else
             return self.type_error("Class extends value {describe(sv)} is not a constructor or null")
     proto := object("Object", proto_parent)
-    mut ctor_fn := syntax.Func(
+    explicit := class_ctor(c)
+    implicit := explicit == none
+    mut ctor_fn := explicit else syntax.Func(
         name: c.name,
         params: [],
         rest: none,
@@ -2627,20 +2661,15 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         strict: true,
         pos: c.pos,
         text: c.text,
-        scope: syntax.no_func_scope(),
+        scope: self.no_scope(),
     )
-    mut implicit := true
-    for m in c.members
-        if m.kind == "constructor"
-            if f := m.f
-                ctor_fn = f
-                ctor_fn.text = c.text
-                ctor_fn.name = c.name
-                implicit = false
+    ctor_fn.text = c.text
+    ctor_fn.name = c.name
     # Instance fields: their keys are computed now, their values per `new`.
     mut fields := List[syntax.ClassMember]()
     mut field_keys := List[str]()
-    for m in c.members
+    for mi in 0..c.members.len()
+        m := c.members[mi]
         if m.kind == "field" and not m.is_static
             fields.push(m)
             field_keys.push(if k := m.key then self.prop_key(k, class_env)? else "")
@@ -2664,35 +2693,17 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
             scope: class_env,
         ),
     )
-    ctor.props.set("length", Prop(
-        value: Num(param_count(ctor_fn).to_float()),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    ))
-    ctor.props.set("name", Prop(
-        value: Str(name),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    ))
-    ctor.props.set("prototype", Prop(
-        value: Obj(proto),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-    ))
-    proto.props.set("constructor", hidden(Obj(ctor)))
-    for m in c.members
+    if not ctor_slot.named
+        ctor_slot.len_v = Value.Num(param_count(ctor_fn).to_float())
+        ctor_slot.name_v = Value.Str(name)
+        ctor_slot.named = true
+    # `length` and `name` configurable only, `prototype` none of the three
+    # (§15.7.14), and the prototype's `constructor` hidden: every class's
+    # take the same shapes, made once.
+    ctor.props.t = self.class_props(ctor_slot.len_v, ctor_slot.name_v, Obj(proto))
+    proto.props.t = self.class_proto_props(Obj(ctor))
+    for mi in 0..c.members.len()
+        m := c.members[mi]
         if m.kind == "method" or m.kind == "get" or m.kind == "set"
             target := if m.is_static then ctor else proto
             key := if k := m.key then self.prop_key(k, class_env)? else ""
@@ -2735,7 +2746,8 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
     static_env.this_val = Obj(ctor)
     set_env_home(static_env, Obj(ctor))
     static_env.strict = true
-    for m in c.members
+    for mi in 0..c.members.len()
+        m := c.members[mi]
         if m.is_static and m.kind == "field"
             key := if k := m.key then self.prop_key(k, static_env)? else ""
             mut v := Value.Undef
