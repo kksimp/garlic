@@ -757,6 +757,9 @@ struct Fetched
     retries int
     ## Web fonts (`kind` 2): the bytes at each of `urls`.
     fonts List[images.Fetched] = []
+    ## Their tables, read in the background (`fonts.web_tables`), by index
+    ## into `fonts`: WOFF2's Brotli costs the window's thread nothing.
+    font_tables Map[int, fonts.Tables] = {}
     ## Pictures of an early batch (`BgJob.early`): their bytes, undecoded.
     raws Map[str, bytes] = {}
 
@@ -873,7 +876,12 @@ fn run_job(job BgJob) Fetched
                 if bm := favicon.decode(raw)
                     bits[at] = bm
     elif job.kind == 2
-        fonts := images.fetch_bytes(job.urls, job.from, job.cj, font_options())
+        got := images.fetch_bytes(job.urls, job.from, job.cj, font_options())
+        mut font_tables := Map[int, fonts.Tables]()
+        for j in 0..got.len()
+            if got[j].ok
+                if t := fonts.web_tables(got[j].data)
+                    font_tables[j] = t
         return Fetched(
             serial: job.serial,
             kind: 2,
@@ -882,7 +890,8 @@ fn run_job(job BgJob) Fetched
             sizes,
             bits,
             retries,
-            fonts,
+            fonts: got,
+            font_tables,
         )
     elif job.early
         ## Sizes only: a picture is decoded once the layout puts it near
@@ -1496,7 +1505,7 @@ fn Browser.web_fonts(mut self)
     got := images.fetch_bytes(urls, self.url, self.cj, font_options())
     spent(self.perf, "fetch.fonts", t0)
     tally(self.perf, "fonts", urls.len())
-    self.add_fonts(urls, got, faces, users)
+    self.add_fonts(urls, got, {}, faces, users)
 
 ## Adds the web fonts `got` at `urls` to the book: the `@font-face` rules
 ## `faces` that name each address (`users`) take the face it gives.
@@ -1504,20 +1513,23 @@ fn Browser.add_fonts(
     mut self,
     urls List[str],
     got List[images.Fetched],
+    tables Map[int, fonts.Tables],
     faces List[css.FontFace],
     users Map[str, List[int]],
 )
     for j in 0..urls.len().min(got.len())
         rules := users.get(urls[j]) else continue
         f := faces[rules[0]]
-        k := if got[j].ok then self.book.add_web(
+        name := "web:f{self.book.faces.len()}"
+        k := if not got[j].ok then -1 else if t := tables.get(j) then self.book.add_web_tables(
+            t,
             got[j].data,
             f.family,
-            "web:f{self.book.faces.len()}",
+            name,
             f.weight_lo,
             f.weight_hi,
             f.italic,
-        ) else -1
+        ) else self.book.add_web(got[j].data, f.family, name, f.weight_lo, f.weight_hi, f.italic)
         self.book.remember(urls[j], k)
         for r in rules[1..rules.len()]
             self.book.reuse(k, faces[r].family)
@@ -3871,7 +3883,7 @@ fn Browser.got_fonts(mut self, f Fetched) bool
         return false
     self.font_serial = 0
     self.font_urls = []
-    self.add_fonts(f.urls, f.fonts, self.font_faces, self.font_users)
+    self.add_fonts(f.urls, f.fonts, f.font_tables, self.font_faces, self.font_users)
     self.font_faces = []
     self.font_users = {}
     note_late(self.perf, "fonts.ms")
