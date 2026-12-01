@@ -179,13 +179,18 @@ struct Browser
     ## The bytes of pictures an early batch brought that are not decoded
     ## yet (`send_early_pictures`), by address.
     raws Map[str, bytes] = {}
-    ## The web fonts on their way in the background (`web_fonts`): the
-    ## job's serial (0 for none), the addresses not in yet (each face comes
-    ## on its own, `got_fonts`) and the `@font-face` rules that name them.
-    font_serial int = 0
+    ## The web fonts on their way in the background (`ask_fonts`): the
+    ## jobs' serials, the addresses not in yet (each face comes on its own,
+    ## `got_fonts`); the page's `@font-face` rules, each one's address ("" for
+    ## none) and the rules that name each address; how many of the book's
+    ## asks were taken, and how many faces this page fetched.
+    font_serials Set[int] = Set[int]()
     font_urls Set[str] = Set[str]()
     font_faces List[css.FontFace] = []
+    font_srcs List[str] = []
     font_users Map[str, List[int]] = {}
+    font_asked int = 0
+    font_count int = 0
     ## 0 while the window makes a load's first frame, else 1: lanes parse
     ## scripts only once it is out (`wait_gate`). Copies share it.
     gate Gate
@@ -766,17 +771,17 @@ fn parse_counted(w Want, got Walked, sink PartSink?)
         c.cell.add(-1)
 
 ## Parses the script `w` asked for from what it got, `got`, into the
-## process's parsed scripts (`vm.Preludes.script`), as Chromium parses a
-## script on another thread while it downloads: the engine that runs it
-## later finds the tree by its text and does not parse it on the window's
-## thread. A script that does not parse is left for the engine, which
+## process's parsed scripts (`vm.Preludes.script_ahead`, every function
+## body with it), as Chromium parses a script on another thread while it
+## downloads: the engine that runs it later finds the tree by its text and
+## parses neither it nor its bodies on the window's thread. A script that does not parse is left for the engine, which
 ## reports the error when it runs it.
 fn parsed_in_lane(w Want, got Walked)
     p := w.parse else return
     if got.failure != "" or got.status != 200 or got.text == ""
         return
     wait_gate(w.gate)
-    _ := p.script(got.text, w.module) else return
+    _ := p.script_ahead(got.text, w.module) else return
 
 ## Whether the window's first frame is made (`wait_gate`), or there is no gate.
 fn gate_open(gate Gate?) bool
@@ -831,6 +836,9 @@ struct BgJob
     ## bytes such a batch brought, decoded now instead of fetched.
     early bool = false
     raws Map[str, bytes] = {}
+    ## Pictures: the device pixels each is drawn in, for a large JPEG to be
+    ## decoded no larger (`images.scaled_by`).
+    drawn Map[str, List[int]] = {}
     ## Scripts: the window's wake-up for each script as it comes (`PartSink`).
     wake Gate? = none
     busy Gate? = none
@@ -1113,8 +1121,17 @@ fn run_job(job BgJob) Fetched
         fetch := [u for u in job.urls if not job.raws.contains(u)]
         for u in job.urls
             if raw := job.raws.get(u)
-                images.take_raw(raw, u, true, mut sizes, mut bits)
-        images.prefetch_list(fetch, job.from, job.cj, image_options(), mut sizes, mut bits, nt)
+                images.take_raw_drawn(raw, u, job.drawn.get(u) else [], mut sizes, mut bits)
+        images.prefetch_drawn(
+            fetch,
+            job.drawn,
+            job.from,
+            job.cj,
+            image_options(),
+            mut sizes,
+            mut bits,
+            nt,
+        )
         retries = nt.retries()
         if trace_net_on()
             for at in job.urls
@@ -1651,6 +1668,27 @@ fn Browser.web_fonts(mut self)
     mut texts := [self.ld.sheets[u] for u in self.ld.sheets.keys()]
     for s in self.doc.all("style")
         texts.push(self.doc.text(s))
+    srcs := [face_src(faces[i], bases[i]) for i in 0..faces.len()]
+    if self.bg.on
+        ## The window: every face is declared, and fetched once a layout
+        ## asks for it (`ask_fonts`), as Chromium loads only the faces its
+        ## text uses (apple: 6 of 48). The page is drawn in its fallback
+        ## faces meanwhile and laid out again when they come (`got_fonts`).
+        mut users := Map[str, List[int]]()
+        for i in 0..faces.len()
+            if srcs[i] == ""
+                continue
+            self.book.declare(faces[i].family, true)
+            if k := self.book.known(srcs[i])
+                self.book.reuse(k, faces[i].family)
+            else
+                users.push(srcs[i], i)
+        self.font_faces = faces
+        self.font_srcs = srcs
+        self.font_users = users
+        self.font_asked = 0
+        self.ask_fonts()
+        return
     mut urls := List[str]()
     ## The rules that name each address (one file may serve several
     ## families).
@@ -1658,16 +1696,7 @@ fn Browser.web_fonts(mut self)
     mut had := Set[str]()
     for i in face_order(faces, texts)
         f := faces[i]
-        if not css.in_range(f.range, 0x61)
-            continue
-        mut src := ""
-        for k in 0..f.urls.len()
-            low := f.urls[k].to_lower()
-            if FONT_FORMATS.contains(f.formats[k])
-                and not low.ends_with(".eot")
-                and not low.contains(".svg")
-                src = page.resolve(bases[i], f.urls[k])
-                break
+        src := srcs[i]
         if src == ""
             continue
         ## The faces read already count against the page's `MAX_WEB_FONTS`:
@@ -1684,44 +1713,88 @@ fn Browser.web_fonts(mut self)
         users.push(src, i)
     if urls.len() == 0
         return
-    if self.bg.on
-        ## The window draws the page in its fallback faces meanwhile, and
-        ## lays it out again when they come (`got_fonts`), as a browser
-        ## swaps a web font in: the first frame does not wait for them.
-        ## Fonts already on their way are not asked for again: those that
-        ## came are known by now, and the rest are taken under these rules.
-        if self.font_serial != 0 and all_in(urls, self.font_urls)
-            self.font_faces = faces
-            self.font_users = users
-            return
-        self.font_serial = self.bg.next()
-        self.font_urls = Set[str]()
-        for u in urls
-            self.font_urls.add(u)
-        self.font_faces = faces
-        self.font_users = users
-        self.bg.pictures.send(BgJob(
-            serial: self.font_serial,
-            kind: 2,
-            wants: [],
-            urls,
-            from: self.url,
-            cj: self.cj,
-        ))
-        tally(self.perf, "fonts", urls.len())
-        return
     t0 := time.now_ms()
     got := images.fetch_bytes(urls, self.url, self.cj, font_options())
     spent(self.perf, "fetch.fonts", t0)
     tally(self.perf, "fonts", urls.len())
     self.add_fonts(urls, got, {}, faces, users)
 
-## Whether every one of `urls` is in `wait`.
-fn all_in(urls List[str], wait Set[str]) bool
+## The address of `@font-face` rule `f` of a sheet at `base`: its first
+## source in a format Garlic reads, "" for none or when its
+## `unicode-range` holds no Latin letters.
+fn face_src(f css.FontFace, base str) str
+    if not css.in_range(f.range, 0x61)
+        return ""
+    for k in 0..f.urls.len()
+        low := f.urls[k].to_lower()
+        if FONT_FORMATS.contains(f.formats[k])
+            and not low.ends_with(".eot")
+            and not low.contains(".svg")
+            return page.resolve(base, f.urls[k])
+    ""
+
+## Sends the web faces the layouts asked for since the last call
+## (`fonts.Book.asks`) to the background, those not in the book and not on
+## their way, as far as the page's `MAX_WEB_FONTS` allows. Each ask takes
+## the faces CSS font matching picks (`matched_faces`).
+fn Browser.ask_fonts(mut self)
+    if not self.bg.on or not self.book.on or self.font_faces.len() == 0
+        return
+    asks := self.book.asks()
+    if asks.len() <= self.font_asked
+        return
+    mut urls := List[str]()
+    for a in asks[self.font_asked..asks.len()]
+        for i in matched_faces(self.font_faces, self.font_srcs, a)
+            u := self.font_srcs[i]
+            if self.book.known(u) != none or self.font_urls.contains(u) or urls.contains(u)
+                continue
+            if self.font_count + urls.len() >= MAX_WEB_FONTS
+                continue
+            urls.push(u)
+    self.font_asked = asks.len()
+    if urls.len() == 0
+        return
+    serial := self.bg.next()
+    self.font_serials.add(serial)
     for u in urls
-        if not wait.contains(u)
-            return false
-    true
+        self.font_urls.add(u)
+    self.font_count += urls.len()
+    self.bg.pictures.send(BgJob(serial, kind: 2, wants: [], urls, from: self.url, cj: self.cj))
+    tally(self.perf, "fonts", urls.len())
+
+## The rules of `faces` (with an address in `srcs`) that CSS font matching
+## (CSS Fonts 4 §5.2) picks for ask `family|weight|italic`: the family's
+## faces of the asked style if it has any, else the other; of those, the
+## ones whose weight range is nearest the asked weight by the rules' order
+## (`fonts.weight_rank`).
+fn matched_faces(faces List[css.FontFace], srcs List[str], ask str) List[int]
+    parts := ask.split("|")
+    if parts.len() != 3
+        return []
+    want := parts[1].to_int() else 400
+    italic := parts[2] == "true"
+    mut same := List[int]()
+    mut other := List[int]()
+    for i in 0..faces.len()
+        if srcs[i] == "" or faces[i].family.to_lower() != parts[0]
+            continue
+        if faces[i].italic == italic
+            same.push(i)
+        else
+            other.push(i)
+    pool := if same.len() > 0 then same else other
+    mut best := -1
+    mut out := List[int]()
+    for i in pool
+        w := want.max(faces[i].weight_lo).min(faces[i].weight_hi.max(faces[i].weight_lo))
+        r := fonts.weight_rank(w, want)
+        if best < 0 or r < best
+            best = r
+            out = [i]
+        elif r == best
+            out.push(i)
+    out
 
 ## Adds the web fonts `got` at `urls` to the book: the `@font-face` rules
 ## `faces` that name each address (`users`) take the face it gives.
@@ -3983,9 +4056,15 @@ fn Browser.load(mut self, target str, method str, body str)
     ## The old page's engine must not touch the new page between steps.
     self.js = none
     self.drop_load()
-    ## The fonts the last page waited for are not this one's.
-    self.font_serial = 0
+    ## The fonts the last page waited for and asked for are not this one's.
+    self.font_serials = Set[int]()
     self.font_urls = Set[str]()
+    self.font_faces = []
+    self.font_srcs = []
+    self.font_users = {}
+    self.font_asked = 0
+    self.font_count = 0
+    self.book.clear_asks()
     self.ld.stage = LOAD_FETCH
     self.ld.at = target
     self.ld.method = method
@@ -4272,13 +4351,13 @@ fn Browser.send_early_pictures(mut self)
         urls.push(at)
     if urls.len() == 0
         return
-    self.send_picture_batch(urls, true)
+    self.send_picture_batch(urls, true, {})
     tally(self.perf, "pictures.early", urls.len())
 
 ## Sends the pictures at `urls` to the background as one batch: `early`
 ## for their sizes and bytes only (`run_job`); else decoded, from the
 ## bytes an early batch kept (`raws`) or fetched.
-fn Browser.send_picture_batch(mut self, urls List[str], early bool)
+fn Browser.send_picture_batch(mut self, urls List[str], early bool, drawn Map[str, List[int]])
     serial := self.bg.next()
     self.pic_wait[serial] = urls
     mut raws := Map[str, bytes]()
@@ -4295,6 +4374,7 @@ fn Browser.send_picture_batch(mut self, urls List[str], early bool)
         cj: self.cj,
         early,
         raws,
+        drawn,
         gate: if early then self.gate else none,
     ))
 
@@ -4336,16 +4416,14 @@ fn Browser.collect(mut self)
 ## load with the next repaint, `paint_progress`). Each face comes on its
 ## own (`font_lanes`), not when the slowest of them has.
 fn Browser.got_fonts(mut self, f Fetched) bool
-    if f.kind != 2 or f.serial != self.font_serial or f.serial == 0
+    if f.kind != 2 or not self.font_serials.contains(f.serial)
         return false
     self.add_fonts(f.urls, f.fonts, f.font_tables, self.font_faces, self.font_users)
     for u in f.urls
         self.font_urls.remove(u)
     note_late(self.perf, "font.first.ms")
     if self.font_urls.len() == 0
-        self.font_serial = 0
-        self.font_faces = []
-        self.font_users = {}
+        self.font_serials = Set[int]()
         note_late(self.perf, "fonts.ms")
     if self.loading()
         self.ld.changed = true
@@ -6299,6 +6377,7 @@ fn Gui.picture_step(mut self)
         urls: picked.urls,
         from: self.b.url,
         cj: self.b.cj,
+        drawn: picked.drawn,
     ))
     spent(self.b.perf, "fetch.images", t0)
     self.b.pic_serial = -1
@@ -6340,7 +6419,7 @@ fn Gui.send_pictures(mut self)
         self.b.pics_left = picked.far
         self.b.note_pictures_in()
         return
-    self.b.send_picture_batch(picked.urls, false)
+    self.b.send_picture_batch(picked.urls, false, picked.drawn)
 
 ## Keeps the pictures of batch `f` when it is the one on its way, and says
 ## whether it was. The page is laid out again only when a picture's room
@@ -6400,6 +6479,8 @@ fn Gui.got_pictures(mut self, f Fetched) bool
         if drawn <= 0.0 or (drawn - ratio).abs() > ratio * 0.01
             moved = true
     for k in f.bits.keys()
+        ## A picture decoded again at a larger size goes to the host again.
+        self.sent.remove(k)
         self.b.bits[k] = f.bits[k]
     tally(self.b.perf, "images", f.urls.len())
     tally(self.b.perf, "net.retries", f.retries)
@@ -6438,9 +6519,11 @@ fn Gui.got_pictures(mut self, f Fetched) bool
         self.b.stamp += 1
     true
 
-## Pictures `Gui.pictures_near` chose, and whether others wait for a scroll.
+## Pictures `Gui.pictures_near` chose, the device pixels each is drawn in
+## when the scene draws it, and whether others wait for a scroll.
 struct Picked
     urls List[str]
+    drawn Map[str, List[int]]
     far bool
 
 ## The addresses of the pictures still missing near what the window shows,
@@ -6451,12 +6534,19 @@ struct Picked
 fn Gui.pictures_near(self, limit int) Picked
     mut tops := Map[str, float]()
     mut ends := Map[str, float]()
+    mut drawn := Map[str, List[int]]()
+    px := if self.scale > 0.0 then self.scale else 1.0
     for op in self.scene.ops
         match op
-            Pic(_, y, _, h, src) =>
+            Pic(_, y, w, h, src) =>
                 if y < (tops.get(src) else (y + 1.0))
                     tops[src] = y
                 ends[src] = (ends.get(src) else (y + h)).max(y + h)
+                was := drawn.get(src) else [0, 0]
+                drawn[src] = [
+                    was[0].max((w * px).ceil().to_int()),
+                    was[1].max((h * px).ceil().to_int()),
+                ]
             _ => continue
     mut box_top := Map[int, float]()
     mut box_h := Map[int, float]()
@@ -6470,7 +6560,7 @@ fn Gui.pictures_near(self, limit int) Picked
     mut seen := Set[str]()
     for id in self.b.doc.all("img")
         at := images.picture_key(self.b.doc, id, base, self.b.sizes) else continue
-        if (self.b.sizes.contains(at) and not self.b.raws.contains(at))
+        if (self.b.sizes.contains(at) and not self.b.raws.contains(at) and not self.b.too_small(at, drawn))
             or self.b.pic_flying.contains(at)
             or not seen.add(at)
             continue
@@ -6500,11 +6590,20 @@ fn Gui.pictures_near(self, limit int) Picked
     ## Background pictures the layout asked for (`Scene.wants`).
     for at in self.scene.wants
         if out.len() < limit
-            and (not self.b.sizes.contains(at) or self.b.raws.contains(at))
+            and (not self.b.sizes.contains(at) or self.b.raws.contains(at) or self.b.too_small(at, drawn))
             and not self.b.pic_flying.contains(at)
             and seen.add(at)
             out.push(at)
-    Picked(urls: out, far: far)
+    Picked(urls: out, drawn: {k: drawn[k] for k in out if drawn.contains(k)}, far: far)
+
+## Whether the picture at `at` was decoded smaller than its size
+## (`images.scaled_by`) and is now drawn larger than that, by a zoom or a
+## wider window: it is decoded again, at the size it is drawn.
+fn Browser.too_small(self, at str, drawn Map[str, List[int]]) bool
+    bm := self.bits.get(at) else return false
+    size := self.sizes.get(at) else return false
+    want := drawn.get(at) else return false
+    size.len() >= 2 and bm.w < size[0] and (want[0] > bm.w or want[1] > bm.h)
 
 ## Lays the page out in pixels again when the page or the window width has
 ## changed since the last time.
@@ -6563,6 +6662,8 @@ fn Gui.refresh(mut self)
             cut,
         )
         self.partial = self.scene.cut
+        ## The web faces this layout's text asked for are fetched now.
+        self.b.ask_fonts()
         if self.partial
             tally(self.b.perf, "layouts.cut", 1)
         spent(self.b.perf, "layout.pixels", t_pixels)
@@ -10688,6 +10789,32 @@ PIXEL_PNG := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ
     first := [to_app(op, a.g) for op in a.g.display()]
     assert_eq(bitmap_data_lens(first), [[37, 29, 1]])
 
+@test fn a_jpeg_drawn_small_is_decoded_small_and_again_when_drawn_larger()
+    dir := "{env.cwd()}/images/testdata"
+    at := "file://{dir}/jpeg444.jpg"
+    mut a := Garlic.new(Browser.new("file://{dir}/missing.html", 100, 32), 400.0, 300.0, 8.0, 16.0)
+    a.g.pixel = true
+    a.g.b.lazy_pics = true
+    a.g.b.url = "file://{dir}/page.html"
+    a.g.b.pics_due = true
+    a.g.b.doc = html.parse("<img src=jpeg444.jpg width=10 height=8>")
+    a.g.b.stamp += 1
+    a.g.refresh()
+    a.g.picture_step()
+    ## 37 x 29 drawn in 10 x 8: decoded at a quarter, its size kept whole.
+    assert_eq(a.g.b.sizes[at], [37, 29])
+    a.g.refresh()
+    assert_eq(bitmap_data_lens([to_app(op, a.g) for op in a.g.display()]), [[10, 8, 1]])
+    a.update(app.event(app.EventKind.Other))
+    ## Drawn at its own size now: decoded again, and sent to the host again.
+    a.g.b.doc = html.parse("<img src=jpeg444.jpg width=37 height=29>")
+    a.g.b.stamp += 1
+    a.g.b.pics_due = true
+    a.g.refresh()
+    a.g.picture_step()
+    a.g.refresh()
+    assert_eq(bitmap_data_lens([to_app(op, a.g) for op in a.g.display()]), [[37, 29, 1]])
+
 @allow("expr.match.3") fn bitmap_data_lens(ops List[app.Op]) List[List[int]]
     mut out := List[List[int]]()
     for op in ops
@@ -11943,6 +12070,37 @@ fn pic_box(op draw.Op) List[float]
         assert_eq(a.g.b.stamp - before, case.1)
         assert(a.g.b.perf.counts.contains("first.picture.ms"))
 
+@test fn the_window_fetches_only_the_web_faces_its_text_asks_for()
+    mut b := Browser.empty("https://a.test/p", 100, 32)
+    b.bg = new_background()
+    b.book = ref fonts.off()
+    b.book.on = true
+    b.url = "https://a.test/p"
+    b.doc = html.parse("<style>@font-face \{ font-family: F; src: url(/r.woff2) format('woff2') } @font-face \{ font-family: F; font-weight: 700; src: url(/b.woff2) format('woff2') } @font-face \{ font-family: F; font-style: italic; src: url(/i.woff2) format('woff2') } @font-face \{ font-family: G; src: url(/g.woff2) format('woff2') } @font-face \{ font-family: H; src: url(/h.woff2) format('woff2') }</style><p>a")
+    ## Declared, but no text has asked yet: nothing is fetched.
+    b.web_fonts()
+    if _ := b.bg.pictures.try_recv()
+        assert(false)
+    ## A layout asks for F at 600 and italic 400 (G after F is not asked:
+    ## F draws Latin letters), and H nowhere.
+    _ := b.book.face_for("F, G, sans-serif", 600, false)
+    _ := b.book.face_for("F, G, sans-serif", 400, true)
+    b.ask_fonts()
+    job := b.bg.pictures.try_recv() else
+        assert(false)
+        return
+    ## 600 takes the nearest heavier face, 700 (CSS Fonts 4 §5.2).
+    assert_eq(job.urls, ["https://a.test/b.woff2", "https://a.test/i.woff2"])
+    assert_eq(job.kind, 2)
+    ## Asked again while on their way: not sent again.
+    _ := b.book.face_for("F, sans-serif", 700, false)
+    b.ask_fonts()
+    if _ := b.bg.pictures.try_recv()
+        assert(false)
+    assert_eq(matched_faces(b.font_faces, b.font_srcs, "f|400|false"), [0])
+    assert_eq(matched_faces(b.font_faces, b.font_srcs, "f|300|true"), [2])
+    assert_eq(matched_faces(b.font_faces, b.font_srcs, "h|900|true"), [4])
+
 @test fn early_pictures_are_the_documents_eager_images_in_order()
     mut b := Browser.empty("https://a.test/p", 100, 32)
     b.bg = new_background()
@@ -12317,7 +12475,7 @@ fn echo_fetch_meta(req net.Request) net.Response
     )
     mut b := Browser.empty("https://a.test/p", 100, 32)
     urls := ["https://a.test/1.woff2", "https://a.test/2.woff2"]
-    b.font_serial = 7
+    b.font_serials.add(7)
     for u in urls
         b.font_urls.add(u)
     b.font_faces = [face, face]
@@ -12337,11 +12495,11 @@ fn echo_fetch_meta(req net.Request) net.Response
     assert(b.got_fonts(one(urls[1], 7)))
     assert(b.book.known(urls[1]) != none)
     assert(b.book.known(urls[0]) == none)
-    assert_eq(b.font_serial, 7)
+    assert(b.font_serials.contains(7))
     assert(not b.perf.counts.contains("fonts.ms"))
     assert(b.got_fonts(one(urls[0], 7)))
     assert(b.book.known(urls[0]) != none)
-    assert_eq(b.font_serial, 0)
+    assert_eq(b.font_serials.len(), 0)
     assert(b.perf.counts.contains("fonts.ms"))
 
 @needs(fs) @test fn a_page_fetches_its_web_font_cap_once_not_per_call()
