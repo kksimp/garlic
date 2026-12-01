@@ -2422,9 +2422,9 @@ struct Ctx
     marker str
     marker_x float
     canvas int
-    ## Cascaded styles and raw cascades by node.
-    styles Map[int, Map[str, str]]
-    cascades Map[int, Map[str, str]]
+    ## Cascaded styles, raw cascades and pseudo-element values by node,
+    ## shared with the `Cascades` the layout leaves (`Memo`).
+    memo ref Memo
     ## Custom properties: for each node the nearest element at or above it
     ## that declares any (-1 for none), and each such element's own resolved
     ## values by `var_key`. No node keeps a copy of all the names in scope.
@@ -2541,7 +2541,6 @@ struct Ctx
     ## `2 * node + 1`.
     befores css.Sheet
     afters css.Sheet
-    gens Map[int, Map[str, str]]
     ## Element boxes worked out (`Ctx.elem_box`), by node, column width and
     ## the text style's size and colours: a box is asked for again each
     ## time its element is measured or laid out.
@@ -2734,7 +2733,7 @@ fn padded_in(cs Map[str, str], names List[str]) bool
 fn Ctx.element_style(mut self, id int) Map[str, str]
     if self.d.nodes[id].tag == "#document"
         return Map[str, str]()
-    if cached := self.styles.get(id)
+    if cached := self.memo.styles.get(id)
         return cached
     mut r := self.cascaded(id)
     self.hints(id, mut r)
@@ -2800,7 +2799,7 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
             out[k] = v
     if bordered
         css.compose_borders(mut out)
-    self.styles[id] = out
+    self.memo.styles[id] = out
     out
 
 ## `v` with each `env(name, fallback)` replaced (CSS Environment Variables
@@ -2898,11 +2897,11 @@ fn Ctx.used_dark(mut self, id int) bool
     false
 
 fn Ctx.cascaded(mut self, id int) Map[str, str]
-    if cached := self.cascades.get(id)
+    if cached := self.memo.cascades.get(id)
         return cached
     r := css.cascade_with(self.d, id, self.sheet, self.prep)
     self.calls += 1
-    self.cascades[id] = r
+    self.memo.cascades[id] = r
     r
 
 ## The value of a guaranteed-invalid custom property (CSS Variables 1
@@ -5239,9 +5238,9 @@ fn Ctx.inline_kids(mut self, id int, st St, avail float)
 fn Ctx.generated(mut self, id int, which int, st St)
     ## Most elements generate nothing: their values are not copied out.
     key := self.gen_fill(id, which)
-    if key < 0 or not self.gens[key].contains("content")
+    if key < 0 or not self.memo.gens[key].contains("content")
         return
-    pcs := self.gens[key]
+    pcs := self.memo.gens[key]
     content := pcs.get("content") else return
     text := content_text(content, self.d, id) else return
     display := (pcs.get("display") else "inline").trim()
@@ -5384,7 +5383,7 @@ fn Ctx.gen_style(mut self, id int, which int) Map[str, str]
     key := self.gen_fill(id, which)
     if key < 0
         return Map[str, str]()
-    self.gens[key]
+    self.memo.gens[key]
 
 ## The key of `gen_style`'s values in `gens`, worked out once per layout;
 ## -1 when the element has no such pseudo-element rules.
@@ -5396,7 +5395,7 @@ fn Ctx.gen_fill(mut self, id int, which int) int
         or self.d.nodes[id].kind != Element
         return -1
     key := 2 * id + which
-    if self.gens.contains(key)
+    if self.memo.gens.contains(key)
         return key
     mut pcs := Map[str, str]()
     owner := self.var_owner_of(id)
@@ -5415,7 +5414,7 @@ fn Ctx.gen_fill(mut self, id int, which int) int
             )
             if v != INVALID_VAR
                 pcs[k] = v
-    self.gens[key] = pcs
+    self.memo.gens[key] = pcs
     key
 
 ## The flex item a container `id`'s `::before` (`which` 0) or `::after` (1)
@@ -10296,21 +10295,30 @@ pub fn layout_env(
 ## each element's `prints` number and its cascade, and how many cascades
 ## the last layout worked out (the rest it took from here).
 pub struct Cascades
-    pub key str
+    ## Behind a `ref`: the layout that takes them over prunes them and adds
+    ## to them in place, and a copy of a `Cascades` copies no map.
+    memo ref Memo
+    pub calls int
+
+## What a layout leaves for the next one.
+struct Memo
+    key str
     fps List[int]
     ## Each node's `prints` number folded with its subtree's, when the
     ## sheet uses `:has()` (else empty).
     subs List[int]
     cascades Map[int, Map[str, str]]
     styles Map[int, Map[str, str]]
-    pub calls int
-    ## The `::before` and `::after` values (`Ctx.gens`), kept by the same
-    ## rule as the styles: by `2 * node` and `2 * node + 1`.
-    gens Map[int, Map[str, str]] = {}
+    ## The `::before` and `::after` values (`Ctx.gen_fill`), kept by the
+    ## same rule as the styles: by `2 * node` and `2 * node + 1`.
+    gens Map[int, Map[str, str]]
+
+fn no_memo() ref Memo
+    ref Memo(key: "", fps: [], subs: [], cascades: {}, styles: {}, gens: {})
 
 ## No kept cascades.
 pub fn no_cascades() Cascades
-    Cascades(key: "", fps: [], subs: [], cascades: {}, styles: {}, calls: 0)
+    Cascades(memo: no_memo(), calls: 0)
 
 ## `layout_env`, taking the cascades of `kept` that still hold for the
 ## sheet named `key` and leaving this layout's in it ("" keeps none).
@@ -10357,42 +10365,37 @@ pub fn layout_cut(
             uses_has = true
             break
     subs := if uses_has then subtree_prints(d, fps) else List[int]()
-    mut start := Map[int, Map[str, str]]()
-    mut start_styles := Map[int, Map[str, str]]()
-    mut start_gens := Map[int, Map[str, str]]()
-    if key != "" and key == kept.key
-        for id in kept.cascades.keys()
-            if id < fps.len() and id < kept.fps.len() and fps[id] != 0 and fps[id] == kept.fps[id]
+    ## The kept maps are pruned in place, never copied: each holds a few
+    ## thousand maps on a large page.
+    m := kept.memo
+    if key != "" and key == m.key
+        mut keep := Set[int]()
+        for id in m.cascades.keys()
+            if id < fps.len() and id < m.fps.len() and fps[id] != 0 and fps[id] == m.fps[id]
                 if uses_has
                     up := d.nodes[id].parent
                     at := if up >= 0 then up else id
-                    if at >= subs.len() or at >= kept.subs.len() or subs[at] != kept.subs[at]
+                    if at >= subs.len() or at >= m.subs.len() or subs[at] != m.subs[at]
                         continue
-                start[id] = kept.cascades[id]
-                ## An unchanged number means unchanged ancestors, so the
-                ## variables and inherited values the style read are too.
-                if st := kept.styles.get(id)
-                    start_styles[id] = st
-                if gv := kept.gens.get(2 * id)
-                    start_gens[2 * id] = gv
-                if gv := kept.gens.get(2 * id + 1)
-                    start_gens[2 * id + 1] = gv
+                keep.add(id)
+        ## An unchanged number means unchanged ancestors, so the variables
+        ## and inherited values a style or a pseudo-element's values read
+        ## are too.
+        for id in m.cascades.keys()
+            if not keep.contains(id)
+                m.cascades.remove(id)
+        for id in m.styles.keys()
+            if not keep.contains(id)
+                m.styles.remove(id)
+        for k in m.gens.keys()
+            if not keep.contains(k / 2)
+                m.gens.remove(k)
+    else
+        m.cascades = {}
+        m.styles = {}
+        m.gens = {}
     base := base_style(all.book)
-    mut c := new_ctx(
-        d,
-        url,
-        width,
-        height,
-        all,
-        sizes,
-        meas,
-        editing,
-        start,
-        start_styles,
-        base,
-        cut,
-    )
-    c.gens = start_gens
+    mut c := new_ctx(d, url, width, height, all, sizes, meas, editing, m, base, cut)
     ## A root whose used colour scheme is dark (`Ctx.used_dark`) gets
     ## Chromium's dark canvas and text (CSS Color Adjust 1 §2.2); otherwise
     ## the page is light, whatever the system's scheme. The root's cascade
@@ -10416,15 +10419,10 @@ pub fn layout_cut(
     c.col_w = col
     c.block(0, st, 0.0, col)
     c.settle()
-    kept = Cascades(
-        key: key,
-        fps: fps,
-        subs,
-        cascades: c.cascades,
-        styles: c.styles,
-        calls: c.calls,
-        gens: c.gens,
-    )
+    m.key = key
+    m.fps = fps
+    m.subs = subs
+    kept = Cascades(memo: m, calls: c.calls)
     Scene(
         ops: stacked(c.ops, c.layers),
         hits: c.hits,
@@ -10482,8 +10480,7 @@ fn new_ctx(
     sizes Map[str, List[int]],
     meas Map[str, float],
     editing int,
-    start Map[int, Map[str, str]],
-    start_styles Map[int, Map[str, str]],
+    memo ref Memo,
     base St,
     cut float,
 ) Ctx
@@ -10503,8 +10500,7 @@ fn new_ctx(
         marker: "",
         marker_x: 0.0,
         canvas: 0xffffff,
-        styles: start_styles,
-        cascades: start,
+        memo,
         var_owner: {},
         var_vals: {},
         var_none: {},
@@ -10554,7 +10550,6 @@ fn new_ctx(
         clamp: -1,
         befores: css.pseudo_sheet(all, "::before"),
         afters: css.pseudo_sheet(all, "::after"),
-        gens: {},
         bxs: [],
         cut,
         root_px: 16.0,
@@ -11778,6 +11773,22 @@ fn kept_scene(d html.Doc, mut kept Cascades) Scene
     s2 := kept_scene(d, mut kept)
     assert_eq(rect_in(s2, 0x0000ff).len(), 0)
 
+@test fn kept_pseudo_elements_follow_their_element()
+    src := "<style>.x::before \{ content: ''; display: block; height: 10px; background: #ff0000 }</style><div><p id=a>one</p><p class=x>two</p></div>"
+    mut d := html.parse(src)
+    mut kept := no_cascades()
+    s0 := kept_scene(d, mut kept)
+    assert_eq(rect_colors(s0).count(|x| x == 0xff0000), 1)
+    a := d.first("p") else
+        assert(false)
+        return
+    d.set_attr(a, "class", "x")
+    s1 := kept_scene(d, mut kept)
+    assert_eq(rect_colors(s1).count(|x| x == 0xff0000), 2)
+    d.set_attr(a, "class", "")
+    s2 := kept_scene(d, mut kept)
+    assert_eq(rect_colors(s2).count(|x| x == 0xff0000), 1)
+
 @test fn background_pictures_take_their_size_position_and_repeat()
     src := "<style>body \{ margin: 0 } div \{ width: 200px; height: 80px } .a \{ background: #eee url(p.png) no-repeat right top } .b \{ width: 100px; height: 40px; background-image: url('t.png') } .c \{ width: 100px; height: 50px; background: url(p.png) center / contain no-repeat } .d \{ background-image: url(new.png) }</style><div class=a></div><div class=b></div><div class=c></div><div class=d></div>"
     mut sizes := Map[str, List[int]]()
@@ -12610,8 +12621,7 @@ fn Styler.ctx(mut self) ref Ctx?
             {},
             {},
             -1,
-            {},
-            {},
+            no_memo(),
             base_style(all.book),
             -1.0,
         )
