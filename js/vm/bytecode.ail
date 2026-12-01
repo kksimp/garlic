@@ -674,6 +674,14 @@ fn Scan.func(mut self, f syntax.Func, self_named bool)
     if f.scope.lazy
         self.lazy_func(f, self_named)
         return
+    # What a walk of this function found before: each function around it
+    # that compiles walks it again, so a deep nest was walked once per level.
+    ns := f.scope.names
+    if ns.len() > 0 and ns[ns.len() - 1] == SCANNED
+        for i in 0..ns.len() - 1
+            self.refs.push(ns[i])
+        return
+    why := self.why
     self.depth += 1
     self.fn_depth += 1
     for p in f.params
@@ -697,6 +705,16 @@ fn Scan.func(mut self, f syntax.Func, self_named bool)
     while self.refs.len() > mark
         self.refs.pop()
     self.refs.extend(kept)
+    # Kept in the function's shared scope, whose `names` an eager function
+    # does not use otherwise; not when the walk refused, which it must again,
+    # nor for an empty body (a class's implicit constructors share a scope).
+    if self.why == why and (f.body.len() > 0 or f.expr != none)
+        kept.push(SCANNED)
+        f.scope.names = kept
+
+## The last of an eager function's `FuncScope.names` once `Scan.func` keeps
+## its result there: no name is empty.
+SCANNED := ""
 
 ## A nested function whose body is not parsed yet (`syntax.parse_lazy`):
 ## every name its tokens spell may reach this level, but its parameters'
@@ -1217,6 +1235,9 @@ struct Gen
     strict bool
     is_arrow bool
     program bool
+    ## A script's own `let`, `const` and `class` names, which its sloppy
+    ## block functions are not copied to (Annex B.3.2.2).
+    prog_lex List[str]
     jumps List[Jumps]
     pending List[str]
     handlers int
@@ -1256,6 +1277,7 @@ fn new_gen(chain ref SChain?, strict bool, is_arrow bool, program bool, captured
         strict: strict,
         is_arrow: is_arrow,
         program: program,
+        prog_lex: [],
         jumps: [],
         pending: [],
         handlers: 0,
@@ -2423,7 +2445,7 @@ fn Gen.stmt(mut self, s syntax.Stmt) ! Refused
         FuncDecl(f) =>
             # Annex B.3.2.1: a sloppy block function is copied to its `var`.
             top := if self.program then self.scopes.len() == 0 else self.scopes.len() == 1
-            if not top and not self.strict
+            if not top and not self.strict and self.annex_copies(f.name else "")
                 name := f.name else ""
                 t := self.temp()
                 self.load_name(name, t)
@@ -2599,6 +2621,24 @@ fn Gen.enter_block(mut self, body List[syntax.Stmt], in_switch bool) bool ! Refu
     true
 
 ## Declare a body's own `let`, `const`, `class` and functions in the innermost scope.
+## Whether a sloppy block function `name` is copied to its `var`: not when
+## a `let`, `const` or `class` of that name is around its block, as a `var`
+## there would be an early error (Annex B.3.2.1, B.3.2.2).
+fn Gen.annex_copies(self, name str) bool
+    if self.program and self.prog_lex.contains(name)
+        return false
+    mut i := self.scopes.len() - 1
+    mut own := true
+    while i >= 0
+        if j := self.scopes[i].at.get(name)
+            kind := self.scopes[i].kinds[j]
+            if own and kind == K_FUNC
+                own = false
+            elif kind == K_LET or kind == K_CONST or kind == K_CLASS
+                return false
+        i -= 1
+    true
+
 fn Gen.declare_lexicals(mut self, body List[syntax.Stmt])
     for s in body
         match s
@@ -2766,6 +2806,10 @@ fn Gen.for_loop(
         self.leave_block(true)
 
 fn Gen.for_in(mut self, left syntax.ForLeft, right syntax.Expr, body syntax.Stmt, of bool) ! Refused
+    if head_reads_own_names(left, right)
+        # Its names are in their dead zone there (§14.7.5.6 step 2), which
+        # the head is not compiled in; the tree walker makes that scope.
+        return refuse("a for-in or for-of head that reads its own let or const names")
     labels := self.pending
     self.pending = []
     mark := self.top
@@ -2836,6 +2880,23 @@ fn Gen.for_in(mut self, left syntax.ForLeft, right syntax.Expr, body syntax.Stmt
     self.ops[next_at] = self.here()
     self.close_jumps(k, cont, self.here())
     self.top = mark
+
+## Whether the expression after `in` or `of` uses a name the loop's `let`
+## or `const` declares, also from a function in it.
+fn head_reads_own_names(left syntax.ForLeft, right syntax.Expr) bool
+    d := match left
+        LeftDecl(d) => d
+        LeftPat => return false
+    if d.kind == "var"
+        return false
+    names := pattern_names(d.decls[0].target)
+    mut sc := new_scan()
+    sc.depth = 1
+    sc.expr(right)
+    for i in 0..sc.refs.len()
+        if names.contains(sc.refs[i])
+            return true
+    false
 
 fn Gen.try_stmt(
     mut self,
@@ -3286,6 +3347,15 @@ pub fn compile_program(prog syntax.Program) ref BCode ! Refused
     for n in sc.refs
         captured.add(n)
     mut g := new_gen(none, prog.strict, false, true, captured)
+    for s in prog.body
+        match s
+            Var(d) =>
+                if d.kind != "var"
+                    for x in d.decls
+                        g.prog_lex.extend(pattern_names(x.target))
+            ClassDecl(c) => g.prog_lex.push(c.name else "")
+            Exp | FuncDecl | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+                continue
     for s in prog.body
         g.stmt(s)?
     t := g.temp()
