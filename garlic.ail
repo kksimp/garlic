@@ -179,6 +179,11 @@ struct Browser
     font_urls List[str] = []
     font_faces List[css.FontFace] = []
     font_users Map[str, List[int]] = {}
+    ## 0 while the window makes a load's first frame, else 1: lanes parse
+    ## scripts only once it is out (`wait_gate`). Copies share it.
+    gate Gate
+    ## Whether the text cells wait to be laid out (`ready_cells`).
+    cells_stale bool = false
 
 ## A page as it was left: its tree, style sheets and place.
 struct Kept
@@ -537,6 +542,8 @@ struct Want
     ## process's parsed scripts, and whether it is a module.
     parse vm.Preludes? = none
     module bool = false
+    ## The window's first-frame gate (`wait_gate`).
+    gate Gate? = none
 
 ## A `Walked` for a request no lane got to (a lane that trapped).
 fn not_fetched(url str) Walked
@@ -677,7 +684,27 @@ fn parsed_in_lane(w Want, got Walked)
     p := w.parse else return
     if got.failure != "" or got.status != 200 or got.text == ""
         return
+    wait_gate(w.gate)
     _ := p.script(got.text, w.module) else return
+
+## Waits while `gate` is 0: the window's first frame of a load is being
+## made (`Browser.gate`), at most `GATE_MS`. A parse allocates, and every
+## collection stops the window's thread too (mem.gc.2), so parsing beside
+## the first paint delayed it (YouTube's first frame about 300 ms later).
+fn wait_gate(gate Gate?)
+    g := gate else return
+    nap := Channel[int](1)
+    t0 := time.now_ms()
+    while g.cell.load() == 0 and time.now_ms() - t0 < GATE_MS
+        _ := nap.recv_for(5)
+
+## The window's first-frame gate: an `Atomic` in a struct, which an
+## optional field can hold.
+struct Gate
+    cell Atomic[int]
+
+## The longest a lane waits for the first frame before it parses.
+GATE_MS := 3000
 
 # ---- Fetching in the background (the window) ---------------------------------
 #
@@ -3127,6 +3154,7 @@ fn Browser.empty(url str, width int, height int) Browser
         bg: no_background(),
         pic_serial: 0,
         pixel_ms: 0,
+        gate: Gate(cell: Atomic(1)),
     )
     b
 
@@ -3144,8 +3172,25 @@ fn Browser.whole_sheet(mut self) str
         tally(self.perf, "sheet.builds", 1)
     key
 
+## Lays out the text cells the pixel window left for later (`finish`), for
+## what reads the page model: keys, clicks on controls, an agent's tools
+## and watches.
+fn Browser.ready_cells(mut self)
+    if not self.cells_stale
+        return
+    self.cells_stale = false
+    t0 := time.now_ms()
+    self.lay_cells()
+    spent(self.perf, "layout.cells", t0)
+
+## The page's text, as the text cells give it (`ready_cells`).
+fn Browser.cells_text(mut self) str
+    self.ready_cells()
+    self.pg.text()
+
 ## Lays the text cells out with the page's sheet for their width.
 fn Browser.lay_cells(mut self)
+    self.cells_stale = false
     key := "{self.whole_sheet()}:{self.width}"
     if key != self.cell_key
         self.cell_sheet = page.for_cells(self.whole, self.width)
@@ -3401,6 +3446,8 @@ fn Browser.load(mut self, target str, method str, body str)
     self.ld.via = self.refer
     self.ld.reload = self.reloading
     self.ld.paint = self.stepped
+    if self.stepped
+        self.gate.cell.store(0)
     self.reloading = false
     self.refer = ""
     if self.stepped
@@ -3500,6 +3547,7 @@ fn Browser.send_scripts(mut self)
             cond: cond_headers(have, u),
             parse: self.workers.preludes,
             module: modules.contains(u),
+            gate: self.gate,
         ))
     self.send_preloads(seen, now)
     if wants.len() == 0
@@ -3515,6 +3563,74 @@ fn Browser.send_scripts(mut self)
         from: at,
         cj: self.cj,
     ))
+
+## Asks for the page's linked sheets (`sheet_links`) in lanes of their own,
+## then sends its scripts and first pictures to the background
+## (`send_scripts`, `send_early_pictures`), and waits for the sheets, which
+## it keeps in `ld.sheets` as `prefetch_sheets` does: the sheets' requests
+## go out first, as Chromium gives them the highest priority, and the
+## others no later than a millisecond after.
+fn Browser.sheets_first(mut self)
+    at := self.ld.at
+    now := time.now_ms()
+    mut wants := List[Want]()
+    for u in sheet_links(self.ld.d, at)
+        if self.ld.sheets.contains(u) or not web_url(u)
+            continue
+        have := self.cache.get(u)
+        if h := have
+            if h.fresh_until > now
+                continue
+        wants.push(Want(url: u, from: at, cond: cond_headers(have, u), meta: "no-cors style"))
+    out := Mutex([not_fetched(w.url) for w in wants])
+    t0 := time.now_ms()
+    g := TaskGroup()
+    if wants.len() > 0
+        g.add(spawn sheet_lanes(wants, self.cj, out))
+    self.send_scripts()
+    self.send_early_pictures()
+    g.wait_all() else return
+    got := out.get()
+    mut pre := Map[str, Walked]()
+    for k in 0..wants.len().min(got.len())
+        pre[wants[k].url] = got[k]
+    urls := [w.url for w in wants]
+    texts := fetch_gots_with(urls, at, "no-cors style", mut self.cj, mut self.cache, self.perf, pre)
+    for k in 0..urls.len()
+        self.ld.sheets[urls[k]] = if texts[k].ok then texts[k].text else ""
+        tally(self.perf, "sheets", 1)
+    spent(self.perf, "fetch.sheets", t0)
+
+## The fetch lanes of `Browser.sheets_first` (a task): what each of
+## `wants` got, into `out`.
+fn sheet_lanes(wants List[Want], cj jar.Jar, out Mutex[List[Walked]])
+    got := fetch_lanes(wants, cj, new_perf())
+    with out as mut v
+        v = got
+
+## The addresses of the linked sheets `prefetch_sheets` asks for first, in
+## document order, with its filters and cap.
+fn sheet_links(d html.Doc, url str) List[str]
+    mut nodes := List[int]()
+    style_nodes(d, 0, mut nodes)
+    mut out := List[str]()
+    mut seen := Set[str]()
+    for l in nodes
+        if d.nodes[l].tag == "style"
+            continue
+        rel := (d.attr(l, "rel") else "").to_lower().split(" ")
+        media := (d.attr(l, "media") else "").trim()
+        if not rel.contains("stylesheet") or rel.contains("alternate") or not media_fits(media)
+            continue
+        if d.attr(l, "disabled") != none
+            continue
+        href := d.attr(l, "href") else continue
+        u := page.resolve(page.base_of(d, url), href)
+        if seen.contains(u) or seen.len() >= MAX_SHEETS
+            continue
+        seen.add(u)
+        out.push(u)
+    out
 
 ## Sends the page's `<link rel=preload as=script>` addresses that are not
 ## its parser's scripts (`sent`) to the background as their own batch, so
@@ -3540,7 +3656,7 @@ fn Browser.send_preloads(mut self, sent Set[str], now int)
         if h := self.cache.get(u)
             if h.fresh_until > now
                 continue
-        wants.push(Want(url: u, from: self.ld.at, cond: {}, parse: self.workers.preludes))
+        wants.push(Want(url: u, from: self.ld.at, cond: {}, parse: self.workers.preludes, gate: self.gate))
     if wants.len() == 0
         return
     self.ld.preload_serial = self.bg.next()
@@ -4125,6 +4241,8 @@ fn Browser.scripts_done(mut self)
     ## this one's (Chromium's clocks begin again at each document).
     self.perf.counts.remove("first.frame.ms")
     self.perf.framed = false
+    if self.ld.paint
+        self.gate.cell.store(0)
     self.perf.counts.remove("scripts.in.ms")
     self.perf.counts.remove("pictures.in.ms")
     self.perf.counts.remove("first.picture.ms")
@@ -4145,10 +4263,9 @@ fn Browser.first_paint(mut self)
     self.url = self.ld.at
     self.doc = shown
     ## Everything the document names is asked for at once, as Chromium's
-    ## preload scanner does: the scripts and the first pictures go to the
-    ## background, and the render-blocking sheets come meanwhile.
-    self.send_scripts()
-    self.send_early_pictures()
+    ## preload scanner does: the render-blocking sheets first, then the
+    ## scripts and the first pictures, which go to the background.
+    self.sheets_first()
     self.sheet = linked_sheets(
         self.doc,
         self.url,
@@ -4214,9 +4331,16 @@ fn Browser.finish(mut self, loaded Loaded)
     self.sheet.book = self.book
     self.web_fonts()
     self.sheet_gen += 1
-    t_cells := time.now_ms()
-    self.lay_cells()
-    spent(self.perf, "layout.cells", t_cells)
+    if self.cells
+        t_cells := time.now_ms()
+        self.lay_cells()
+        spent(self.perf, "layout.cells", t_cells)
+    else
+        ## The pixel window draws `gfx` scenes: the text cells (the page
+        ## model) are laid out when something reads them (`ready_cells`),
+        ## not at the end of every load (reddit: 1.7 s).
+        self.pg = untitled_page(self.doc, self.url, self.width)
+        self.cells_stale = true
     self.stamp += 1
     if self.ld.painted
         ## Where the reader scrolled to while the scripts ran.
@@ -4408,6 +4532,7 @@ fn edit_text(text str, key str) str?
 
 ## Handles a key; false when the browser should close.
 fn Browser.key(mut self, key str, alt bool, shift bool) bool
+    self.ready_cells()
     match self.prompt
         Url(text) =>
             self.prompt = Status
@@ -4474,6 +4599,7 @@ fn Browser.target(self, id int) page.Box?
 ## edits a text field (in the window), submits with a button, toggles a
 ## check box, chooses a radio button.
 fn Browser.activate(mut self, id int)
+    self.ready_cells()
     b := self.target(id) else
         self.message = "node {id} has no action"
         return
@@ -4606,6 +4732,7 @@ fn Browser.editing(self) int
 
 ## Moves select `id` to its next option, wrapping round.
 fn Browser.cycle(mut self, id int)
+    self.ready_cells()
     mut opts := List[int]()
     for o in self.doc.all("option")
         if self.doc.within(o, id)
@@ -5045,6 +5172,7 @@ fn look_answer(sc screen.Screen, a Json) str
 ## refuses sites it doesn't permit, holds an action that sends data until
 ## it is repeated with `confirm`, and logs every call.
 fn Browser.tool(mut self, mut g Guard, name str, a Json) str
+    self.ready_cells()
     g.log.push("{name} {a.str("url") else (a.str("do") else (a.str("text") else ""))}")
     if name == "open" and not g.permits(a.str("url") else "")
         return "refused: the agent may not open `{a.str("url") else ""}`; allowed sites: {g.allow.join(", ")}"
@@ -6428,7 +6556,7 @@ fn Garlic.watch_tool(mut self, name str, args Json) str
                 args.str("contains") else "",
                 (args.num("every") else 30.0).to_int(),
                 self.seconds,
-                if url == "" then self.g.b.pg.text() else watched_text(url),
+                if url == "" then self.g.b.cells_text() else watched_text(url),
             )
             self.next_watch += 1
             self.watches.push(w)
@@ -6491,7 +6619,7 @@ fn Garlic.tick(mut self)
         if self.watches[k].url == "" and self.g.b.loading() and not self.g.b.cells
             continue
         text := if self.watches[k].url
-            == "" then self.g.b.pg.text() else watched_text(self.watches[k].url)
+            == "" then self.g.b.cells_text() else watched_text(self.watches[k].url)
         change := self.watches[k].look(text, self.seconds)
         if change != ""
             self.events.push(change)
@@ -7225,6 +7353,8 @@ impl app.App for Garlic
             self.g.b.perf,
             (self.g.b.ld.painted or not self.g.b.loading()) and self.g.scene_stamp == self.g.b.stamp,
         )
+        if self.g.b.perf.framed or not self.g.b.loading()
+            self.g.b.gate.cell.store(1)
         if self.g.pics_early and self.g.b.perf.framed
             self.g.pics_early = false
             note_late(self.g.b.perf, "first.picture.ms")
