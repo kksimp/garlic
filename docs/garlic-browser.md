@@ -224,11 +224,7 @@ way the editor's screen does (ADR 0181).
   changed it and at most every 250 ms (`REPAINT_MS`), or every four
   layouts' time when a layout takes longer (`repaint_gap`), with the first
   frame's sheets. Text widths the host measures during a load are laid out
-  with the next repaint, or at the load's end, not in a layout of their own,
-  so the first frame goes out before its runs are measured (they are asked
-  for with the next update). Once the batch's scripts are in, the engine
-  starts in that `fetched` event, not after the events queued before its
-  step. Not cut: one script or one timer callback that runs for
+  with the next repaint, or at the load's end, not in a layout of their own. Not cut: one script or one timer callback that runs for
   seconds, since the engine walks the syntax tree recursively and keeps no
   state a slice could resume from; a step budget inside a script needs a
   resumable interpreter (a bytecode loop or explicit frames). A canvas a
