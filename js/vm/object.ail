@@ -17,20 +17,33 @@ pub fn Vm.object(mut self, class str, proto Value) ref JsObject
         lazy_proto: false,
     )
 
+## A new object holding `elems` (an array is made with its items, not
+## with an empty list replaced).
+fn Vm.object_of(mut self, class str, proto Value, elems List[Value]) ref JsObject
+    next_id += 1
+    ref JsObject(
+        class: class,
+        proto: proto,
+        props: no_props(),
+        elems: elems,
+        call: none,
+        prim: Undef,
+        id: next_id,
+        extra: none,
+        lazy_proto: false,
+    )
+
 ## A plain object: `{}`.
 pub fn Vm.plain(mut self) ref JsObject
     self.object("Object", self.proto_of("Object"))
 
 ## An array of the values.
 pub fn Vm.array(mut self, items List[Value]) Value
-    mut a := self.object("Array", self.proto_of("Array"))
-    a.elems = items
-    Obj(a)
+    Obj(self.object_of("Array", self.proto_of("Array"), items))
 
 ## An array of the values, which may hold holes when `holey`.
 pub fn Vm.holey_array(mut self, items List[Value], holey bool) Value
-    mut a := self.object("Array", self.proto_of("Array"))
-    a.elems = items
+    a := self.object_of("Array", self.proto_of("Array"), items)
     set_holey(a, holey)
     Obj(a)
 
@@ -397,14 +410,19 @@ pub fn Vm.own_keys(self, o ref JsObject) List[str]
             Undef | Null | Bool | Num | Big | Sym | Obj => ""
         for i in 0..unit_len(s)
             out.push("{i}")
+    t := o.props.t else return out
+    # The table's keys read in place: `Props.keys` copies the list.
+    n := t.shape.keys.len()
     mut indexes := List[int]()
-    for k in o.props.keys()
-        if i := index_of_key(k)
-            indexes.push(i)
-    for i in indexes.sorted()
-        out.push("{i}")
-    for k in o.props.keys()
-        if index_of_key(k) == none and not k.starts_with("\u{0}")
+    for i in 0..n
+        if starts_with_digit(t.shape.keys[i])
+            if x := index_of_key(t.shape.keys[i])
+                indexes.push(x)
+    for x in indexes.sorted()
+        out.push("{x}")
+    for i in 0..n
+        k := t.shape.keys[i]
+        if not k.starts_with("\u{0}") and (indexes.len() == 0 or index_of_key(k) == none)
             out.push(k)
     out
 
@@ -415,23 +433,83 @@ pub fn Vm.own_symbols(self, o ref JsObject) List[str]
 ## Own enumerable keys (§7.3.23 EnumerableOwnProperties): `Object.keys`.
 pub fn Vm.enum_keys(self, o ref JsObject) List[str]
     mut out := List[str]()
-    for k in self.own_keys(o)
-        if p := self.own(o, k)
-            if p.enumerable
-                out.push(k)
+    mut keys := List[str]()
+    mut en := List[bool]()
+    self.keys_flags(o, mut keys, mut en)
+    for i in 0..keys.len()
+        if en[i]
+            out.push(keys[i])
     out
 
+## `own_keys(o)` into `keys` and whether `own` calls each enumerable into
+## `en`. An ordinary object or array is read off its table and elements,
+## with no key list copied and no `Prop` made per key.
+fn Vm.keys_flags(self, o ref JsObject, mut keys List[str], mut en List[bool])
+    if o.lazy_proto
+        self.made_prototype(o)
+    array := is_array_like(o)
+    if o.class == "Proxy" or o.class == "Module" or o.class == "String" or not array and is_view(o)
+        for k in self.own_keys(o)
+            keys.push(k)
+            en.push(if p := self.own(o, k) then p.enumerable else false)
+        return
+    if array
+        holey := is_holey(o)
+        for i in 0..o.elems.len()
+            if not holey or not is_hole(o.elems[i])
+                keys.push("{i}")
+                en.push(true)
+    t := o.props.t else return
+    n := t.shape.keys.len()
+    mut indexes := List[int]()
+    for i in 0..n
+        if starts_with_digit(t.shape.keys[i])
+            if x := index_of_key(t.shape.keys[i])
+                indexes.push(x)
+    if indexes.len() > 0
+        for x in indexes.sorted()
+            k := "{x}"
+            keys.push(k)
+            # An array's index past its elements is not its own (`own`).
+            en.push(not array and has_flag(t.shape.flags[shape_find(t.shape, k)], ENUMERABLE))
+    for i in 0..n
+        k := t.shape.keys[i]
+        if k.starts_with("\u{0}") or indexes.len() > 0 and index_of_key(k) != none
+            continue
+        keys.push(k)
+        en.push(not (array and k == "length") and has_flag(t.shape.flags[i], ENUMERABLE))
+
 ## The keys `for (k in o)` visits: own, then inherited, each once (§14.7.5.9).
+## The keys of the objects before one are checked only when it has an
+## enumerable key: most prototypes (`Object.prototype`) have none.
 pub fn Vm.for_in_keys(self, start ref JsObject) List[str]
     mut out := List[str]()
     mut seen := Set[str]()
+    # The objects whose keys are not in `seen` yet.
+    mut unseen := List[ref JsObject]()
     mut o := start
     while true
-        for k in self.own_keys(o)
-            if seen.add(k)
-                if p := self.own(o, k)
-                    if p.enumerable
-                        out.push(k)
+        mut keys := List[str]()
+        mut en := List[bool]()
+        self.keys_flags(o, mut keys, mut en)
+        if unseen.len() == 0 and seen.len() == 0
+            for i in 0..keys.len()
+                if en[i]
+                    out.push(keys[i])
+            unseen.push(o)
+        elif en.contains(true)
+            for u in unseen
+                mut uk := List[str]()
+                mut ue := List[bool]()
+                self.keys_flags(u, mut uk, mut ue)
+                for k in uk
+                    seen.add(k)
+            unseen = []
+            for i in 0..keys.len()
+                if seen.add(keys[i]) and en[i]
+                    out.push(keys[i])
+        else
+            unseen.push(o)
         match o.proto
             Obj(next) => o = next
             Undef | Null | Bool | Num | Str | Big | Sym => return out
