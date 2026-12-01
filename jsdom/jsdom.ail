@@ -99,6 +99,12 @@ pub struct Session
     track bool = false
     touched Set[int] = Set[int]()
     touched_all bool = false
+    ## The scripts the page inserted that are still to come (`fetch-script`
+    ## requests up to `owed_seen`): each delays the `load` event (HTML
+    ## §4.12.1.1, "delay the load event"), which `load_owed` says is waiting.
+    owed Set[int] = Set[int]()
+    owed_seen int = 0
+    load_owed bool = false
 
 ## `Session.phase`: the parser's scripts; the held-back (`defer`, module)
 ## scripts; the load's timers; done.
@@ -233,6 +239,32 @@ pub fn Session.loading(self) bool
 pub fn Session.scripts_ran(self) bool
     self.phase == PHASE_TIMERS or self.phase == PHASE_DONE
 
+## Adds the scripts the page asked the browser for since the last call to
+## those `load` waits for.
+fn Session.note_owed(mut self)
+    reqs := self.machine.host_requests
+    for i in self.owed_seen..reqs.len()
+        if reqs[i].kind == "fetch-script" and reqs[i].node >= 0
+            self.owed.add(reqs[i].node)
+    self.owed_seen = reqs.len()
+
+## Whether the `load` event waits for scripts the page inserted.
+pub fn Session.load_waits(self) bool
+    self.load_owed
+
+## Fires the `load` event that waited for inserted scripts, when none is
+## left to come, or at once when `now` (the browser gave up on them).
+pub fn Session.finish_load(mut self, mut d html.Doc, now bool) Outcome
+    self.owed_load(now)
+    self.collect(mut d)
+
+fn Session.owed_load(mut self, now bool)
+    self.note_owed()
+    if self.load_owed and (now or self.owed.len() == 0) and not self.machine.stopped
+        self.load_owed = false
+        self.machine.load_complete()
+        self.machine.run_microtasks()
+
 ## Ends the load's timers (`PHASE_TIMERS`) before they are due: the
 ## scripts the page inserted are fetched and run first, as a browser runs
 ## each when it arrives while timers wait their turn, and the timers run
@@ -255,10 +287,12 @@ pub fn Session.run_timers(mut self, mut d html.Doc, budget_ms float) Outcome
 ## Runs the next pieces of the page's load (`begin`) and replays what they
 ## changed into `d`: at least one piece, then more until `slice_ms` of wall
 ## time has passed or `max_pieces` have run (0 for no limit on either), and
-## not past the end of the load (the `load` event): the caller sees it
-## before the load's timers run (`skip_load_timers`). A piece is one script, the end of parsing, the end of the load, or one
-## timer task with its microtasks; a single script is never cut, since the
-## interpreter walks its syntax tree and keeps no resumable state.
+## not past the end of the load (the `load` event, or where it waits for
+## inserted scripts: `load_waits`): the caller sees it before the load's
+## timers run (`skip_load_timers`). A piece is one script, the end of
+## parsing, the end of the load, or one timer task with its microtasks; a
+## single script is never cut, since the interpreter walks its syntax tree
+## and keeps no resumable state.
 pub fn Session.load_some(mut self, mut d html.Doc, slice_ms int, max_pieces int) Outcome
     t0 := time.now_ms()
     mut pieces := 0
@@ -293,7 +327,15 @@ fn Session.load_piece(mut self)
         return
     if self.phase == PHASE_HELD
         if self.cursor >= self.held.len()
-            self.machine.load_done()
+            self.machine.load_dom_ready()
+            self.note_owed()
+            if self.owed.len() > 0
+                ## `load` waits for the scripts the page inserted
+                ## (`script`); the browser fetches them meanwhile.
+                self.load_owed = true
+                self.phase = PHASE_DONE
+                return
+            self.machine.load_complete()
             ## `run_event_loop` begins with the microtasks `load` queued.
             self.machine.run_microtasks()
             self.until = self.machine.clock_ms + self.budget
@@ -510,6 +552,9 @@ pub fn Session.script(
             self.machine.run_microtasks()
     if node >= 0 and node < self.machine.dom.len()
         self.fire_plain(node, if ok then "load" else "error")
+    self.note_owed()
+    self.owed.remove(node)
+    self.owed_load(false)
     self.answered_timers(budget_ms)
     self.collect(mut d)
 
@@ -1273,6 +1318,42 @@ fn ascii_of(s str) List[int]
 ## timeout set after a request fires after its answer, as a browser's
 ## network answers before a 15 s timer, and the timers the wait held back
 ## run once the answer came.
+## `window.postMessage` and `MessagePort.postMessage` with ports in the
+## transfer list (HTML 9.3.3, 9.4.4), as Chromium runs this page: bbc's ad
+## scripts hand a port to the window this way.
+@test fn messages_carry_the_ports_they_transfer()
+    page := [
+        "<script>",
+        "const out = [];\n",
+        "window.addEventListener(\"message\", e => \{\n",
+        "  out.push(\"win \" + JSON.stringify(e.data) + \" \" + (e.source === window) + \" \" + (e.origin === location.origin) + \" \" + e.ports.length);\n",
+        "  if (e.data.reply) e.ports[0].postMessage(\"pong \" + e.data.reply);\n",
+        "});\n",
+        "const ch = new MessageChannel();\n",
+        "ch.port1.onmessage = e => \{ out.push(\"port1 \" + e.data); };\n",
+        "window.postMessage(\{ reply: 1 }, \"*\", [ch.port2]);\n",
+        "window.postMessage(\{ plain: 2 }, \{ targetOrigin: \"/\" });\n",
+        "window.postMessage(\{ lost: 3 }, \"https://elsewhere.test\");\n",
+        "try \{ ch.port2.postMessage(1); out.push(\"neutered post ok\"); } catch (e) \{ out.push(\"neutered \" + e.name); }\n",
+        "try \{ window.postMessage(ch.port1); } catch (e) \{ out.push(e.name + \": \" + e.message); }\n",
+        "try \{ window.postMessage(1, \"nonsense\"); } catch (e) \{ out.push(e.name); }\n",
+        "const c2 = new MessageChannel();\n",
+        "c2.port1.onmessage = e => \{ out.push(\"c2 \" + e.data.n + \" \" + (e.data.p instanceof MessagePort) + \" \" + (e.data.p === e.ports[0]) + \" \" + (e.data.p === c3.port2)); e.ports[0].postMessage(\"via moved\"); };\n",
+        "const c3 = new MessageChannel();\n",
+        "c3.port1.onmessage = e => out.push(\"c3 \" + e.data);\n",
+        "c2.port2.postMessage(\{ n: 5, p: c3.port2 }, [c3.port2]);\n",
+        "console.log(postMessage.length, MessagePort.prototype.postMessage.length);\n",
+        "setTimeout(() => setTimeout(() => setTimeout(() => console.log(out.join(\" | \")), 0), 0), 50);\n",
+        "</script>",
+    ].join("")
+    mut d := html.parse(page)
+    s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s.1.console, [
+        "1 1",
+        "Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('https://elsewhere.test') does not match the recipient window's origin ('https://example.test').",
+        "neutered post ok | DataCloneError: Failed to execute 'postMessage' on 'Window': A MessagePort could not be cloned because it was not transferred. | SyntaxError | win \{\"reply\":1} true true 1 | win \{\"plain\":2} true true 0 | c2 5 true true false | port1 pong 1 | c3 via moved",
+    ])
+
 ## Each message on a port is a task of its own (HTML 9.4.4): microtasks
 ## run between two, and one a handler posts waits for the next task, as
 ## React's scheduler expects when it yields (Chromium: "m1 p1 m2 p2 m3 p3").

@@ -2640,11 +2640,16 @@ fn Serving.turn(
         ## short wait, so the window keeps its frames.
         self.wait_wire(perf)
         return
+    elif live.load_waits()
+        ## Inserted scripts the page never got: `load` waits no more.
+        more = live.finish_load(mut d, true)
     else
         self.done = true
         return
     self.take(more)
     if self.work >= MAX_REPLIES
+        if live.load_waits()
+            self.take(live.finish_load(mut d, true))
         self.done = true
 
 ## Adds what the engine reported in `more` to the serving: its output, and
@@ -4248,12 +4253,13 @@ fn Browser.load_slice(mut self, mut live jsdom.Session)
     self.ld.out.absorb(more)
     if more.changes > 0
         self.ld.changed = true
-    ## Once the `load` event fired (`load_some` stops there): with scripts
-    ## or modules the page inserted still to come, they come before its
-    ## timers (`skip_load_timers`), as Chromium's `load` waits for them;
-    ## with none, the scripts are in, whatever its timers do next.
+    ## Once the document's scripts ran (`load_some` stops at the `load`
+    ## event): with scripts the page inserted still to come, `load` waits
+    ## for them (`load_waits`) and serving runs them first; with modules to
+    ## come, they also come before the load's timers (`skip_load_timers`);
+    ## with neither, the scripts are in, whatever its timers do next.
     if live.scripts_ran()
-        if self.ld.out.missing.len() > 0 or self.ld.out.mods.len() > 0
+        if live.load_waits() or self.ld.out.mods.len() > 0
             live.skip_load_timers()
         else
             note_late(self.perf, "scripts.in.ms")
@@ -4296,7 +4302,13 @@ fn Browser.serve_slice(mut self, mut live jsdom.Session)
     ## The page as its scripts left it is laid out for them; when that
     ## makes IntersectionObserver report (a feed's next page, a lazy
     ## picture), the reports run and what they ask for is answered too.
-    if self.lay_for_scripts(mut live, self.ld.serving.done)
+    ## Not while scripts or modules the page inserted wait: they run first,
+    ## as the load's timers wait for them (`Serving.late_budget`), and the
+    ## reports' timers after them (YouTube's 100 ms took 1.2 s before its
+    ## next two scripts). The window's frame of reports below is not held:
+    ## YouTube then ran 0.5M more statements.
+    owed := self.ld.serving.wanted.len() > 0 or self.ld.serving.mods.len() > 0
+    if self.lay_for_scripts(mut live, self.ld.serving.done) and not owed
         live.limit_time(self.ld.script_deadline())
         more := live.idle(mut self.ld.d, 100.0)
         live.limit_time(0)
@@ -10624,13 +10636,47 @@ fn flat(s gfx.Scene) List[str]
     assert_eq(b.net_log.len(), 2)
     assert(b.net_log[1].ends_with("no-such-script.js (script, failed)"))
 
+@test fn a_port_sent_to_a_worker_carries_messages_both_ways()
+    ## As Chromium runs it: the worker answers on the port it was sent, and
+    ## a message posted before the transfer waits for it there.
+    page := [
+        "<script>",
+        "var src = \"onmessage = function (e) \{ var p = e.ports[0]; p.onmessage = function (m) \{ p.postMessage('echo ' + m.data); }; p.postMessage('hi ' + (e.data.p === p) + ' ' + e.ports.length + ' ' + e.data.n); };\";\n",
+        "var w = new Worker(URL.createObjectURL(new Blob([src])));\n",
+        "var ch = new MessageChannel(), log = [];\n",
+        "ch.port1.onmessage = function (e) \{\n",
+        "  log.push(e.data);\n",
+        "  if (log.length === 1) ch.port1.postMessage(\"x\");\n",
+        "  else console.log(log.join(\" | \"));\n",
+        "};\n",
+        "ch.port1.postMessage(\"early\");\n",
+        "w.postMessage(\{ n: 7, p: ch.port2 }, [ch.port2]);\n",
+        "</script>",
+    ].join("")
+    inbox := app.new_inbox()
+    pool := jsdom.new_pool(inbox, false, 1)
+    g := TaskGroup()
+    for slot in pool.slots
+        g.add(spawn worker_task(slot, pool.free, inbox, false))
+    mut d := html.parse(page)
+    mut s := jsdom.start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+    mut said := s.1.console
+    mut tries := 0
+    while said.len() < 2 and tries < 500
+        said.extend(s.0.workers_poll(mut d, 100.0).console)
+        time.sleep_ms(10)
+        tries += 1
+    pool.shutdown()
+    g.wait_all() else return
+    assert_eq(said, ["hi true 1 7 | echo early", "hi true 1 7 | echo early | echo x"])
+
 @test fn an_inserted_script_runs_before_the_load_timers_it_beats()
     ## The script a page inserts comes back before its 300 ms timer is due,
     ## as in a browser: the load's timers wait for it instead of running a
-    ## second of virtual time first. (Chromium also holds `load` for the
-    ## inserted script, "late load timer"; Garlic fires it first.)
+    ## second of virtual time first, and `load` waits for it (HTML
+    ## §4.12.1.1), as in Chromium.
     b := Browser.new("{testdata()}/late-order.html", 80, 12)
-    assert(b.pg.text().contains("late timer"))
+    assert(b.pg.text().contains("order: late load timer"))
 
 @test fn boxes_dump_names_each_element_by_its_tag_path()
     d := html.parse("<div></div><p>a</p><div><span>b</span><span>c</span></div>")
