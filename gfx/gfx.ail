@@ -515,7 +515,7 @@ pub fn rem_px(v str, root float) str
 fn Ctx.root_font(mut self, root int) float
     v0 := self.cascaded(root).get("font-size") else return 16.0
     t := viewport_px(
-        self.subst_at(v0, Map[str, str](), self.var_owner_of(root)),
+        self.subst_at(v0, -1, self.var_owner_of(root)),
         self.view_w,
         self.view_h,
     ).trim()
@@ -2428,12 +2428,17 @@ struct Ctx
     ## shared with the `Cascades` the layout leaves (`Memo`).
     memo ref Memo
     ## Custom properties: for each node the nearest element at or above it
-    ## that declares any (-1 for none), and each such element's own resolved
-    ## values by `var_key`. No node keeps a copy of all the names in scope.
+    ## that declares any (-1 for none), and the values read so far by
+    ## `var_key`, resolved when a `var()` first reads them. No node keeps a
+    ## copy of all the names in scope.
     var_owner Map[int, int]
-    var_vals Map[str, str]
+    var_vals Map[int, str]
     ## `var_key`s whose name no element from that owner up declares.
-    var_none Set[str]
+    var_none Set[int]
+    ## A number per custom property name, for `var_key`.
+    var_ids Map[str, int]
+    ## The `var_key`s being resolved, to find reference cycles.
+    var_busy Set[int]
     ## A height the next `block` call must take (a grown column flex item),
     ## or -1.
     force_h float
@@ -2743,7 +2748,6 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
     if self.d.nodes[id].tag == "slot" and self.d.nodes[id].ns == 0 and not r.contains("display")
         r["display"] = "contents"
     owner := self.var_owner_of(id)
-    none_own := Map[str, str]()
     mut out := Map[str, str]()
     mut bordered := false
     for k in r.keys()
@@ -2752,7 +2756,7 @@ fn Ctx.element_style(mut self, id int) Map[str, str]
         if k.starts_with("border-")
             bordered = true
         mut v := rem_px(
-            viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+            viewport_px(self.subst_at(r[k], -1, owner), self.view_w, self.view_h),
             self.root_px,
         )
         if v == INVALID_VAR
@@ -2914,76 +2918,65 @@ fn Ctx.cascaded(mut self, id int) Map[str, str]
 ## is dropped.
 INVALID_VAR := "<invalid custom property>"
 
-## Resolves the element's own custom property `k` from its declared values
-## `raw` into `own`, the ones it names first; one met again while being
-## resolved is in a cycle and becomes `INVALID_VAR`.
-fn Ctx.own_var(mut self, k str, raw Map[str, str], mut own Map[str, str], mut busy Set[str], up int)
-    if own.contains(k)
-        return
-    if busy.contains(k)
-        own[k] = INVALID_VAR
-        return
-    busy.add(k)
-    v := raw.get(k) else ""
-    for name in var_names(v)
-        if raw.contains(name)
-            self.own_var(name, raw, mut own, mut busy, up)
-    busy.remove(k)
-    if (own.get(k) else "") == INVALID_VAR
-        return
-    own[k] = if v.trim() == "initial" then INVALID_VAR else self.subst_at(v, own, up)
+## Resolves custom property `name`, declared `raw` on element `owner`
+## (`key` is their `var_key`), into `var_vals`. A `var()` in it reads the
+## element's own declarations first, then its ancestors'. A property met
+## again while being resolved is in a reference cycle and becomes
+## `INVALID_VAR` (CSS Variables 1 §2.3). Resolved only when read: Stack
+## Overflow's components declare dozens of private properties each, and
+## most are never read.
+fn Ctx.own_var(mut self, owner int, key int, raw str) str
+    if self.var_busy.contains(key)
+        self.var_vals[key] = INVALID_VAR
+        return INVALID_VAR
+    if raw.trim() == "initial"
+        self.var_vals[key] = INVALID_VAR
+        return INVALID_VAR
+    self.var_busy.add(key)
+    up := if owner == 0 then -1 else self.var_owner_of(self.d.flat_parent(owner))
+    v := self.subst_at(raw, owner, up)
+    self.var_busy.remove(key)
+    if (self.var_vals.get(key) else "") == INVALID_VAR
+        return INVALID_VAR
+    self.var_vals[key] = v
+    v
 
-## The custom property names `v`'s `var()`s name, in order.
-fn var_names(v str) List[str]
-    mut out := List[str]()
-    cs := v.chars()
-    mut k := 0
-    while k + 4 <= cs.len()
-        if cs[k] == 'v' and cs[k + 1] == 'a' and cs[k + 2] == 'r' and cs[k + 3] == '('
-            mut j := k + 4
-            while j < cs.len() and cs[j] == ' '
-                j += 1
-            mut e := j
-            while e < cs.len() and cs[e] != ',' and cs[e] != ')' and cs[e] != ' '
-                e += 1
-            out.push(cs[j..e].join(""))
-            k = e
-        else
-            k += 1
-    out
+## The value element `id` declares for custom property `name` itself, or
+## none: not declared, or `inherit`, `unset` or `revert`.
+fn Ctx.declared_var(mut self, id int, name str) str?
+    v := self.cascaded(id).get(name)?
+    if INHERITING.contains(v.trim())
+        return none
+    v
 
-## The key of custom property `name` declared on element `owner` in `var_vals`.
-fn var_key(owner int, name str) str
-    "{owner}|{name}"
+## The key of custom property `name` as seen from element `owner` in
+## `var_vals` and `var_none`.
+fn Ctx.var_key(mut self, owner int, name str) int
+    mut n := self.var_ids.get(name) else -1
+    if n < 0
+        n = self.var_ids.len()
+        self.var_ids[name] = n
+    owner * VAR_NAMES + n
+
+## Room for this many custom property names in a `var_key`.
+VAR_NAMES := 16777216
 
 ## The nearest element at or above node `id` that declares custom
-## properties, or -1; on the way, each declaring element's own values are
-## resolved into `var_vals`. A node that declares none points at its
-## ancestor's, so nothing is copied per node (review-speed 3.4).
+## properties, or -1. A node that declares none points at its ancestor's,
+## so nothing is copied per node (review-speed 3.4).
 fn Ctx.var_owner_of(mut self, id int) int
     if cached := self.var_owner.get(id)
         return cached
     up := if id == 0 then -1 else self.var_owner_of(self.d.flat_parent(id))
     mut owner := up
     if self.d.nodes[id].kind == Element
+        ## `inherit`, `unset` and `revert` keep the inherited value, so
+        ## they declare nothing.
         r := self.cascaded(id)
-        ## Each value sees all of the element's own declarations, whatever
-        ## their order: substitution is at computed-value time, and a
-        ## property in a reference cycle is invalid (CSS Variables 1 §2.3,
-        ## §3), so a `var()` naming it takes its fallback. `inherit`,
-        ## `unset` and `revert` keep the inherited value.
-        mut raw := Map[str, str]()
         for k in r.keys()
             if k.starts_with("--") and not INHERITING.contains(r[k].trim())
-                raw[k] = r[k]
-        mut own := Map[str, str]()
-        mut busy := Set[str]()
-        for k in raw.keys()
-            self.own_var(k, raw, mut own, mut busy, up)
-        if own.len() > 0
-            for k in own.keys()
-                self.var_vals[var_key(id, k)] = own[k]
-            owner = id
+                owner = id
+                break
     self.var_owner[id] = owner
     owner
 
@@ -2998,28 +2991,26 @@ INHERITING := {"inherit", "unset", "revert", "revert-layer"}
 fn Ctx.var_value(mut self, owner int, name str) str?
     if owner < 0
         return none
-    key := var_key(owner, name)
+    key := self.var_key(owner, name)
     if v := self.var_vals.get(key)
         return v
     if self.var_none.contains(key)
         return none
-    mut o := if owner == 0 then -1 else self.var_owner_of(self.d.nodes[owner].parent)
-    mut guard := 0
-    while o >= 0 and guard < 4096
-        guard += 1
-        if v := self.var_vals.get(var_key(o, name))
-            self.var_vals[key] = v
-            return v
-        o = if o == 0 then -1 else self.var_owner_of(self.d.nodes[o].parent)
+    if raw := self.declared_var(owner, name)
+        return self.own_var(owner, key, raw)
+    up := if owner == 0 then -1 else self.var_owner_of(self.d.nodes[owner].parent)
+    if v := self.var_value(up, name)
+        self.var_vals[key] = v
+        return v
     self.var_none.add(key)
     none
 
-## `v` with each `var(--x)` and `var(--x, fallback)` replaced: from `own`
-## first (the element's own earlier declarations), then from the scope of
-## declaring element `owner`. A custom property declared `initial` (the
+## `v` with each `var(--x)` and `var(--x, fallback)` replaced: from the
+## declarations of element `mine` first (-1: none; a custom property's own
+## element), then from the scope of declaring element `owner`. A custom property declared `initial` (the
 ## csstools `light-dark()` toggle on mdn) is `INVALID_VAR`, and so is a
 ## value that names one without a fallback.
-fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
+fn Ctx.subst_at(mut self, v str, mine int, owner int) str
     if not v.contains("var(")
         return v
     mut out := v
@@ -3046,8 +3037,8 @@ fn Ctx.subst_at(mut self, v str, own Map[str, str], owner int) str
         name := out.slice(at + 4, stop).trim()
         fallback := if comma >= 0 then out.slice(comma + 1, close).trim() else ""
         mut val := if comma >= 0 then fallback else INVALID_VAR
-        if mine := own.get(name)
-            val = mine
+        if mine >= 0 and self.declared_var(mine, name) != none
+            val = self.var_value(mine, name) else INVALID_VAR
         elif found := self.var_value(owner, name)
             val = found
         if val.contains(INVALID_VAR) and comma >= 0
@@ -4866,6 +4857,14 @@ fn Ctx.control_atom(mut self, id int, st St) Atom?
     a.node = id
     a
 
+## Whether element `id` is a field that shows typed text: a `textarea`
+## or an `input` of a text type.
+fn typed_field(d html.Doc, id int) bool
+    tag := d.nodes[id].tag
+    kind := (d.attr(id, "type") else "text").trim().to_lower()
+    tag == "textarea"
+        or (tag == "input" and not {"checkbox", "radio", "button", "submit", "reset", "image", "file", "range", "color", "hidden"}.contains(kind))
+
 ## Text field `a` (`control_atom`) as the page styles it: its `width`
 ## (inline; a block-level field fills its box, `block`), no frame of its
 ## own when the page gives it a border (a block's box draws that one; an
@@ -5401,7 +5400,6 @@ fn Ctx.gen_fill(mut self, id int, which int) int
         return key
     mut pcs := Map[str, str]()
     owner := self.var_owner_of(id)
-    none_own := Map[str, str]()
     r := if which == 0 then css.cascade_rules(
         self.d,
         id,
@@ -5411,7 +5409,7 @@ fn Ctx.gen_fill(mut self, id int, which int) int
     for k in r.keys()
         if not k.starts_with("--")
             v := rem_px(
-                viewport_px(self.subst_at(r[k], none_own, owner), self.view_w, self.view_h),
+                viewport_px(self.subst_at(r[k], -1, owner), self.view_w, self.view_h),
                 self.root_px,
             )
             if v != INVALID_VAR
@@ -7048,9 +7046,13 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
         self.grid(id, st, cs, content_x, content_w)
     elif column_count(cs) > 1 and content_w < SHRINK_W
         self.columns(id, st, cs, content_x, content_w, column_count(cs))
-    elif (tag == "select" or tag == "input" or tag == "textarea") and bx.height == none
+    elif (tag == "select" or tag == "input" or tag == "textarea")
+        and (bx.height == none or typed_field(self.d, id))
         ## A block-level field is still its control: one line of its height
         ## (ddg's `select { display: block }`, x's sign-in field had none).
+        ## A text field with a set height keeps that height; a textarea's
+        ## text starts at the top, an input's is centred (ddg's search
+        ## field, a 40 px flex item, drew no placeholder).
         if a0 := self.control_atom(id, st)
             mut a := self.styled_field(a0, id, cs, st, content_w, true)
             ## A text field with a set `line-height` is that line, with the
@@ -7071,6 +7073,10 @@ fn Ctx.block(mut self, id int, parent St, x0 float, w0 float)
                     or cs.contains("border-width")
                 a.h = line_px(st) + (if pads then 0.0 else 2.0) + (if edges then 0.0 else 4.0)
             self.settle()
+            if tag != "textarea"
+                if h := bx.height
+                    inner := h - bx.pt - bx.pb - bx.bt - bx.bb
+                    self.y += fmax((inner - a.h) / 2.0, 0.0)
             y_field := self.y
             self.atoms.xs.push(a)
             self.flush(content_x, content_w, st.align)
@@ -7607,7 +7613,19 @@ fn z_index(cs Map[str, str]) int?
     v := (cs.get("z-index") else "").trim()
     if v == "" or v == "auto"
         return none
-    v.to_int()
+    integer(v)
+
+## An `<integer>`, plain or as a `calc()` of numbers, rounded to the
+## nearest integer (CSS Values 4 §10.9): DuckDuckGo lifts its search mode
+## chips over the form with `z-index: calc(var(--eb, 100) + 1)`.
+fn integer(v str) int?
+    t := v.trim()
+    if n := t.to_int()
+        return n
+    x := number(t)?
+    if x > 1000000000.0 or x < -1000000000.0
+        return none
+    x.round().to_int()
 
 ## The translation in `transform` value `v` as (x px, y px, x %, y %, set):
 ## the sum of its `translate()`, `translateX()`, `translateY()`,
@@ -8191,9 +8209,9 @@ fn Ctx.flex_order(mut self, items List[int]) List[int]
         mut o := 0
         if it < 0
             p := pseudo_of(it)
-            o = (self.gen_style(p.0, p.1).get("order") else "0").trim().to_int() else 0
+            o = integer(self.gen_style(p.0, p.1).get("order") else "0") else 0
         elif self.d.nodes[it].kind == Element
-            o = (self.element_style(it).get("order") else "0").trim().to_int() else 0
+            o = integer(self.element_style(it).get("order") else "0") else 0
         if o != 0
             reordered = true
         keys.push(o)
@@ -10524,6 +10542,8 @@ fn new_ctx(
         var_owner: {},
         var_vals: {},
         var_none: {},
+        var_ids: {},
+        var_busy: {},
         force_h: -1.0,
         force_w: -1.0,
         cell_inner: -1.0,
@@ -10904,6 +10924,26 @@ fn rect_index(s Scene, want int) int
         400.0,
     )
     assert(rect_index(neg, 0xff0000) < rect_index(neg, 0x0000ff))
+
+@test fn a_field_with_a_set_height_still_draws_its_text()
+    ## ddg's search textarea is a 40 px flex item; its placeholder showed.
+    src := "<body style='margin:0'><div style='display:flex'><textarea placeholder='Search privately' rows=1 style='flex:1;height:40px;border:none;padding:6px 0 0'></textarea></div><input placeholder='Mid' style='display:block;height:40px;box-sizing:border-box;border:1px solid #000'></body>"
+    s := test_scene(src, 400.0)
+    ## Below the 6 px top padding, not centred in the 40 px.
+    at := text_at(s, "Search")
+    assert(at.len() == 2 and at[1] >= 6.0 and at[1] < 12.0)
+    ## An input's text is centred in its set height.
+    ## (The textarea is 46 px with its padding; the input's 38 px inside
+    ## its border centre a 25.6 px line.)
+    assert_near(text_at(s, "Mid")[1], 56.0, 1.5)
+
+@test fn z_index_and_order_take_a_calc()
+    ## `calc(var(--eb, 100) + 1)` is 101, over the form's 100 (DuckDuckGo).
+    src := "<body style='margin:0;--eb:100'><div style='position:relative;height:60px'><div style='position:absolute;z-index:calc(var(--eb, 100) + 1);background:#ff0000;width:50px;height:50px'></div><div style='position:absolute;z-index:var(--eb, 100);background:#00ff00;width:50px;height:50px'></div></div></body>"
+    s := test_scene(src, 400.0)
+    assert(rect_index(s, 0xff0000) > rect_index(s, 0x00ff00))
+    assert_eq(integer("calc(2 * 1.6)"), 3)
+    assert_eq(integer("calc(1px + 1)"), none)
 
 @test fn relative_offsets_and_translations_move_the_box()
     rel := test_scene(
