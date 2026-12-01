@@ -3470,9 +3470,16 @@ fn Ctx.styled_new(mut self, id int, tag str, cs Map[str, str], parent St) St
     alt := self.d.attr(id, "aria-label") else (self.d.attr(id, "title") else "")
     text_style_in(tag, cs, parent, href, id, alt)
 
-fn Ctx.add_text(mut self, raw str, st St)
+fn Ctx.add_text(mut self, raw str, st0 St)
     self.runs += 1
     mut text := raw
+    mut st := st0
+    ## Private-use characters are an icon font's (CSS Fonts 4 §5.4: the
+    ## first family with the glyph draws it).
+    if st.book.on and has_private_use(raw)
+        k := st.book.icon_face(st.family, st.weight, st.italic, raw)
+        if k >= 0
+            st.face = k
     if st.upper
         text = text.to_upper()
     if st.pre or st.lines
@@ -3825,7 +3832,10 @@ fn Ctx.push_space(mut self, st St)
 ## Shaping kerns across the gaps between atoms too (`A` before a space is
 ## narrower in Liberation Sans): the pair of the last atom's last character
 ## and `text`'s first goes to the last atom when both are text in one face
-## and size, unless the host measured that atom.
+## and size. A width the host measured is the word's alone, in the same
+## face, so the pair goes to it too: a run measured whole (a shrink-to-fit
+## box's width) must equal its words and spaces, or the window wraps a line
+## the dump keeps (ddg's "Set As Default Search" button).
 fn Ctx.kern_before(mut self, text str, st St)
     n := self.atoms.xs.len()
     if st.face < 0 or n == 0 or text == ""
@@ -3837,14 +3847,6 @@ fn Ctx.kern_before(mut self, text str, st St)
         or self.atoms.xs[n - 1].text == ""
         return
     prev_text := self.atoms.xs[n - 1].text
-    if self.meas.len() > 0 and self.meas.contains(self.key_of(
-        prev_text,
-        self.atoms.xs[n - 1].size,
-        self.atoms.xs[n - 1].st.bold,
-        self.atoms.xs[n - 1].st.italic,
-        font_of(self.atoms.xs[n - 1].st),
-    ))
-        return
     a := prev_text.char_at(prev_text.len() - 1) else return
     b := text.char_at(0) else return
     self.atoms.xs[n - 1].w += st.book.pair(st.face, a, b, st.size)
@@ -4050,6 +4052,14 @@ fn Ctx.line_room(mut self, x float, w float, a Atom)(float, float)
         self.settle()
         self.y = r.2
     (r.0, r.1)
+
+## Whether `s` has a character of the Private Use Area (U+E000 to U+F8FF).
+fn has_private_use(s str) bool
+    for c in s.chars()
+        n := c.code()
+        if n >= 0xe000 and n <= 0xf8ff
+            return true
+    false
 
 ## The host font family a style is drawn in.
 fn font_of(st St) str
@@ -12985,6 +12995,30 @@ fn box_with_id(src str, width float, want str) List[float]
     assert(text_at(test_scene(body, 400.0), "after")[1] < 14.0)
     small := "<!doctype html><body style='margin: 0'><div style='line-height: 20px'><span style='font-size: 8px; line-height: 8px'>tiny</span></div><div>after</div>"
     assert(text_at(test_scene(small, 400.0), "after")[1] >= 18.0)
+
+@needs(fs) @test fn host_measured_words_kern_like_their_whole_run()
+    ## A box sized by its text's whole run, with the host's width for each
+    ## word, keeps the line whole: the words keep the pairs across spaces.
+    mut sheet := css.parse("", 0)
+    sheet.book = ref fonts.system()
+    k := sheet.book.face_for("\"Liberation Sans\"", 400, false)
+    if k < 0
+        return
+    font := sheet.book.host_name(k)
+    mut meas := Map[str, float]()
+    for t in ["AVA", "TA", " ", "AVA AVA TA"]
+        meas[probe_key(t, 16.0, false, false, font)] = run_width(
+            sheet.book,
+            t,
+            16.0,
+            false,
+            false,
+            font,
+        )
+    for st in ["display: inline-flex", "display: flex; width: max-content"]
+        d := html.parse("<!doctype html><body style='margin: 0; font: 16px \"Liberation Sans\"'><div style='{st}'>AVA AVA TA</div>")
+        s := layout_measured(d, "file:///t.html", 800.0, sheet, {}, meas, -1)
+        assert_eq(text_at(s, "AVA AVA TA").len(), 2)
 
 @test fn align_content_centres_a_grids_rows_in_its_height()
     ## BBC's story cards: `display: grid; align-content: center; height: 100%`.
