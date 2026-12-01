@@ -238,33 +238,42 @@ fn Vm.bc_env(
     env.func = fobj
     if not code.is_arrow
         env.has_this = true
-        set_env_home(env, home)
+        if not is_closure_home(fobj, home)
+            set_env_home(env, home)
         set_env_new_target(env, new_target)
         env.this_val = this_v
     if code.env_layout >= 0
-        env.vars = layout_vars(code, code.env_layout)
+        env.vt = layout_vars(code, code.env_layout)
     env
 
 ## The bindings of a scope made by compiled code: its layout's names, all
 ## undefined, with their initial flags.
-fn layout_vars(code ref BCode, l int) Vars
+fn layout_vars(code ref BCode, l int) ref VarTable?
     if code.layouts[l].names.xs.len() == 0
-        return no_vars()
+        return none
     # One copy of the template (a table built here would be copied again
     # into its cell); its flags, when a binding has a dead zone or is
     # constant, are a cell of their own.
     t := ref code.layouts[l].tmpl
     if t.flags != none
         t.flags = copy_flags(t.flags)
-    Vars(t: t)
+    t
 
 ## `this` as a function of `code` sees it (§10.2.1.2 OrdinaryCallBindThis).
-fn Vm.bc_this(self, code ref BCode, this_val Value) Value
+fn Vm.bc_this(mut self, code ref BCode, this_val Value) Value
     if code.strict
         return this_val
-    match this_val
+    self.sloppy_this(this_val)
+
+## `this` in sloppy code (§10.2.1.2 step 6): the global object for undefined
+## and null, a wrapper object for a primitive.
+fn Vm.sloppy_this(mut self, v Value) Value
+    match v
         Undef | Null => self.v_global
-        Bool | Num | Str | Big | Sym | Obj => this_val
+        Bool | Num | Str | Big | Sym =>
+            o := self.to_object(v) else return v
+            Obj(o)
+        Obj => v
 
 ## Call compiled code from outside the loop ([[Call]], or [[Construct]]
 ## when `new_target` is set: then `this_val` is the new object).
@@ -352,7 +361,7 @@ fn env_up(env ref Env, n int) ref Env
 fn Vm.global_hit(self, ic int, name str) Value?
     if self.bc_ic_kind[ic] != 1
         return none
-    if self.bc_ic_aux[ic] != self.global_env.vars.len()
+    if self.bc_ic_aux[ic] != vt_len(self.global_env.vt)
         return none
     t := self.global_obj.props.t else return none
     i := self.bc_ic_index[ic]
@@ -365,7 +374,7 @@ fn Vm.global_hit(self, ic int, name str) Value?
 fn Vm.global_set(mut self, ic int, name str, v Value) bool
     if self.bc_ic_kind[ic] != 1
         return false
-    if self.bc_ic_aux[ic] != self.global_env.vars.len()
+    if self.bc_ic_aux[ic] != vt_len(self.global_env.vt)
         return false
     t := self.global_obj.props.t else return false
     i := self.bc_ic_index[ic]
@@ -377,7 +386,7 @@ fn Vm.global_set(mut self, ic int, name str, v Value) bool
     true
 
 fn Vm.global_fill(mut self, ic int, name str)
-    if self.global_env.vars.find(name) >= 0
+    if vt_find(self.global_env.vt, name) >= 0
         return
     t := self.global_obj.props.t else return
     i := shape_find(t.shape, name)
@@ -385,7 +394,7 @@ fn Vm.global_fill(mut self, ic int, name str)
         return
     self.bc_ic_kind[ic] = 1
     self.bc_ic_index[ic] = i
-    self.bc_ic_aux[ic] = self.global_env.vars.len()
+    self.bc_ic_aux[ic] = vt_len(self.global_env.vt)
 
 ## A property read through cache `ic`: an own data property of a shared
 ## shape (kind 1), or one on the prototype (kind 2; kind 3 when the object
@@ -589,13 +598,13 @@ fn Vm.ic_fill_set(mut self, ic int, o ref JsObject, key str, before ref Shape?)
 fn Vm.bc_assign_name(mut self, name str, v Value, env ref Env, strict bool) ! Thrown
     mut e := env
     while true
-        i := e.vars.find(name)
+        i := vt_find(e.vt, name)
         if i >= 0
-            if not e.vars.ready_at(i)
+            if not vt_ready_at(e.vt, i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            if not e.vars.mutable_at(i)
+            if not vt_mutable_at(e.vt, i)
                 return self.type_error("Assignment to constant variable.")
-            e.vars.set_value_at(i, v)
+            vt_set_value_at(e.vt, i, v)
             return
         if o := obj_of(env_object(e))
             if has_property(o, name) or e.parent == none
@@ -783,8 +792,8 @@ fn Vm.bc_enter(
     mut new_this := this_arg
     if not construct and flags.bit_and(MF_STRICT) == 0
         match this_arg
-            Undef | Null => new_this = self.v_global
-            Bool | Num | Str | Big | Sym | Obj => new_this = this_arg
+            Undef | Null | Bool | Num | Str | Big | Sym => new_this = self.sloppy_this(this_arg)
+            Obj => new_this = this_arg
     # The caller's frame: stored over a stale entry when there is one.
     n := self.lv_nf
     fi := n * FI
@@ -1182,45 +1191,45 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             # GETENV d depth idx
             5 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 2])
-                self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(self.bc_ops[pc + 3])
+                self.lv_regs[base + self.bc_ops[pc + 1]] = vt_value_at(e.vt, self.bc_ops[pc + 3])
                 pc += 4
                 continue
             # GETENVC d depth idx n
             6 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 2])
                 i := self.bc_ops[pc + 3]
-                if not e.vars.ready_at(i)
+                if not vt_ready_at(e.vt, i)
                     self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]}' before initialization")
                     throwing = true
                 else
-                    self.lv_regs[base + self.bc_ops[pc + 1]] = e.vars.value_at(i)
+                    self.lv_regs[base + self.bc_ops[pc + 1]] = vt_value_at(e.vt, i)
                     pc += 5
             # SETENV depth idx s
             7 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
-                e.vars.set_value_at(self.bc_ops[pc + 2], self.lv_regs[base + self.bc_ops[pc + 3]])
+                vt_set_value_at(e.vt, self.bc_ops[pc + 2], self.lv_regs[base + self.bc_ops[pc + 3]])
                 pc += 4
                 continue
             # SETENVC depth idx s n
             8 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
                 i := self.bc_ops[pc + 2]
-                if not e.vars.ready_at(i)
+                if not vt_ready_at(e.vt, i)
                     self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]}' before initialization")
                     throwing = true
-                elif not e.vars.mutable_at(i)
+                elif not vt_mutable_at(e.vt, i)
                     self.lv_pending = self.type_error("Assignment to constant variable.")
                     throwing = true
                 else
-                    e.vars.set_value_at(i, self.lv_regs[base + self.bc_ops[pc + 3]])
+                    vt_set_value_at(e.vt, i, self.lv_regs[base + self.bc_ops[pc + 3]])
                     pc += 5
             # INITENV depth idx s
             9 =>
                 e := env_up(self.lv_env, self.bc_ops[pc + 1])
-                if t := e.vars.t
+                if t := e.vt
                     i := self.bc_ops[pc + 2]
                     t.vals[i] = self.lv_regs[base + self.bc_ops[pc + 3]]
-                    e.vars.set_ready_at(i)
+                    vt_set_ready_at(e.vt, i)
                 pc += 4
                 continue
             # GETNAME d n skip ic
@@ -1279,11 +1288,11 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 name := self.bc_names[self.lv_ns + self.bc_ops[pc + 1]]
                 e := env_up(self.lv_env, self.bc_ops[pc + 3])
                 v := self.lv_regs[base + self.bc_ops[pc + 2]]
-                i := e.vars.find(name)
+                i := vt_find(e.vt, name)
                 if i >= 0
-                    if t := e.vars.t
+                    if t := e.vt
                         t.vals[i] = v
-                        e.vars.set_ready_at(i)
+                        vt_set_ready_at(e.vt, i)
                 else
                     init_binding(e, name, v, true)
                 pc += 4
@@ -1656,7 +1665,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                 elif not is_callable(fv)
                     self.lv_pending = self.type_error("{self.bc_names[self.lv_ns + self.bc_ops[pc + 4]]} is not a function")
                     throwing = true
-                elif v := self.fast_cca(fv, f, argc)
+                elif v := self.fast_native(fv, f, argc)
                     self.lv_regs[base + self.bc_ops[pc + 1]] = v
                     pc += 5
                 else
@@ -1939,7 +1948,7 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
             # PUSHSCOPE layout
             67 =>
                 e := new_env(self.lv_env, false)
-                e.vars = layout_vars(self.lv_code, self.bc_ops[pc + 1])
+                e.vt = layout_vars(self.lv_code, self.bc_ops[pc + 1])
                 self.lv_env = e
                 pc += 2
             # POPSCOPE
@@ -2462,24 +2471,55 @@ fn Vm.fcall_ok(self) bool
 ## `s.charCodeAt(i)` for the built-in on ASCII text and an index inside
 ## it, without an argument list or the native dispatch; none for any other
 ## call, and when the step it counts would reach a check (`tick`).
-fn Vm.fast_cca(mut self, fv Value, f int, argc int) Value?
-    if argc != 1
-        return none
+fn Vm.fast_native(mut self, fv Value, f int, argc int) Value?
     fo := obj_of(fv) else return none
-    if fo.id != self.cca_id
+    id := fo.id
+    if id != self.cca_id
+        and id != self.isarray_id
+        and id != self.strtos_id
+        and id != self.strval_id
+        and id != self.hasown_id
         return none
-    s := str_of(self.lv_regs[f + 1]) else return none
-    x := num_of(self.lv_regs[f + 2]) else return none
+    # The native counts its statement, as `native_body` does.
     nx := self.step_count + 1
     if nx % DEADLINE_STEPS == 0 or (self.step_limit > 0 and nx > self.step_limit)
         return none
-    if not (x >= 0.0 and x < s.len().to_float()) or not is_ascii_text(s)
-        return none
-    i := x.to_int()
-    if i.to_float() != x
-        return none
+    v := self.fast_native_value(id, f, argc) else return none
     self.step_count = nx
-    self.int_num((s.char_at(i) else ' ').code())
+    v
+
+## What the built-in `id` gives for the call at `f`, as `native_body`
+## would, or none to take the native's way.
+fn Vm.fast_native_value(mut self, id int, f int, argc int) Value?
+    this := self.lv_regs[f + 1]
+    if id == self.cca_id
+        if argc != 1
+            return none
+        s := str_of(this) else return none
+        x := num_of(self.lv_regs[f + 2]) else return none
+        if not (x >= 0.0 and x < s.len().to_float()) or not is_ascii_text(s)
+            return none
+        i := x.to_int()
+        if i.to_float() != x
+            return none
+        return self.int_num((s.char_at(i) else ' ').code())
+    if id == self.isarray_id
+        if argc == 0
+            return self.vbool(false)
+        return self.vbool(is_array(self.lv_regs[f + 2]))
+    if id == self.strtos_id or id == self.strval_id
+        match this
+            Str => return this
+            Obj(o) => return if o.class == "String" then o.prim else none
+            Undef | Null | Bool | Num | Big | Sym => return none
+    # hasOwnProperty, with a string key on an object.
+    if argc == 0
+        return none
+    key := string_key(str_of(self.lv_regs[f + 2]) else return none)
+    o := obj_of(this) else return none
+    if not o.lazy_proto and props_only(o, key)
+        return self.vbool(o.props.find(key) >= 0)
+    self.vbool(self.own(o, key) != none)
 
 ## An empty array (NEWARR), made with its own empty list: `array([])`
 ## would copy one.
