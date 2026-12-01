@@ -1,0 +1,11 @@
+var s = "héllo wörld, héllo again";
+console.log(s.replace(/héllo/g, "[$&|$`|$']"), s.replace(/o/g, "0"), s.replace(/zz/g, "x") === s);
+console.log("abcabc".replace(/b/g, "$'"), "abcabc".replace(/b/, "$`"), "abc".replace(/(b)/, "$1$1$$"));
+console.log("a-b-c".replaceAll(/-/g, function (m, i) { return "<" + i + ">"; }));
+console.log("x😀y😀z".replace(/😀/g, "!"), "x😀y".replace(/y/, "$`"));
+console.log("aaa".replace(/(?<n>a)/g, "$<n>$<n>"), "abc".replace(/(?=b)/, "^"));
+var ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36 é";
+console.log(/Chrome\/(\d+)/.exec(ua)[1], /Firefox/.test(ua), /(?<=Chrome\/)\d+/.exec(ua)[0], /Mac OS X (\d+)_(\d+)/.exec(ua).slice(1).join());
+console.log("héllo".replace("l", "$`L$'"), "héllo".replace("l", "L"), "héllo".replaceAll("l", "$$"));
+var o = { toString() { return "R"; } };
+console.log("aXbX".replace(/X/g, o), "naïve".replace(/ï/, "i"));
