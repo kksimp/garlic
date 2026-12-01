@@ -172,7 +172,21 @@ pub fn prefetch_list(
     mut bits Map[str, Bitmap],
     nt NetTally,
 ) int
-    list_pictures(urls, from, cj, o, mut sizes, mut bits, nt, true)
+    list_pictures(urls, {}, from, cj, o, mut sizes, mut bits, nt, true)
+
+## `prefetch_list`, each picture with a `[width, height]` in `drawn`
+## decoded no larger than it is drawn (`Job.want`).
+pub fn prefetch_drawn(
+    urls List[str],
+    drawn Map[str, List[int]],
+    from str,
+    cj jar.Jar,
+    o net.Options,
+    mut sizes Map[str, List[int]],
+    mut bits Map[str, Bitmap],
+    nt NetTally,
+) int
+    list_pictures(urls, drawn, from, cj, o, mut sizes, mut bits, nt, true)
 
 ## `prefetch_list` for the pictures' sizes alone: nothing is decoded.
 pub fn size_list(
@@ -184,10 +198,11 @@ pub fn size_list(
     nt NetTally,
 ) int
     mut none_drawn := Map[str, Bitmap]()
-    list_pictures(urls, from, cj, o, mut sizes, mut none_drawn, nt, false)
+    list_pictures(urls, {}, from, cj, o, mut sizes, mut none_drawn, nt, false)
 
 fn list_pictures(
     urls List[str],
+    drawn Map[str, List[int]],
     from str,
     cj jar.Jar,
     o net.Options,
@@ -204,6 +219,7 @@ fn list_pictures(
             cross: false,
         ) else job(at, o, from, cj)
         jb.decode = decode
+        jb.want = drawn.get(at) else []
         jobs.push(jb)
     for p in fetch_all_counted(jobs, nt)
         p.keep(mut sizes, mut bits)
@@ -226,7 +242,18 @@ pub fn take_raw(
     mut sizes Map[str, List[int]],
     mut bits Map[str, Bitmap],
 )
-    keep_sized(raw, key, decode, mut sizes, mut bits)
+    keep_sized(raw, key, decode, [], mut sizes, mut bits)
+
+## `take_raw` decoding the picture no larger than `want`, its drawn
+## `[width, height]` in device pixels (`Job.want`).
+pub fn take_raw_drawn(
+    raw bytes,
+    key str,
+    want List[int],
+    mut sizes Map[str, List[int]],
+    mut bits Map[str, Bitmap],
+)
+    keep_sized(raw, key, true, want, mut sizes, mut bits)
 
 ## The address `prefetch` keys the picture of `<img>` `id` by: its source
 ## resolved against `url` (a `data:` source is its own key), or none.
@@ -270,13 +297,15 @@ fn add_data_picture(src str, mut sizes Map[str, List[int]], mut bits Map[str, Bi
 ## the size it is shown), and is drawn at twice its size (for a Retina
 ## screen) within the rasteriser's limit.
 fn keep_picture(raw bytes, key str, mut sizes Map[str, List[int]], mut bits Map[str, Bitmap])
-    keep_sized(raw, key, true, mut sizes, mut bits)
+    keep_sized(raw, key, true, [], mut sizes, mut bits)
 
-## `keep_picture`, its pixels decoded (or rendered) only when `decode`.
+## `keep_picture`, its pixels decoded (or rendered) only when `decode`,
+## a JPEG no larger than `want` needs (`scaled_by`).
 fn keep_sized(
     raw bytes,
     key str,
     decode bool,
+    want List[int],
     mut sizes Map[str, List[int]],
     mut bits Map[str, Bitmap],
 )
@@ -308,9 +337,25 @@ fn keep_sized(
         return
     size := image.dims(raw)
     sizes[key] = size
-    if decode and size[0] * size[1] <= MAX_PIXELS
-        img := image.decode(raw) else return
+    if not decode
+        return
+    by := if image.is_jpeg(raw) then scaled_by(size, want) else 1
+    if size[0] * size[1] <= MAX_PIXELS * by * by
+        img := image.decode_scaled(raw, by) else return
         bits[key] = Bitmap(w: img.width, h: img.height, data: img.pixels.base64(), svg: "")
+
+## The 1/8, 1/4 or 1/2 a JPEG of `size` decodes at (std.jpeg.7) whose sides
+## still cover `want`, the device pixels it is drawn in, as Chromium decodes
+## a photo to the size it is drawn at; 1 when `want` is not known or is
+## more than half the picture. A picture drawn larger later is decoded
+## again (garlic `Gui.pictures_near`).
+pub fn scaled_by(size List[int], want List[int]) int
+    if want.len() < 2 or want[0] <= 0 or want[1] <= 0 or size.len() < 2
+        return 1
+    for by in [8, 4, 2]
+        if (size[0] + by - 1) / by >= want[0] and (size[1] + by - 1) / by >= want[1]
+            return by
+    1
 
 ## Whether `raw` is an ICO file (a Windows icon directory).
 pub fn is_ico(raw bytes) bool
@@ -663,6 +708,10 @@ pub struct Job
     ## is read, from the header (`image.dims`): a picture is decoded when
     ## something will draw it, never only to place it.
     pub decode bool = true
+    ## The `[width, height]` in device pixels the picture is drawn at, `[]`
+    ## when not known: a large JPEG is decoded no larger than it needs
+    ## (`scaled_by`).
+    pub want List[int] = []
 
 ## What a lane brought back for a `Job`: the picture's size (`[0, 0]` when
 ## it could not be had or read) and its pixels when they were decoded.
@@ -701,7 +750,7 @@ fn fetch_job_counted(j Job, nt NetTally) Pic
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, Bitmap]()
     raw := job_bytes(j, nt) else return Pic(at: j.at, size: [0, 0], bits: none)
-    keep_sized(raw, j.at, j.decode, mut sizes, mut bits)
+    keep_sized(raw, j.at, j.decode, j.want, mut sizes, mut bits)
     Pic(at: j.at, size: sizes.get(j.at) else [0, 0], bits: bits.get(j.at))
 
 ## The bytes job `j` names: a `data:` address's own, a file's, or a
@@ -1431,10 +1480,10 @@ fn fixture(name str, ext str) bytes ! fs.IoError
     mut sizes := Map[str, List[int]]()
     mut bits := Map[str, Bitmap]()
     raw := "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"3\" height=\"2\"><rect width=\"3\" height=\"2\" fill=\"#f00\"/></svg>".to_bytes()
-    keep_sized(raw, "p", false, mut sizes, mut bits)
+    keep_sized(raw, "p", false, [], mut sizes, mut bits)
     assert_eq(sizes["p"], [3, 2, 1])
     assert(not bits.contains("p"))
-    keep_sized(raw, "p", true, mut sizes, mut bits)
+    keep_sized(raw, "p", true, [], mut sizes, mut bits)
     assert(bits.contains("p"))
 
 @test fn lazy_pictures_are_near_within_the_margin()
@@ -1475,3 +1524,28 @@ fn fixture(name str, ext str) bytes ! fs.IoError
             lossless = raw[0..i + 1].concat(b"\xc3").concat(raw[i + 2..])
             break
     assert_eq(image.dims(lossless), [0, 0])
+
+@needs(fs) @test fn a_jpeg_drawn_small_is_decoded_at_the_size_it_is_drawn()
+    raw := fs.read_bytes("{TESTDATA}/jpeg444.jpg")?
+    ## 37 x 29 drawn in 10 x 8 device pixels: a quarter (10 x 8) covers it.
+    assert_eq(scaled_by([37, 29], [10, 8]), 4)
+    assert_eq(scaled_by([37, 29], [11, 8]), 2)
+    assert_eq(scaled_by([37, 29], [5, 4]), 8)
+    assert_eq(scaled_by([37, 29], [30, 20]), 1)
+    assert_eq(scaled_by([37, 29], []), 1)
+    mut sizes := Map[str, List[int]]()
+    mut bits := Map[str, Bitmap]()
+    take_raw_drawn(raw, "p", [10, 8], mut sizes, mut bits)
+    ## The layout keeps the picture's own size; the pixels are fewer.
+    assert_eq(sizes["p"], [37, 29])
+    assert_eq([bits["p"].w, bits["p"].h], [10, 8])
+    ## Turned by its EXIF orientation after the scaled decode.
+    exif := b"\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00"
+    turned := raw[0..2].concat(exif).concat(raw[2..])
+    take_raw_drawn(turned, "t", [8, 10], mut sizes, mut bits)
+    assert_eq(sizes["t"], [29, 37])
+    assert_eq([bits["t"].w, bits["t"].h], [8, 10])
+    ## A PNG is decoded whole.
+    png := fs.read_bytes("{TESTDATA}/gray8.png")?
+    take_raw_drawn(png, "g", [5, 4], mut sizes, mut bits)
+    assert_eq([bits["g"].w, bits["g"].h], [37, 29])

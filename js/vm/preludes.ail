@@ -71,26 +71,42 @@ WHOLE_MAX := 4000000
 ## script, to test the lazy parse on small ones.
 pub LAZY_MIN := 16384
 
-fn parse_page_script(source str, module bool) syntax.Program ! syntax.JsError
+## The longest script `script_ahead` parses with every function body.
+AHEAD_WHOLE_MAX := 1500000
+
+fn parse_page_script(source str, module bool, whole bool) syntax.Program ! syntax.JsError
     syntax.parse_lazy(
         source,
         module,
-        source.byte_len() >= LAZY_MIN or env.get("GARLIC_LAZY_ALL") != none,
+        not whole and (source.byte_len() >= LAZY_MIN or env.get("GARLIC_LAZY_ALL") != none),
     )?
 
 ## The tree of a page's script or module `source`: parsed once, then shared
 ## by every engine made from this set, as the preludes are.
 pub fn Preludes.script(self, source str, module bool) syntax.Program ! syntax.JsError
+    self.cached_script(source, module, false)
+
+## `script` for a thread that parses a script while it downloads, off the
+## page's thread, as Chromium streams it: every function body is parsed
+## too, up to `AHEAD_WHOLE_MAX`. On apple, BBC, DuckDuckGo and GitHub 75 to
+## 94% of the lazily parsed bytes were parsed again on a first call, on the
+## page's thread; a whole tree costs the bodies that never run (BBC: a
+## quarter), and no second pass over the skipped tokens.
+pub fn Preludes.script_ahead(self, source str, module bool) syntax.Program ! syntax.JsError
+    whole := source.byte_len() <= AHEAD_WHOLE_MAX and env.get("GARLIC_LANE_LAZY") == none
+    self.cached_script(source, module, whole)
+
+fn Preludes.cached_script(self, source str, module bool, whole bool) syntax.Program ! syntax.JsError
     n := source.byte_len()
     if n < SCRIPT_CACHE_MIN or n > SCRIPT_CACHE_BYTES
-        return parse_page_script(source, module)?
+        return parse_page_script(source, module, whole)?
     with self.scripts as mut c
         if module
             if q := c.modules.get(source)
                 return q
         elif q := c.classic.get(source)
             return q
-    p := parse_page_script(source, module)?
+    p := parse_page_script(source, module, whole)?
     with self.scripts as mut c
         if module
             c.modules[source] = p
@@ -114,7 +130,7 @@ pub fn Preludes.script(self, source str, module bool) syntax.Program ! syntax.Js
     ## (`run_whole`), so an
     ## engine that takes the tree later calls them with no parse of its
     ## own; one that took it already parses each on its first call.
-    if self.whole_on and n >= LAZY_MIN and n <= WHOLE_MAX
+    if self.whole_on and not whole and n >= LAZY_MIN and n <= WHOLE_MAX
         _ := offer(self.whole, WholeJob(source: source, module: module))
     p
 
