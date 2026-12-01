@@ -44,11 +44,7 @@ pub fn dims(data bytes) List[int]
         i := png.info(data) else return [0, 0]
         return [i.width, i.height]
     if is_jpeg(data)
-        i := jpeg.info(data) else return [0, 0]
-        # Orientations 5 to 8 swap the sides (std.jpeg.5).
-        if i.orientation >= 5 and i.orientation <= 8
-            return [i.height, i.width]
-        return [i.width, i.height]
+        return jpeg_dims(data)
     if gif.is_gif(data)
         i := gif.info(data) else return [0, 0]
         return [i.width, i.height]
@@ -56,6 +52,85 @@ pub fn dims(data bytes) List[int]
         i := webp.info(data) else return [0, 0]
         return [i.width, i.height]
     [0, 0]
+
+## `dims` of a JPEG: the frame header's size, its sides swapped by an EXIF
+## orientation of 5 to 8 (std.jpeg.5), read by walking the markers.
+## `jpeg.info` reads the same header but sets up the decoder's planes (a
+## zeroed buffer the picture's size: 2.4% of apple's load); this keeps its
+## answers, `[0, 0]` where it fails (std.jpeg.1: a baseline, extended or
+## progressive frame of 8-bit samples and 1, 3 or 4 components).
+fn jpeg_dims(d bytes) List[int]
+    n := d.len()
+    mut orient := 1
+    mut p := 2
+    while true
+        while p < n and d[p] != 0xff
+            p += 1
+        while p < n and d[p] == 0xff
+            p += 1
+        if p >= n
+            return [0, 0]
+        m := d[p].to_int()
+        p += 1
+        if m == 0xd9
+            return [0, 0]
+        if (m >= 0xd0 and m <= 0xd7) or m == 0x01
+            continue
+        if p + 2 > n
+            return [0, 0]
+        len := d.u16_be(p)
+        seg := p + 2
+        end := p + len
+        if len < 2 or end > n
+            return [0, 0]
+        if m == 0xc0 or m == 0xc1 or m == 0xc2
+            if end - seg < 6 or d[seg] != 8
+                return [0, 0]
+            h := d.u16_be(seg + 1)
+            w := d.u16_be(seg + 3)
+            nc := d[seg + 5].to_int()
+            if h == 0 or w == 0 or w * h > pix.MAX_PIXELS or (nc != 1 and nc != 3 and nc != 4)
+                return [0, 0]
+            if end - seg < 6 + 3 * nc
+                return [0, 0]
+            for i in 0..nc
+                o := seg + 6 + 3 * i
+                hs := d[o + 1].to_int().shr(4)
+                vs := d[o + 1].to_int() & 15
+                if hs < 1 or hs > 4 or vs < 1 or vs > 4 or d[o + 2] > 3
+                    return [0, 0]
+            if orient >= 5 and orient <= 8
+                return [h, w]
+            return [w, h]
+        if m == 0xc3
+            or (m >= 0xc5 and m <= 0xc7)
+            or (m >= 0xc9 and m <= 0xcb)
+            or (m >= 0xcd and m <= 0xcf)
+            or m == 0xda
+            return [0, 0]
+        if m == 0xe1 and len >= 10 and d[seg..(seg + 6)] == b"Exif\x00\x00"
+            orient = exif_orientation(d, seg + 6, end, orient)
+        p = end
+    [0, 0]
+
+## The orientation tag (0x0112) of the EXIF block at `t`, else `was`.
+fn exif_orientation(d bytes, t int, end int, was int) int
+    if t + 8 > end
+        return was
+    le := d[t] == 0x49
+    ifd := t + (if le then d.u32_le(t + 4) else d.u32_be(t + 4))
+    if ifd < t or ifd + 2 > end
+        return was
+    count := if le then d.u16_le(ifd) else d.u16_be(ifd)
+    for i in 0..count
+        e := ifd + 2 + 12 * i
+        if e + 12 > end
+            return was
+        tag := if le then d.u16_le(e) else d.u16_be(e)
+        if tag == 0x112
+            v := if le then d.u16_le(e + 8) else d.u16_be(e + 8)
+            return if v >= 1 and v <= 8 then v else was
+    was
 
 ## The pixels of `img` as `0xAARRGGBB` ints, row by row (straight alpha),
 ## for code that paints into an int raster (a script's `<canvas>`).
