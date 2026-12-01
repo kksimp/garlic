@@ -248,6 +248,10 @@ MAX_HOPS := 10
 ## Replies to a page's `fetch` and XMLHttpRequest asks, per load.
 MAX_REPLIES := 256
 
+## How much of the page's clock its timers run for in a turn of serving
+## (`Serving.turn`), and after a reply when no inserted script waits (ms).
+SERVE_TIMERS_MS := 1000.0
+
 ## How many console lines and requests the page model keeps, and how many
 ## one-second rounds `wait` lets the page's timers run.
 LOG_KEEP := 20
@@ -2267,6 +2271,9 @@ struct Serving
     waited int
     polled bool
     worked bool
+    ## Whether the timers ran since the scripts last asked for something
+    ## (`Serving.turn`).
+    timed bool = false
     done bool
 
 ## The answering of what `first` reported.
@@ -2341,7 +2348,9 @@ fn Serving.turn(
         tally(perf, "scripts.inserted", 1)
         self.out.net.push(if src != none then "GET {want.url} (script)" else "GET {want.url} (script, failed)")
         t1 := time.now_ms()
-        more = live.script(mut d, want.node, want.url, src else "", src != none, 1000.0)
+        ## Only the timers already due: the next inserted script is not
+        ## held behind a second of the page's timers (`late_budget`).
+        more = live.script(mut d, want.node, want.url, src else "", src != none, self.late_budget())
         spent(perf, "script.run", t1)
     elif self.mods.len() > 0
         ## A module the page imports: fetched with CORS, handed to the
@@ -2360,7 +2369,7 @@ fn Serving.turn(
         self.waited += time.now_ms() - t0
         self.out.net.push(if src != none then "GET {want} (module)" else "GET {want} (module, failed)")
         t1 := time.now_ms()
-        more = live.module(mut d, want, src else "", src != none, 1000.0)
+        more = live.module(mut d, want, src else "", src != none, self.late_budget())
         spent(perf, "script.run", t1)
         self.work += 1
     elif pick >= 0 and self.arrived.contains(self.asks[pick].id)
@@ -2373,7 +2382,7 @@ fn Serving.turn(
         reply := reply_walked(w, ask, at, mut cj, perf)
         tally(perf, "replies", 1)
         t1 := time.now_ms()
-        more = live.reply(mut d, ask.id, reply, 1000.0)
+        more = live.reply(mut d, ask.id, reply, self.reply_budget())
         spent(perf, "script.run", t1)
         self.work += 1
     elif pick >= 0
@@ -2392,7 +2401,7 @@ fn Serving.turn(
         self.waited += time.now_ms() - t0
         tally(perf, "replies", 1)
         t1 := time.now_ms()
-        more = live.reply(mut d, ask.id, reply, 1000.0)
+        more = live.reply(mut d, ask.id, reply, self.reply_budget())
         spent(perf, "script.run", t1)
         self.work += 1
     elif self.ops.len() > 0
@@ -2411,6 +2420,14 @@ fn Serving.turn(
         ## What the page's Web Workers sent since the last time.
         self.worked = true
         more = live.workers_poll(mut d, 1000.0)
+        self.work += 1
+    elif not self.timed and live.timers_waiting(SERVE_TIMERS_MS)
+        ## The timers the inserted scripts left waiting (`late_budget`), a
+        ## second of the page's clock, once per round of asking.
+        self.timed = true
+        t1 := time.now_ms()
+        more = live.run_timers(mut d, SERVE_TIMERS_MS)
+        spent(perf, "script.run", t1)
         self.work += 1
     elif self.flying > 0
         ## Nothing to do but wait for the replies still on their way: a
@@ -2448,6 +2465,21 @@ fn Serving.take(mut self, more jsdom.Outcome)
         or more.missing.len() > 0
         self.polled = false
         self.worked = false
+    if more.asks.len() > 0 or more.mods.len() > 0 or more.missing.len() > 0
+        self.timed = false
+
+## How far a script or module the page inserted runs the page's timers
+## after it: none past those due now while another inserted script or
+## module waits, since a browser runs each as it arrives and Chromium's
+## `load` event waits for them, not for the timers; the rest run in their
+## own turn (`SERVE_TIMERS_MS`).
+fn Serving.late_budget(self) float
+    0.0
+
+## How far a reply runs the page's timers after its callbacks: as
+## `late_budget` while inserted scripts or modules wait, else a second.
+fn Serving.reply_budget(self) float
+    if self.wanted.len() > 0 or self.mods.len() > 0 then 0.0 else SERVE_TIMERS_MS
 
 ## The asks' lanes (a browser's network stack for `fetch` and
 ## XMLHttpRequest): `WIRE_LANES` tasks, started by `main`, take requests
@@ -3692,9 +3724,20 @@ fn Browser.load_slice(mut self, mut live jsdom.Session)
     self.ld.out.absorb(more)
     if more.changes > 0
         self.ld.changed = true
+    ## Once the `load` event fired (`load_some` stops there): with scripts
+    ## or modules the page inserted still to come, they come before its
+    ## timers (`skip_load_timers`), as Chromium's `load` waits for them;
+    ## with none, the scripts are in, whatever its timers do next.
+    if live.scripts_ran()
+        if self.ld.out.missing.len() > 0 or self.ld.out.mods.len() > 0
+            live.skip_load_timers()
+        else
+            note_late(self.perf, "scripts.in.ms")
     ## Its IntersectionObserver reports are timers: the load runs them, or,
-    ## when it has none left, `idle` does.
-    if self.lay_for_scripts(mut live, false) and not live.loading()
+    ## when it has none left, `idle` does, unless inserted scripts wait
+    ## (serving runs the timers after them).
+    waits := self.ld.out.missing.len() > 0 or self.ld.out.mods.len() > 0
+    if self.lay_for_scripts(mut live, false) and not live.loading() and not waits
         self.ld.out.absorb(live.idle(mut self.ld.d, 100.0))
 
 ## A slice of `serve_step`.
@@ -9851,6 +9894,14 @@ fn flat(s gfx.Scene) List[str]
     assert_eq(b.net_log.len(), 2)
     assert(b.net_log[1].ends_with("no-such-script.js (script, failed)"))
 
+@test fn an_inserted_script_runs_before_the_load_timers_it_beats()
+    ## The script a page inserts comes back before its 300 ms timer is due,
+    ## as in a browser: the load's timers wait for it instead of running a
+    ## second of virtual time first. (Chromium also holds `load` for the
+    ## inserted script, "late load timer"; Garlic fires it first.)
+    b := Browser.new("{testdata()}/late-order.html", 80, 12)
+    assert(b.pg.text().contains("late timer"))
+
 @test fn boxes_dump_names_each_element_by_its_tag_path()
     d := html.parse("<div></div><p>a</p><div><span>b</span><span>c</span></div>")
     spans := d.all("span")
@@ -11002,12 +11053,15 @@ fn echo_fetch_meta(req net.Request) net.Response
     assert(cj.set_cookie("https://www.a.co.uk/", "s=1; SameSite=Strict"))
     assert(cj.set_cookie("https://www.a.co.uk/", "l=2; Domain=a.co.uk"))
     assert(cj.set_cookie("https://cdn.b.com/x", "n=3; SameSite=None; Secure"))
+    assert(cj.set_cookie("https://cdn.b.com/x", "d=4; Domain=b.com"))
     froms := [
         "",
         "https://www.a.co.uk/p",
         "https://img.a.co.uk/",
         "https://b.com/",
         "http://www.a.co.uk/",
+        "https://x.cdn.b.com/",
+        "file:///p.html",
     ]
     tos := [
         "https://www.a.co.uk/q",
@@ -11015,6 +11069,7 @@ fn echo_fetch_meta(req net.Request) net.Response
         "https://cdn.b.com/x/y",
         "https://c.org/",
         "https://WWW.A.CO.UK/",
+        "file:///q.html",
     ]
     for from in froms
         for to in tos
