@@ -350,6 +350,51 @@ pub fn Vm.bc_construct_derived(
 pub fn Vm.bc_program(mut self, code ref BCode) Value ! Thrown
     self.bc_run(code, self.global_env, Undef, none, [])
 
+## `BC_CASETAB` at `pc`: the pc of the first case whose value is `===` the
+## discriminant, else the next op's; -1 when a test read a binding in its
+## TDZ (`lv_pending` holds the error).
+fn Vm.bc_casetab(mut self, base int, pc int) int
+    v := self.lv_regs[base + self.bc_ops[pc + 1]]
+    e := env_up(self.lv_env, self.bc_ops[pc + 2])
+    n := self.bc_ops[pc + 3]
+    t := e.vt else return self.bc_casetab_slow(v, e, pc + 4, n)
+    # A number against numbers, the common state-machine `switch`: compared
+    # in place, not through `strict_eq` per case.
+    x := num_of(v) else return self.bc_casetab_slow(v, e, pc + 4, n)
+    mut at := pc + 4
+    for _ in 0..n
+        a := self.bc_ops[at + 1]
+        if self.bc_ops[at] == 1
+            if y := num_of(self.bc_consts[self.lv_ks + a])
+                if x == y
+                    return self.lv_cs + self.bc_ops[at + 2]
+        else
+            if self.bc_ops[at + 3] >= 0 and not vt_ready_at(e.vt, a)
+                return self.bc_casetab_slow(v, e, at, n - (at - pc - 4) / 4)
+            if y := num_of(t.vals[a])
+                if x == y
+                    return self.lv_cs + self.bc_ops[at + 2]
+        at += 4
+    at
+
+## `bc_casetab` from entry `at` on, `n` entries left, through `strict_eq`.
+fn Vm.bc_casetab_slow(mut self, v Value, e ref Env, at0 int, n int) int
+    mut at := at0
+    for _ in 0..n
+        a := self.bc_ops[at + 1]
+        if self.bc_ops[at] == 1
+            if strict_eq(v, self.bc_consts[self.lv_ks + a])
+                return self.lv_cs + self.bc_ops[at + 2]
+        else
+            nm := self.bc_ops[at + 3]
+            if nm >= 0 and not vt_ready_at(e.vt, a)
+                self.lv_pending = self.reference_error("Cannot access '{self.bc_names[self.lv_ns + nm]}' before initialization")
+                return -1
+            if strict_eq(v, vt_value_at(e.vt, a))
+                return self.lv_cs + self.bc_ops[at + 2]
+        at += 4
+    at
+
 ## Walk `n` scopes out.
 fn env_up(env ref Env, n int) ref Env
     mut e := env
@@ -2299,6 +2344,11 @@ fn Vm.bc_loop(mut self, base0 int, ffloor int, hfloor int, pc0 int) Value ! Thro
                     Undef | Null | Bool | Num | Str | Big | Sym => _ := 0
                 pc += 2
                 continue
+            # CASETAB v depth n [kind a target name]*n
+            112 =>
+                pc = self.bc_casetab(base, pc)
+                if pc < 0
+                    throwing = true
             _ =>
                 self.lv_pending = self.syntax_error("bad bytecode {op}")
                 throwing = true

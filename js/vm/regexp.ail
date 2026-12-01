@@ -134,9 +134,6 @@ fn Vm.compile_matcher(mut self, src str, fl str) ref Matcher ! Thrown
             bt_try: false,
             bt_over: 0,
             memo: none,
-            bt_text: "",
-            bt_units: [],
-            bt_ready: false,
             shared: self.rx.units,
         )
     bp := bt_compile(src, fl)
@@ -152,9 +149,6 @@ fn Vm.compile_matcher(mut self, src str, fl str) ref Matcher ! Thrown
             and not src.contains("\\u\{"),
         bt_over: 0,
         memo: none,
-        bt_text: "",
-        bt_units: [],
-        bt_ready: false,
         shared: self.rx.units,
     )
 
@@ -175,11 +169,10 @@ pub struct Matcher
     ## The string searched last, measured (`subject`): an `exec` loop
     ## over one string measures it once.
     memo Subject?
-    ## The backtracker's last subject in code units: an `exec` or `replace`
-    ## loop over one long text (highlight.js) converts it once, not per match.
-    bt_text str
-    bt_units List[int]
-    bt_ready bool
+    ## The backtracker's subject in code units, shared by every pattern:
+    ## an `exec` or `replace` loop over one long text (highlight.js), or
+    ## many patterns over one string, convert it once. Searches read it in
+    ## place (`bt_subject`); a copy per pattern cost a list copy per search.
     shared ref UnitsMemo
 
 struct RegexParts
@@ -216,29 +209,33 @@ BT_TRY_MISSES := 4
 
 ## The first match at or after code unit `from`.
 fn find_from(m ref Matcher, s str, from int) Found?
+    find_in(m, memo_subject(m, s), from)
+
+## `subject(s)`, kept with `m` for the next call on the same text: a script
+## that runs `exec` in a loop over a long text that is not ASCII (MDN's
+## Fluent messages, 14,700 calls) counted its code units on every call.
+fn memo_subject(m ref Matcher, s str) Subject
     if is_ascii_text(s)
-        return find_in(m, Subject(s: s, bmp: true, n: s.len(), us: []), from)
+        return Subject(s: s, bmp: true, n: s.len(), us: [])
     if memo := m.memo
         if memo.s == s
-            return find_in(m, memo, from)
+            return memo
     sub := subject(s)
     m.memo = sub
-    find_in(m, sub, from)
+    sub
 
 fn find_in(m ref Matcher, sub Subject, from int) Found?
     if from > sub.n
         return none
     if m.use_bt
-        if not m.bt_ready or m.bt_text != sub.s
-            bt_subject(m, sub)
-        c2 := bt_find_units(m.bt, m.bt_units, from) else return none
+        bt_subject(m.shared, sub)
+        c2 := bt_find_units(m.bt, m.shared.us, from) else return none
         return Found(start: c2.start, end: c2.end, groups: c2.groups, named: c2.named)
     # Case folding beyond ASCII differs between the engines: ASCII text only then.
     if m.bt_try and (not m.bt.icase or (sub.bmp and sub.s.len() == sub.n))
-        if not m.bt_ready or m.bt_text != sub.s
-            bt_subject(m, sub)
+        bt_subject(m.shared, sub)
         mut st := BtState(steps: 0, limit: 2000 + 4 * (sub.n - from), over: false)
-        got := bt_search(m.bt, m.bt_units, from, mut st)
+        got := bt_search(m.bt, m.shared.us, from, mut st)
         if not st.over
             c3 := got else return none
             return Found(start: c3.start, end: c3.end, groups: c3.groups, named: c3.named)
@@ -254,21 +251,14 @@ fn find_in(m ref Matcher, sub Subject, from int) Found?
     len := unit_len(tail.slice(c.start, c.end))
     Found(start: from + before, end: from + before + len, groups: groups, named: c.named)
 
-## Make `sub` the backtracker's subject, in code units: the ones the last
-## pattern made when it searched the same string.
-fn bt_subject(m ref Matcher, sub Subject)
-    sh := m.shared
-    if not sub.bmp
-        m.bt_units = sub.us
-    elif sh.ready and sh.text == sub.s
-        m.bt_units = sh.us
-    else
-        m.bt_units = units(sub.s)
-        sh.text = sub.s
-        sh.us = m.bt_units
-        sh.ready = true
-    m.bt_text = sub.s
-    m.bt_ready = true
+## Make `sub` the backtracker's subject in `sh`, in code units, unless the
+## last search, by any pattern, was of the same string.
+fn bt_subject(sh ref UnitsMemo, sub Subject)
+    if sh.ready and sh.text == sub.s
+        return
+    sh.us = if sub.bmp then units(sub.s) else sub.us
+    sh.text = sub.s
+    sh.ready = true
 
 ## Code units `a` to `b` of `s` as a string.
 fn unit_slice(sub Subject, a int, b int) str
@@ -282,9 +272,6 @@ fn Vm.has_indices(self, o ref JsObject) bool
 
 ## The match array `exec` returns (§22.2.7.2 RegExpBuiltinExec); with
 ## `indices` (the `d` flag) its `indices` too.
-fn Vm.match_array(mut self, f Found, s str, indices bool) Value
-    self.match_array_in(f, subject(s), indices)
-
 fn Vm.match_array_in(mut self, f Found, sub Subject, indices bool) Value
     s := sub.s
     mut items := [Value.Str(unit_slice(sub, f.start, f.end))]
@@ -371,7 +358,8 @@ fn Vm.regexp_method(mut self, m str, this_val Value, args List[Value]) Value ! T
             f := self.exec_found(this_val, s)? else return Null
             ro := obj_of(this_val) else return Null
             d := self.has_indices(ro)
-            self.match_array(f, s, d)
+            p := self.regexp_parts(this_val)?
+            self.match_array_in(f, memo_subject(p.re, s), d)
         "toString" =>
             o := obj_of(this_val) else return Value.Str("/(?:)/")
             Value.Str("/{plain_string(o, "source") else ""}/{plain_string(o, "flags") else ""}")
@@ -381,7 +369,7 @@ fn Vm.regexp_method(mut self, m str, this_val Value, args List[Value]) Value ! T
 fn all_matches(re ref Matcher, s str) List[Found]
     mut out := List[Found]()
     mut from := 0
-    sub := subject(s)
+    sub := memo_subject(re, s)
     while from <= sub.n
         f := find_in(re, sub, from) else break
         out.push(f)
@@ -405,16 +393,16 @@ fn Vm.regexp_string_method(mut self, m str, s str, pattern Value) Value ! Thrown
                 set_own(p.o, "lastIndex", Num(0.0))?
                 if found.len() == 0
                     return Null
-                sub := subject(s)
+                sub := memo_subject(p.re, s)
                 return array(move [Value.Str(unit_slice(sub, f.start, f.end)) for f in found])
             f := find_from(p.re, s, 0) else return Null
             d := self.has_indices(p.o)
-            self.match_array(f, s, d)
+            self.match_array_in(f, memo_subject(p.re, s), d)
         _ =>
             if not p.global
                 return type_error("String.prototype.matchAll called with a non-global RegExp argument")
             d := self.has_indices(p.o)
-            sub := subject(s)
+            sub := memo_subject(p.re, s)
             array(move [self.match_array_in(f, sub, d) for f in all_matches(p.re, s)])
 
 fn Vm.regexp_split(mut self, rv Value, s str, limit int) Value ! Thrown
