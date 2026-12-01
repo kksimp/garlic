@@ -176,6 +176,12 @@ struct Browser
     ## `Browser.send_early_pictures`), by serial, and their addresses.
     pic_wait Map[int, List[str]] = {}
     pic_flying Set[str] = Set[str]()
+    ## The CSS pictures asked for from the cascade (`send_css_pictures`):
+    ## the page they are for, the window's `stamp` they were last looked
+    ## for at, and their addresses.
+    css_at str = ""
+    css_stamp int = -1
+    css_pics Set[str] = Set[str]()
     ## The bytes of pictures an early batch brought that are not decoded
     ## yet (`send_early_pictures`), by address.
     raws Map[str, bytes] = {}
@@ -4400,6 +4406,177 @@ fn Browser.send_early_pictures(mut self)
     self.send_picture_batch(urls, true, {})
     tally(self.perf, "pictures.early", urls.len())
 
+## Asks early (`send_picture_batch`, bytes only) for the pictures the
+## page's style rules name in `background`, `mask`, `list-style` and
+## `content` for elements in the document, at each new state of it
+## (`stamp`), as Chromium fetches a CSS picture when it styles an element,
+## wherever on the page that is, not when it lays the element out. Garlic
+## found them from its layouts: MDN's footer icons and `external-link.svg`
+## came at 840 ms, after the scripts, against Chromium's 300.
+fn Browser.send_css_pictures(mut self, sheet ref css.Sheet)
+    if not self.bg.on or not self.lazy_pics or not self.loading()
+        return
+    if self.css_at != self.ld.at
+        self.css_at = self.ld.at
+        self.css_pics = Set[str]()
+        self.css_stamp = -1
+    if self.css_stamp == self.stamp
+        return
+    self.css_stamp = self.stamp
+    t0 := time.now_ms()
+    urls := css_pictures(self.doc, sheet, self.url, self.css_pics)
+    spent(self.perf, "css.pictures", t0)
+    tally(self.perf, "css.picture.scans", 1)
+    mut fresh := List[str]()
+    for u in urls
+        self.css_pics.add(u)
+        if web_url(u) and not self.sizes.contains(u) and not self.pic_flying.contains(u)
+            fresh.push(u)
+    mut k := 0
+    while k < fresh.len()
+        self.send_picture_batch(fresh[k..(k + PICTURE_LIST).min(fresh.len())], true, {})
+        k += PICTURE_LIST
+    tally(self.perf, "pictures.css", fresh.len())
+
+## The CSS properties whose `url()` names a picture an element shows.
+CSS_PICTURE_PROPS := [
+    "background",
+    "background-image",
+    "mask",
+    "mask-image",
+    "-webkit-mask",
+    "-webkit-mask-image",
+    "list-style",
+    "list-style-image",
+    "content",
+]
+
+## The pictures (absolute addresses, against `base`) that the rules of
+## `sheet` in force (`css.select_size` filed them) name for some element of
+## `d` in the document, leaving out those in `known`. An element under
+## `<template>`, `<noscript>` or `hidden`, or out of the document, shows
+## none. `::before` and `::after` rules count for their element.
+fn css_pictures(d html.Doc, sheet ref css.Sheet, base str, known Set[str]) List[str]
+    mut filed := [false for _ in 0..sheet.rules.len()]
+    for at in 0..sheet.idx.len()
+        for k in sheet.idx[at].general
+            filed[k] = true
+        for key in sheet.idx[at].by_id.keys()
+            for k in sheet.idx[at].by_id[key]
+                filed[k] = true
+        for key in sheet.idx[at].by_class.keys()
+            for k in sheet.idx[at].by_class[key]
+                filed[k] = true
+        for key in sheet.idx[at].by_tag.keys()
+            for k in sheet.idx[at].by_tag[key]
+                filed[k] = true
+    ## The rules that name a picture not asked for yet, and those pictures;
+    ## and the rules that hide what they match (`display: none`).
+    mut rules := List[int]()
+    mut wants := List[List[str]]()
+    mut hides := List[css.Selector]()
+    for k in 0..sheet.rules.len()
+        if not filed[k]
+            continue
+        for dl in sheet.rules[k].decls
+            if dl.name == "display" and dl.value.trim().to_lower() == "none"
+                last := sheet.rules[k].selector.parts.len() - 1
+                if last >= 0 and sheet.rules[k].selector.parts[last].pseudos.len() == 0
+                    hides.push(selector_copy(sheet.rules[k].selector))
+        mut want := List[str]()
+        for dl in sheet.rules[k].decls
+            if not CSS_PICTURE_PROPS.contains(dl.name)
+                continue
+            raw := gfx.css_url(dl.value)
+            if raw == "" or raw.starts_with("data:")
+                continue
+            u := page.resolve(base, raw)
+            if not known.contains(u) and not want.contains(u)
+                want.push(u)
+        if want.len() > 0
+            rules.push(k)
+            wants.push(want)
+    mut out := List[str]()
+    if rules.len() == 0
+        return out
+    mut seen := Set[str]()
+    mut shown := Map[int, bool]()
+    mt := css.prepare(d)
+    for j in 0..rules.len()
+        r := sheet.rules[rules[j]]
+        if wants[j].all(|u| seen.contains(u))
+            continue
+        ## A `::before` or `::after` rule shows its picture on its element.
+        mut sel := selector_copy(r.selector)
+        last := sel.parts.len() - 1
+        if last < 0
+            continue
+        mut part := sel.parts[last]
+        part.pseudos = [p for p in part.pseudos if p != "::before" and p != "::after"]
+        sel.parts[last] = part
+        for id in 0..d.nodes.len()
+            if d.nodes[id].kind != html.Kind.Element
+                continue
+            if not css.matches_with(d, mt, id, sel)
+                continue
+            if r.scope >= 0 and not under(d, id, r.scope)
+                continue
+            if not shown_element(d, mt, id, hides, mut shown)
+                continue
+            for u in wants[j]
+                if seen.add(u)
+                    out.push(u)
+            break
+    out
+
+## A copy of `s`, which a rule shares with the sheet's copies.
+fn selector_copy(s css.Selector) css.Selector
+    s
+
+## Whether `id` is in the subtree of `root` (shadow roots included).
+fn under(d html.Doc, id int, root int) bool
+    mut n := id
+    while n >= 0
+        if n == root
+            return true
+        n = d.nodes[n].parent
+    false
+
+## Whether element `id` is in the document and rendered, as far as its
+## markup and the rules say: not under `<template>`, `<noscript>`,
+## `<head>`, `hidden`, an inline `display: none` or an element a rule of
+## `hides` matches (a rule that shows it again for the same element is not
+## weighed: Chromium fetches no picture for an element it does not render).
+## `memo` keeps the answer per element.
+fn shown_element(
+    d html.Doc,
+    mt css.Matcher,
+    id int,
+    hides List[css.Selector],
+    mut memo Map[int, bool],
+) bool
+    if id == 0
+        return true
+    if id < 0
+        return false
+    if v := memo.get(id)
+        return v
+    t := d.nodes[id].tag
+    style := (d.attr(id, "style") else "").to_lower().replace(" ", "")
+    mut ok := t != "template" and t != "noscript" and t != "head" and d.attr(
+        id,
+        "hidden",
+    ) == none and not style.contains("display:none")
+    if ok
+        for h in hides
+            if css.matches_with(d, mt, id, h)
+                ok = false
+                break
+    if ok
+        ok = shown_element(d, mt, d.nodes[id].parent, hides, mut memo)
+    memo[id] = ok
+    ok
+
 ## Sends the pictures at `urls` to the background as one batch: `early`
 ## for their sizes and bytes only (`run_job`); else decoded, from the
 ## bytes an early batch kept (`raws`) or fetched.
@@ -6739,6 +6916,7 @@ fn Gui.refresh(mut self)
         self.partial = self.scene.cut
         ## The web faces this layout's text asked for are fetched now.
         self.b.ask_fonts()
+        self.b.send_css_pictures(self.page_sheet)
         if self.partial
             tally(self.b.perf, "layouts.cut", 1)
         spent(self.b.perf, "layout.pixels", t_pixels)
