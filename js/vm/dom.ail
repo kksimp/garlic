@@ -212,10 +212,19 @@ fn Vm.display_of(mut self, id int) str
     for pair in style_pairs(self.attr_of(id, "style") else "")
         if pair.name == "display"
             return pair.value.trim().to_lower()
+    # The sheets' answer, kept while the tree and the mutation log stand
+    # still: `computed` learns of changes only from the log, and asking it
+    # copies every computed property (`rect_of` asks for each box).
+    if display_gen != dom_gen or display_muts != mutations.len()
+        displays = {}
+        display_gen = dom_gen
+        display_muts = mutations.len()
+    if had := displays.get(id)
+        return had
     got := (self.computed_of(id).get("display") else "").trim().to_lower()
-    if got != ""
-        return got
-    if BLOCK_TAGS.contains(dom[id].tag) then "block" else ""
+    d := if got != "" then got elif BLOCK_TAGS.contains(dom[id].tag) then "block" else ""
+    displays[id] = d
+    d
 
 ## The elements the user-agent sheet makes blocks (HTML §15.3.3).
 BLOCK_TAGS := {
@@ -500,7 +509,7 @@ fn Vm.refresh_style(mut self, id int, text str)
     o := obj_of(v) else return
     o.props = no_props()
     for pair in style_pairs(text)
-        o.props.set(style_key(pair.name), data(Str(pair.value)))
+        o.props.set(self.style_key(pair.name), data(Str(pair.value)))
 
 pub fn Vm.remove_attr(mut self, id int, name str)
     for i in 0..dom[id].attrs.len()
@@ -1985,7 +1994,7 @@ fn Vm.dom_get(mut self, p str, this_val Value) Value ! Thrown
             o.prim = Num(id.to_float())
             style_objs[id] = Obj(o)
             for pair in style_pairs(self.attr_of(id, "style") else "")
-                o.props.set(style_key(pair.name), data(Str(pair.value)))
+                o.props.set(self.style_key(pair.name), data(Str(pair.value)))
             Value.Obj(o)
         "attributes" => self.attribute_map(id)
         "defaultValue" =>
@@ -2625,8 +2634,17 @@ COMPUTED_INITIAL := [
     ["animation-duration", "0s"],
 ]
 
-fn style_key(name str) str
-    if name.starts_with("--") then name else css_to_camel(name)
+## A style declaration's property name as a style object's key
+## (`backgroundColor`); custom properties keep theirs. Kept per name:
+## `getComputedStyle` asks for some seventy each call.
+fn Vm.style_key(mut self, name str) str
+    if name.starts_with("--")
+        return name
+    if k := self.camel_keys.get(name)
+        return k
+    k := css_to_camel(name)
+    self.camel_keys[name] = k
+    k
 
 ## The declarations of a style object as `name: value;` text.
 fn Vm.style_text(self, o ref JsObject) str
@@ -2638,16 +2656,17 @@ fn Vm.style_text(self, o ref JsObject) str
     parts.join(" ")
 
 fn css_to_camel(name str) str
+    if not name.contains("-")
+        return name
+    parts := name.split("-")
     mut out := List[str]()
-    mut up := false
-    for c in name.chars()
-        if c == '-'
-            up = true
-        elif up
-            out.push("{c.to_upper()}")
-            up = false
+    for i in 0..parts.len()
+        part := parts[i]
+        if i == 0 or part.byte_len() == 0
+            out.push(part)
         else
-            out.push("{c}")
+            out.push(part.slice(0, 1).to_upper())
+            out.push(part.slice(1, part.len()))
     out.join("")
 
 fn camel_to_css(name str) str
@@ -2664,7 +2683,7 @@ pub fn Vm.style_write(mut self, o ref JsObject, key str, v Value) ! Thrown
     if key == "cssText"
         o.props = no_props()
         for pair in style_pairs(if is_nullish(v) then "" else to_string(v)?)
-            o.props.set(style_key(pair.name), data(Str(pair.value)))
+            o.props.set(self.style_key(pair.name), data(Str(pair.value)))
     else
         text := if is_nullish(v) then "" else to_string(v)?
         ## A value that does not parse leaves the declaration as it was
@@ -2727,7 +2746,7 @@ fn Vm.sync_style(mut self, o ref JsObject, id int)
 
 fn Vm.style_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     o := obj_of(this_val) else return Undef
-    key := style_key(to_string(arg_at(args, 0))?)
+    key := self.style_key(to_string(arg_at(args, 0))?)
     match m
         "setProperty" => self.style_write(o, key, arg_at(args, 1))?
         "removeProperty" =>
@@ -3656,9 +3675,9 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
             ## style as the script left it.
             got := self.computed_of(id)
             for k in got.keys()
-                o.props.set(style_key(k), data(Str(got[k])))
+                o.props.set(self.style_key(k), data(Str(got[k])))
             for pair in style_pairs(self.attr_of(id, "style") else "")
-                o.props.set(style_key(pair.name), data(Str(pair.value)))
+                o.props.set(self.style_key(pair.name), data(Str(pair.value)))
             ## Custom properties are asked for by name (`style_method`).
             o.props.set(COMPUTED_OF, hidden(Num(id.to_float())))
             if o.props.get("display") == none
@@ -3672,7 +3691,7 @@ fn Vm.window_method(mut self, m str, args List[Value]) Value ! Thrown
             ## Cascade 4 §7.1), which a script parses: apple's gallery reads
             ## `parseFloat(opacity)`.
             for pair in COMPUTED_INITIAL
-                key := style_key(pair[0])
+                key := self.style_key(pair[0])
                 if o.props.get(key) == none
                     o.props.set(key, data(Str(pair[1])))
             Value.Obj(o)

@@ -204,6 +204,9 @@ BC_SUPERCALL := 107
 BC_SUPERCALLSPREAD := 108
 ## SUPERGET d k: `super[k]` (§13.3.7.1), k a key string, `this` the receiver.
 BC_SUPERGET := 109
+## d ic x: the strings array of tagged template `exprs[x]` (§13.2.8.4
+## GetTemplateObject), made once per site and kept in cache `ic`.
+BC_TEMPLATEOBJ := 110
 
 ## Binding kinds.
 K_VAR := 0
@@ -902,7 +905,8 @@ fn expr_native(e syntax.Expr) bool
             true
         Chain(inner, _) => chain_ok(inner)
         Yield | Await => true
-        ClassExpr | Spread | Super | NewTarget | PrivName | Import | Tagged => false
+        Tagged(tag, _, _, _) => not super_member(tag) and not chain_tag(tag)
+        ClassExpr | Spread | Super | NewTarget | PrivName | Import => false
         Object(props, _) =>
             for p in props
                 match p
@@ -1727,7 +1731,11 @@ fn Gen.expr(mut self, e syntax.Expr, d int) ! Refused
             self.emit2(BC_AWAIT, d, t)
             self.top = mark
         Yield(arg, delegate, _) => self.yield_expr(arg, delegate, d)?
-        ClassExpr | Spread | Super | NewTarget | PrivName | Import | Tagged => self.fallback(e, d)
+        Tagged(tag, _, parts, _) =>
+            if super_member(tag) or chain_tag(tag)
+                return self.fallback(e, d)
+            self.tagged(e, tag, parts, d)?
+        ClassExpr | Spread | Super | NewTarget | PrivName | Import => self.fallback(e, d)
 
 ## `yield` (§15.5.5) into `d`; `yield*` steps the inner iterator, each of
 ## its values a `yield` of this generator.
@@ -2257,6 +2265,43 @@ fn Gen.call(mut self, callee syntax.Expr, args List[syntax.Expr], d int) ! Refus
     self.top = f + 2
     self.call_args(BC_CALL, BC_CALLSPREAD, args, f, d, expr_text_of(callee))?
     self.top = mark
+
+## Tagged template `e` (§13.3.11): `tag` called as `Gen.call` calls, with
+## the site's strings array and then each of `parts`.
+fn Gen.tagged(mut self, e syntax.Expr, tag syntax.Expr, parts List[syntax.Expr], d int) ! Refused
+    mark := self.top
+    f := self.temps(2)
+    if c := member_parts(tag)
+        self.expr(c.object, f + 1)?
+        self.top = f + 2
+        if c.computed
+            k := self.operand(c.prop)?
+            self.emit3(BC_GETELEM, f, f + 1, k)
+        elif c.key == "length"
+            self.emit2(BC_GETLEN, f, f + 1)
+        else
+            self.emit4(BC_GETPROP, f, f + 1, self.name(c.key), self.ic())
+    else
+        self.expr(tag, f)?
+        self.emit1(BC_LOADUNDEF, f + 1)
+    self.top = f + 2
+    base := self.temps(parts.len() + 1)
+    self.exprs.push(e)
+    self.emit3(BC_TEMPLATEOBJ, base, self.ic(), self.exprs.len() - 1)
+    for i in 0..parts.len()
+        m := self.top
+        self.expr(parts[i], base + 1 + i)?
+        self.top = m
+    self.emit4(BC_CALL, d, f, parts.len() + 1, self.name(expr_text_of(tag)))
+    self.top = mark
+
+## Whether a tag is an optional chain (`a?.b\`x\``, a SyntaxError the tree
+## walker reports).
+fn chain_tag(tag syntax.Expr) bool
+    match tag
+        Chain => true
+        Paren(inner, _) => chain_tag(inner)
+        Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | PrivName | Yield | Await => false
 
 ## The arguments from f+2 on, then the call instruction.
 fn Gen.call_args(
