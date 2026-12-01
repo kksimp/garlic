@@ -192,6 +192,11 @@ struct Browser
     ## 1 while the load waits for a script of its batch (`PartSink`): the
     ## next one to come wakes the window. Copies share it.
     wake Gate
+    ## How many of the batch's scripts lanes parse now (`PartSink.busy`):
+    ## the engine starts early only while none is parsed, since a script
+    ## run beside a parse stops it at each collection (mem.gc.2), and
+    ## YouTube's 2 MB script, parsed last, is the load's longest path.
+    busy Gate
     ## Whether the text cells wait to be laid out (`ready_cells`).
     cells_stale bool = false
 
@@ -669,6 +674,8 @@ struct PartSink
     ## does a part post an event; every event redraws the window, and
     ## GitHub's 64 parts each posting one cost its first frame.
     wake Gate?
+    ## How many of the batch's scripts lanes parse now (`Browser.busy`).
+    busy Gate?
 
 ## Hands `got`, what the batch's want `url` got, to the window.
 fn PartSink.give(self, url str, got Walked)
@@ -728,7 +735,7 @@ fn text_lane(
             )
             trace_net(w.method, w.url, got, t0)
             if gate_open(w.gate)
-                parsed_in_lane(w, got)
+                parse_counted(w, got, sink)
             else
                 later.push(i)
                 kept.push(got)
@@ -740,9 +747,23 @@ fn text_lane(
             if not later.contains(i)
                 k.give(w.url, got)
     for j in 0..later.len()
-        parsed_in_lane(wants[later[j]], kept[j])
+        parse_counted(wants[later[j]], kept[j], sink)
         if k := sink
             k.give(wants[later[j]].url, kept[j])
+
+## `sink`'s count of the scripts parsed now, if it keeps one.
+fn busy_of(sink PartSink?) Gate?
+    k := sink else return none
+    k.busy
+
+## `parsed_in_lane`, counted in `sink`'s `busy` while it parses.
+fn parse_counted(w Want, got Walked, sink PartSink?)
+    b := busy_of(sink)
+    if c := b
+        c.cell.add(1)
+    parsed_in_lane(w, got)
+    if c := b
+        c.cell.add(-1)
 
 ## Parses the script `w` asked for from what it got, `got`, into the
 ## process's parsed scripts (`vm.Preludes.script`), as Chromium parses a
@@ -812,6 +833,7 @@ struct BgJob
     raws Map[str, bytes] = {}
     ## Scripts: the window's wake-up for each script as it comes (`PartSink`).
     wake Gate? = none
+    busy Gate? = none
 
 ## What a background fetch got: per want for scripts, and for pictures
 ## their sizes and decoded bitmaps (`images.prefetch_list`).
@@ -1013,7 +1035,7 @@ fn script_job(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox) Fetched
             job.cj,
             nt,
             n.min(images.LANES),
-            PartSink(serial: job.serial, done, inbox, wake: job.wake),
+            PartSink(serial: job.serial, done, inbox, wake: job.wake, busy: job.busy),
         )
     Fetched(
         serial: job.serial,
@@ -3620,6 +3642,7 @@ fn Browser.empty(url str, width int, height int) Browser
         pixel_ms: 0,
         gate: Gate(cell: Atomic(1)),
         wake: Gate(cell: Atomic(0)),
+        busy: Gate(cell: Atomic(0)),
     )
     b
 
@@ -4066,6 +4089,7 @@ fn Browser.send_scripts(mut self)
         from: at,
         cj: self.cj,
         wake: self.wake,
+        busy: self.busy,
     ))
 
 ## Fetches the page's linked sheets (`sheet_links`) in lanes of their own
@@ -4249,7 +4273,7 @@ fn Browser.waiting(self) bool
     self.ld.stage == LOAD_SCRIPTS
         and self.ld.pre_sent
         and not self.ld.pre_got
-        and (self.ld.pre.len() == 0 or not gate_open(self.gate))
+        and (self.ld.pre.len() == 0 or not gate_open(self.gate) or self.busy.cell.load() != 0)
         and time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
 
 ## Takes this load's scripts from the background if they came; the rest
@@ -4490,6 +4514,7 @@ fn Browser.script_step(mut self)
         and not self.ld.pre_got
         and time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
         and gate_open(self.gate)
+        and self.busy.cell.load() == 0
     if self.ld.pre_sent and not self.ld.pre_got and not self.ld.early
         if time.now_ms() - self.ld.pre_since < PRE_WAIT_MS
             return
