@@ -2160,12 +2160,6 @@ struct Loading
     preload_serial int = 0
     ## The first pictures wait for the first frame (`Garlic.update`).
     early_due bool = false
-    ## The window's last layout during the load (`Browser.measure`): each
-    ## laid-out node's top, how many nodes the page had then, and how far
-    ## down a change still shows (`repaint_shows`).
-    lay_y Map[int, float] = {}
-    lay_nodes int = 0
-    lay_limit float = 0.0
     preload_wait Set[str] = Set[str]()
     preloaded Map[str, Walked] = {}
     ## `--pixels-dump`: the page's linked sheets the layouts during the load
@@ -3523,12 +3517,6 @@ fn Browser.measure(mut self, boxes List[gfx.Box], top float)
     elif self.ld.paint
         ## The window's load: its scripts measure the window's layout, and
         ## IntersectionObserver answers from it (`await_layout`).
-        mut ys := Map[int, float]()
-        for b in boxes
-            if not ys.contains(b.node)
-                ys[b.node] = b.y
-        self.ld.lay_y = ys
-        self.ld.lay_nodes = self.doc.nodes.len()
         mut live := self.ld.live else return
         live.measure(rows, top)
         self.ld.live = live
@@ -4122,7 +4110,6 @@ fn Browser.script_step(mut self)
         ## IntersectionObserver reports what the window shows, as
         ## Chromium's, not every target as intersecting.
         live.await_layout()
-        live.track_touched()
     if self.dump_w > 0.0
         live.await_layout()
         self.ld.run_sheet = linked
@@ -4429,9 +4416,6 @@ fn Browser.paint_progress(mut self)
         return
     self.ld.last_paint = now
     self.ld.changed = false
-    if not self.repaint_shows()
-        tally(self.perf, "repaints.skipped", 1)
-        return
     mut shown := self.ld.d
     hide_noscript(mut shown)
     if not env.args().contains("--noisy")
@@ -4445,58 +4429,6 @@ fn Browser.paint_progress(mut self)
     self.scroll_to(self.scroll)
     self.pics_due = true
     tally(self.perf, "repaints.during.load", 1)
-
-## Whether the scripts' changes since the last repaint show in the window,
-## as a browser paints only what changed in view: a change to a node laid
-## out near the window or above it (`lay_limit`), to a box-less node whose
-## parent is (it may have been shown), a new node put there (unless it is
-## never drawn: a script, a `hidden` one), or to a sheet. A change inside
-## a hidden subtree or far below the window waits for the next repaint
-## that shows, or the load's end (YouTube's feed below the first screen).
-fn Browser.repaint_shows(mut self) bool
-    mut live := self.ld.live else return true
-    got := live.take_touched()
-    self.ld.live = live
-    if got.1 or self.ld.lay_y.len() == 0
-        return true
-    d := self.ld.d
-    limit := self.ld.lay_limit
-    for n0 in got.0
-        mut n := n0
-        if n < 0 or n >= d.nodes.len()
-            continue
-        if n >= self.ld.lay_nodes
-            if never_drawn(d, n)
-                continue
-            while n >= self.ld.lay_nodes and n >= 0
-                n = d.nodes[n].parent
-            if n < 0
-                continue
-        if sheet_node(d, n) or sheet_node(d, d.nodes[n].parent)
-            return true
-        if y := self.ld.lay_y.get(n)
-            if y < limit
-                return true
-            continue
-        p := d.nodes[n].parent
-        if y := self.ld.lay_y.get(p)
-            if y < limit
-                return true
-    false
-
-## Whether node `n` of `d` is a sheet (`<style>` or `<link>`).
-fn sheet_node(d html.Doc, n int) bool
-    n >= 0 and n < d.nodes.len() and (d.nodes[n].tag == "style" or d.nodes[n].tag == "link")
-
-## Whether element `n` of `d` is never drawn, whatever its sheet says: a
-## script, a template, metadata, or one with the `hidden` attribute.
-fn never_drawn(d html.Doc, n int) bool
-    tag := d.nodes[n].tag
-    if NEVER_DRAWN.contains(tag)
-        return true
-    d.attr(n, "hidden") != none
-
-NEVER_DRAWN := ["script", "template", "meta", "title", "noscript", "base"]
 
 ## When the page's scripts stop for good: `deadline` moved on by the time
 ## spent fetching for them; 0 for never.
@@ -6098,7 +6030,6 @@ fn Gui.refresh(mut self)
             self.scene_url = self.b.url
     self.top = self.top.max(0.0).min((self.scene.height - self.area_h).max(0.0))
     self.b.measure(self.scene.boxes, self.top)
-    self.b.ld.lay_limit = self.top + self.area_h * (1.0 + NEAR_BELOW)
     self.b.viewport(
         self.area_w,
         self.area_h,
