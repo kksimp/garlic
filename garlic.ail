@@ -855,7 +855,7 @@ fn picture_lanes(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox)
     g.wait_all() else return
 
 ## A batch of web fonts (`job`, `kind` 2) fetched side by side and handed
-## to the window one face at a time as each comes (its own `Fetched` and
+## to the window as they come (the faces in by then in one `Fetched` and
 ## `fetched` event), as a browser swaps each face in when it has loaded
 ## (CSS Fonts 4 §4.9): a DuckDuckGo face its server held for 10 s kept the
 ## others back. They are read (`fonts.web_tables`, WOFF2's Brotli) here, one
@@ -871,28 +871,41 @@ fn font_lanes(job BgJob, done Mutex[List[Fetched]], inbox app.Inbox)
     g := TaskGroup()
     for _ in 0..n.min(images.LANES)
         g.add(spawn font_lane(job, queue, got))
-    for _ in 0..n
-        r := got.recv() else break
-        mut font_tables := Map[int, fonts.Tables]()
-        if r.f.ok
-            if t := fonts.web_tables(r.f.data)
-                font_tables[0] = t
-        one := Fetched(
+    mut left := n
+    while left > 0
+        ## The faces that come within `FONT_BURST_MS` of each other go
+        ## together: one layout for a burst of them, not one a face.
+        first := got.recv() else break
+        mut come := [first]
+        while come.len() < left
+            more := got.recv_for(FONT_BURST_MS) else break
+            come.push(more)
+        left -= come.len()
+        mut one := Fetched(
             serial: job.serial,
             kind: 2,
             walked: [],
-            urls: [job.urls[r.i]],
+            urls: [],
             sizes: {},
             bits: {},
             retries: 0,
-            fonts: [r.f],
-            font_tables,
+            fonts: [],
+            font_tables: {},
         )
+        for r in come
+            if r.f.ok
+                if t := fonts.web_tables(r.f.data)
+                    one.font_tables[one.urls.len()] = t
+            one.urls.push(job.urls[r.i])
+            one.fonts.push(r.f)
         cell := done
         with cell as mut v
             v.push(one)
         inbox.post(app.external("fetched", ""))
     g.wait_all() else return
+
+## How long `font_lanes` waits for the next face of a burst (ms).
+FONT_BURST_MS := 20
 
 ## A face `font_lane` fetched: its index in the batch and its bytes.
 struct FontGot
