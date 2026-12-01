@@ -108,8 +108,10 @@ way the editor's screen does (ADR 0181).
   load to the update after which its first frame goes out, window only),
   `requests`, `bytes` (as received, before decompression),
   `requests.failed`, `fetch.batches` (side-by-side batches),
-  `net.retries` (requests sent again after a reset; std.net reports
-  no connection or handshake counts, `AIL_NET_DEBUG=1` prints them),
+  `net.retries` (requests sent again after a reset), and at
+  `load.complete.ms` the process's `net.stats` (std.net.78):
+  `net.connections`, `net.reused`, `net.tls.full`, `net.tls.resumed`,
+  `net.http1`, `net.h2`,
   `cache.fresh`, `cache.revalidated`, `sheets`, `scripts`,
   `scripts.inserted`, `modules`, `replies`, `dom.nodes.parsed`,
   `dom.mutations`, `js.steps`, `js.stopped` (the step limit or the time
