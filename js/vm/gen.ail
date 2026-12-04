@@ -136,6 +136,9 @@ struct Compiler
     depth int
     ## In an async generator, `yield` awaits its value first (§27.6.3.8).
     async_gen bool
+    ## The jumps to the end of the optional chain being compiled, taken
+    ## when a `?.` finds null or undefined (`nullish_exit`).
+    chain_exits List[int]
 
 ## Compile a generator's or async function's body.
 pub fn compile_body(f syntax.Func) Code ! Thrown
@@ -149,6 +152,7 @@ pub fn compile_body(f syntax.Func) Code ! Thrown
         handlers: 0,
         depth: 0,
         async_gen: f.is_gen and f.is_async,
+        chain_exits: [],
     )
     if e := f.expr
         c.expr(e)?
@@ -628,9 +632,11 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
             self.emit(Unary(op), 0)
         Assign(op, target, value, _) => self.assign(op, target, value)?
         Call(callee, args, optional, _) =>
-            if optional or syntax.expr_kind(callee) == "Super"
+            if syntax.expr_kind(callee) == "Super"
                 return unsupported("This call")
             self.callee_and_this(callee)?
+            if optional
+                self.nullish_exit(2)
             self.arguments(args)?
             self.emit(Call(callee), -2)
         New(callee, args, _) =>
@@ -638,9 +644,11 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
             self.arguments(args)?
             self.emit(Construct(callee), -1)
         Member(object, prop, computed, optional, _) =>
-            if optional or syntax.expr_kind(object) == "Super"
+            if syntax.expr_kind(object) == "Super"
                 return unsupported("This member expression")
             self.expr(object)?
+            if optional
+                self.nullish_exit(1)
             if computed
                 self.expr(prop)?
                 self.emit(GetElem, -1)
@@ -657,7 +665,7 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
                         self.expr(x)?
                         self.emit(Append, -1)
                 else
-                    self.emit(Push(Undef), 1)
+                    self.emit(Push(hole()), 1)
                     self.emit(Append, -1)
         Object(props, _) =>
             self.emit(NewObject, 1)
@@ -669,7 +677,17 @@ fn Compiler.expr(mut self, e syntax.Expr) ! Thrown
             self.emit(Concat([q.cooked else "" for q in quasis]), 1 - exprs.len())
         Num | Str | Big | Regex | Bool | Null | Ident | This | Super | NewTarget | PrivName | Function | Arrow =>
             self.emit(Eval(e), 1)
-        Tagged | ClassExpr | Update | Spread | Chain | Import => return unsupported("This expression")
+        Chain(inner, _) =>
+            # An optional chain (§13.3.9): a `?.` that finds null or
+            # undefined ends the whole chain with undefined.
+            outer := self.chain_exits
+            self.chain_exits = []
+            self.expr(inner)?
+            end := self.here()
+            for j in self.chain_exits
+                self.patch(j, end)
+            self.chain_exits = outer
+        Tagged | ClassExpr | Update | Spread | Import => return unsupported("This expression")
 
 fn prop_name(prop syntax.Expr) str
     match prop
@@ -688,9 +706,11 @@ fn spread_arg(e syntax.Expr) syntax.Expr?
 fn Compiler.callee_and_this(mut self, callee syntax.Expr) ! Thrown
     match callee
         Member(object, prop, computed, optional, _) =>
-            if optional or syntax.expr_kind(object) == "Super"
+            if syntax.expr_kind(object) == "Super"
                 return unsupported("This call")
             self.expr(object)?
+            if optional
+                self.nullish_exit(1)
             self.emit(Dup, 1)
             if computed
                 self.expr(prop)?
@@ -701,6 +721,20 @@ fn Compiler.callee_and_this(mut self, callee syntax.Expr) ! Thrown
         Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
             self.emit(Push(Undef), 1)
             self.expr(callee)?
+
+## A `?.` link of an optional chain: when the value on top is null or
+## undefined, drop the `n` values of the chain so far and end the chain
+## with undefined; else go on with them.
+fn Compiler.nullish_exit(mut self, n int)
+    self.emit(Dup, 1)
+    go_on := self.jump("notnullish")
+    for _ in 0..n
+        self.emit(Pop, -1)
+    self.emit(Push(Undef), 1)
+    self.chain_exits.push(self.jump(""))
+    # The path that goes on still holds the `n` values.
+    self.depth += n - 1
+    self.patch(go_on, self.here())
 
 fn Compiler.arguments(mut self, args List[syntax.Expr]) ! Thrown
     self.emit(NewList, 1)
@@ -787,19 +821,19 @@ fn Vm.generator_setup(mut self)
     proto := object("Object", proto_of("Iterator"))
     protos["Generator"] = Obj(proto)
     methods(proto, "Generator.prototype", "next:1 return:1 throw:1")
-    proto.props[well_known("toStringTag")] = hidden(Str("Generator"))
+    proto.props.set(well_known("toStringTag"), hidden(Str("Generator")))
     # %AsyncIteratorPrototype% and %AsyncGeneratorPrototype% (§27.1.3, §27.6.1).
     async_iter := object("Object", proto_of("Object"))
-    async_iter.props[well_known("asyncIterator")] = hidden(native_fn(
+    async_iter.props.set(well_known("asyncIterator"), hidden(native_fn(
         "Iterator.prototype.self",
         "[Symbol.asyncIterator]",
         0,
-    ))
+    )))
     protos["AsyncIterator"] = Obj(async_iter)
     agen := object("Object", Obj(async_iter))
     protos["AsyncGenerator"] = Obj(agen)
     methods(agen, "AsyncGenerator.prototype", "next:1 return:1 throw:1")
-    agen.props[well_known("toStringTag")] = hidden(Str("AsyncGenerator"))
+    agen.props.set(well_known("toStringTag"), hidden(Str("AsyncGenerator")))
     from_sync := object("Object", Obj(async_iter))
     protos["AsyncFromSyncIterator"] = Obj(from_sync)
     methods(from_sync, "AsyncFromSync", "next:1 return:1")
@@ -818,6 +852,9 @@ pub struct Frame
     state str
     ## The promise an async function gives (none for a generator).
     promise Value
+    ## Compiled to bytecode: its registers and place (exec.ail `BcGen`);
+    ## `code` is then unused.
+    bc ref BcGen?
 
 struct Handler
     catch_pc int
@@ -843,17 +880,33 @@ fn go() Stop
 fn Vm.take_frame(mut self, id int) Frame?
     frames.remove(id)
 
-## The code of a generator or async function, compiled once per function
-## object.
+## The code of a generator or async function, compiled once per function:
+## kept on the function object, and by the function's source text and
+## place, so closures made again from the same code (an async arrow made in
+## a loop) share one compiled body.
 fn Vm.code_for(mut self, fobj ref JsObject, fun syntax.Func) int ! Thrown
     if p := fobj.props.get("{PRIVATE}code")
         if n := num_of(p.value)
             return n.to_int()
-    code := compile_body(fun) else err
-        return syntax_error(err.text.strip_prefix("SyntaxError: ") else err.text)
-    codes.push(code)
-    fobj.props["{PRIVATE}code"] = hidden(Num((codes.len() - 1).to_float()))
-    codes.len() - 1
+    # Strictness is part of the key: nested functions inherit it.
+    # A body with no source text (a module's top-level `await` body, from
+    # modules.ail) is not shared: its text and place say nothing of its code.
+    key := "{fun.strict}:{int(fun.pos)}:{fun.text.get()}"
+    mut index := -1
+    if fun.text.to > fun.text.from
+        index = self.code_keys.get(key) else -1
+    if index < 0
+        t0 := time.mono_ns()
+        code := compile_body(fun) else err
+            self.compile_ns += time.mono_ns() - t0
+            return syntax_error(err.text.strip_prefix("SyntaxError: ") else err.text)
+        self.compile_ns += time.mono_ns() - t0
+        self.codes.push(ref Code(ops: code.ops, targets: code.targets, ctxs: code.ctxs))
+        index = self.codes.len() - 1
+        if fun.text.to > fun.text.from
+            self.code_keys[key] = index
+    fobj.props.set("{PRIVATE}code", hidden(Num(index.to_float())))
+    index
 
 ## Call a generator or async function: bind its parameters now, and run
 ## its body in a frame (§10.2.11, §27.5.3.1, §27.7.5.1).
@@ -897,17 +950,19 @@ pub fn Vm.start_resumable(
 fn Vm.prepare_frame(
     mut self,
     fobj ref JsObject,
-    fun syntax.Func,
+    lazy_fun syntax.Func,
     env ref Env,
     args List[Value],
 ) Frame ! Thrown
-    env.args = args
+    fun := self.ready(lazy_fun)?
+    if not fun.is_arrow
+        env.args = args
     for i in 0..fun.params.len()
         v := if i < args.len() then args[i] else Undef
         bind_pattern(fun.params[i], v, env, "param")?
     if r := fun.rest
         tail := if fun.params.len() < args.len() then args[fun.params.len()..] else List[Value]()
-        bind_pattern(r, array(tail), env, "param")?
+        bind_pattern(r, array(move tail), env, "param")?
     if fun.expr == none
         hoist_vars(fun.body, env, true)
         declare_block(fun.body, env)?
@@ -922,6 +977,7 @@ fn Vm.prepare_frame(
         completions: [],
         state: "start",
         promise: Undef,
+        bc: none,
     )
 
 ## Run an async function until it awaits or ends.
@@ -990,13 +1046,32 @@ pub fn Vm.generator_native(mut self, m str, this_val Value, args List[Value]) Va
 
 fn Vm.iter_result(mut self, v Value, done bool) Value
     r := plain()
-    r.props["value"] = data(v)
-    r.props["done"] = data(Bool(done))
+    r.props.set("value", data(v))
+    r.props.set("done", data(Bool(done)))
     Obj(r)
 
 ## Run a frame from where it stopped until it suspends or ends. A throw out
 ## of the frame is the error.
 pub fn Vm.run_frame(mut self, mut f Frame, resume Completion) Stop ! Thrown
+    if g := f.bc
+        return self.bc_resume(mut f, g, resume)
+    if not self.trace
+        return self.run_tree_frame(mut f, resume)
+    # Traced: the body's frame, in its own script, as `run_traced`.
+    outer_url := self.cur_url
+    outer_stmt := self.cur_stmt
+    saved := self.call_depth
+    self.call_push("", f.env.func, outer_url, outer_stmt)
+    if fo := f.env.func
+        if u := str_of(fo.prim)
+            self.cur_url = u
+    r := self.run_tree_frame(mut f, resume) else err
+        self.end_traced(outer_url, outer_stmt, saved)
+        return err
+    self.end_traced(outer_url, outer_stmt, saved)
+    r
+
+fn Vm.run_tree_frame(mut self, mut f Frame, resume Completion) Stop ! Thrown
     if f.state == "start"
         f.state = "running"
         if resume.kind != "normal"
@@ -1014,7 +1089,8 @@ pub fn Vm.run_frame(mut self, mut f Frame, resume Completion) Stop ! Thrown
                 if c.kind == "throw"
                     return thrown(c.value)
                 return Stop(kind: "return", value: c.value)
-    code := codes[f.code]
+    # A shared reference: the compiled body is not copied per resume.
+    code := self.codes[f.code]
     while true
         stop := self.step(mut f, code) else err
             if err.limit
@@ -1037,7 +1113,7 @@ fn Vm.pop_value(mut self, mut f Frame) Value
 ## Leave code with completion `c`: run the `catch` or `finally` it meets,
 ## or give it back when it leaves the frame (none: code goes on).
 fn Vm.unwind(mut self, mut f Frame, c Completion) Completion?
-    code := codes[f.code]
+    code := self.codes[f.code]
     while f.handlers.len() > 0
         if c.kind == "jump" and f.handlers.len() <= code.targets[c.target].handlers
             break
@@ -1065,7 +1141,7 @@ fn Vm.restore(mut self, mut f Frame, scopes int, depth int)
         f.stack.pop()
 
 ## Where a `break` or `continue` out of an `Exec` goes.
-fn find_target(code Code, ctx int, kind str, label str) int?
+fn find_target(code ref Code, ctx int, kind str, label str) int?
     ids := code.ctxs[ctx]
     mut i := ids.len() - 1
     while i >= 0
@@ -1077,7 +1153,7 @@ fn find_target(code Code, ctx int, kind str, label str) int?
     none
 
 ## Run one instruction; a `Stop` when the frame suspends or returns.
-fn Vm.step(mut self, mut f Frame, code Code) Stop ! Thrown
+fn Vm.step(mut self, mut f Frame, code ref Code) Stop ! Thrown
     tick()?
     ins := code.ops[f.pc]
     f.pc += 1
@@ -1144,8 +1220,8 @@ fn Vm.step(mut self, mut f Frame, code Code) Stop ! Thrown
         Unary(op) =>
             v := self.pop_value(mut f)
             r := match op
-                "typeof" => Value.Str(type_of(v))
-                "!" => Value.Bool(not truthy(v))
+                "typeof" => self.type_of_value(v)
+                "!" => self.vbool(not truthy(v))
                 "-" => Value.Num(-to_number(v)?)
                 "+" => Value.Num(to_number(v)?)
                 "~" => Value.Num(to_int32(to_number(v)?).bit_not().to_float())
@@ -1171,10 +1247,12 @@ fn Vm.step(mut self, mut f Frame, code Code) Stop ! Thrown
             f.stack.push(v)
         AssignPat(p) => bind_pattern(p, f.stack[f.stack.len() - 1], f.env, "assign")?
         BindPat(p, kind) => bind_pattern(p, self.pop_value(mut f), f.env, kind)?
-        NewList => f.stack.push(array([]))
+        NewList => f.stack.push(array(move []))
         Append =>
             v := self.pop_value(mut f)
             if o := obj_of(f.stack[f.stack.len() - 1])
+                if is_hole(v)
+                    set_holey(o, true)
                 o.elems.push(v)
         AppendSpread =>
             v := self.pop_value(mut f)
@@ -1253,7 +1331,7 @@ fn Vm.step(mut self, mut f Frame, code Code) Stop ! Thrown
             f.env = new_env(f.env, false)
             if p := param
                 for name in pattern_names(p)
-                    f.env.vars[name] = Binding(value: Undef, mutable: true, ready: true)
+                    env_set(f.env, name, Binding(value: Undef, mutable: true, ready: true))
                 bind_pattern(p, v, f.env, "let")?
         NormalCompletion => f.completions.push(Completion(kind: "normal", value: Undef, target: -1))
         EndFinally =>

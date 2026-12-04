@@ -1,0 +1,220 @@
+## WOFF 1.0 (W3C, 2012: zlib per table) and WOFF 2.0 (W3C, 2024: one Brotli
+## stream, known-tag table directory, transformed `glyf`, `loca` and
+## `hmtx`) to the sfnt tables metrics read: the transformed `glyf` and
+## `loca` are dropped here, and a transformed `hmtx` keeps its advances
+## (§5.4), which `Face` reads in place. `sfnt.ail` rebuilds the outlines
+## for the window's host.
+
+use std.compress
+
+## WOFF2's known table tags, by index (§4.1).
+KNOWN_TAGS := [
+    "cmap",
+    "head",
+    "hhea",
+    "hmtx",
+    "maxp",
+    "name",
+    "OS/2",
+    "post",
+    "cvt ",
+    "fpgm",
+    "glyf",
+    "loca",
+    "prep",
+    "CFF ",
+    "VORG",
+    "EBDT",
+    "EBLC",
+    "gasp",
+    "hdmx",
+    "kern",
+    "LTSH",
+    "PCLT",
+    "VDMX",
+    "vhea",
+    "vmtx",
+    "BASE",
+    "GDEF",
+    "GPOS",
+    "GSUB",
+    "EBSC",
+    "JSTF",
+    "MATH",
+    "CBDT",
+    "CBLC",
+    "COLR",
+    "CPAL",
+    "SVG ",
+    "sbix",
+    "acnt",
+    "avar",
+    "bdat",
+    "bloc",
+    "bsln",
+    "cvar",
+    "fdsc",
+    "feat",
+    "fmtx",
+    "fvar",
+    "gvar",
+    "hsty",
+    "just",
+    "lcar",
+    "mort",
+    "morx",
+    "opbd",
+    "prop",
+    "trak",
+    "Zapf",
+    "Silf",
+    "Glat",
+    "Gloc",
+    "Feat",
+    "Sill",
+]
+
+## Adds the web font in `data` (a plain sfnt, WOFF or WOFF2) as family
+## `web_family` with the weights `lo` to `hi` and style its `@font-face`
+## rule gives, named `name` (`web:ID`) for the host. Its face's index, or
+## -1 when the data is not a font Garlic reads.
+pub fn Book.add_web(mut self, data bytes, web_family str, name str, lo int, hi int, italic bool) int
+    t := web_tables(data) else return -1
+    self.add_web_tables(t, data, web_family, name, lo, hi, italic)
+
+## The tables of the web font in `data` (a plain sfnt, WOFF or WOFF2),
+## inflated, or none when it is not a font Garlic reads: the costly part of
+## `Book.add_web` (WOFF2's Brotli), which a background task can do.
+pub fn web_tables(data bytes) Tables?
+    sig := tag_at(data, 0)
+    if sig == "wOFF"
+        return woff1(data)
+    if sig == "wOF2"
+        return woff2(data)
+    sfnt_tables(data, font_starts(data)[0])
+
+## `Book.add_web` with the tables `web_tables` read from `data`.
+pub fn Book.add_web_tables(
+    mut self,
+    t Tables,
+    data bytes,
+    web_family str,
+    name str,
+    lo int,
+    hi int,
+    italic bool,
+) int
+    mut f := face_of(t, name) else return -1
+    if t.tabs.contains("hmtx\u{1}")
+        f.adv_at = 1
+        f.adv_step = 2
+    f.family = web_family.to_lower()
+    f.weight = lo
+    f.weight_hi = hi.max(lo)
+    f.italic = italic
+    k := self.faces.len()
+    self.faces.push(f)
+    self.web_raw[name] = data
+    self.web.push(f.family, k)
+    self.forget()
+    k
+
+## The face read from web font address `url` before (-1: it was not a
+## font), or none.
+pub fn Book.known(self, url str) int?
+    self.web_urls.get(url)
+
+pub fn Book.remember(mut self, url str, k int)
+    self.web_urls[url] = k
+
+## Forgets the last page's web fonts (their faces stay for `reuse`).
+pub fn Book.clear_web(mut self)
+    self.web = {}
+    self.forget()
+
+## Files face `k`, read for an earlier page, under family `web_family`
+## again.
+pub fn Book.reuse(mut self, k int, web_family str)
+    if k >= 0 and k < self.faces.len()
+        self.web.push(web_family.to_lower(), k)
+        self.forget()
+
+## The tables of a WOFF file, inflated.
+pub fn woff1(data bytes) Tables?
+    n := u16(data, 12)
+    mut tabs := Map[str, bytes]()
+    for i in 0..n.min(512)
+        r := 44 + i * 20
+        tag := tag_at(data, r)
+        at := u32(data, r + 4)
+        clen := u32(data, r + 8)
+        olen := u32(data, r + 12)
+        raw := cut(data, at, clen)
+        if clen < olen
+            tabs[tag] = compress.unzlib(raw) else return none
+        else
+            tabs[tag] = raw
+    Tables(tabs)
+
+## A UIntBase128 at `at`: (value, length), or none when malformed (§4.4).
+fn base128(d bytes, at int)(int, int)?
+    mut v := 0
+    for i in 0..5
+        b := byte_at(d, at + i)
+        if i == 0 and b == 0x80
+            return none
+        if v > 0x1ffffff
+            return none
+        v = v * 128 + b.bit_and(0x7f)
+        if b.bit_and(0x80) == 0
+            return (v, i + 1)
+    none
+
+## The tables of a WOFF2 file, decompressed; a transformed `hmtx` is filed
+## as `hmtx` with a `hmtx\u{1}` marker, a transformed `glyf` and `loca` not
+## at all. Collections are not read.
+pub fn woff2(data bytes) Tables?
+    n := u16(data, 12)
+    comp_len := u32(data, 20)
+    mut p := 48
+    mut tags := List[str]()
+    mut lens := List[int]()
+    mut transformed := List[bool]()
+    for _ in 0..n.min(512)
+        flags := byte_at(data, p)
+        p += 1
+        ix := flags.bit_and(63)
+        mut tag := ""
+        if ix == 63
+            tag = tag_at(data, p)
+            p += 4
+        elif ix < KNOWN_TAGS.len()
+            tag = KNOWN_TAGS[ix]
+        version := flags >> 6
+        orig := base128(data, p)?
+        p += orig.1
+        mut len := orig.0
+        xf := if tag == "glyf" or tag == "loca" then version == 0 else version != 0
+        if xf
+            tl := base128(data, p)?
+            p += tl.1
+            len = tl.0
+        tags.push(tag)
+        lens.push(len)
+        transformed.push(xf)
+    if tag_at(data, 4) == "ttcf"
+        return none
+    raw := compress.unbrotli(cut(data, p, comp_len)) else return none
+    mut tabs := Map[str, bytes]()
+    mut at := 0
+    for i in 0..tags.len()
+        piece := cut(raw, at, lens[i])
+        at += lens[i]
+        if tags[i] == "glyf" or tags[i] == "loca"
+            if transformed[i]
+                continue
+        if tags[i] == "hmtx" and transformed[i]
+            tabs["hmtx\u{1}"] = b""
+        if not tabs.contains(tags[i])
+            tabs[tags[i]] = piece
+    Tables(tabs)

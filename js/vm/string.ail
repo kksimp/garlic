@@ -1,6 +1,63 @@
 ## String.prototype (ECMA-262 §22.1.3) and Number.prototype (§21.1.3).
 ## Indexes count UTF-16 code units, as JavaScript does.
+use std.unicode
 use syntax
+
+## The UTF-16 units of the last few long non-ASCII strings that were
+## indexed, so that `s.charCodeAt(i)`, `s[i]` and `s.length` in a loop over
+## one cost O(1) each instead of a walk of `s` (which is UTF-8). Slot `k`
+## holds `texts[k]` and its `units[k]`; `next` is the slot to reuse.
+pub struct UnitCache
+    pub texts List[str]
+    pub units List[List[int]]
+    pub next int
+
+## Slots in `Vm.ucache`: a loop may index a few strings at once.
+UNIT_SLOTS := 4
+
+## Shorter strings (in bytes) are walked, not cached.
+UNIT_MIN := 64
+
+## The slot of `s` (non-ASCII, at least UNIT_MIN bytes) in `ucache`, filled
+## when it is missing. A hit compares the text, which is one pointer
+## comparison when it is the same string.
+fn Vm.unit_slot(mut self, s str) int
+    c := self.ucache
+    for k in 0..c.texts.len()
+        if c.texts[k] == s
+            return k
+    us := units(s)
+    if c.texts.len() < UNIT_SLOTS
+        c.texts.push(s)
+        c.units.push(us)
+        return c.texts.len() - 1
+    k := c.next
+    c.next = (k + 1) % UNIT_SLOTS
+    c.texts[k] = s
+    c.units[k] = us
+    k
+
+## The length of `s` in UTF-16 code units (`unit_len`), O(1) on ASCII text
+## and on a cached string.
+pub fn Vm.unit_count(mut self, s str) int
+    if is_ascii_text(s) or s.byte_len() < UNIT_MIN
+        return unit_len(s)
+    k := self.unit_slot(s)
+    self.ucache.units[k].len()
+
+## The UTF-16 code unit of `s` at `i`, or -1 outside it.
+pub fn Vm.unit_at(mut self, s str, i int) int
+    if i < 0
+        return -1
+    if is_ascii_text(s)
+        return if i < s.len() then ascii_unit(s, i) else -1
+    if s.byte_len() < UNIT_MIN
+        us := units(s)
+        return if i < us.len() then us[i] else -1
+    k := self.unit_slot(s)
+    if i < self.ucache.units[k].len()
+        return self.ucache.units[k][i]
+    -1
 
 ## `this` as a string (§22.1.3 RequireObjectCoercible, then ToString).
 fn Vm.this_string(mut self, v Value, m str) str ! Thrown
@@ -51,6 +108,27 @@ fn Vm.integer_arg(mut self, v Value, default int) int ! Thrown
 fn clamp(i int, lo int, hi int) int
     i.max(lo).min(hi)
 
+## charAt, charCodeAt, codePointAt and at on non-ASCII text, one code unit
+## at a time through `ucache`, with no copy of the string's units.
+fn Vm.unit_method(mut self, m str, s str, a0 Value) Value ! Thrown
+    k := self.integer_arg(a0, 0)?
+    i := if m == "at" and k < 0 then self.unit_count(s) + k else k
+    c := self.unit_at(s, i)
+    if c < 0
+        return match m
+            "charAt" => Value.Str("")
+            "charCodeAt" => Value.Num(nan())
+            _ => Value.Undef
+    match m
+        "charCodeAt" => Value.Num(c.to_float())
+        "codePointAt" =>
+            if c >= 0xD800 and c <= 0xDBFF
+                d := self.unit_at(s, i + 1)
+                if d >= 0xDC00 and d <= 0xDFFF
+                    return Value.Num((0x10000 + (c - 0xD800) * 0x400 + (d - 0xDC00)).to_float())
+            Value.Num(c.to_float())
+        _ => Value.Str(from_units([c]))
+
 fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     a0 := arg_at(args, 0)
     a1 := arg_at(args, 1)
@@ -62,6 +140,15 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
                 return o.prim
         return type_error("String.prototype.{m} requires that 'this' be a String")
     s := self.this_string(this_val, m)?
+    # ASCII text indexes by character, so these need no UTF-16 copy.
+    if ascii_method(m) and is_ascii_text(s)
+        return self.ascii_string_method(m, s, a0, a1)
+    if m == "split"
+        return self.split_string(s, a0, a1)
+    if m == "charAt" or m == "charCodeAt" or m == "codePointAt" or m == "at"
+        return self.unit_method(m, s, a0)
+    if (m == "replace" or m == "replaceAll") and is_regexp(a0)
+        return regexp_replace(a0, s, a1, m == "replaceAll")
     us := units(s)
     n := us.len()
     match m
@@ -107,7 +194,7 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
                 return type_error("First argument to String.prototype.includes must not be a regular expression")
             needle := units(to_string(a0)?)
             from := clamp(self.integer_arg(a1, 0)?, 0, n)
-            Value.Bool(find_units(us, needle, from) != none)
+            self.vbool(find_units(us, needle, from) != none)
         "startsWith" | "endsWith" =>
             if is_regexp(a0)
                 return type_error("First argument to String.prototype.{m} must not be a regular expression")
@@ -115,12 +202,12 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
             if m == "startsWith"
                 start := clamp(self.integer_arg(a1, 0)?, 0, n)
                 if start + needle.len() > n
-                    return Value.Bool(false)
-                return Value.Bool(us[start..start + needle.len()] == needle)
+                    return self.vbool(false)
+                return self.vbool(us[start..start + needle.len()] == needle)
             end := clamp(self.integer_arg(a1, n)?, 0, n)
             if needle.len() > end
-                return Value.Bool(false)
-            Value.Bool(us[end - needle.len()..end] == needle)
+                return self.vbool(false)
+            self.vbool(us[end - needle.len()..end] == needle)
         "slice" =>
             start := relative(a0, n, 0)?
             end := relative(a1, n, n)?
@@ -154,6 +241,8 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
             fill := if a1 == Undef then " " else to_string(a1)?
             if target <= n or fill == ""
                 return Value.Str(s)
+            if target > MAX_STRING
+                return range_error("Invalid string length")
             fu := units(fill)
             mut pad := List[int]()
             while pad.len() < target - n
@@ -164,37 +253,14 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
             k := to_number(a0)?
             if k < 0.0 or not is_finite(k)
                 return range_error("Invalid count value: {syntax.number_to_string(k)}")
+            if k * s.byte_len().to_float() > MAX_STRING.to_float()
+                return range_error("Invalid string length")
             Value.Str(s.repeat(trunc(k).to_int()))
         "concat" =>
             mut out := s
             for a in args
                 out = "{out}{to_string(a)?}"
             Value.Str(out)
-        "split" =>
-            limit := if a1 == Undef then 4294967295 else to_uint32(to_number(a1)?)
-            if is_regexp(a0)
-                return regexp_split(a0, s, limit)
-            if a0 == Undef
-                return array([Value.Str(s)])
-            sep := units(to_string(a0)?)
-            mut out := List[Value]()
-            if limit == 0
-                return array(out)
-            if sep.len() == 0
-                for u in us
-                    if out.len() >= limit
-                        break
-                    out.push(Str(from_units([u])))
-                return array(out)
-            mut start := 0
-            while true
-                i := find_units(us, sep, start) else break
-                out.push(Str(from_units(us[start..i])))
-                if out.len() >= limit
-                    return array(out)
-                start = i + sep.len()
-            out.push(Str(from_units(us[start..])))
-            array(out)
         "replace" | "replaceAll" =>
             if is_regexp(a0)
                 return regexp_replace(a0, s, a1, m == "replaceAll")
@@ -213,11 +279,12 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
                         )?,
                     )
                 else
-                    out.push(expand_replacement(
-                        to_string(a1)?,
+                    rep := to_string(a1)?
+                    out.push(if not rep.contains("$") then rep else expand_replacement(
+                        rep,
                         matched,
-                        from_units(us[0..i]),
-                        from_units(us[i + needle.len()..]),
+                        if rep.contains("$`") then from_units(us[0..i]) else "",
+                        if rep.contains("$'") then from_units(us[i + needle.len()..]) else "",
                         [],
                     ))
                 start = i + needle.len()
@@ -234,12 +301,131 @@ fn Vm.string_method(mut self, m str, this_val Value, args List[Value]) Value ! T
         "localeCompare" =>
             t := to_string(a0)?
             Value.Num(if s == t then 0.0 else (if utf16_less(s, t) then -1.0 else 1.0))
-        "normalize" => Value.Str(s)
+        "normalize" =>
+            # §22.1.3.15: the form defaults to NFC; another name is a RangeError.
+            form := if a0 == Undef then "NFC" else to_string(a0)?
+            match form
+                "NFC" => Value.Str(unicode.nfc(s))
+                "NFD" => Value.Str(unicode.nfd(s))
+                "NFKC" => Value.Str(unicode.nfkc(s))
+                "NFKD" => Value.Str(unicode.nfkd(s))
+                _ => return range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.")
         "match" | "matchAll" | "search" => regexp_string_method(m, s, a0)
         _ => return type_error("String.prototype.{m} is not supported yet")
 
+## The methods `ascii_string_method` answers.
+fn ascii_method(m str) bool
+    match m
+        "charAt" | "charCodeAt" | "codePointAt" | "at" | "slice" | "substring" | "substr" | "indexOf" | "includes" | "startsWith" | "endsWith" =>
+            true
+        _ => false
+
+## Those methods on ASCII text, where a UTF-16 index is a character index
+## and `slice` is O(1): the same results and argument order as
+## `string_method`, without the list of units.
+fn Vm.ascii_string_method(mut self, m str, s str, a0 Value, a1 Value) Value ! Thrown
+    n := s.len()
+    match m
+        "charAt" =>
+            i := self.integer_arg(a0, 0)?
+            if i < 0 or i >= n
+                return Value.Str("")
+            Value.Str(s.slice(i, i + 1))
+        "charCodeAt" =>
+            i := self.integer_arg(a0, 0)?
+            if i < 0 or i >= n
+                return Value.Num(nan())
+            Value.Num(ascii_unit(s, i).to_float())
+        "codePointAt" =>
+            i := self.integer_arg(a0, 0)?
+            if i < 0 or i >= n
+                return Value.Undef
+            Value.Num(ascii_unit(s, i).to_float())
+        "at" =>
+            k := self.integer_arg(a0, 0)?
+            i := if k < 0 then n + k else k
+            if i < 0 or i >= n
+                return Value.Undef
+            Value.Str(s.slice(i, i + 1))
+        "slice" =>
+            start := self.relative(a0, n, 0)?
+            end := self.relative(a1, n, n)?
+            if start >= end
+                return Value.Str("")
+            Value.Str(s.slice(start, end))
+        "substring" =>
+            a := clamp(self.integer_arg(a0, 0)?, 0, n)
+            b := clamp(self.integer_arg(a1, n)?, 0, n)
+            Value.Str(s.slice(a.min(b), a.max(b)))
+        "substr" =>
+            start := self.relative(a0, n, 0)?
+            len := clamp(self.integer_arg(a1, n)?, 0, n - start)
+            Value.Str(s.slice(start, start + len))
+        "indexOf" =>
+            needle := self.to_string(a0)?
+            from := clamp(self.integer_arg(a1, 0)?, 0, n)
+            Value.Num(ascii_find(s, needle, from).to_float())
+        "includes" =>
+            if is_regexp(a0)
+                return self.type_error("First argument to String.prototype.includes must not be a regular expression")
+            needle := self.to_string(a0)?
+            from := clamp(self.integer_arg(a1, 0)?, 0, n)
+            self.vbool(ascii_find(s, needle, from) >= 0)
+        "startsWith" | "endsWith" =>
+            if is_regexp(a0)
+                return self.type_error("First argument to String.prototype.{m} must not be a regular expression")
+            needle := self.to_string(a0)?
+            k := unit_len(needle)
+            if m == "startsWith"
+                start := clamp(self.integer_arg(a1, 0)?, 0, n)
+                if start + k > n
+                    return self.vbool(false)
+                return self.vbool(s.slice(start, start + k) == needle)
+            end := clamp(self.integer_arg(a1, n)?, 0, n)
+            if k > end
+                return self.vbool(false)
+            self.vbool(s.slice(end - k, end) == needle)
+        _ => return self.type_error("String.prototype.{m} is not supported yet")
+
+## Where `needle` first occurs in ASCII text `s` at or after `from` (at most
+## `s.len()`), or -1. A needle that is not ASCII is never found, as by units.
+fn ascii_find(s str, needle str, from int) int
+    if needle == ""
+        return from
+    if from == 0
+        return s.find(needle) else -1
+    i := s.slice(from, s.len()).find(needle) else return -1
+    from + i
+
+## String.prototype.split (§22.1.3.23).
+fn Vm.split_string(mut self, s str, a0 Value, a1 Value) Value ! Thrown
+    limit := if a1 == Undef then 4294967295 else to_uint32(self.to_number(a1)?)
+    if is_regexp(a0)
+        return self.regexp_split(a0, s, limit)
+    if a0 == Undef
+        return self.array(move [Value.Str(s)])
+    sep := self.to_string(a0)?
+    mut out := List[Value]()
+    if limit == 0
+        return self.array(move out)
+    if sep == ""
+        for u in units(s)
+            if out.len() >= limit
+                break
+            out.push(Str(from_units([u])))
+        return self.array(move out)
+    # A separator is whole characters, so splitting the text at it splits
+    # its UTF-16 units at the same places.
+    for piece in s.split(sep)
+        if out.len() >= limit
+            break
+        out.push(Str(piece))
+    self.array(move out)
+
 ## GetSubstitution (§22.1.3.19.1): `$&`, `` $` ``, `$'`, `$1`.., `$$`.
 pub fn expand_replacement(rep str, matched str, before str, after str, groups List[str?]) str
+    if not rep.contains("$")
+        return rep
     cs := rep.chars()
     mut out := List[str]()
     mut i := 0

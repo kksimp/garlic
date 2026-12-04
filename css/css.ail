@@ -1,16 +1,26 @@
-## css: Garlic's CSS parser, selector matching and cascade for text cells
+## css: Garlic's CSS parser, selector matching and cascade
 ## (docs/design/garlic-browser.md, "CSS on cells").
 ##
 ## Written from CSS Syntax Level 3 (tokenizing, simplified), Selectors
 ## Level 4 (type, universal, `#id`, `.class`, `[attr]` with operators,
-## structural pseudo-classes, `:not()`, the four combinators, `,` lists) and CSS Cascade Level 4
-## (specificity, order, `!important`, inline `style`). At-rules are skipped
-## with their blocks, except `@layer` (its rules count as unlayered) and `@media`, whose rules apply when its query
-## matches the window (Media Queries Level 4, simplified: `media_matches`).
+## structural pseudo-classes, `:not()`, `:is()`, `:where()`, the four
+## combinators, `,` lists), CSS Nesting 1 (`&`, nested rules and at-rules),
+## CSS Cascade Levels 4 and 5 (specificity, order, `!important`, inline
+## `style`, `@layer` order) and Conditional Rules 3 (`@supports`). Other
+## at-rules are skipped with their blocks; `@media` rules apply when the
+## query matches the window (Media Queries Level 4, simplified:
+## `media_matches_env`).
+##
+## Dynamic pseudo-classes (`:hover`, `:focus`, `:active`, `:visited`,
+## `:target` and kin) parse but never hold: Garlic has no pointer or focus
+## state in the cascade, so `:not(:focus)` holds on every element and a
+## selector that needs `:hover` is dropped at parse (it could never match).
 
 use html
+use fonts
 
-## One declaration: `name: value [!important]`, the name lowercase.
+## One declaration: `name: value [!important]`, the name lowercase. The
+## value is lowercase except inside quoted strings and `url(...)`.
 pub struct Decl
     pub name str
     pub value str
@@ -25,8 +35,24 @@ pub struct Neg
     pub attrs List[AttrTest]
     pub pseudos List[str]
 
-## A compound selector: a `Neg`'s tests plus the `:not(...)` ones, none
-## of which may hold.
+## `:is()`/`:where()` (`negate` false: one of `sels` must match the
+## element) or `:not()` with a list or complex selectors (`negate` true:
+## none may). `weight` is the specificity it adds: the largest of `sels`,
+## 0 for `:where()` (Selectors 4, 17). `:has()` (`leads` not empty): one
+## of `sels` must match an element that stands in relation `leads[k]`
+## (" ", ">", "+" or "~") to this one (Selectors 4, 4.5).
+pub struct Alts
+    pub negate bool
+    pub sels List[Selector]
+    pub weight int
+    pub leads List[str] = []
+    ## `:host-context()`: one of `sels` matches the element or one of its
+    ## shadow-including ancestors.
+    pub context bool = false
+
+## A compound selector: a `Neg`'s tests plus the simple `:not(...)` ones,
+## none of which may hold, and the `:is()`/`:where()`/`:not(list)` ones.
+## A pseudo-class that never holds is stored as the pseudo "never".
 pub struct Compound
     pub tag str
     pub ids List[str]
@@ -34,6 +60,13 @@ pub struct Compound
     pub attrs List[AttrTest]
     pub pseudos List[str]
     pub nots List[Neg]
+    pub alts List[Alts]
+    ## The ancestor-filter bits of its type, ids and classes (`key_lo`,
+    ## `key_hi`), set when a sheet files the rule (`add_needs`); an element
+    ## whose own bits (`Matcher.own_lo`) lack one cannot match. Zero tests
+    ## nothing.
+    pub lo int = 0
+    pub hi int = 0
 
 ## `[name]` (`op` empty) or `[name op value]` with `op` one of `=`, `~=`,
 ## `|=`, `^=`, `$=`, `*=`.
@@ -48,26 +81,85 @@ pub struct Selector
     pub parts List[Compound]
     pub comb List[str]
     pub specificity int
+    ## Whether a compound uses `:has()`: the element's style then depends
+    ## on its descendants and later siblings.
+    pub has bool = false
 
 ## A style rule; `order` is its position, for the cascade. `media` holds
 ## the media queries it sits in, one per line, all of which must match;
-## "" for none.
+## "" for none. `layer` indexes its sheet's `layers` (-1: unlayered).
 pub struct Rule
-    pub selector Selector
+    ## Shared, not copied, by the copies of a sheet (a window keeps several:
+    ## the page's, the cells', each size's): it does not change once parsed
+    ## but for the bits `add_needs` sets, the same in every copy. Copying it
+    ## was 0.8 G instructions of a GitHub load.
+    pub selector ref Selector
     pub decls List[Decl]
     pub order int
     pub media str
+    pub layer int
+    ## The shadow root whose `<style>` holds the rule (CSS Scoping 1 §3):
+    ## it applies only inside that shadow tree, and through `:host` to its
+    ## host. -1 for the document's rules.
+    pub scope int = -1
 
 ## A parsed style sheet: rules indexed by their rightmost compound's id,
 ## first class or type, so matching an element tries only likely rules.
+## `layers` names the cascade layers in their order (Cascade 5, 6.4):
+## a rule in a later layer wins over one in an earlier layer.
 pub struct Sheet
     pub rules List[Rule]
+    ## The rule lookup of each tree scope (`Rule.scope`): `idx[0]` is the
+    ## document's, and `scoped` gives a shadow root's place in `idx`. An
+    ## element looks only in the scopes whose rules can reach it, not in a
+    ## thousand components' (CSS Scoping 1 §3).
+    pub idx List[Index]
+    pub scoped Map[int, int]
+    pub layers List[str]
+    ## Two words per rule: the ancestor-filter bits its selector needs
+    ## (`need_bits`), so `cascade_with` drops it without walking up.
+    pub need List[int]
+    ## Whether `select_size` chose the rules for a dark system colour scheme
+    ## (`prefers-color-scheme: dark`); the layout reads it for `light-dark()`
+    ## and the canvas (CSS Color Adjust 1).
+    pub dark bool
+    ## Shadow root -> the shadow root whose rules it uses. Roots whose
+    ## `<style>` elements are the same (a component's every instance) share
+    ## one parse: the rules are kept once, scoped to the first such root,
+    ## and every other root maps to it here (`document_sheet`).
+    pub shares Map[int, int] = {}
+    ## The faces text is measured with (`fonts.Book`): shared by every copy
+    ## of the sheet; off unless the browser sets the system's.
+    pub book ref fonts.Book
+
+## One tree scope's rules, by their rightmost compound's id, first class
+## or type; `general` for the rest.
+pub struct Index
     pub by_id Map[str, List[int]]
     pub by_class Map[str, List[int]]
     pub by_tag Map[str, List[int]]
     pub general List[int]
 
-## The properties Garlic uses on text cells; the rest are dropped at parse.
+fn no_index() Index
+    Index(by_id: {}, by_class: {}, by_tag: {}, general: [])
+
+## Where the parser is: the media queries, layer and enclosing style
+## rule's selector list ("" at the top level) of the rules it reads.
+struct Nest
+    media str
+    layer int
+    layer_name str
+    parent str
+    start int
+
+## The window media queries are asked about: CSS pixels and colour scheme.
+struct Media
+    w int
+    h int
+    dark bool
+
+## The properties Garlic lays out or paints; the rest are dropped at parse
+## (custom properties `--x` are always kept).
 USED := {
     "display",
     "margin",
@@ -114,7 +206,7 @@ USED := {
     "font-size",
     "line-height",
     "text-align",
-    "text-decoration",
+    "text-decoration-line",
     "border",
     "border-top",
     "border-right",
@@ -146,21 +238,144 @@ USED := {
     "list-style-type",
     "font-family",
     "color-scheme",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "overflow-wrap",
+    "word-wrap",
+    "word-break",
+    "opacity",
+    "clip",
+    "clip-path",
+    "content-visibility",
+    "min-width",
+    "max-height",
+    "grid-column",
+    "grid-column-start",
+    "grid-column-end",
+    "grid-row",
+    "grid-row-start",
+    "grid-row-end",
+    "grid-template-rows",
+    "grid-auto-flow",
+    "grid-auto-columns",
+    "grid-auto-rows",
+    "row-gap",
+    "grid-gap",
+    "grid-row-gap",
+    "grid-column-gap",
+    "order",
+    "flex-shrink",
+    "flex-flow",
+    "align-self",
+    "align-content",
+    "justify-items",
+    "justify-self",
+    "place-items",
+    "place-content",
+    "place-self",
+    "inset",
+    "inset-inline",
+    "inset-inline-start",
+    "inset-inline-end",
+    "inset-block",
+    "inset-block-start",
+    "inset-block-end",
+    "z-index",
+    "transform",
+    "transform-origin",
+    "aspect-ratio",
+    "vertical-align",
+    "border-collapse",
+    "border-spacing",
+    "table-layout",
+    "text-box",
+    "text-box-trim",
+    "text-box-edge",
+    "mask",
+    "mask-image",
+    "-webkit-mask",
+    "-webkit-mask-image",
+    ## How a mask picture is sized and placed (gfx `mask_layer`): mdn's
+    ## icons are 24 px pictures at `mask-size: cover` in 20 px boxes.
+    "mask-size",
+    "-webkit-mask-size",
+    "mask-position",
+    "-webkit-mask-position",
+    "mask-repeat",
+    "-webkit-mask-repeat",
+    "border-style",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+    "object-fit",
+    "object-position",
+    "text-overflow",
+    "background-size",
+    "background-position",
+    "background-repeat",
+    "letter-spacing",
+    "word-spacing",
+    "text-indent",
+    "column-width",
+    "-webkit-line-clamp",
+    "box-shadow",
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "scrollbar-gutter",
+    "scrollbar-width",
+    "direction",
+    ## A `select` with `appearance: none` is sized by its line-height (gfx
+    ## `no_appearance`).
+    "appearance",
+    "-webkit-appearance",
 }
 
-## Removes `/* ... */` comments.
+## Removes `/* ... */` comments. By bytes: `/` and `*` are ASCII, so no
+## UTF-8 sequence holds them, and the text between comments is copied a
+## run at a time (a list of characters was 30% of parsing GitHub's sheets).
+## An unclosed comment drops the rest.
 fn strip_comments(src str) str
-    mut out := List[str]()
-    mut rest := src
-    while true
-        at := rest.find("/*") else
-            out.push(rest)
+    if not src.contains("/*")
+        return src
+    b := src.to_bytes()
+    n := b.len()
+    mut out := List[u8]()
+    out.reserve(n)
+    mut keep := 0
+    mut i := 0
+    while i + 1 < n
+        if b[i] != 47 or b[i + 1] != 42
+            i += 1
+            continue
+        out.push_bytes(b[keep..i])
+        i += 2
+        mut closed := false
+        while i + 1 < n
+            if b[i] == 42 and b[i + 1] == 47
+                closed = true
+                break
+            i += 1
+        if not closed
+            keep = n
             break
-        out.push(rest.slice(0, at))
-        after := rest.slice(at + 2, rest.chars().len())
-        close := after.find("*/") else break
-        rest = after.slice(close + 2, after.chars().len())
-    out.join("")
+        i += 2
+        keep = i
+    if keep < n
+        out.push_bytes(b[keep..n])
+    bytes.from_list(out).to_str() else src
 
 ## Parses a style sheet. Rules after an index of `start` keep their order
 ## after earlier sheets' rules.
@@ -170,60 +385,304 @@ pub fn parse(src str, start int) Sheet
 ## Parses a style sheet whose rules all sit in the media queries `media`
 ## (as `Rule.media`), such as a `<link media=...>` sheet.
 pub fn parse_in(src str, start int, media str) Sheet
-    mut rules := List[Rule]()
-    rules_of(strip_comments(src).chars(), media, start, mut rules)
-    index(rules)
+    ## The rules go straight into the sheet: a list handed to `build`
+    ## would be copied into it.
+    mut s := empty_sheet()
+    top := Nest(media, layer: -1, layer_name: "", parent: "", start)
+    rules_of(strip_comments(src).chars(), top, mut s.rules, mut s.layers)
+    file_all(mut s, 0)
+    s
 
-## Adds the rules in `cs` to `rules`, inside media queries `media`.
-fn rules_of(cs List[char], media str, start int, mut rules List[Rule])
-    mut i := 0
-    mut prelude := List[char]()
-    while i < cs.len()
+## Adds the rules in `cs`, a list of rules and at-rules, to `rules`.
+fn rules_of(cs List[char], sc Nest, mut rules List[Rule], mut layers List[str])
+    rules_in(cs, 0, cs.len(), sc, mut rules, mut layers)
+
+## `rules_of` for `cs[lo..hi]`. The parser works on ranges of the one
+## list of the sheet's characters: a block copied out of it (and a prelude
+## or declaration built a character at a time) was most of the garbage that
+## made collection a third of parsing GitHub's sheets.
+fn rules_in(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut layers List[str])
+    mut i := lo
+    ## The prelude so far is `cs[start..i]`.
+    mut start := lo
+    while i < hi
         c := cs[i]
-        if c == '@' and prelude.join("").trim() == ""
-            end := skip_at_rule(cs, i)
-            head := cs[i..end].join("")
-            if head.to_lower().starts_with("@media")
-                if open := head.find("\{")
-                    query := head.slice(6, open).trim()
-                    inner := if media == "" then query else "{media}\n{query}"
-                    close := block_end(cs, i + open)
-                    rules_of(cs[i + open + 1..close], inner, start, mut rules)
-            elif head.to_lower().starts_with("@supports")
-                ## Conditional Rules 3, simplified: a plain feature test passes
-                ## (Garlic claims a modern engine); anything with `not` or a
-                ## vendor-prefixed test is a fallback for other engines.
-                if open := head.find("\{")
-                    cond := head.slice(9, open).to_lower()
-                    if not cond.contains("not")
-                        and not cond.contains("-webkit-")
-                        and not cond.contains("-moz-")
-                        close := block_end(cs, i + open)
-                        rules_of(cs[i + open + 1..close], media, start, mut rules)
-            elif head.to_lower().starts_with("@layer")
-                ## Cascade Layers 5, simplified: the rules apply as if unlayered.
-                if open := head.find("\{")
-                    close := block_end(cs, i + open)
-                    rules_of(cs[i + open + 1..close], media, start, mut rules)
-            i = end
-            prelude.clear()
+        if c == '@' and cs[start..i].join("").trim() == ""
+            i = at_rule(cs, i, hi, sc, mut rules, mut layers)
+            start = i
+            continue
+        ## A backslash escapes the next character, so `\'` in a
+        ## class name (`.\[class\*\=\'x\'\]`) opens no string.
+        if c == '\\' and i + 1 < hi
+            i += 2
+            continue
+        if c == '"' or c == '\''
+            i = string_end_in(cs, i, hi).min(hi)
             continue
         if c == '{'
-            close := block_end(cs, i)
-            body := cs[i + 1..close].join("")
-            decls := declarations(body)
-            if decls.len() > 0
-                for text in split_top(prelude.join(""))
-                    if sel := selector(text)
-                        rules.push(Rule(selector: sel, decls, order: start + rules.len(), media))
-            prelude.clear()
-            i = close + 1
+            close := block_end_in(cs, i, hi)
+            style_rule(cs[start..i].join(""), cs, i + 1, close, sc, mut rules, mut layers)
+            i = (close + 1).min(hi)
+            start = i
             continue
-        prelude.push(c)
         i += 1
+
+## Reads the at-rule starting at `cs[at]` (`@`), within `cs[..hi]`;
+## returns the index after it. `@layer a, b;` declares layer order; blocks
+## go to `at_block`.
+fn at_rule(cs List[char], at int, hi int, sc Nest, mut rules List[Rule], mut layers List[str]) int
+    mut j := at + 1
+    mut depth := 0
+    while j < hi
+        c := cs[j]
+        ## An escaped character, as in `rules_of`.
+        if c == '\\' and j + 1 < hi
+            j += 2
+            continue
+        if c == '"' or c == '\''
+            j = string_end_in(cs, j, hi)
+            continue
+        if c == '('
+            depth += 1
+        elif c == ')' and depth > 0
+            depth -= 1
+        elif depth == 0 and (c == '{' or c == ';')
+            break
+        j += 1
+    j = j.min(hi)
+    head := cs[at + 1..j].join("")
+    if j >= hi or cs[j] == ';'
+        name := at_name(head)
+        if name == "layer"
+            for n in head.slice(name.len(), head.len()).split(",")
+                if n.trim() != ""
+                    _ := declare_layer(layer_path(sc, n.trim()), mut layers)
+        return (j + 1).min(hi)
+    close := block_end_in(cs, j, hi)
+    at_block(head, cs, j + 1, close, sc, mut rules, mut layers)
+    (close + 1).min(hi)
+
+## An at-rule's lowercase name: the start of `head` (the text after `@`).
+fn at_name(head str) str
+    mut out := List[char]()
+    for c in head.chars()
+        if c.is_alnum() or c == '-'
+            out.push(c)
+        else
+            break
+    out.join("").to_lower()
+
+## The block of at-rule `@head { cs[lo..hi] }`. `@media`, `@supports` and
+## `@layer` blocks hold rules (or, nested in a style rule, declarations
+## and rules); every other at-rule is skipped.
+fn at_block(
+    head str,
+    cs List[char],
+    lo int,
+    hi int,
+    sc Nest,
+    mut rules List[Rule],
+    mut layers List[str],
+)
+    name := at_name(head)
+    rest := head.slice(name.len(), head.len()).trim()
+    if name == "media"
+        mut within := sc
+        within.media = if sc.media == "" then rest else "{sc.media}\n{rest}"
+        block_rules(cs, lo, hi, within, mut rules, mut layers)
+    elif name == "supports"
+        if supports(rest)
+            block_rules(cs, lo, hi, sc, mut rules, mut layers)
+    elif name == "property" and rest.starts_with("--") and sc.parent == ""
+        ## A registered custom property (CSS Properties and Values API 1,
+        ## §3): its `initial-value` is the value wherever the property is
+        ## not set, given here as a `:where(:root)` declaration that every
+        ## other one beats. Simplified: it inherits even when the rule says
+        ## `inherits: false` (Tailwind 4's `--tw-border-style: solid`).
+        for decl in cs[lo..hi].join("").split(";")
+            colon := decl.find(":") else continue
+            if decl.slice(0, colon).trim().to_lower() == "initial-value"
+                value := decl.slice(colon + 1, decl.len()).trim()
+                if value != ""
+                    body := "{rest}: {value}".chars()
+                    style_rule(":where(:root)", body, 0, body.len(), sc, mut rules, mut layers)
+    elif name == "layer"
+        full := if rest == "" then "#anonymous{layers.len()}" else layer_path(sc, rest)
+        mut within := sc
+        within.layer = declare_layer(full, mut layers)
+        within.layer_name = full
+        block_rules(cs, lo, hi, within, mut rules, mut layers)
+
+## The contents of a conditional block `cs[lo..hi]`: rules at the top
+## level, declarations and nested rules inside a style rule.
+fn block_rules(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut layers List[str])
+    if sc.parent == ""
+        rules_in(cs, lo, hi, sc, mut rules, mut layers)
+    else
+        rule_body(cs, lo, hi, sc, mut rules, mut layers)
+
+## A layer name as declared inside the current layer (`a` in `@layer x`
+## is `x.a`).
+fn layer_path(sc Nest, name str) str
+    if sc.layer_name == ""
+        name
+    else
+        "{sc.layer_name}.{name}"
+
+## The index of layer `name` in `layers`, adding it at the end the first
+## time it appears (Cascade 5, 6.4.2: layers order by first declaration).
+## Simplified: sublayers order with their parents, by first appearance.
+fn declare_layer(name str, mut layers List[str]) int
+    if at := layers.index_of(name)
+        return at
+    layers.push(name)
+    layers.len() - 1
+
+## A style rule `prelude { cs[lo..hi] }`: its selectors resolved against
+## the enclosing rule (CSS Nesting 1), then its declarations and nested
+## rules.
+fn style_rule(
+    prelude str,
+    cs List[char],
+    lo int,
+    hi int,
+    sc Nest,
+    mut rules List[Rule],
+    mut layers List[str],
+)
+    mut within := sc
+    within.parent = nest(prelude, sc.parent)
+    if within.parent.trim() == ""
+        return
+    rule_body(cs, lo, hi, within, mut rules, mut layers)
+
+## The selector list `child` nested in `parent` (CSS Nesting 1, 3.1): `&`
+## stands for the parent (as `:is(parent)` unless it is one compound) and
+## a selector without `&` is a descendant of it.
+fn nest(child str, parent str) str
+    if parent == ""
+        return if has_amp(child) then amp_to(child, ":root") else child
+    p := if one_compound(parent) then parent.trim() else ":is({parent})"
+    mut out := List[str]()
+    for text in split_top(child)
+        t := text.trim()
+        if t == ""
+            continue
+        if has_amp(t)
+            out.push(amp_to(t, p))
+        else
+            out.push("{p} {t}")
+    out.join(", ")
+
+## Whether selector text `t` has a nesting selector `&` (not `\&`, an
+## escaped one in a Tailwind class name such as `.s\:\[\&\.x\]`).
+fn has_amp(t str) bool
+    mut esc := false
+    for c in t.chars()
+        if esc
+            esc = false
+        elif c == '\\'
+            esc = true
+        elif c == '&'
+            return true
+    false
+
+## Selector text `t` with each nesting selector `&` (not an escaped one)
+## replaced by `p`.
+fn amp_to(t str, p str) str
+    mut out := List[str]()
+    mut esc := false
+    for c in t.chars()
+        if esc
+            esc = false
+            out.push("{c}")
+        elif c == '\\'
+            esc = true
+            out.push("{c}")
+        elif c == '&'
+            out.push(p)
+        else
+            out.push("{c}")
+    out.join("")
+
+## Whether selector text `s` is a single compound selector: no `,` and no
+## combinator outside parentheses and brackets.
+fn one_compound(s str) bool
+    mut depth := 0
+    for c in s.trim().chars()
+        if c == '(' or c == '['
+            depth += 1
+        elif c == ')' or c == ']'
+            depth -= 1
+        elif depth == 0
+            and (c == ',' or c == ' ' or c == '>' or c == '+' or c == '~' or c == '\t' or c == '\n')
+            return false
+    true
+
+## A style rule's block `cs[lo..hi]`: its declarations become one rule
+## per selector of `sc.parent`; nested style rules and
+## `@media`/`@supports`/`@layer` blocks follow it.
+fn rule_body(cs List[char], lo int, hi int, sc Nest, mut rules List[Rule], mut layers List[str])
+    ## The declarations, split at the top-level `;` as `split_decls`
+    ## would split them, so they are not joined and split again.
+    mut parts := List[str]()
+    mut heads := List[str]()
+    mut opens := List[int]()
+    mut closes := List[int]()
+    mut depth := 0
+    mut i := lo
+    ## The declaration or nested rule's prelude so far is `cs[start..i]`.
+    mut start := lo
+    while i < hi
+        c := cs[i]
+        ## An escaped character, as in `rules_of`.
+        if c == '\\' and i + 1 < hi
+            i += 2
+            continue
+        if c == '"' or c == '\''
+            i = string_end_in(cs, i, hi).min(hi)
+            continue
+        if c == '('
+            depth += 1
+        elif c == ')' and depth > 0
+            depth -= 1
+        elif depth == 0 and c == ';'
+            parts.push(cs[start..i].join(""))
+            i += 1
+            start = i
+            continue
+        elif depth == 0 and c == '{'
+            close := block_end_in(cs, i, hi)
+            heads.push(cs[start..i].join("").trim())
+            opens.push(i)
+            closes.push(close)
+            i = (close + 1).min(hi)
+            start = i
+            continue
+        i += 1
+    parts.push(cs[start..hi].join(""))
+    decls := decls_of(parts)
+    if decls.len() > 0
+        for text in split_top(sc.parent)
+            ## The selector goes into the rule as it comes: binding it to a
+            ## name would copy it.
+            rules.push(Rule(
+                selector: ref (selector(text) else continue),
+                decls,
+                order: sc.start + rules.len(),
+                media: sc.media,
+                layer: sc.layer,
+            ))
+    for n in 0..heads.len()
+        if rest := heads[n].strip_prefix("@")
+            at_block(rest, cs, opens[n] + 1, closes[n], sc, mut rules, mut layers)
+        elif heads[n] != ""
+            style_rule(heads[n], cs, opens[n] + 1, closes[n], sc, mut rules, mut layers)
 
 ## `text` split at the commas outside parentheses and brackets.
 fn split_top(text str) List[str]
+    if not text.contains(",")
+        return [text]
     mut out := List[str]()
     mut cur := List[char]()
     mut depth := 0
@@ -240,122 +699,571 @@ fn split_top(text str) List[str]
     out.push(cur.join(""))
     out
 
-## Builds the lookup maps of a sheet's rules.
+## Builds the lookup maps of a sheet's rules (no cascade layers).
 pub fn index(rules List[Rule]) Sheet
-    mut s := Sheet(rules, by_id: {}, by_class: {}, by_tag: {}, general: [])
-    for k in 0..rules.len()
-        last := rules[k].selector.parts[rules[k].selector.parts.len() - 1]
-        if last.ids.len() > 0
-            s.by_id.push(last.ids[0], k)
-        elif last.classes.len() > 0
-            s.by_class.push(last.classes[0], k)
-        elif last.tag != ""
-            s.by_tag.push(last.tag, k)
-        else
-            s.general.push(k)
+    build(rules, [])
+
+## Builds the lookup maps of a sheet's rules, whose `layer` fields index
+## `layers`.
+fn build(rules List[Rule], layers List[str]) Sheet
+    mut s := Sheet(
+        rules,
+        idx: [no_index()],
+        scoped: {},
+        layers,
+        need: [],
+        dark: false,
+        shares: {},
+        book: ref fonts.off(),
+    )
+    file_all(mut s, 0)
     s
 
-## Two sheets as one, `b`'s rules after `a`'s.
+## A sheet with no rules, to fill in place (`file_all`).
+fn empty_sheet() Sheet
+    Sheet(
+        rules: [],
+        idx: [no_index()],
+        scoped: {},
+        layers: [],
+        need: [],
+        dark: false,
+        shares: {},
+        book: ref fonts.off(),
+    )
+
+## Files the rules of `s` from index `from` on, with their `need` words.
+fn file_all(mut s Sheet, from int)
+    add_needs(mut s)
+    for k in from..s.rules.len()
+        file_rule(mut s, k)
+
+## Fills `s.need` for the rules that have no entry yet.
+fn add_needs(mut s Sheet)
+    for k in s.need.len() / 2..s.rules.len()
+        bits := s.rules[k].selector.need()
+        s.need.push(bits[0])
+        s.need.push(bits[1])
+        for j in 0..s.rules[k].selector.parts.len()
+            own := s.rules[k].selector.own(j)
+            s.rules[k].selector.parts[j].lo = own[0]
+            s.rules[k].selector.parts[j].hi = own[1]
+
+## Files rule `k` of `s` under its rightmost compound's id, first class or
+## type, or else under the keys of its first `:is()`/`:where()` list
+## (`alt_keys`); a rule with none is general.
+fn file_rule(mut s Sheet, k int)
+    keys := s.rules[k].selector.last_keys()
+    scope := s.rules[k].scope
+    mut at := 0
+    if scope >= 0
+        if have := s.scoped.get(scope)
+            at = have
+        else
+            at = s.idx.len()
+            s.scoped[scope] = at
+            s.idx.push(no_index())
+    if keys.len() == 0
+        s.idx[at].general.push(k)
+    for key in keys
+        if key.0 == KEY_ID
+            s.idx[at].by_id.push(key.1, k)
+        elif key.0 == KEY_CLASS
+            s.idx[at].by_class.push(key.1, k)
+        else
+            s.idx[at].by_tag.push(key.1, k)
+
+KEY_TAG := 0
+KEY_ID := 1
+KEY_CLASS := 2
+
+## The index keys of compound `c`, as (`KEY_ID`, `KEY_CLASS` or `KEY_TAG`,
+## name): its id, class or type, one of them; else those of its first
+## `:is()`/`:where()` list (such as `:is(h1, .x)` or a nested `&` rule's
+## `:is(parent)`) when every alternative's rightmost compound has one; else
+## none. A rule filed twice is only tried twice. The kind is apart from the
+## name, so filing cuts no prefix off a string.
+fn index_keys(c Compound) List[(int, str)]
+    if c.ids.len() > 0
+        return [(KEY_ID, c.ids[0])]
+    if c.classes.len() > 0
+        return [(KEY_CLASS, c.classes[0])]
+    if c.tag != ""
+        return [(KEY_TAG, c.tag)]
+    ## The HTML parser's root is always `<html>`.
+    if c.pseudos.contains("root")
+        return [(KEY_TAG, "html")]
+    for alt in c.alts
+        if alt.negate or alt.context
+            continue
+        mut keys := List[(int, str)]()
+        for sel in alt.sels
+            n := sel.parts.len() - 1
+            if sel.parts[n].ids.len() > 0
+                keys.push((KEY_ID, sel.parts[n].ids[0]))
+            elif sel.parts[n].classes.len() > 0
+                keys.push((KEY_CLASS, sel.parts[n].classes[0]))
+            elif sel.parts[n].tag != ""
+                keys.push((KEY_TAG, sel.parts[n].tag))
+            else
+                return []
+        return keys
+    []
+
+## Two sheets as one, `b`'s rules after `a`'s; `b`'s layers join `a`'s
+## (a layer both name keeps `a`'s place).
 pub fn concat(a Sheet, b Sheet) Sheet
-    mut all := a.rules
+    mut all := a
+    append(mut all, b)
+    all
+
+## Appends `b`'s rules to `a` in place, after `a`'s own (`concat`), and
+## indexes them; `a`'s rules are not copied.
+pub fn append(mut a Sheet, b Sheet)
+    base := a.rules.len()
+    ## `b`'s rules come with their `need` words and compound bits worked
+    ## out (`add_needs` reads only the selector), so they are copied.
+    reuse := a.need.len() == 2 * base and b.need.len() == 2 * b.rules.len()
+    mut remap := List[int]()
+    for name in b.layers
+        remap.push(declare_layer(name, mut a.layers))
     for r in b.rules
-        all.push(Rule(
+        a.rules.push(Rule(
             selector: r.selector,
             decls: r.decls,
-            order: a.rules.len() + r.order,
+            order: base + r.order,
             media: r.media,
+            layer: if r.layer >= 0 and r.layer < remap.len() then remap[r.layer] else r.layer,
+            scope: r.scope,
         ))
-    index(all)
+    for root in b.shares.keys()
+        a.shares[root] = b.shares[root]
+    if reuse
+        a.need.extend(b.need)
+    add_needs(mut a)
+    for k in base..a.rules.len()
+        file_rule(mut a, k)
 
 ## The rules of `s` that apply in a window `px` CSS pixels wide.
 pub fn for_width(s Sheet, px int) Sheet
-    index([r for r in s.rules if r.media == "" or all_match(r.media, px)])
+    for_size(s, px, default_height(px), true)
 
-fn all_match(media str, px int) bool
+## `for_width` in place (`select_size`).
+pub fn select_width(mut s Sheet, px int)
+    select_size(mut s, px, default_height(px), false)
+
+## The rules of `s` that apply in a window `w` by `h` CSS pixels, in the
+## dark colour scheme when `dark` is true.
+pub fn for_size(s Sheet, w int, h int, dark bool) Sheet
+    mut out := s
+    select_size(mut out, w, h, dark)
+    out
+
+## Indexes only the rules of `s` that apply in a window `w` by `h` CSS
+## pixels (`for_size`) in place: the rules stay, so their numbers and
+## orders do not change, and none is copied. Each distinct media text is
+## evaluated once.
+pub fn select_size(mut s Sheet, w int, h int, dark bool)
+    scr := Media(w, h, dark)
+    s.dark = dark
+    s.idx = [no_index()]
+    s.scoped = {}
+    mut seen := Map[str, bool]()
+    for k in 0..s.rules.len()
+        if s.rules[k].media != ""
+            if not seen.contains(s.rules[k].media)
+                seen[s.rules[k].media] = all_match(s.rules[k].media, scr)
+            if not seen[s.rules[k].media]
+                continue
+        file_rule(mut s, k)
+
+## The window height assumed when only the width is known: a landscape
+## window of 16:10.
+fn default_height(w int) int
+    (w * 5 / 8).max(1)
+
+fn all_match(media str, scr Media) bool
     for q in media.split("\n")
-        if not media_matches(q, px)
+        if not query_list_matches(q, scr)
             return false
     true
 
 ## Whether media query list `query` matches a screen `px` CSS pixels wide
-## (Media Queries 4, simplified). Types `all` and `screen` match; widths
-## compare in `px`, `em` and `rem` (16 px); the screen is dark (Kaleb, 2026-10-26), without
-## hover or motion. Anything else doesn't match, so its rules stay off.
+## (Media Queries 4, simplified), light and landscape: the system colour
+## scheme is light when it is not known (Kaleb, 2026-11-29; it was dark from
+## 2026-10-26).
 pub fn media_matches(query str, px int) bool
+    media_matches_env(query, px, default_height(px), false)
+
+## Whether media query list `query` matches a light screen `w` by `h` CSS
+## pixels.
+pub fn media_matches_wh(query str, w int, h int) bool
+    media_matches_env(query, w, h, false)
+
+## Whether media query list `query` matches a screen `w` by `h` CSS pixels
+## whose colour scheme is dark when `dark` is true (Media Queries 4,
+## simplified). Types `all` and `screen` match. Lengths are `px`, `em` and
+## `rem` (16 px), plain or in `calc()`; ranges may be written `(width >=
+## 600px)` or `(400px <= width < 700px)`; conditions take `not`, `and`,
+## `or` and nested parentheses. The screen has a fine pointer that can
+## hover, no motion (Garlic does not animate), standard contrast and no
+## forced colours. Anything else doesn't match, so its rules stay off.
+pub fn media_matches_env(query str, w int, h int, dark bool) bool
+    query_list_matches(query, Media(w, h, dark))
+
+fn query_list_matches(query str, scr Media) bool
     q := query.trim().to_lower()
     if q == ""
         return true
-    for part in q.split(",")
-        if one_matches(part.trim(), px)
+    for part in split_top(q)
+        if one_matches(part.trim(), scr)
             return true
     false
 
-fn one_matches(query str, px int) bool
-    mut q := query.strip_prefix("only ") else query
+## One media query: `[only | not] type [and condition]` or a condition.
+fn one_matches(query str, scr Media) bool
+    toks := cond_tokens(query)
+    if toks.len() == 0
+        return false
+    mut i := 0
     mut negate := false
-    if rest := q.strip_prefix("not ")
+    if toks[0] == "only"
+        i = 1
+    elif toks[0] == "not" and toks.len() > 1 and not toks[1].starts_with("(")
         negate = true
-        q = rest
-    mut ok := true
-    for piece in q.split(" and ")
-        p := piece.trim()
-        if p.starts_with("(")
-            inner := (p.strip_prefix("(") else p).trim()
-            ok = ok and feature_matches((inner.strip_suffix(")") else inner).trim(), px)
-        else
-            ok = ok and (p == "all" or p == "screen")
+        i = 1
+    if i >= toks.len()
+        return false
+    if toks[i].starts_with("(") or toks[i] == "not"
+        return cond_eval(toks, i, false, scr)
+    mut ok := toks[i] == "all" or toks[i] == "screen"
+    if i + 1 < toks.len()
+        if toks[i + 1] != "and" or i + 2 >= toks.len()
+            return false
+        ok = ok and cond_eval(toks, i + 2, false, scr)
     ok != negate
 
-fn feature_matches(f str, px int) bool
-    for op in [">=", "<=", ">", "<"]
-        if at := f.find(op)
-            name := f.slice(0, at).trim()
-            n := length_px(f.slice(at + op.chars().len(), f.chars().len())) else return false
-            if name != "width"
-                return false
-            return match op
-                ">=" => px >= n
-                "<=" => px <= n
-                ">" => px > n
-                _ => px < n
-    colon := f.find(":") else return f == "color"
+## The tokens of a media or `@supports` condition: each parenthesised
+## group whole, with its parentheses, and each word between them, so a
+## minified `(a)and (b)` reads like `(a) and (b)`.
+fn cond_tokens(text str) List[str]
+    cs := text.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == ' ' or c == '\t' or c == '\n' or c == '\r'
+            i += 1
+            continue
+        mut j := i
+        if c == '('
+            mut depth := 0
+            while j < cs.len()
+                if cs[j] == '('
+                    depth += 1
+                elif cs[j] == ')'
+                    depth -= 1
+                    if depth == 0
+                        break
+                j += 1
+            j = (j + 1).min(cs.len())
+        else
+            while j < cs.len()
+                and cs[j] != '('
+                and cs[j] != ' '
+                and cs[j] != '\t'
+                and cs[j] != '\n'
+                and cs[j] != '\r'
+                j += 1
+        out.push(cs[i..j].join(""))
+        i = j
+    out
+
+## The number of tokens term `toks[k]` takes: a function such as
+## `selector(...)` is its name and its parenthesised group.
+fn term_len(toks List[str], k int) int
+    if not toks[k].starts_with("(") and k + 1 < toks.len() and toks[k + 1].starts_with("(")
+        return 2
+    1
+
+## Evaluates `not term`, or terms joined by `and` / `or`, from `toks[at]`:
+## a media condition, or an `@supports` condition when `sup` is true.
+fn cond_eval(toks List[str], at int, sup bool, scr Media) bool
+    if at >= toks.len()
+        return false
+    if toks[at] == "not"
+        return at + 1 < toks.len() and not cond_term(toks, at + 1, sup, scr)
+    mut ok := cond_term(toks, at, sup, scr)
+    mut i := at + term_len(toks, at)
+    while i < toks.len()
+        op := toks[i]
+        if i + 1 >= toks.len()
+            return false
+        v := cond_term(toks, i + 1, sup, scr)
+        if op == "and"
+            ok = ok and v
+        elif op == "or"
+            ok = ok or v
+        else
+            return false
+        i += 1 + term_len(toks, i + 1)
+    ok
+
+## One term: a parenthesised condition, feature or declaration, or a
+## function (`selector(...)` in `@supports`).
+fn cond_term(toks List[str], k int, sup bool, scr Media) bool
+    t := toks[k]
+    if not t.starts_with("(")
+        if sup and t.to_lower() == "selector" and k + 1 < toks.len() and toks[k + 1].len() >= 2
+            arg := toks[k + 1]
+            return parse_selector(arg.slice(1, arg.len() - 1)) != none
+        return false
+    inner := t.slice(1, if t.ends_with(")") then t.len() - 1 else t.len()).trim()
+    sub := cond_tokens(inner)
+    if sub.len() > 0 and (sub[0] == "not" or sub[0].starts_with("("))
+        return cond_eval(sub, 0, sup, scr)
+    if sup
+        return supports_decl(inner)
+    feature_matches(inner, scr)
+
+## Whether a media feature (the text inside its parentheses) holds.
+fn feature_matches(f str, scr Media) bool
+    colon := f.find(":") else return range_matches(f, scr)
     name := f.slice(0, colon).trim()
-    value := f.slice(colon + 1, f.chars().len()).trim()
+    value := f.slice(colon + 1, f.len()).trim()
+    if low := name.strip_prefix("min-")
+        least := media_value(low, scr) else return false
+        return least >= (media_len(value) else return false)
+    if high := name.strip_prefix("max-")
+        most := media_value(high, scr) else return false
+        return most <= (media_len(value) else return false)
+    if exact := media_value(name, scr)
+        return exact == (media_len(value) else return false)
     match name
-        "min-width" | "min-device-width" => px >= (length_px(value) else return false)
-        "max-width" | "max-device-width" => px <= (length_px(value) else return false)
-        "width" => px == (length_px(value) else return false)
-        "prefers-color-scheme" => value == "dark"
+        "prefers-color-scheme" => value == (if scr.dark then "dark" else "light")
         "prefers-reduced-motion" => value == "reduce"
-        "hover" | "any-hover" => value == "none"
-        "orientation" => value == "landscape"
+        "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => value == "no-preference"
+        "forced-colors" | "inverted-colors" => value == "none"
+        "hover" | "any-hover" => value == "hover"
+        "pointer" | "any-pointer" => value == "fine"
+        "orientation" => value == (if scr.w >= scr.h then "landscape" else "portrait")
+        "display-mode" => value == "browser"
+        "scripting" => value == "enabled"
+        "update" => value == "fast"
+        "color-gamut" => value == "srgb"
+        "dynamic-range" | "video-dynamic-range" => value == "standard"
         _ => false
 
-## A length in CSS pixels: `N`, `Npx`, `Nem` or `Nrem`, with a fraction.
-fn length_px(s str) int?
+## A feature without a value (`(color)`, `(hover)`), or a range such as
+## `width >= 600px`, `600px <= width` or `400px <= width < 700px`.
+fn range_matches(f str, scr Media) bool
+    p := range_parts(f)
+    if p.len() == 1
+        name := p[0].trim()
+        if bare := media_value(name, scr)
+            return bare != 0.0
+        return name == "hover"
+            or name == "any-hover"
+            or name == "pointer"
+            or name == "any-pointer"
+            or name == "prefers-reduced-motion"
+            or name == "scripting"
+    if p.len() == 3
+        if left := media_value(p[0].trim(), scr)
+            right := media_len(p[2]) else return false
+            return cmp_op(left, p[1], right)
+        feature := media_value(p[2].trim(), scr) else return false
+        given := media_len(p[0]) else return false
+        return cmp_op(given, p[1], feature)
+    if p.len() == 5
+        mid := media_value(p[2].trim(), scr) else return false
+        lo := media_len(p[0]) else return false
+        hi := media_len(p[4]) else return false
+        return cmp_op(lo, p[1], mid) and cmp_op(mid, p[3], hi)
+    false
+
+## `f` split at its comparison operators, which are kept as pieces:
+## "width >= 600px" gives ["width ", ">=", " 600px"].
+fn range_parts(f str) List[str]
+    cs := f.chars()
+    mut out := List[str]()
+    mut cur := List[char]()
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == '<' or c == '>' or c == '='
+            out.push(cur.join(""))
+            cur.clear()
+            if c != '=' and i + 1 < cs.len() and cs[i + 1] == '='
+                out.push("{c}=")
+                i += 2
+            else
+                out.push("{c}")
+                i += 1
+            continue
+        cur.push(c)
+        i += 1
+    out.push(cur.join(""))
+    out
+
+fn cmp_op(a float, op str, b float) bool
+    match op
+        ">=" => a >= b
+        "<=" => a <= b
+        ">" => a > b
+        "<" => a < b
+        "=" => a == b
+        _ => false
+
+## The value of a numeric media feature, or none for other names.
+fn media_value(name str, scr Media) float?
+    if name == "width" or name == "device-width"
+        return scr.w.to_float()
+    if name == "height" or name == "device-height"
+        return scr.h.to_float()
+    if name == "aspect-ratio" or name == "device-aspect-ratio"
+        return scr.w.to_float() / scr.h.max(1).to_float()
+    if name == "color"
+        return 8.0
+    if name == "monochrome"
+        return 0.0
+    none
+
+## A media query length in CSS pixels: `N`, `Npx`, `Nem` or `Nrem` (16
+## px), or `calc()` of them; or a ratio `a/b` as a number.
+fn media_len(s str) float?
     t := s.trim()
-    mut scale := 1.0
-    mut num := t
-    if rest := t.strip_suffix("rem")
-        scale = 16.0
-        num = rest
-    elif rest := t.strip_suffix("em")
-        scale = 16.0
-        num = rest
-    elif rest := t.strip_suffix("px")
-        num = rest
-    v := num.trim().to_float()?
-    (v * scale).to_int()
+    if t.contains("/") and not t.contains("(")
+        halves := t.split("/")
+        if halves.len() != 2
+            return none
+        a := halves[0].trim().to_float()?
+        b := halves[1].trim().to_float()?
+        if b == 0.0
+            return none
+        return a / b
+    mut c := Calc(cs: t.chars(), i: 0)
+    v := calc_sum(mut c)?
+    skip_ws(mut c)
+    if c.i != c.cs.len()
+        return none
+    v
+
+## A cursor over the characters of a `calc()` or media length. It is a
+## struct so the position written by nested parsers reaches the caller
+## (ail 0.1 drops writes to a `mut int` parameter that is only passed on).
+struct Calc
+    cs List[char]
+    i int
+
+fn skip_ws(mut c Calc)
+    while c.i < c.cs.len() and (c.cs[c.i] == ' ' or c.cs[c.i] == '\t' or c.cs[c.i] == '\n')
+        c.i += 1
+
+## `a + b - c` in a `calc()` (CSS Values 4, 10.1, simplified).
+fn calc_sum(mut c Calc) float?
+    mut total := calc_product(mut c)?
+    while true
+        skip_ws(mut c)
+        if c.i >= c.cs.len() or (c.cs[c.i] != '+' and c.cs[c.i] != '-')
+            break
+        plus := c.cs[c.i] == '+'
+        c.i += 1
+        v := calc_product(mut c)?
+        total = if plus then total + v else total - v
+    total
+
+## `a * b / c` in a `calc()`.
+fn calc_product(mut c Calc) float?
+    mut v := calc_atom(mut c)?
+    while true
+        skip_ws(mut c)
+        if c.i >= c.cs.len() or (c.cs[c.i] != '*' and c.cs[c.i] != '/')
+            break
+        times := c.cs[c.i] == '*'
+        c.i += 1
+        w := calc_atom(mut c)?
+        if times
+            v = v * w
+        elif w == 0.0
+            return none
+        else
+            v = v / w
+    v
+
+## A number with an optional `px`, `em` or `rem` unit, a parenthesised
+## sum, or `calc(...)`.
+fn calc_atom(mut c Calc) float?
+    skip_ws(mut c)
+    if c.i >= c.cs.len()
+        return none
+    if c.cs[c.i] == '('
+        c.i += 1
+        inner := calc_sum(mut c)?
+        skip_ws(mut c)
+        if c.i < c.cs.len() and c.cs[c.i] == ')'
+            c.i += 1
+        return inner
+    start := c.i
+    if c.cs[c.i] == '-' or c.cs[c.i] == '+'
+        c.i += 1
+    while c.i < c.cs.len() and (c.cs[c.i].is_digit() or c.cs[c.i] == '.')
+        c.i += 1
+    num := c.cs[start..c.i].join("")
+    ustart := c.i
+    while c.i < c.cs.len() and (c.cs[c.i].is_alpha() or c.cs[c.i] == '%')
+        c.i += 1
+    unit := c.cs[ustart..c.i].join("").to_lower()
+    if num == "" or num == "-" or num == "+"
+        if unit != "calc" or c.i >= c.cs.len() or c.cs[c.i] != '('
+            return none
+        c.i += 1
+        got := calc_sum(mut c)?
+        skip_ws(mut c)
+        if c.i < c.cs.len() and c.cs[c.i] == ')'
+            c.i += 1
+        return if num == "-" then 0.0 - got else got
+    n := num.to_float()?
+    if unit == "em" or unit == "rem"
+        return n * 16.0
+    if unit != "" and unit != "px"
+        return none
+    n
+
+## Whether an `@supports` condition holds (Conditional Rules 3, 6):
+## `not`, `and`, `or`, parentheses, `(property: value)` and
+## `selector(...)`. A property test holds when Garlic keeps the property
+## (`USED`, or a custom property); anything else is false.
+fn supports(cond str) bool
+    toks := cond_tokens(cond)
+    if toks.len() == 0
+        return false
+    cond_eval(toks, 0, true, Media(w: 0, h: 0, dark: true))
+
+fn supports_decl(text str) bool
+    colon := text.find(":") else return false
+    name := text.slice(0, colon).trim().to_lower()
+    if text.slice(colon + 1, text.len()).trim() == ""
+        return false
+    USED.contains(name) or name.starts_with("--") or is_shorthand(name)
 
 ## The index just past the matching `}` of the block opening at `open`
 ## (or the end of input), skipping strings.
 fn block_end(cs List[char], open int) int
+    block_end_in(cs, open, cs.len())
+
+## `block_end` within `cs[..hi]`: `hi` when the block does not close.
+fn block_end_in(cs List[char], open int, hi int) int
     mut depth := 0
     mut i := open
-    while i < cs.len()
+    while i < hi
         c := cs[i]
+        ## An escaped character, as in `rules_of`.
+        if c == '\\' and i + 1 < hi
+            i += 2
+            continue
         if c == '"' or c == '\''
-            i = string_end(cs, i)
+            i = string_end_in(cs, i, hi)
             continue
         if c == '{'
             depth += 1
@@ -364,83 +1272,235 @@ fn block_end(cs List[char], open int) int
             if depth == 0
                 return i
         i += 1
-    cs.len()
+    hi
 
 ## The index just past the string starting at `at`.
 fn string_end(cs List[char], at int) int
+    string_end_in(cs, at, cs.len())
+
+## `string_end` within `cs[..hi]`: past `hi` when the string does not close.
+fn string_end_in(cs List[char], at int, hi int) int
     q := cs[at]
     mut i := at + 1
-    while i < cs.len() and cs[i] != q
+    while i < hi and cs[i] != q
         if cs[i] == '\\'
             i += 1
         i += 1
     i + 1
 
-## Skips an at-rule from `@`: up to `;`, or past its block.
-fn skip_at_rule(cs List[char], at int) int
-    mut i := at
+## A block body split at the `;` outside strings and parentheses, so
+## `url(data:...;base64,...)` and `content: "a;b"` stay whole.
+fn split_decls(body str) List[str]
+    cs := body.chars()
+    mut out := List[str]()
+    mut cur := List[char]()
+    mut depth := 0
+    mut i := 0
     while i < cs.len()
-        if cs[i] == ';'
-            return i + 1
-        if cs[i] == '{'
-            ## An unclosed block ends with the sheet.
-            return (block_end(cs, i) + 1).min(cs.len())
-        i += 1
-    i
-
-## The declarations of a block body that Garlic uses.
-pub fn declarations(body str) List[Decl]
-    mut out := List[Decl]()
-    for part in body.split(";")
-        colon := part.find(":") else continue
-        name := part.slice(0, colon).trim().to_lower()
-        ## Custom properties (`--x`) are kept for `var()` in the layout.
-        if not USED.contains(name) and not name.starts_with("--")
+        c := cs[i]
+        ## An escaped character, as in `rules_of`.
+        if c == '\\' and i + 1 < cs.len()
+            cur.push(c)
+            cur.push(cs[i + 1])
+            i += 2
             continue
-        mut value := part.slice(colon + 1, part.chars().len()).trim()
-        mut important := false
-        if bang := value.find("!")
-            important = value.slice(bang + 1, value.chars().len()).trim().to_lower() == "important"
-            value = value.slice(0, bang).trim()
-        if name == "list-style"
-            ## The shorthand resets the type, so it competes with `list-style-type`.
-            out.push(Decl("list-style-type", value: list_style_type(value.to_lower()), important))
+        if c == '"' or c == '\''
+            stop := string_end(cs, i).min(cs.len())
+            for k in i..stop
+                cur.push(cs[k])
+            i = stop
+            continue
+        if c == '('
+            depth += 1
+        elif c == ')' and depth > 0
+            depth -= 1
+        if c == ';' and depth == 0
+            out.push(cur.join(""))
+            cur.clear()
         else
-            out.push(Decl(name, value: value.to_lower(), important))
+            cur.push(c)
+        i += 1
+    out.push(cur.join(""))
     out
 
-## The type a `list-style` shorthand sets: `none`, a keyword, or `disc`.
-fn list_style_type(v str) str
-    for t in v.split(" ")
-        if t == "none"
-            return "none"
-        if t != "" and t != "inside" and t != "outside" and not t.starts_with("url(")
-            return t
-    "disc"
+## `s.to_lower()`, cheaper for the text sheets are nearly all made of:
+## `s` itself when it has no uppercase ASCII letter and nothing outside
+## ASCII, the 26 letters mapped by byte, and each run of other characters
+## through `to_lower` (whole when one is a capital sigma, whose lowercase
+## depends on its neighbours). The runtime's per-character Unicode case
+## mapping was 5% of a reddit load (css.lower_outside, css.decls_of) and
+## 0.8 G instructions of YouTube's (`face_order`).
+pub fn ascii_lower(s str) str
+    b := s.to_bytes()
+    mut plain := true
+    for x in b
+        if x >= 128 or (x >= 65 and x <= 90)
+            plain = false
+            break
+    if plain
+        return s
+    n := b.len()
+    mut out := List[u8]()
+    mut i := 0
+    while i < n
+        x := b[i]
+        if x < 128
+            out.push(if x >= 65 and x <= 90 then x + 32 else x)
+            i += 1
+            continue
+        mut j := i
+        while j < n and b[j] >= 128
+            j += 1
+        run := b[i..j].to_str() else return s.to_lower()
+        if run.contains('\u{3a3}')
+            return s.to_lower()
+        out.push_bytes(run.to_lower().to_bytes())
+        i = j
+    bytes.from_list(out).to_str() else s.to_lower()
+
+## `v` in lowercase except inside quoted strings and `url(...)`, whose
+## case matters (URLs, `content` text, font names).
+fn lower_outside(v str) str
+    low := ascii_lower(v)
+    if not low.contains("url(") and not v.contains("\"") and not v.contains("'")
+        return low
+    cs := v.chars()
+    mut out := List[str]()
+    mut word := List[char]()
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == '"' or c == '\''
+            out.push(word.join("").to_lower())
+            word.clear()
+            stop := string_end(cs, i).min(cs.len())
+            out.push(cs[i..stop].join(""))
+            i = stop
+            continue
+        mut tail3 := ""
+        if word.len() >= 3
+            tail3 = word[word.len() - 3..].join("").to_lower()
+        if c == '(' and tail3 == "url"
+            word.push(c)
+            out.push(word.join("").to_lower())
+            word.clear()
+            mut k := i + 1
+            while k < cs.len() and cs[k] != ')'
+                k += 1
+            out.push(cs[i + 1..k].join(""))
+            i = k
+            continue
+        word.push(c)
+        i += 1
+    out.push(word.join("").to_lower())
+    out.join("")
+
+## The declarations of a block body that Garlic uses, shorthands split
+## into their longhands (`expand`).
+pub fn declarations(body str) List[Decl]
+    decls_of(split_decls(body))
+
+## The declarations of `parts`, a body split at its top-level `;`.
+fn decls_of(parts List[str]) List[Decl]
+    mut out := List[Decl]()
+    for part in parts
+        colon := part.find(":") else continue
+        name := ascii_lower(part.slice(0, colon).trim())
+        ## Custom properties (`--x`) are kept for `var()` in the layout.
+        if not USED.contains(name) and not name.starts_with("--") and not is_shorthand(name)
+            continue
+        mut value := part.slice(colon + 1, part.len()).trim()
+        mut important := false
+        if bang := value.rfind("!")
+            if ascii_lower(value.slice(bang + 1, value.len()).trim()) == "important"
+                important = true
+                value = value.slice(0, bang).trim()
+        if name.starts_with("--")
+            out.push(Decl(name, value: lower_outside(value), important))
+        elif value != ""
+            ## An empty value is invalid and dropped (CSS Syntax 3 §5.4.6;
+            ## a custom property's may be empty).
+            out.extend(expand(name, lower_outside(value), important))
+    out
 
 ## Parses one complex selector, or none when Garlic doesn't support it
-## (pseudo-elements, dynamic pseudo-classes such as `:hover`, `:is`,
-## `:where`, `:has`), so the rule is dropped. Selectors Level 4: type,
-## `*`, `#id`, `.class` (with `\` escapes), `[attr]` and its operators,
-## `:not()`, `:first-child`, `:nth-child()` and kin, `:empty`, `:checked`,
-## `:disabled`, `:enabled`, `:link`, and the ` `, `>`, `+`, `~` combinators.
+## (pseudo-elements such as `::before`) or when it can never
+## match (it needs `:hover`, `:focus` and kin), so the rule is dropped;
+## the other selectors of its list keep it. Selectors Level 4: type, `*`,
+## `#id`, `.class` (with `\` escapes), `[attr]` and its operators,
+## `:not()`, `:is()`, `:where()`, `:has()`, `:first-child`, `:nth-child()` and kin,
+## `:empty`, `:checked`, `:disabled`, `:enabled`, `:link`, and the ` `,
+## `>`, `+`, `~` combinators.
 pub fn selector(text str) Selector?
-    t := text.trim().replace(":root", "html")
+    ## Not bound and returned: that copies the selector.
+    parse_some(text, false)
+
+## The hex escape that starts at `cs[i]`, just after a backslash: the
+## character its one to six hex digits name and how many characters it
+## takes, one white space after the digits included (CSS Syntax 3 §4.3.7).
+fn hex_escape(cs List[char], i int)(char, int)?
+    mut n := 0
+    mut k := i
+    while k < cs.len() and k - i < 6
+        d := hex_digit(cs[k]) else break
+        n = n * 16 + d
+        k += 1
+    if k == i
+        return none
+    if k < cs.len() and (cs[k] == ' ' or cs[k] == '\t' or cs[k] == '\n')
+        k += 1
+    c := if n == 0 or n > 0x10ffff then '\u{fffd}' else (char.from_code(n) else '\u{fffd}')
+    (c, k - i)
+
+## The value of hex digit `c`, or none.
+fn hex_digit(c char) int?
+    ## By code: no character outside ASCII lowercases to a hex digit, and a
+    ## string per character was a third of reddit's CSS lowering.
+    n := c.code()
+    if n >= 48 and n <= 57
+        return n - 48
+    if n >= 97 and n <= 102
+        return n - 87
+    if n >= 65 and n <= 70
+        return n - 55
+    none
+
+## Whether selector `s` may match some element: none of its compounds
+## needs a pseudo-class that never holds.
+fn can_match(s Selector) bool
+    for p in s.parts
+        if p.pseudos.contains("never")
+            return false
+    true
+
+## Parses one complex selector, keeping those that can never match.
+fn parse_selector(text str) Selector?
+    parse_some(text, true)
+
+## `parse_selector`; `never` keeps a selector that can never match, else
+## it is none (`can_match`).
+fn parse_some(text str, never bool) Selector?
+    t := text.trim()
     if t == ""
         return none
     cs := t.chars()
     mut parts := List[Compound]()
     mut comb := List[str]()
-    mut buf := List[char]()
+    ## The word so far is `cs[start..i]`: every character not at a
+    ## boundary is kept as written, so it is a range, not a list built a
+    ## character at a time.
+    mut start := 0
     mut pending := ""
     mut depth := 0
     mut i := 0
     while i <= cs.len()
         ch := if i < cs.len() then cs[i] else ' '
         if i < cs.len() and ch == '\\'
-            buf.push(ch)
-            if i + 1 < cs.len()
-                buf.push(cs[i + 1])
+            if h := hex_escape(cs, i + 1)
+                ## `\2c ` is a comma: the space after it belongs to it
+                ## (kept as written; `compound` reads it).
+                i += 1 + h.1
+                continue
             i += 2
             continue
         if i < cs.len() and (ch == '(' or ch == '[')
@@ -450,12 +1510,64 @@ pub fn selector(text str) Selector?
         gap := ch == ' ' or ch == '\t' or ch == '\n'
         sym := ch == '>' or ch == '+' or ch == '~'
         if depth == 0 and (i == cs.len() or gap or sym)
-            if buf.len() > 0
-                c := compound(buf.join(""))?
-                if parts.len() > 0
-                    comb.push(if pending == "" then " " else pending)
-                parts.push(c)
-                buf.clear()
+            if i > start
+                word := cs[start..i].join("")
+                ## `S::slotted(X)` (CSS Scoping 1 §3.2.2): X, an element
+                ## assigned to a slot that is S (any slot when S is empty),
+                ## kept as S, a "slotted" link, then X.
+                ## Lowered only when it has a pseudo-element: most words
+                ## have none.
+                at := if word.contains("::") then word.to_lower().find("::slotted(") else none
+                if w := at
+                    if not word.ends_with(")")
+                        return none
+                    left := word.slice(0, w)
+                    inner := word.slice(w + 10, word.len() - 1).trim()
+                    if inner == ""
+                        return none
+                    slot := compound(if left == "" then "slot" else left)?
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    parts.push(slot)
+                    comb.push("slotted")
+                    parts.push(compound(inner)?)
+                elif p := (if word.contains("::") then word.to_lower().find("::part(") else none)
+                    ## `H::part(a b)` (CSS Shadow Parts 1 §4.1): an element
+                    ## of H's shadow tree whose `part` names a and b, kept
+                    ## as H (any element when empty), a "part" link, then
+                    ## `[part~=a][part~=b]`.
+                    if not word.ends_with(")")
+                        return none
+                    left := word.slice(0, p)
+                    names := word.slice(p + 7, word.len() - 1).split(" ")
+                    mut tests := List[AttrTest]()
+                    for nm in names
+                        if nm.trim() != ""
+                            tests.push(AttrTest(name: "part", op: "~=", value: nm.trim()))
+                    if tests.len() == 0
+                        return none
+                    host := compound(if left == "" then "*" else left)?
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    parts.push(host)
+                    comb.push("part")
+                    parts.push(Compound(
+                        tag: "",
+                        ids: [],
+                        classes: [],
+                        attrs: tests,
+                        pseudos: [],
+                        nots: [],
+                        alts: [],
+                    ))
+                else
+                    ## Pushed as it comes: binding it to a name would copy it.
+                    if parts.len() > 0
+                        comb.push(if pending == "" then " " else pending)
+                    n := parts.len()
+                    parts.push(no_compound())
+                    if not fill_compound(word, mut parts[n])
+                        return none
                 pending = ""
             if i < cs.len() and sym
                 if parts.len() == 0 or pending != ""
@@ -465,17 +1577,39 @@ pub fn selector(text str) Selector?
                     pending = ">"
                 elif ch == '+'
                     pending = "+"
-        else
-            buf.push(ch)
+            start = i + 1
         i += 1
     if parts.len() == 0 or pending != ""
         return none
     mut spec := 0
-    for p in parts
-        spec += simple_weight(p.tag, p.ids, p.classes, p.attrs, p.pseudos)
-        for ng in p.nots
-            spec += simple_weight(ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
-    Selector(parts, comb, specificity: spec)
+    mut has := false
+    ## By index: a `for` over `parts` with a call in it copies the list.
+    for j in 0..parts.len()
+        if not never and parts[j].pseudos.contains("never")
+            return none
+        spec += simple_weight(
+            parts[j].tag,
+            parts[j].ids,
+            parts[j].classes,
+            parts[j].attrs,
+            parts[j].pseudos,
+        )
+        for g in 0..parts[j].nots.len()
+            spec += simple_weight(
+                parts[j].nots[g].tag,
+                parts[j].nots[g].ids,
+                parts[j].nots[g].classes,
+                parts[j].nots[g].attrs,
+                parts[j].nots[g].pseudos,
+            )
+        for alt in parts[j].alts
+            spec += alt.weight
+            if alt.leads.len() > 0
+                has = true
+            for a in alt.sels
+                if a.has
+                    has = true
+    Selector(parts, comb, specificity: spec, has)
 
 ## The specificity a compound's simple selectors add (Selectors 4, 17).
 fn simple_weight(
@@ -515,7 +1649,7 @@ fn attr_test(inner str) AttrTest?
     two := before != "" and "~|^$*".contains(before)
     op := if two then "{before}=" else "="
     name := inner.slice(0, if two then eq - 1 else eq).trim().to_lower()
-    v := inner.slice(eq + 1, inner.chars().len()).trim().replace("\"", "").replace("'", "")
+    v := inner.slice(eq + 1, inner.len()).trim().replace("\"", "").replace("'", "")
     if name == ""
         return none
     AttrTest(name, op, value: v)
@@ -533,15 +1667,76 @@ PLAIN_PSEUDOS := {
     "enabled",
     "link",
     "any-link",
+    "-webkit-any-link",
+    "defined",
+    "root",
 }
 
 NTH_PSEUDOS := {"nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type"}
 
+## Focus (Selectors 4 §9.4-9.6): the element with focus is the document's
+## `focused`.
+FOCUS_PSEUDOS := {"focus", "focus-visible", "focus-within"}
+
+## Pseudo-classes that depend on the pointer, history, the URL
+## fragment, media playback or user input. Garlic's cascade has none of
+## that state, so they parse and never hold (stored as "never").
+NEVER_PSEUDOS := {
+    "hover",
+    "active",
+    "visited",
+    "target",
+    "target-within",
+    "local-link",
+    "current",
+    "past",
+    "future",
+    "playing",
+    "paused",
+    "autofill",
+    "-webkit-autofill",
+    "user-invalid",
+    "user-valid",
+    "invalid",
+    "placeholder-shown",
+    "popover-open",
+    "modal",
+    "fullscreen",
+    "picture-in-picture",
+    "-moz-focusring",
+    "-moz-ui-invalid",
+}
+
+## `:is()` and its older names, and `:where()`: forgiving selector lists.
+IS_PSEUDOS := {"is", "where", "matches", "-webkit-any", "-moz-any"}
+
 ## Adds the pseudo-class `name(arg)` to `c`; false when Garlic doesn't
 ## support it (the rule is then dropped).
 fn add_pseudo(mut c Compound, name str, arg str) bool
-    if PLAIN_PSEUDOS.contains(name)
+    if name == "before" or name == "after"
+        ## The CSS 2 spelling of the pseudo-elements.
+        c.pseudos.push("::{name}")
+        return true
+    if NEVER_PSEUDOS.contains(name)
+        c.pseudos.push("never")
+        return true
+    if PLAIN_PSEUDOS.contains(name) or FOCUS_PSEUDOS.contains(name)
         c.pseudos.push(name)
+        return true
+    ## `:host` and `:host(sel)`: the shadow host, seen from its shadow
+    ## tree's own rules (CSS Scoping 1 §3.2.1).
+    if name == "host"
+        c.pseudos.push("host")
+        return arg.trim() == "" or add_alts(mut c, false, false, arg)
+    ## `:host-context(sel)`: the host, when it or a shadow-including
+    ## ancestor matches `sel` (CSS Scoping 1 §3.2.1).
+    if name == "host-context"
+        c.pseudos.push("host")
+        n0 := c.alts.len()
+        if arg.trim() == "" or not add_alts(mut c, false, false, arg)
+            return false
+        if c.alts.len() > n0
+            c.alts[c.alts.len() - 1].context = true
         return true
     if NTH_PSEUDOS.contains(name)
         if nth_ab(arg).len() == 0
@@ -549,16 +1744,20 @@ fn add_pseudo(mut c Compound, name str, arg str) bool
         compact := arg.replace(" ", "").to_lower()
         c.pseudos.push("{name}({compact})")
         return true
+    if IS_PSEUDOS.contains(name)
+        return add_alts(mut c, name == "where", false, arg)
+    if name == "has"
+        return add_has(mut c, arg)
     if name == "not"
         inner := arg.trim()
-        for bad in [",", " ", ">", "+", "~"]
-            if inner.contains(bad)
-                return false
         if inner == ""
             return false
+        for bad in [",", " ", ">", "+", "~"]
+            if inner.contains(bad)
+                return add_alts(mut c, false, true, inner)
         n := compound(inner) else return false
-        if n.nots.len() > 0
-            return false
+        if n.nots.len() > 0 or n.alts.len() > 0
+            return add_alts(mut c, false, true, inner)
         c.nots.push(Neg(
             tag: n.tag,
             ids: n.ids,
@@ -568,6 +1767,103 @@ fn add_pseudo(mut c Compound, name str, arg str) bool
         ))
         return true
     false
+
+## Adds `:is(arg)` (`zero`: `:where(arg)`) or, when `negate`, `:not(arg)`
+## with a selector list. `:is()` and `:where()` forgive selectors Garlic
+## can't parse and drop them (Selectors 4, 4.2); `:not()` does not, so
+## its rule is dropped. An argument that can never match is left out:
+## `:is()` of nothing never holds, `:not()` of it always does.
+fn add_alts(mut c Compound, zero bool, negate bool, arg str) bool
+    mut sels := List[Selector]()
+    mut weight := 0
+    for text in split_top(arg)
+        s := parse_selector(text) else
+            if negate
+                return false
+            continue
+        weight = weight.max(s.specificity)
+        if can_match(s)
+            sels.push(s)
+    if zero
+        weight = 0
+    if sels.len() == 0
+        if not negate
+            c.pseudos.push("never")
+        return true
+    c.alts.push(Alts(negate, sels, weight))
+    true
+
+## Adds `:has(arg)`, a list of relative selectors: each may start with a
+## combinator (` ` when none). Like `:not()` it does not forgive: a
+## selector Garlic can't parse drops the rule. `:has()` inside `:has()`
+## is invalid (Selectors 4, 4.5).
+fn add_has(mut c Compound, arg str) bool
+    mut sels := List[Selector]()
+    mut leads := List[str]()
+    mut weight := 0
+    for text in split_top(arg)
+        mut t := text.trim()
+        mut lead := " "
+        if t.starts_with(">") or t.starts_with("+") or t.starts_with("~")
+            lead = t.slice(0, 1)
+            t = t.slice(1, t.len()).trim()
+        s := parse_selector(t) else return false
+        if s.has
+            return false
+        weight = weight.max(s.specificity)
+        if can_match(s)
+            sels.push(s)
+            leads.push(lead)
+    if sels.len() == 0
+        c.pseudos.push("never")
+        return true
+    c.alts.push(Alts(negate: false, sels, weight, leads))
+    true
+
+## Whether an element in relation `rel` (" ", ">", "+", "~") to `from`
+## matches `s` from its compound `k` rightwards: `:has()`, read left to
+## right from the anchor.
+fn rel_match(d html.Doc, m Matcher, from int, rel str, s Selector, k int) bool
+    if rel == "+" or rel == "~"
+        p := d.nodes[from].parent
+        if p < 0
+            return false
+        mut seen := false
+        for sb in d.nodes[p].children
+            if sb == from
+                seen = true
+            elif seen and d.nodes[sb].kind == html.Kind.Element
+                if rel_step(d, m, sb, s, k)
+                    return true
+                if rel == "+"
+                    return false
+        return false
+    mut stack := List[int]()
+    kids := d.nodes[from].children
+    mut j := kids.len() - 1
+    while j >= 0
+        stack.push(kids[j])
+        j -= 1
+    while stack.len() > 0
+        n := stack.pop() else break
+        if d.nodes[n].kind != html.Kind.Element
+            continue
+        if rel_step(d, m, n, s, k)
+            return true
+        if rel == " "
+            ch := d.nodes[n].children
+            mut i := ch.len() - 1
+            while i >= 0
+                stack.push(ch[i])
+                i -= 1
+    false
+
+## Whether element `n` matches compound `k` of `s` and, past it, the rest
+## of `s` holds to the right.
+fn rel_step(d html.Doc, m Matcher, n int, s Selector, k int) bool
+    if not matches_compound(d, m, n, s.parts[k])
+        return false
+    k == s.parts.len() - 1 or rel_match(d, m, n, s.comb[k], s, k + 1)
 
 ## `an+b` as [a, b] (`odd`, `even`, `n`, `2n`, `-n+3`, `4`), or [] when
 ## it isn't one.
@@ -579,7 +1875,7 @@ fn nth_ab(arg str) List[int]
         return [2, 0]
     if at := t.find("n")
         apart := t.slice(0, at).replace("+", "")
-        bpart := t.slice(at + 1, t.chars().len()).replace("+", "")
+        bpart := t.slice(at + 1, t.len()).replace("+", "")
         mut a := 1
         if apart == "-"
             a = -1
@@ -594,7 +1890,31 @@ fn nth_ab(arg str) List[int]
 
 ## Parses a compound selector such as `a.nav#top[href]:not(.x)`.
 fn compound(word str) Compound?
-    mut c := Compound(tag: "", ids: [], classes: [], attrs: [], pseudos: [], nots: [])
+    mut c := no_compound()
+    if not fill_compound(word, mut c)
+        return none
+    c
+
+## A compound with nothing in it, to fill in place (`fill_compound`).
+fn no_compound() Compound
+    Compound(tag: "", ids: [], classes: [], attrs: [], pseudos: [], nots: [], alts: [])
+
+## Fills `c`, empty, with compound `word`; false when it is not one. In
+## place: a compound made and returned is copied on the way out.
+fn fill_compound(word str, mut c Compound) bool
+    ## Most compounds are one type, class or id (`p`, `.x`, `#y`): read
+    ## without the walk below, which builds each name a character at a time.
+    if plain_name(word)
+        c.tag = if word == "*" then "" else ascii_lower(word)
+        return true
+    if rest := word.strip_prefix(".")
+        if rest != "" and plain_name(rest)
+            c.classes.push(rest)
+            return true
+    if rest := word.strip_prefix("#")
+        if rest != "" and plain_name(rest)
+            c.ids.push(rest)
+            return true
     cs := word.chars()
     mut i := 0
     mut kind := 't'
@@ -602,26 +1922,44 @@ fn compound(word str) Compound?
     while i <= cs.len()
         ch := if i < cs.len() then cs[i] else '.'
         if i < cs.len() and ch == '\\'
+            if h := hex_escape(cs, i + 1)
+                buf.push(h.0)
+                i += 1 + h.1
+                continue
             if i + 1 < cs.len()
                 buf.push(cs[i + 1])
             i += 2
             continue
         if i == cs.len() or ch == '.' or ch == '#' or ch == '[' or ch == ':'
             if not add_simple(mut c, kind, buf.join(""))
-                return none
+                return false
             buf.clear()
             if i == cs.len()
                 break
             if ch == '['
-                close := word.slice(i, cs.len()).find("]")?
-                c.attrs.push(attr_test(word.slice(i + 1, i + close))?)
+                close := word.slice(i, cs.len()).find("]") else return false
+                c.attrs.push(attr_test(word.slice(i + 1, i + close)) else return false)
                 i += close + 1
                 kind = 'x'
                 continue
             if ch == ':'
-                if i + 1 < cs.len() and cs[i + 1] == ':'
-                    return none
                 mut j := i + 1
+                if i + 1 < cs.len() and cs[i + 1] == ':'
+                    ## `::before` and `::after` are kept for the layout's
+                    ## generated content (`pseudo_sheet`); other
+                    ## pseudo-elements drop the selector.
+                    j = i + 2
+                    mut ename := List[char]()
+                    while j < cs.len() and (cs[j].is_alnum() or cs[j] == '-')
+                        ename.push(cs[j])
+                        j += 1
+                    pe := ename.join("").to_lower()
+                    if pe != "before" and pe != "after"
+                        return false
+                    c.pseudos.push("::{pe}")
+                    i = j
+                    kind = 'x'
+                    continue
                 mut pname := List[char]()
                 while j < cs.len()
                     and cs[j] != '('
@@ -647,7 +1985,7 @@ fn compound(word str) Compound?
                     arg = inner.join("")
                     j = k
                 if not add_pseudo(mut c, pname.join("").to_lower(), arg)
-                    return none
+                    return false
                 i = j
                 kind = 'x'
                 continue
@@ -656,7 +1994,169 @@ fn compound(word str) Compound?
             continue
         buf.push(ch)
         i += 1
-    c
+    true
+
+## Whether `word` holds none of the characters that start a simple
+## selector or escape one, so it is one name.
+fn plain_name(word str) bool
+    not (word.contains(".") or word.contains("#") or word.contains("[") or word.contains(":") or word.contains("\\"))
+
+## What selector matching needs of each element of a document, worked out
+## once per layout (`prepare`) instead of per rule: its id ("" for none),
+## its classes, its previous element sibling (-1 for none), its 1-based
+## place among its parent's element children from the start and from the
+## end, and the ancestor filter: two 64-bit words with the bits of every
+## ancestor's type, id and classes (`key_bits`), so a rule whose selector
+## needs an ancestor that is not there is dropped without walking up
+## (the Bloom filter of Blink and WebKit); `own_lo` and `own_hi` hold the
+## element's own bits, tested against a compound's (`Compound.lo`). `ok[id]` is false for a node
+## the root does not reach; matching it reads the tree.
+pub struct Matcher
+    ok List[bool]
+    ids List[str]
+    classes List[List[str]]
+    prev List[int]
+    pos List[int]
+    rpos List[int]
+    lo List[int]
+    hi List[int]
+    own_lo List[int]
+    own_hi List[int]
+
+## A matcher that knows no element, so every test reads the tree.
+fn no_matcher() Matcher
+    Matcher(
+        ok: [],
+        ids: [],
+        classes: [],
+        prev: [],
+        pos: [],
+        rpos: [],
+        lo: [],
+        hi: [],
+        own_lo: [],
+        own_hi: [],
+    )
+
+## The `Matcher` of `d`, from one walk down from the root.
+pub fn prepare(d html.Doc) Matcher
+    n := d.nodes.len()
+    mut m := Matcher(
+        ok: [false for _ in 0..n],
+        ids: ["" for _ in 0..n],
+        classes: [List[str]() for _ in 0..n],
+        prev: [-1 for _ in 0..n],
+        pos: [1 for _ in 0..n],
+        rpos: [1 for _ in 0..n],
+        lo: [0 for _ in 0..n],
+        hi: [0 for _ in 0..n],
+        own_lo: [0 for _ in 0..n],
+        own_hi: [0 for _ in 0..n],
+    )
+    if n == 0
+        return m
+    m.ok[0] = true
+    mut stack := [0]
+    while stack.len() > 0
+        p := stack.pop() else break
+        ## The filter words p's children inherit: p's own, plus p itself
+        ## when it is an element other than the root node (`matches_from`
+        ## never tries node 0 as an ancestor).
+        mut lo := m.lo[p]
+        mut hi := m.hi[p]
+        if p > 0 and d.nodes[p].kind == html.Kind.Element
+            mut own_lo := key_lo(d.nodes[p].tag)
+            mut own_hi := key_hi(d.nodes[p].tag)
+            if m.ids[p] != ""
+                key := "#{m.ids[p]}"
+                own_lo = own_lo | key_lo(key)
+                own_hi = own_hi | key_hi(key)
+            for cls in m.classes[p]
+                key := ".{cls}"
+                own_lo = own_lo | key_lo(key)
+                own_hi = own_hi | key_hi(key)
+            m.own_lo[p] = own_lo
+            m.own_hi[p] = own_hi
+            lo = lo | own_lo
+            hi = hi | own_hi
+        mut count := 0
+        mut last := -1
+        for c in d.nodes[p].children
+            if c < 0 or c >= n or m.ok[c]
+                continue
+            m.ok[c] = true
+            m.lo[c] = lo
+            m.hi[c] = hi
+            stack.push(c)
+            if d.nodes[c].kind != html.Kind.Element
+                continue
+            count += 1
+            m.pos[c] = count
+            m.prev[c] = last
+            last = c
+            m.ids[c] = d.attr(c, "id") else ""
+            if attr := d.attr(c, "class")
+                for cls in attr.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ")
+                    if cls != ""
+                        m.classes[c].push(cls)
+        for c in d.nodes[p].children
+            if c >= 0 and c < n and d.nodes[c].kind == html.Kind.Element
+                m.rpos[c] = count - m.pos[c] + 1
+    m
+
+## Whether `m` knows node `id`.
+fn known(m Matcher, id int) bool
+    id >= 0 and id < m.ok.len() and m.ok[id]
+
+## The filter bit of `key` in the low word: a type, `#id` or `.class`.
+fn key_lo(key str) int
+    1 << (hash.hash64(key) & 63)
+
+## The filter bit of `key` in the high word.
+fn key_hi(key str) int
+    1 << ((hash.hash64(key) >> 6) & 63)
+
+## The filter bits of compound `c`'s type, ids and classes, [low, high]:
+## what an element's own bits (`Matcher.own_lo`) must hold for it to match.
+fn own_bits(c Compound) List[int]
+    mut lo := 0
+    mut hi := 0
+    if c.tag != ""
+        h := hash.hash64(c.tag)
+        lo = 1 << (h & 63)
+        hi = 1 << ((h >> 6) & 63)
+    for x in c.ids
+        h := hash.hash64("#{x}")
+        lo = lo | (1 << (h & 63))
+        hi = hi | (1 << ((h >> 6) & 63))
+    for x in c.classes
+        h := hash.hash64(".{x}")
+        lo = lo | (1 << (h & 63))
+        hi = hi | (1 << ((h >> 6) & 63))
+    [lo, hi]
+
+## The ancestor-filter bits selector `s` needs, [low, high]: the type, ids
+## and classes of each compound that must hold on an ancestor of the
+## subject, that is each compound followed by a descendant or child
+## combinator (an ancestor of a sibling is an ancestor too). `:is()`,
+## `:not()` and attribute tests add nothing.
+fn need_bits(s Selector) List[int]
+    mut lo := 0
+    mut hi := 0
+    ## The compounds before a "slotted" link are in the shadow tree, not
+    ## among the element's ancestors.
+    mut from := 0
+    for j in 0..s.comb.len()
+        if s.comb[j] == "slotted"
+            from = j + 1
+    for j in from..s.parts.len() - 1
+        if j >= s.comb.len() or (s.comb[j] != " " and s.comb[j] != ">")
+            continue
+        ## `own_bits` of the compound: the same keys, each hashed once.
+        own := own_bits(s.parts[j])
+        lo = lo | own[0]
+        hi = hi | own[1]
+    [lo, hi]
 
 ## Whether element `id` has attribute `name`, whatever its value.
 fn has_attr(d html.Doc, id int, name str) bool
@@ -668,7 +2168,7 @@ fn has_attr(d html.Doc, id int, name str) bool
 ## Whether attribute test `a` holds on element `id`.
 fn attr_ok(d html.Doc, id int, a AttrTest) bool
     v := d.attr(id, a.name) else return false
-    n := a.value.chars().len()
+    n := a.value.len()
     if a.op == ""
         return true
     if a.op == "="
@@ -682,12 +2182,14 @@ fn attr_ok(d html.Doc, id int, a AttrTest) bool
     if a.op == "^="
         return v.starts_with(a.value)
     if a.op == "$="
-        return v.chars().len() >= n and v.slice(v.chars().len() - n, v.chars().len()) == a.value
+        return v.ends_with(a.value)
     a.op == "*=" and v.contains(a.value)
 
 ## The 1-based position of element `id` among its parent's element
 ## children (or those of its type), counted from the start or the end.
-fn sib_pos(d html.Doc, id int, from_end bool, of_type bool) int
+fn sib_pos(d html.Doc, m Matcher, id int, from_end bool, of_type bool) int
+    if not of_type and known(m, id)
+        return if from_end then m.rpos[id] else m.pos[id]
     p := d.nodes[id].parent
     if p < 0
         return 1
@@ -705,42 +2207,92 @@ fn sib_pos(d html.Doc, id int, from_end bool, of_type bool) int
                 before += 1
     (if from_end then after else before) + 1
 
-## Whether pseudo-class `p` (as `add_pseudo` stored it) holds on `id`.
-fn pseudo_ok(d html.Doc, id int, p str) bool
+## Whether `id` is a text field, a text area or editable content, which
+## match `:focus-visible` whenever they have focus (Selectors 4 §9.5).
+fn takes_typing(d html.Doc, id int) bool
     tag := d.nodes[id].tag
+    if tag == "textarea"
+        return true
+    if tag == "input"
+        kind := (d.attr(id, "type") else "text").to_lower()
+        return not {
+            "checkbox",
+            "radio",
+            "button",
+            "submit",
+            "reset",
+            "image",
+            "file",
+            "range",
+            "color",
+            "hidden",
+        }.contains(kind)
+    (d.attr(id, "contenteditable") else "false").to_lower() != "false"
+
+## Whether pseudo-class `p` (as `add_pseudo` stored it) holds on `id`.
+fn pseudo_ok(d html.Doc, m Matcher, id int, p str) bool
+    if p == "never" or p == "::before" or p == "::after"
+        return false
+    if p == "host"
+        return d.nodes[id].shadow >= 0
+    if p == "root"
+        ## The document's element (Selectors 4 §14.1): a pseudo-class, so
+        ## `:root:root` matches and weighs two (YouTube's light theme).
+        up := d.nodes[id].parent
+        return up >= 0 and d.nodes[up].kind == html.Kind.Document
     if p == "first-child"
-        return sib_pos(d, id, false, false) == 1
+        return sib_pos(d, m, id, false, false) == 1
     if p == "last-child"
-        return sib_pos(d, id, true, false) == 1
+        return sib_pos(d, m, id, true, false) == 1
     if p == "only-child"
-        return sib_pos(d, id, false, false) == 1 and sib_pos(d, id, true, false) == 1
+        return sib_pos(d, m, id, false, false) == 1 and sib_pos(d, m, id, true, false) == 1
     if p == "first-of-type"
-        return sib_pos(d, id, false, true) == 1
+        return sib_pos(d, m, id, false, true) == 1
     if p == "last-of-type"
-        return sib_pos(d, id, true, true) == 1
+        return sib_pos(d, m, id, true, true) == 1
     if p == "only-of-type"
-        return sib_pos(d, id, false, true) == 1 and sib_pos(d, id, true, true) == 1
+        return sib_pos(d, m, id, false, true) == 1 and sib_pos(d, m, id, true, true) == 1
     if p == "empty"
         for k in d.nodes[id].children
-            n := d.nodes[k]
-            if n.kind == html.Kind.Element or (n.kind == html.Kind.Text and n.text != "")
+            if d.nodes[k].kind == html.Kind.Element
+                return false
+            if d.nodes[k].kind == html.Kind.Text and d.nodes[k].text != ""
                 return false
         return true
     if p == "checked"
         return has_attr(d, id, "checked") or has_attr(d, id, "selected")
+    if p == "focus"
+        return d.focused >= 0 and d.focused == id
+    if p == "focus-visible"
+        ## Browsers always show focus in a field that takes typing; a
+        ## button focused by a script shows it only after keyboard use.
+        return d.focused >= 0 and d.focused == id and takes_typing(d, id)
+    if p == "focus-within"
+        ## The focused element or a shadow-including ancestor of it.
+        mut e := d.focused
+        while e >= 0 and e < d.nodes.len()
+            if e == id
+                return true
+            e = d.nodes[e].parent
+        return false
     if p == "disabled"
         return has_attr(d, id, "disabled")
+    tag := d.nodes[id].tag
     if p == "enabled"
         return (tag == "input" or tag == "button" or tag == "select" or tag == "textarea")
             and not has_attr(d, id, "disabled")
-    if p == "link" or p == "any-link"
+    if p == "link" or p == "any-link" or p == "-webkit-any-link"
         return (tag == "a" or tag == "area") and has_attr(d, id, "href")
+    if p == "defined"
+        ## A built-in element, or a custom one a script defined (HTML
+        ## §4.13.3 "defined"): with no script run, `faceplate-*` is not.
+        return not tag.contains("-") or d.defined.contains(tag)
     open := p.find("(") else return false
     name := p.slice(0, open)
-    ab := nth_ab(p.slice(open + 1, p.chars().len() - 1))
+    ab := nth_ab(p.slice(open + 1, p.len() - 1))
     if ab.len() == 0
         return false
-    pos := sib_pos(d, id, name.contains("last"), name.contains("of-type"))
+    pos := sib_pos(d, m, id, name.contains("last"), name.contains("of-type"))
     diff := pos - ab[1]
     if ab[0] == 0
         return diff == 0
@@ -748,9 +2300,21 @@ fn pseudo_ok(d html.Doc, id int, p str) bool
         return diff >= 0 and diff % ab[0] == 0
     diff <= 0 and (0 - diff) % (0 - ab[0]) == 0
 
-## Whether element `id` satisfies one set of simple selectors.
+## Whether class attribute value `attr` lists class `want` (separated by
+## spaces, tabs or newlines), without splitting it into a list.
+fn has_class(attr str, want str) bool
+    if not attr.contains(want)
+        return false
+    if attr.contains("\n") or attr.contains("\t") or attr.contains("\r")
+        norm := attr.replace("\n", " ").replace("\t", " ").replace("\r", " ")
+        return " {norm} ".contains(" {want} ")
+    " {attr} ".contains(" {want} ")
+
+## Whether element `id` satisfies one set of simple selectors; its id and
+## classes come from `m` when it knows the element.
 fn simple_ok(
     d html.Doc,
+    m Matcher,
     id int,
     tag str,
     ids List[str],
@@ -760,39 +2324,88 @@ fn simple_ok(
 ) bool
     if tag != "" and tag != d.nodes[id].tag
         return false
+    fast := known(m, id)
     for want in ids
-        if d.attr(id, "id") != want
+        if fast
+            if m.ids[id] != want
+                return false
+        elif d.attr(id, "id") != want
             return false
     if classes.len() > 0
-        have := (d.attr(id, "class") else "").replace("\n", " ").replace("\t", " ").split(" ")
-        for want in classes
-            if not have.contains(want)
-                return false
-    for a in attrs
-        if not attr_ok(d, id, a)
+        if fast
+            for want in classes
+                if not m.classes[id].contains(want)
+                    return false
+        else
+            have := d.attr(id, "class") else return false
+            for want in classes
+                if not has_class(have, want)
+                    return false
+    for i in 0..attrs.len()
+        if not attr_ok(d, id, attrs[i])
             return false
-    for p in pseudos
-        if not pseudo_ok(d, id, p)
+    for i in 0..pseudos.len()
+        if not pseudo_ok(d, m, id, pseudos[i])
             return false
     true
 
 ## Whether element `id` matches compound `c`.
-fn matches_compound(d html.Doc, id int, c Compound) bool
+fn matches_compound(d html.Doc, m Matcher, id int, c Compound) bool
     if d.nodes[id].kind != html.Kind.Element
         return false
-    if not simple_ok(d, id, c.tag, c.ids, c.classes, c.attrs, c.pseudos)
+    ## Most tries fail on the type or a class: the element's own filter
+    ## bits say so without comparing a string.
+    if known(m, id) and ((m.own_lo[id] & c.lo) != c.lo or (m.own_hi[id] & c.hi) != c.hi)
         return false
-    for ng in c.nots
-        if simple_ok(d, id, ng.tag, ng.ids, ng.classes, ng.attrs, ng.pseudos)
+    if not simple_ok(d, m, id, c.tag, c.ids, c.classes, c.attrs, c.pseudos)
+        return false
+    ## By index, and the selectors passed in place: a `for` over the
+    ## compound's lists, or a binding of one selector, copies it per call.
+    for g in 0..c.nots.len()
+        if simple_ok(
+            d,
+            m,
+            id,
+            c.nots[g].tag,
+            c.nots[g].ids,
+            c.nots[g].classes,
+            c.nots[g].attrs,
+            c.nots[g].pseudos,
+        )
+            return false
+    for a in 0..c.alts.len()
+        mut hit := false
+        for k in 0..c.alts[a].sels.len()
+            last := c.alts[a].sels[k].parts.len() - 1
+            if c.alts[a].leads.len() > 0
+                if rel_match(d, m, id, c.alts[a].leads[k], c.alts[a].sels[k], 0)
+                    hit = true
+                    break
+            elif c.alts[a].context
+                mut n := id
+                while n > 0 and not hit
+                    if d.nodes[n].kind == html.Kind.Element and d.nodes[n].tag != "#shadow-root"
+                        hit = matches_from(d, m, n, c.alts[a].sels[k], last)
+                    n = d.nodes[n].parent
+                if hit
+                    break
+            elif matches_from(d, m, id, c.alts[a].sels[k], last)
+                hit = true
+                break
+        if hit == c.alts[a].negate
             return false
     true
 
 ## Whether element `id` matches selector `s`, right to left.
 pub fn matches(d html.Doc, id int, s Selector) bool
-    matches_from(d, id, s, s.parts.len() - 1)
+    matches_from(d, no_matcher(), id, s, s.parts.len() - 1)
 
-fn matches_from(d html.Doc, id int, s Selector, k int) bool
-    if not matches_compound(d, id, s.parts[k])
+## `matches` with the document's `prepare`d matcher.
+pub fn matches_with(d html.Doc, m Matcher, id int, s Selector) bool
+    matches_from(d, m, id, s, s.parts.len() - 1)
+
+fn matches_from(d html.Doc, m Matcher, id int, s Selector, k int) bool
+    if not matches_compound(d, m, id, s.parts[k])
         return false
     if k == 0
         return true
@@ -800,6 +2413,15 @@ fn matches_from(d html.Doc, id int, s Selector, k int) bool
     mut p := d.nodes[id].parent
     if op == "+" or op == "~"
         if p < 0
+            return false
+        if known(m, id)
+            mut sb := m.prev[id]
+            if op == "+"
+                return sb >= 0 and matches_from(d, m, sb, s, k - 1)
+            while sb >= 0
+                if matches_from(d, m, sb, s, k - 1)
+                    return true
+                sb = m.prev[sb]
             return false
         mut before := List[int]()
         for sb in d.nodes[p].children
@@ -810,62 +2432,1188 @@ fn matches_from(d html.Doc, id int, s Selector, k int) bool
         if before.len() == 0
             return false
         if op == "+"
-            return matches_from(d, before[before.len() - 1], s, k - 1)
+            return matches_from(d, m, before[before.len() - 1], s, k - 1)
         for sb in before
-            if matches_from(d, sb, s, k - 1)
+            if matches_from(d, m, sb, s, k - 1)
                 return true
         return false
     if op == ">"
-        return p > 0 and matches_from(d, p, s, k - 1)
+        return p > 0 and matches_from(d, m, p, s, k - 1)
+    if op == "slotted"
+        slot := d.assigned_slot(id)
+        return slot >= 0 and matches_from(d, m, slot, s, k - 1)
+    if op == "part"
+        host := part_host(d, id)
+        return host >= 0 and matches_from(d, m, host, s, k - 1)
+    ## The compound's own filter bits skip most ancestors with no call.
+    lo := s.parts[k - 1].lo
+    hi := s.parts[k - 1].hi
     while p > 0
-        if matches_from(d, p, s, k - 1)
-            return true
+        if not known(m, p) or ((m.own_lo[p] & lo) == lo and (m.own_hi[p] & hi) == hi)
+            if matches_from(d, m, p, s, k - 1)
+                return true
         p = d.nodes[p].parent
     false
 
-## The rules of `sheet` that may match element `id`, by the index.
-fn candidates(d html.Doc, id int, sheet Sheet) List[int]
-    mut out := sheet.general
-    if key := d.attr(id, "id")
-        for k in sheet.by_id.get(key) else []
-            out.push(k)
-    for cls in (d.attr(id, "class") else "").split(" ")
-        if cls != ""
-            for k in sheet.by_class.get(cls) else []
-                out.push(k)
-    for k in sheet.by_tag.get(d.nodes[id].tag) else []
-        out.push(k)
+## The rules of `sheet` that may match element `id`, by the index: a
+## fresh list, so the sheet's own lists are read, not copied. A rule whose
+## ancestor-filter bits (`need_bits`) the element's ancestors lack is left
+## out when `m` knows the element.
+fn candidates(d html.Doc, m Matcher, id int, sheet Sheet, scopes List[int]) List[int]
+    mut out := List[int]()
+    for scope in scopes
+        at := if scope < 0 then 0 else sheet.scoped.get(scope) else -1
+        if at >= 0
+            index_candidates(d, m, id, sheet, at, mut out)
     out
+
+## The rules of `sheet.idx[at]` element `id` may match, onto `out`.
+fn index_candidates(d html.Doc, m Matcher, id int, sheet Sheet, at int, mut out List[int])
+    if known(m, id)
+        ## Each list is passed on, not indexed through the map per rule
+        ## (a lookup hashes the key), nor bound (`get` would copy it).
+        lo := m.lo[id]
+        hi := m.hi[id]
+        push_fitting(sheet, sheet.idx[at].general, lo, hi, mut out)
+        if m.ids[id] != ""
+            if sheet.idx[at].by_id.contains(m.ids[id])
+                push_fitting(sheet, sheet.idx[at].by_id[m.ids[id]], lo, hi, mut out)
+        for c in 0..m.classes[id].len()
+            if sheet.idx[at].by_class.contains(m.classes[id][c])
+                push_fitting(sheet, sheet.idx[at].by_class[m.classes[id][c]], lo, hi, mut out)
+        if sheet.idx[at].by_tag.contains(d.nodes[id].tag)
+            push_fitting(sheet, sheet.idx[at].by_tag[d.nodes[id].tag], lo, hi, mut out)
+        return
+    for k in sheet.idx[at].general
+        out.push(k)
+    if key := d.attr(id, "id")
+        if sheet.idx[at].by_id.contains(key)
+            for k in sheet.idx[at].by_id[key]
+                out.push(k)
+    if attr := d.attr(id, "class")
+        for cls in attr.replace("\n", " ").replace("\t", " ").split(" ")
+            if cls != "" and sheet.idx[at].by_class.contains(cls)
+                for k in sheet.idx[at].by_class[cls]
+                    out.push(k)
+    if sheet.idx[at].by_tag.contains(d.nodes[id].tag)
+        for k in sheet.idx[at].by_tag[d.nodes[id].tag]
+            out.push(k)
+
+## The rules `ks` whose ancestor-filter bits (`fits`) the words `lo` and
+## `hi` hold, onto `out`.
+fn push_fitting(sheet Sheet, ks List[int], lo int, hi int, mut out List[int])
+    for k in ks
+        if fits(sheet, k, lo, hi)
+            out.push(k)
+
+## Whether the ancestor filter words `lo` and `hi` hold every bit rule `k`
+## of `sheet` needs.
+fn fits(sheet Sheet, k int, lo int, hi int) bool
+    if 2 * k + 1 >= sheet.need.len()
+        return true
+    need_lo := sheet.need[2 * k]
+    need_hi := sheet.need[2 * k + 1]
+    (lo & need_lo) == need_lo and (hi & need_hi) == need_hi
+
+## The cascade weight of a declaration from a style sheet (Cascade 5,
+## 6.1): importance, then layer, then specificity, then order. Unlayered
+## rules beat layered ones and later layers beat earlier ones; for
+## `!important` both are reversed. Inline `style` beats every sheet
+## declaration of the same importance (`INLINE_NORMAL`, `INLINE_IMPORTANT`).
+fn rule_weight(important bool, layer int, spec int, order int) int
+    normal := if layer < 0 then 1000 else layer.min(999)
+    rank := if important then 1000 - normal else normal
+    level := if important then 2 else 0
+    ((level * 1001 + rank) * 100000000 + spec.min(99999999)) * 10000000 + order.min(9999999)
+
+INLINE_NORMAL := 1001000000000000000
+
+INLINE_IMPORTANT := 3003000000000000000
+
+## What a shadow tree's `:host` declaration moves by on its host: below every
+## normal declaration of the host's tree when normal, above every important
+## one (inline included) when important.
+CONTEXT_SHIFT := 2002000000000000000
+
+## Below every weight, so the first declaration of a property always lands.
+NO_WEIGHT := -4000000000000000000
 
 ## The cascaded value of each property Garlic uses on element `id`:
-## matching rules by importance, specificity and order, then the element's
-## own `style` attribute (Cascade 4, simplified). Inherited values are the
-## layout's business.
+## matching rules by importance, layer, specificity and order, then the
+## element's own `style` attribute (Cascade 5, simplified). Inherited
+## values are the layout's business. Every test reads the tree; a layout
+## `prepare`s the document once and calls `cascade_with`.
 pub fn cascade(d html.Doc, id int, sheet Sheet) Map[str, str]
+    cascade_with(d, id, sheet, no_matcher())
+
+## `cascade` with the document's `prepare`d matcher `m`. Rules are read
+## through `sheet.rules[k]`, never bound, so no rule is copied.
+pub fn cascade_with(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
+    mut best := Map[str, int]()
+    mut out := cascade_into(d, id, sheet, m, mut best)
+    with_inline(d, id, mut out, mut best)
+    out
+
+## Cascades shared between elements that match the same rules (as
+## Chromium's matched-properties cache): the rules' values depend on
+## nothing else. One `Shared` serves one sheet.
+pub struct Shared
+    at Map[str, int]
+    outs List[Map[str, str]]
+    bests List[Map[str, int]]
+
+## The most rule sets a `Shared` keeps before it starts again.
+SHARED_KEPT := 20000
+
+pub fn no_shared() ref Shared
+    ref Shared(at: {}, outs: [], bests: [])
+
+## `cascade_with` for a sheet held in a `ref`, its rules' values shared
+## through `sh` with the other elements that match the same rules.
+pub fn Sheet.cascade_shared(self, d html.Doc, id int, m Matcher, sh ref Shared) Map[str, str]
+    hits := matched(d, id, self, m)
+    key := hits.map(|h| h.to_str()).join(",")
     mut best := Map[str, int]()
     mut out := Map[str, str]()
-    for k in candidates(d, id, sheet)
-        r := sheet.rules[k]
-        if not matches(d, id, r.selector)
-            continue
-        for decl in r.decls
-            level := if decl.important then 2 else 0
-            weight := level * 1000000000000 + r.selector.specificity * 1000000 + r.order
-            if weight >= (best.get(decl.name) else -1)
-                best[decl.name] = weight
-                out[decl.name] = decl.value
+    if at := sh.at.get(key)
+        ## The weights are only read for a `style` attribute.
+        if not has_attr(d, id, "style")
+            return sh.outs[at]
+        best = sh.bests[at]
+        out = sh.outs[at]
+    else
+        out = applied(self, hits, mut best)
+        if sh.outs.len() >= SHARED_KEPT
+            sh.at = {}
+            sh.outs = []
+            sh.bests = []
+        sh.at[key] = sh.outs.len()
+        sh.outs.push(out)
+        sh.bests.push(best)
+    with_inline(d, id, mut out, mut best)
+    out
+
+## The element's own `style` attribute over the sheet's values `out`
+## (`cascade_with`).
+fn with_inline(d html.Doc, id int, mut out Map[str, str], mut best Map[str, int])
     if inline := d.attr(id, "style")
         for decl in declarations(inline)
-            level := if decl.important then 3 else 1
-            weight := level * 1000000000000
-            if weight >= (best.get(decl.name) else -1)
+            own := if decl.important then INLINE_IMPORTANT else INLINE_NORMAL
+            if own >= (best.get(decl.name) else NO_WEIGHT)
+                best[decl.name] = own
+                out[decl.name] = decl.value
+
+## `cascade_with` as a method, so a sheet held in a `ref` is read in its
+## cell: passing a `ref Sheet`'s contents as a `Sheet` would copy them.
+pub fn Sheet.cascade_of(self, d html.Doc, id int, m Matcher) Map[str, str]
+    cascade_with(d, id, self, m)
+
+## `pseudo_sheet` as a method, for a sheet held in a `ref`.
+pub fn Sheet.pseudo_of(self, which str) Sheet
+    pseudo_sheet(self, which)
+
+## `select_size` on a sheet held in a `ref`.
+pub fn Sheet.select(mut self, w int, h int, dark bool)
+    select_size(mut self, w, h, dark)
+
+## `for_size` in a new cell: one copy of `s`, where `ref for_size(...)`
+## makes two.
+pub fn sized_ref(s Sheet, w int, h int, dark bool) ref Sheet
+    r := ref s
+    r.select(w, h, dark)
+    r
+
+## The cascaded values of the rules of `sheet` that match element `id`,
+## without its `style` attribute: with a `pseudo_sheet`, the values of the
+## element's `::before` or `::after`. `best` gets each value's weight.
+pub fn cascade_rules(d html.Doc, id int, sheet Sheet, m Matcher) Map[str, str]
+    mut best := Map[str, int]()
+    cascade_into(d, id, sheet, m, mut best)
+
+## The sheet rules of `cascade_with`, weights into `best`.
+fn cascade_into(d html.Doc, id int, sheet Sheet, m Matcher, mut best Map[str, int]) Map[str, str]
+    applied(sheet, matched(d, id, sheet, m), mut best)
+
+## The rules of `sheet` that match element `id`, in the order
+## `cascade_into` applies them: each as `4 * rule`, plus 1 for a rule from a
+## context inside the element's own (a `:host` rule) or 2 for one from
+## outside it (a `::part()` rule).
+fn matched(d html.Doc, id int, sheet Sheet, m Matcher) List[int]
+    mut hits := List[int]()
+    ## A rule applies in its own tree; a shadow tree's `:host` rules reach
+    ## the host, and only it: never an element of the tree itself, nor of
+    ## the document, though that be another tree's host (CSS Scoping 1 §3).
+    ## A shadow tree's `::slotted()` rules reach the elements assigned to
+    ## its slots, and only them.
+    mine := scope_rules(sheet, d.tree_scope(id))
+    hosted := scope_rules(sheet, if d.shadows > 0 then d.nodes[id].shadow else -1)
+    slot := if d.shadows > 0 then d.assigned_slot(id) else -1
+    slotted := if slot >= 0 then scope_rules(sheet, d.tree_scope(slot)) else -1
+    ## The `::part()` rules of the tree around this element's host reach it.
+    phost := if d.shadows > 0 then part_host(d, id) else -1
+    parted := if phost >= 0 then scope_rules(sheet, d.tree_scope(phost)) else -2
+    ## Only the scopes whose rules can reach the element.
+    mut scopes := [mine]
+    if hosted >= 0 and not scopes.contains(hosted)
+        scopes.push(hosted)
+    if slotted >= 0 and not scopes.contains(slotted)
+        scopes.push(slotted)
+    if parted != -2 and not scopes.contains(parted)
+        scopes.push(parted)
+    for k in candidates(d, m, id, sheet, scopes)
+        if sheet.rules[k].scope == mine
+            if d.shadows > 0
+                and (sheet.rules[k].selector.host() or sheet.rules[k].selector.slotted() or sheet.rules[k].selector.part())
+                continue
+        elif not ((hosted >= 0 and sheet.rules[k].scope == hosted and sheet.rules[k].selector.host()) or (slotted >= 0 and sheet.rules[k].scope == slotted and sheet.rules[k].selector.slotted()) or (sheet.rules[k].scope == parted and sheet.rules[k].selector.part()))
+            continue
+        if not sheet.rules[k].selector.matches_at(d, m, id)
+            continue
+        outer := sheet.rules[k].scope != mine and sheet.rules[k].selector.part()
+        inner := sheet.rules[k].scope != mine and not outer
+        hits.push(4 * k + (if inner then 1 elif outer then 2 else 0))
+    hits
+
+## The values of the matched rules `hits` (`matched`), weights into `best`.
+fn applied(sheet Sheet, hits List[int], mut best Map[str, int]) Map[str, str]
+    mut out := Map[str, str]()
+    for hit in hits
+        k := hit / 4
+        spec := sheet.rules[k].selector.specificity
+        order := sheet.rules[k].order
+        layer := sheet.rules[k].layer
+        ## A `:host` rule comes from the shadow tree, a context inside the
+        ## host's own: its normal declarations lose to the host's tree's and
+        ## its important ones win (Cascade 5, 6.1 "Context").
+        ## A `::part()` rule comes from the context outside the element's
+        ## tree, so its normal declarations win and its important ones lose.
+        inner := hit % 4 == 1
+        outer := hit % 4 == 2
+        for decl in sheet.rules[k].decls
+            mut weight := rule_weight(decl.important, layer, spec, order)
+            if inner
+                weight = if decl.important then weight + CONTEXT_SHIFT else weight - CONTEXT_SHIFT
+            elif outer
+                weight = if decl.important then weight - CONTEXT_SHIFT else weight + CONTEXT_SHIFT
+            if weight >= (best.get(decl.name) else NO_WEIGHT)
                 best[decl.name] = weight
                 out[decl.name] = decl.value
     out
 
-## Every `<style>` element's sheet, in document order, as one sheet.
+## The rules of `s` for pseudo-element `which` (`::before` or `::after`)
+## of the elements their selectors match, with the pseudo-element taken
+## off the selector, so `cascade_rules` on an element gives the
+## pseudo-element's own values (CSS Pseudo 4 §2, generated content).
+pub fn pseudo_sheet(s Sheet, which str) Sheet
+    ## Only the rules `s` files (whose media queries match, `select_size`).
+    mut filed := [false for _ in 0..s.rules.len()]
+    for at in 0..s.idx.len()
+        for k in s.idx[at].general
+            filed[k] = true
+        for key in s.idx[at].by_id.keys()
+            for k in s.idx[at].by_id[key]
+                filed[k] = true
+        for key in s.idx[at].by_class.keys()
+            for k in s.idx[at].by_class[key]
+                filed[k] = true
+        for key in s.idx[at].by_tag.keys()
+            for k in s.idx[at].by_tag[key]
+                filed[k] = true
+    mut out := empty_sheet()
+    out.layers = s.layers
+    for k in 0..s.rules.len()
+        last := s.rules[k].selector.parts.len() - 1
+        if filed[k] and last >= 0 and s.rules[k].selector.parts[last].pseudos.contains(which)
+            ## A copy: the rule's own selector is shared with `s`.
+            mut sel := selector_value(s.rules[k].selector)
+            mut part := sel.parts[last]
+            part.pseudos = [p for p in part.pseudos if p != which]
+            sel.parts[last] = part
+            out.rules.push(Rule(
+                selector: ref sel,
+                decls: s.rules[k].decls,
+                order: s.rules[k].order,
+                media: s.rules[k].media,
+                layer: s.rules[k].layer,
+                scope: s.rules[k].scope,
+            ))
+    file_all(mut out, 0)
+    out
+
+# A rule's selector is shared (`Rule.selector`, a `ref`): passing it to a
+# function that takes a `Selector` would copy it, so what the sheet asks of
+# it goes through these methods, which read it where it is.
+
+## `need_bits` of the selector.
+fn Selector.need(self) List[int]
+    need_bits(self)
+
+## `own_bits` of compound `j`.
+fn Selector.own(self, j int) List[int]
+    own_bits(self.parts[j])
+
+## `index_keys` of the rightmost compound.
+fn Selector.last_keys(self) List[(int, str)]
+    index_keys(self.parts[self.parts.len() - 1])
+
+## `host_rule`, `slotted_rule` and `part_rule` of the selector.
+fn Selector.host(self) bool
+    host_rule(self)
+
+fn Selector.slotted(self) bool
+    slotted_rule(self)
+
+fn Selector.part(self) bool
+    part_rule(self)
+
+## Whether the selector matches element `id` (`matches_from` from its
+## rightmost compound).
+fn Selector.matches_at(self, d html.Doc, m Matcher, id int) bool
+    matches_from(d, m, id, self, self.parts.len() - 1)
+
+## The value of a rule's shared selector, to change apart from it.
+fn selector_value(s Selector) Selector
+    s
+
+## The scope whose rules apply in tree `scope` (a shadow root, or -1 for
+## the document): the root that shares its parse (`Sheet.shares`), else
+## itself.
+fn scope_rules(sheet Sheet, scope int) int
+    if scope < 0
+        return scope
+    sheet.shares.get(scope) else scope
+
+## The host of the shadow tree element `id` is in, or -1.
+fn part_host(d html.Doc, id int) int
+    root := d.tree_scope(id)
+    if root < 0 then -1 else d.nodes[root].parent
+
+## Whether selector `s` is about a shadow tree's part: its last link is
+## `::part()`.
+fn part_rule(s Selector) bool
+    s.comb.len() > 0 and s.comb[s.comb.len() - 1] == "part"
+
+## Whether selector `s` is about an element assigned to a slot: its last
+## link is `::slotted()`.
+fn slotted_rule(s Selector) bool
+    s.comb.len() > 0 and s.comb[s.comb.len() - 1] == "slotted"
+
+## Whether selector `s` is about the shadow host: its last compound has
+## `:host`.
+fn host_rule(s Selector) bool
+    s.parts[s.parts.len() - 1].pseudos.contains("host")
+
+## The attribute of the document node (0) or a `#shadow-root` node that
+## holds the text of the sheets it adopted (`adoptedStyleSheets`, set from
+## js/vm/platform.ail); its rules follow those of its `<style>` elements.
+pub ADOPTED := "data-garlic-adopted"
+
+## The attribute beside ADOPTED that names the adopted sheets and their
+## versions: two roots with the same key have the same text.
+pub ADOPTED_KEY := "data-garlic-adopted-key"
+
+## What identifies the adopted text of node `n`: its key, else the text.
+fn adopted_key(d html.Doc, n int) str
+    if k := d.attr(n, ADOPTED_KEY)
+        return "key:{k}"
+    d.attr(n, ADOPTED) else ""
+
+## A number that changes when anything `document_sheet` reads changes: each
+## `<style>` element's `media`, text and script-inserted rules, and the
+## adopted sheets. A caller that keeps a built sheet rebuilds it only when
+## this changes.
+pub fn style_version(d html.Doc) int
+    mut h := 0
+    for s in sources(d)
+        if s.adopted
+            h = mix(h, adopted_key(d, s.node))
+        else
+            h = mix(h, d.attr(s.node, "media") else "")
+            h = mix(h, d.text(s.node))
+            h = mix(h, d.attr(s.node, "data-garlic-rules") else "")
+    h
+
+## `h` with text `t` folded in, order mattering.
+fn mix(h int, t str) int
+    h.wrapping_mul(1099511628211) ^ hash.hash64(t)
+
+## Where author rules come from: a `<style>` element, or the adopted sheets
+## of the document or a shadow root (`node`).
+struct Source
+    node int
+    adopted bool
+
+## The sources of author rules in order: the `<style>` elements in
+## document order, then each shadow root's adopted sheets, then the
+## document's.
+fn sources(d html.Doc) List[Source]
+    mut out := [Source(node: s, adopted: false) for s in d.all("style")]
+    if d.shadows > 0
+        for r in d.all("#shadow-root")
+            if d.attr(r, ADOPTED) != none
+                out.push(Source(node: r, adopted: true))
+    if d.nodes.len() > 0 and d.attr(0, ADOPTED) != none
+        out.push(Source(node: 0, adopted: true))
+    out
+
+## Every `<style>` element's sheet and every adopted sheet, in order, as
+## one sheet. The rules are collected into one list and indexed once.
 pub fn document_sheet(d html.Doc) Sheet
-    mut all := parse("", 0)
-    for s in d.all("style")
-        all = concat(all, parse_in(d.text(s), 0, (d.attr(s, "media") else "").trim()))
-    all
+    mut out := empty_sheet()
+    append_document(mut out, d)
+    out
+
+## `append(mut all, document_sheet(d))` with no sheet copied: the
+## document's rules are parsed into `all` itself. Their order and layers
+## come out as `append` gives them: a rule's order is its place in
+## `all.rules`, and a layer is declared in `all.layers` by name.
+pub fn append_document(mut all Sheet, d html.Doc)
+    append_document_kept(mut all, d, ref no_parse_keep())
+
+## The rules each sheet source parsed to, by what the source holds
+## (`source_key`), kept by the callers between the builds of a document's
+## sheet and shared: a page whose scripts add one `<style>` parses only
+## that one, once for the window and its scripts' styles.
+pub struct ParseKeep
+    by Map[str, Parsed] = {}
+
+## A source's rules parsed on their own: orders from 0, and layer indexes
+## into `layers`, the names of the layers it declares in their order.
+struct Parsed
+    rules List[Rule]
+    layers List[str]
+
+## An empty `ParseKeep`.
+pub fn no_parse_keep() ParseKeep
+    ParseKeep()
+
+## What source `s` holds: its media, text and inserted rules, or the key of
+## its adopted sheets.
+fn source_key(d html.Doc, s Source) str
+    if s.adopted
+        return "a\u{0}{adopted_key(d, s.node)}"
+    "s\u{0}{d.attr(s.node, "media") else ""}\u{0}{d.text(s.node)}\u{0}{d.attr(s.node, "data-garlic-rules") else ""}"
+
+## The rules of source `s`, parsed on their own.
+fn source_rules(d html.Doc, s Source) Parsed
+    mut rules := List[Rule]()
+    mut layers := List[str]()
+    if s.adopted
+        sc := Nest(media: "", layer: -1, layer_name: "", parent: "", start: 0)
+        text := d.attr(s.node, ADOPTED) else ""
+        rules_of(strip_comments(text).chars(), sc, mut rules, mut layers)
+    else
+        style_rules(d, s.node, mut rules, mut layers)
+    Parsed(rules, layers)
+
+## Appends the parsed rules `p` to `all` as parsing them in place would:
+## orders after the rules already there, and each layer declared in order
+## into `all.layers`, an anonymous one named by its place there (`@layer`
+## in `at_block`).
+fn append_parsed(mut all Sheet, p Parsed)
+    from := all.rules.len()
+    mut at := List[int]()
+    mut anon := Map[str, str]()
+    for i in 0..p.layers.len()
+        mut name := p.layers[i]
+        if name.starts_with("#anonymous")
+            top := name.split(".")[0]
+            if top == name and top == "#anonymous{i}"
+                anon[top] = "#anonymous{all.layers.len()}"
+            if now := anon.get(top)
+                name = "{now}{name.slice(top.len(), name.len())}"
+        at.push(declare_layer(name, mut all.layers))
+    for r in p.rules
+        mut moved := r
+        moved.order = r.order + from
+        if r.layer >= 0
+            moved.layer = at[r.layer]
+        all.rules.push(moved)
+
+## `append_document`, taking the rules of a source whose contents `keep`
+## has seen from there.
+pub fn append_document_kept(mut all Sheet, d html.Doc, keep ref ParseKeep)
+    base := all.rules.len()
+    mut shares := Map[int, int]()
+    srcs := sources(d)
+    ## The sources of each shadow root, in order.
+    mut per_root := Map[int, List[int]]()
+    mut scopes := List[int]()
+    for n in 0..srcs.len()
+        scope := if srcs[n].adopted then (if srcs[n].node == 0 then -1 else srcs[n].node) else d.tree_scope(srcs[n].node)
+        scopes.push(scope)
+        if scope >= 0
+            if not per_root.contains(scope)
+                per_root[scope] = []
+            per_root.push(scope, n)
+    ## A root whose sources match an earlier root's (same media, text and
+    ## inserted rules, in order) uses that root's rules: a component's
+    ## thousand instances parse and index its sheet once. The rules of the
+    ## others go where their sources are.
+    mut first := Map[str, int]()
+    for n in 0..srcs.len()
+        root := scopes[n]
+        if root >= 0 and per_root[root][0] == n
+            mut key := List[str]()
+            for k in per_root[root]
+                s := srcs[k]
+                if s.adopted
+                    key.push("adopted")
+                    key.push(adopted_key(d, s.node))
+                else
+                    key.push(d.attr(s.node, "media") else "")
+                    key.push(d.text(s.node))
+                    key.push(d.attr(s.node, "data-garlic-rules") else "")
+            joined := key.join("\u{0}")
+            if had := first.get(joined)
+                shares[root] = had
+            else
+                first[joined] = root
+    ## Only the sources of this build stay kept.
+    mut used := Map[str, Parsed]()
+    for n in 0..srcs.len()
+        root := scopes[n]
+        if root >= 0 and shares.contains(root)
+            continue
+        from := all.rules.len()
+        key := source_key(d, srcs[n])
+        parsed := keep.by.get(key) else source_rules(d, srcs[n])
+        append_parsed(mut all, parsed)
+        used[key] = parsed
+        if root >= 0
+            for k in from..all.rules.len()
+                all.rules[k].scope = root
+    keep.by = used
+    for root in shares.keys()
+        all.shares[root] = shares[root]
+    file_all(mut all, base)
+
+## Appends the rules of `<style>` element `s` to `rules`: its text, then the
+## rules a script added with `sheet.insertRule` (js/vm/platform.ail).
+fn style_rules(d html.Doc, s int, mut rules List[Rule], mut layers List[str])
+    sc := Nest(
+        media: (d.attr(s, "media") else "").trim(),
+        layer: -1,
+        layer_name: "",
+        parent: "",
+        start: 0,
+    )
+    rules_of(strip_comments(d.text(s)).chars(), sc, mut rules, mut layers)
+    if added := d.attr(s, "data-garlic-rules")
+        rules_of(added.chars(), sc, mut rules, mut layers)
+
+## Two sheets' rules and layers are the same, in the same order.
+fn same_sheets(a Sheet, b Sheet) bool
+    if a.rules.len() != b.rules.len() or a.layers != b.layers
+        return false
+    for k in 0..a.rules.len()
+        x := a.rules[k]
+        y := b.rules[k]
+        if x.order != y.order or x.layer != y.layer or x.media != y.media or x.scope != y.scope
+            return false
+        if x.decls.len() != y.decls.len() or x.selector.parts.len() != y.selector.parts.len()
+            return false
+    true
+
+@test fn kept_parses_build_the_sheet_a_fresh_parse_does()
+    styles := [
+        r"<style>p { color: red } @layer a { b { color: blue } }</style>",
+        r"<style>@layer { i { color: green } @layer x { u { color: navy } } } @layer a, c;</style>",
+        r"<style media=print>@layer c { s { color: gray } } @layer { q { color: teal } }</style>",
+        r"<style>p { color: red } @layer a { b { color: blue } }</style>",
+    ]
+    base := parse(r"@layer c { a { color: red } } @layer { em { color: black } }", 0)
+    keep := ref no_parse_keep()
+    mut src := styles.join("")
+    for round in 0..3
+        d := html.parse("<!doctype html><html><head>{src}</head><body><p>x</p></body></html>")
+        ## Parsed in place, as before sources were kept.
+        mut fresh := base
+        for src_at in sources(d)
+            style_rules(d, src_at.node, mut fresh.rules, mut fresh.layers)
+        mut kept := base
+        append_document_kept(mut kept, d, keep)
+        assert(same_sheets(fresh, kept))
+        assert(kept.layers.len() >= 5)
+        ## A script changes one source and adds another.
+        added := r"<style>@layer { b { color: red } }</style>"
+        src = "{styles[1]}{styles[0]}{added}{styles[2]}{round}"
+
+## Tests: run with `ail test garlic.ail` (this module's `@test` functions
+## are picked up with the program's).
+
+@test fn hex_digits_by_code()
+    for c in "0123456789abcdefABCDEFgG/:@`\u{ff21}".chars()
+        want := "0123456789abcdef".find("{c}".to_lower())
+        assert(hex_digit(c) == want)
+
+@test fn comments_go_by_bytes()
+    assert(strip_comments("a/* x */b") == "ab")
+    assert(strip_comments("/* a /* b */c") == "c")
+    assert(strip_comments("/* x */* y */") == "* y */")
+    assert(strip_comments("a/*/b*/c") == "ac")
+    assert(strip_comments("é/*ü*/ö/* open") == "éö")
+    assert(strip_comments("a/") == "a/")
+    assert(strip_comments("/**/") == "")
+
+@test fn ascii_lower_is_to_lower()
+    for s in [
+        "",
+        "abc",
+        "ABC",
+        "Mixed-Case 12px",
+        "url(X.PNG)",
+        "ÉCOLE",
+        "straße",
+        "Σ",
+        "a\u{130}b",
+        "A\u{3a3}",
+        "\u{3a3}A b",
+        "\u{dc}n\u{ef}c\u{f6}d\u{e9} MIXED",
+        "x\u{130}Y \u{1e9e}Z",
+        "\u{3a3}\u{3a3}",
+    ]
+        assert(ascii_lower(s) == s.to_lower())
+
+@test fn css_keeps_the_layout_and_paint_properties()
+    got := declarations("overflow: hidden; opacity: 0; grid-column: 1 / span 12; z-index: 2; inset: 0; transition: all 1s")
+    assert_eq([x.name for x in got], [
+        "overflow-x",
+        "overflow-y",
+        "opacity",
+        "grid-column-start",
+        "grid-column-end",
+        "z-index",
+        "top",
+        "right",
+        "bottom",
+        "left",
+    ])
+
+@test fn css_drops_a_declaration_with_an_empty_value()
+    ## A frozen page's serialized `border-left-style: ;` (a shorthand that
+    ## held a `var()`) must not give the left border a style.
+    got := declarations("border-left-style: ; border-width: 0 0 0 1px; --e: ")
+    assert(not [x.name for x in got].contains("border-left-style"))
+    assert([x.name for x in got].contains("--e"))
+
+@test fn css_dynamic_pseudo_classes_parse_and_never_match()
+    sheet := parse(
+        ".j:not(:focus) \{ display: none } a:hover \{ color: red } a:focus-visible, p \{ color: blue } .k:not(.m:hover) \{ color: green }",
+        0,
+    )
+    ## `:focus-visible` is kept: the document's `focused` element matches it.
+    assert_eq(sheet.rules.len(), 4)
+    d := html.parse("<a class='j k' href=x>skip</a><p>t</p>")
+    a := d.first("a")?
+    got := cascade(d, a, sheet)
+    assert_eq(got["display"], "none")
+    assert_eq(got["color"], "green")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "blue")
+    assert(selector("a:hover") == none)
+    assert(matches(d, a, selector("a:not(:hover):not(:active)")?))
+    assert_eq(selector(".x:not(:focus)")?.specificity, 200)
+
+@test fn css_pseudo_elements_drop_only_their_own_selector()
+    sheet := parse("li::before, li.x, li:after \{ display: none } p::marker \{ color: red }", 0)
+    assert_eq(sheet.rules.len(), 3)
+    d := html.parse("<ul><li class=x>1</li><li>2</li></ul>")
+    assert_eq(cascade(d, d.first("li")?, sheet)["display"], "none")
+    two := d.nodes[d.first("ul")?].children[1]
+    assert(cascade(d, two, sheet).get("display") == none)
+
+@test fn css_before_and_after_rules_cascade_on_their_own()
+    sheet := parse(
+        "li::before \{ content: 'a' } li.x::before \{ content: 'b' } li:after \{ content: 'c' } li \{ color: red }",
+        0,
+    )
+    d := html.parse("<ul><li class=x style='color: blue'>1</li></ul>")
+    li := d.first("li")?
+    m := prepare(d)
+    before := cascade_rules(d, li, pseudo_sheet(sheet, "::before"), m)
+    assert_eq(before["content"], "'b'")
+    assert(before.get("color") == none)
+    assert_eq(cascade_rules(d, li, pseudo_sheet(sheet, "::after"), m)["content"], "'c'")
+    assert(cascade(d, li, sheet).get("content") == none)
+    ## A rule in a media query that does not hold is left out.
+    mut printed := parse("@media print \{ li::after \{ content: 'p' } }", 0)
+    select_size(mut printed, 800, 600, false)
+    assert_eq(pseudo_sheet(printed, "::after").rules.len(), 0)
+
+@test fn css_root_is_a_pseudo_class_with_its_weight()
+    ## YouTube's light theme sets its shadow colour on `:root:root`, over
+    ## the `:root` rule after it (Selectors 4 §14.1, §16).
+    sheet := parse(
+        ":root:root \{ --c: green } :root \{ --c: red } :root \{ --t: b } html \{ --t: a } html:root p \{ color: blue }",
+        0,
+    )
+    d := html.parse("<html><p>t</p></html>")
+    top := cascade(d, d.first("html")?, sheet)
+    assert_eq(top["--c"], "green")
+    assert_eq(top["--t"], "b")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "blue")
+    assert(cascade(d, d.first("p")?, parse(":root \{ color: red }", 0)).get("color") == none)
+
+@test fn css_an_escaped_quote_in_a_class_name_opens_no_string()
+    ## A Tailwind class from x.com: the escaped quotes are part of its name,
+    ## and the rules after it are kept (review X, gr3).
+    src := ".\\[\\&\\>a\\:not\\(\\[class\\*\\=\\'min-w-\\'\\]\\)\\]\\:min-w-0>a:not([class*=min-w-]) \{ min-width: 0 } [data-theme=dark] \{ --fg: #fff } p \{ color: var(--fg) }"
+    sheet := parse(src, 0)
+    d := html.parse("<html data-theme=dark><p>t</p></html>")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "var(--fg)")
+    assert_eq(cascade(d, d.first("html")?, sheet)["--fg"], "#fff")
+
+@test fn css_an_escaped_ampersand_in_a_class_name_is_no_nesting_selector()
+    ## Reddit's grid: `s:[&.fixed-sidebar]:grid-cols-[...]` sets the columns.
+    src := ".s\\:\\[\\&\\.fx\\]\\:g.fx \{ color: red }"
+    sheet := parse(src, 0)
+    d := html.parse("<p class=\"fx s:[&amp;.fx]:g\">t</p>")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "red")
+
+@test fn css_hex_escapes_in_a_class_name_take_their_space()
+    ## Reddit's live sheet writes the comma in `minmax(0,756px)` as `\2c `.
+    src := ".g-\\[a\\2c 1\\]\\2e x \{ color: red }"
+    sheet := parse(src, 0)
+    d := html.parse("<p class=\"g-[a,1].x\">t</p>")
+    assert_eq(cascade(d, d.first("p")?, sheet)["color"], "red")
+
+@test fn css_rules_a_script_inserted_follow_the_style_text()
+    d := html.parse("<style data-garlic-rules=\".a \{ color: blue }\">.a \{ color: red; margin: 0 }</style><p class=a>t</p>")
+    got := cascade(d, d.first("p")?, document_sheet(d))
+    assert_eq(got["color"], "blue")
+    assert_eq(got["margin-top"], "0")
+
+@test fn css_adopted_sheets_follow_the_style_elements_in_their_tree()
+    mut d := html.parse("<style>.a \{ color: red }</style><p class=a>t</p><div id=h><template shadowrootmode=open><i class=a>s</i></template></div>")
+    d.declarative_shadows()
+    d.set_attr(0, ADOPTED, ".a \{ color: blue; margin: 0 }")
+    h := d.first("div")?
+    d.set_attr(d.nodes[h].shadow, ADOPTED, ".a \{ color: green } :host \{ display: flex }")
+    sheet := document_sheet(d)
+    got := cascade(d, d.first("p")?, sheet)
+    assert_eq(got["color"], "blue")
+    assert_eq(got["margin-top"], "0")
+    assert_eq(cascade(d, d.first("i")?, sheet)["color"], "green")
+    assert_eq(cascade(d, h, sheet)["display"], "flex")
+
+@test fn css_is_where_and_not_lists_match_with_their_specificity()
+    d := html.parse("<div class=x><h2><b>t</b></h2><p class=a>1</p><p class=c>2</p></div>")
+    b := d.first("b")?
+    ps := d.all("p")
+    assert(matches(d, b, selector(":is(h1, h2) > b")?))
+    assert(not matches(d, b, selector(":is(h1, h3) > b")?))
+    assert(matches(d, ps[1], selector("p:not(.a, .b)")?))
+    assert(not matches(d, ps[0], selector("p:not(.a, .b)")?))
+    assert(matches(d, ps[1], selector(":is(:hover, .c)")?))
+    assert(matches(d, ps[0], selector("div :not(.x .c)")?))
+    assert(selector(":is(:hover, :active) p") == none)
+    assert_eq(selector(":where(.x) p")?.specificity, 1)
+    assert_eq(selector(":is(.x, #y) p")?.specificity, 10001)
+    later := parse(":where(.x) p \{ display: none } p \{ display: block }", 0)
+    assert_eq(cascade(d, ps[0], later)["display"], "block")
+    stronger := parse(":is(.x) p \{ display: none } p \{ display: block }", 0)
+    assert_eq(cascade(d, ps[0], stronger)["display"], "none")
+    assert(stronger.idx[0].by_tag.contains("p"))
+    keyed := parse(":is(h1, .a) \{ display: none }", 0)
+    assert(keyed.idx[0].by_class.contains("a") and keyed.idx[0].by_tag.contains("h1"))
+    assert_eq(keyed.idx[0].general.len(), 0)
+
+@test fn css_media_queries_read_minified_calc_ranges_and_features()
+    assert(media_matches("(min-width:640px)and (hover:hover)and (pointer:fine)", 1000))
+    assert(not media_matches("(min-width:640px)and (hover:hover)and (pointer:fine)", 600))
+    assert(media_matches("screen and (any-pointer: fine) and (any-hover: hover)", 800))
+    assert(not media_matches("(hover: none)", 800))
+    assert(media_matches("(max-width: calc(1120px - 1px))", 1000))
+    assert(not media_matches("(max-width: calc(1120px - 1px))", 1120))
+    assert(media_matches("(max-width: calc(40em - 1px))", 639))
+    assert(not media_matches("(max-width: calc(40em - 1px))", 640))
+    assert(media_matches("(min-width: 37.5rem)", 600))
+    assert(media_matches("(width >= 600px)", 600))
+    assert(not media_matches("(width > 600px)", 600))
+    assert(media_matches("(600px < width)", 700))
+    assert(media_matches("(400px <= width <= 700px)", 500))
+    assert(not media_matches("(400px <= width <= 700px)", 800))
+    assert(media_matches("not (hover: none)", 800))
+    assert(media_matches("(hover: none) or (min-width: 10px)", 800))
+    assert(not media_matches("(hover: none) and (min-width: 10px)", 800))
+    assert(media_matches("((min-width: 10px) and (max-width: 900px))", 800))
+    assert(media_matches("(prefers-contrast: no-preference) and (forced-colors: none)", 800))
+    assert(media_matches("(prefers-reduced-motion: reduce)", 800))
+    assert(not media_matches("(prefers-reduced-motion: no-preference)", 800))
+    assert(media_matches("only screen and (color)", 800))
+    assert(not media_matches("print and (min-width: 10px)", 800))
+    assert(media_matches_wh("(min-height: 500px) and (orientation: landscape)", 800, 600))
+    assert(media_matches_wh("(orientation: portrait)", 400, 800))
+    assert(media_matches_wh("(min-aspect-ratio: 4/3)", 800, 600))
+    assert(not media_matches_wh("(max-height: 400px)", 800, 600))
+    assert(media_matches_env("(prefers-color-scheme: light)", 800, 600, false))
+    assert(not media_matches_env("(prefers-color-scheme: dark)", 800, 600, false))
+    assert(not media_matches("(min-width: calc(100% - 1px))", 800))
+
+@test fn css_nested_rules_resolve_against_their_parent()
+    sheet := parse(
+        ".a \{ color: red; &:hover \{ color: blue } .b \{ display: none } @media (min-width: 10px) \{ display: block } > i \{ font-style: italic } &.c \{ font-weight: bold } }",
+        0,
+    )
+    assert_eq(sheet.rules.len(), 5)
+    d := html.parse("<div class='a c'><p class=b>x</p><i>y</i></div><i>z</i>")
+    wide := for_width(sheet, 800)
+    div := d.first("div")?
+    got := cascade(d, div, wide)
+    assert_eq(got["color"], "red")
+    assert_eq(got["display"], "block")
+    assert_eq(got["font-weight"], "bold")
+    assert_eq(cascade(d, d.first("p")?, wide)["display"], "none")
+    italics := d.all("i")
+    assert_eq(cascade(d, italics[0], wide)["font-style"], "italic")
+    assert(not cascade(d, italics[1], wide).contains("font-style"))
+    listed := parse(".a, .b \{ & + p \{ display: none } }", 0)
+    assert_eq(listed.rules.len(), 1)
+    e := html.parse("<i class=b></i><p>1</p>")
+    assert_eq(cascade(e, e.first("p")?, listed)["display"], "none")
+
+@test fn css_declarations_split_outside_strings_and_parentheses()
+    got := declarations("background: url(data:image/svg+xml;base64,AAA;BBB); content: \"Hi;There\"; COLOR: RED; font-family: \"Helvetica Neue\", Arial !important")
+    assert_eq(got.len(), 9)
+    assert_eq(got[0].name, "background-image")
+    assert_eq(got[0].value, "url(data:image/svg+xml;base64,AAA;BBB)")
+    assert_eq(got[6].value, "\"Hi;There\"")
+    assert_eq(got[7].name, "color")
+    assert_eq(got[7].value, "red")
+    assert_eq(got[8].value, "\"Helvetica Neue\", arial")
+    assert(got[8].important)
+    sheet := parse("p \{ background-image: URL(A.PNG); color: Blue }", 0)
+    assert_eq(sheet.rules[0].decls[0].value, "url(A.PNG)")
+
+@test fn css_layers_order_below_unlayered_rules()
+    sheet := parse(
+        "@layer base, theme; p \{ color: green } @layer theme \{ p.x \{ color: red; display: block } } @layer base \{ p.x \{ display: none; font-style: italic !important } } p \{ font-style: normal !important }",
+        0,
+    )
+    assert_eq(sheet.layers, ["base", "theme"])
+    d := html.parse("<p class=x>t</p>")
+    got := cascade(d, d.first("p")?, sheet)
+    assert_eq(got["color"], "green")
+    assert_eq(got["display"], "block")
+    assert_eq(got["font-style"], "italic")
+    both := concat(parse("@layer a \{ p \{ color: red } }", 0), parse(
+        "@layer b \{ p \{ color: blue } } @layer a \{ i \{ color: red } }",
+        0,
+    ))
+    assert_eq(both.layers, ["a", "b"])
+    assert_eq(both.rules[2].layer, 0)
+
+@test fn css_supports_tests_the_properties_garlic_keeps()
+    sheet := parse(
+        "@supports (display: grid) and (gap: 1px) \{ p \{ color: red } } @supports (backdrop-filter: blur(2px)) \{ i \{ color: red } } @supports not (frobnicate: 1) \{ b \{ color: red } } @supports selector(:is(a, b)) \{ u \{ color: red } } @supports selector(:has(a)) \{ s \{ color: red } } @supports (display: grid) or (frob: 1) \{ q \{ color: red } } @supports ((display: flex) and (not (frob: 1))) \{ em \{ color: red } }",
+        0,
+    )
+    assert_eq(
+        [sheet.rules[k].selector.parts[0].tag for k in 0..sheet.rules.len()],
+        ["p", "b", "u", "s", "q", "em"],
+    )
+
+@test fn css_has_matches_relative_selectors()
+    d := html.parse("<div class=c><a>1</a><b>2</b></div><div class=c><a>1</a></div><p><i><u>x</u></i></p><h1></h1><h2></h2>")
+    two := selector(".c:has(:nth-child(2))")?
+    child := selector("p:has(> u)")?
+    deep := selector("p:has(u)")?
+    next := selector("h1:has(+ h2)")?
+    later := selector("p:has(~ h2, + q)")?
+    divs := d.all("div")
+    assert(matches(d, divs[0], two))
+    assert(not matches(d, divs[1], two))
+    p := d.first("p")?
+    assert(not matches(d, p, child))
+    assert(matches(d, p, deep))
+    assert(matches(d, d.first("h1")?, next))
+    assert(matches(d, p, later))
+    assert(two.has and not selector(".c a")?.has)
+    assert(selector(":has(:has(a))") == none)
+
+@test fn css_cascade_reads_rules_through_the_index()
+    sheet := parse(
+        "[data-mode] \{ color: red } .a \{ display: none } #i \{ font-style: italic } span \{ font-weight: bold } .zz \{ color: blue }",
+        0,
+    )
+    assert_eq(sheet.idx[0].general.len(), 1)
+    assert(sheet.idx[0].by_class.contains("a") and sheet.idx[0].by_id.contains("i") and sheet.idx[0].by_tag.contains("span"))
+    d := html.parse("<span id=i data-mode=x class='q\na'>t</span>")
+    got := cascade(d, d.first("span")?, sheet)
+    assert_eq(got["color"], "red")
+    assert_eq(got["display"], "none")
+    assert_eq(got["font-style"], "italic")
+    assert_eq(got["font-weight"], "bold")
+    assert(has_class("q\ta  b", "a") and not has_class("ab", "a"))
+    doc := html.parse("<style>p \{ color: red }</style><style media='(max-width: 10px)'>p \{ color: blue }</style><p>t</p>")
+    merged := document_sheet(doc)
+    assert_eq(merged.rules.len(), 2)
+    assert_eq(cascade(doc, doc.first("p")?, for_width(merged, 800))["color"], "red")
+
+@test fn css_shadow_styles_stay_in_their_tree_and_reach_the_host()
+    mut d := html.parse("<style>p \{ color: blue }</style><p>light</p><div id=h><template shadowrootmode=open><style>p \{ color: red } :host \{ display: block; color: green } :host(.no) \{ color: gray }</style><p>dark</p></template></div>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    light := d.first("p") else
+        assert(false)
+        return
+    h := d.first("div") else
+        assert(false)
+        return
+    dark := d.nodes[d.nodes[h].shadow].children[1]
+    assert_eq(cascade(d, light, sheet)["color"], "blue")
+    assert_eq(cascade(d, dark, sheet)["color"], "red")
+    assert_eq(cascade(d, h, sheet)["color"], "green")
+    assert_eq(cascade(d, h, sheet)["display"], "block")
+
+@test fn css_shadow_roots_with_the_same_styles_share_one_parse()
+    comp := "<template shadowrootmode=open><style>p \{ color: red } :host \{ color: green }</style><p>in</p></template>"
+    other := "<template shadowrootmode=open><style>p \{ color: blue }</style><p>in</p></template>"
+    mut d := html.parse("<div>{comp}</div><div>{comp}</div><div>{other}</div><p>out</p>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    assert_eq(sheet.rules.len(), 3)
+    hosts := d.all("div")
+    for n in 0..2
+        assert_eq(cascade(d, hosts[n], sheet)["color"], "green")
+        inner := d.nodes[d.nodes[hosts[n]].shadow].children[1]
+        assert_eq(cascade(d, inner, sheet)["color"], "red")
+    third := d.nodes[d.nodes[hosts[2]].shadow].children[1]
+    assert_eq(cascade(d, third, sheet)["color"], "blue")
+    assert(cascade(d, hosts[2], sheet).get("color") == none)
+    outside := d.all("p")
+    assert(cascade(d, outside[outside.len() - 1], sheet).get("color") == none)
+
+@test fn css_host_rules_reach_only_their_own_trees_host()
+    mut d := html.parse("<style>:host \{ display: inline-block }</style><div id=a><template shadowrootmode=open><style>:host \{ display: flex }</style><b id=b><template shadowrootmode=open><i>x</i></template></b></template></div>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    assert_eq(cascade(d, d.first("div")?, sheet)["display"], "flex")
+    assert_eq(cascade(d, d.first("b")?, sheet).get("display"), none)
+
+@test fn css_slotted_rules_reach_the_elements_assigned_to_their_slots()
+    mut d := html.parse("<div id=h><template shadowrootmode=open><style>::slotted(span) \{ display: block } slot[name=b]::slotted(*) \{ color: red }</style><slot></slot><slot name=b></slot></template><span>a</span><i slot=b>b</i><em><span>c</span></em></div>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    spans := d.all("span")
+    assert_eq(cascade(d, spans[0], sheet)["display"], "block")
+    assert_eq(cascade(d, spans[1], sheet).get("display"), none)
+    assert_eq(cascade(d, d.first("i")?, sheet)["color"], "red")
+    assert_eq(cascade(d, d.first("em")?, sheet).get("color"), none)
+
+@test fn css_part_and_host_context_rules_match_across_the_shadow_boundary()
+    mut d := html.parse("<body class=dark><style>x-a::part(lbl) \{ color: red } ::part(lbl big) \{ display: block }</style><x-a><template shadowrootmode=open><style>b \{ color: blue } :host-context(.dark) \{ display: flex } :host-context(.light) \{ margin: 0 }</style><b part='lbl big'>t</b><i part=lbl>u</i></template></x-a></body>")
+    d.declarative_shadows()
+    sheet := document_sheet(d)
+    b := d.first("b")?
+    got := cascade(d, b, sheet)
+    assert_eq(got["color"], "red")
+    assert_eq(got["display"], "block")
+    assert_eq(cascade(d, d.first("i")?, sheet).get("display"), none)
+    host := cascade(d, d.first("x-a")?, sheet)
+    assert_eq(host["display"], "flex")
+    assert_eq(host.get("margin-top"), none)
+
+@test fn css_the_hosts_tree_wins_over_host_rules_unless_they_are_important()
+    mut d := html.parse("<style>#h \{ color: blue; display: inline }</style><div id=h><template shadowrootmode=open><style>:host(#h) \{ color: green; margin: 0 } :host \{ display: flex !important }</style><p>in</p></template></div>")
+    d.declarative_shadows()
+    got := cascade(d, d.first("div")?, document_sheet(d))
+    assert_eq(got["color"], "blue")
+    assert_eq(got["margin-top"], "0")
+    assert_eq(got["display"], "flex")
+
+# ---- @font-face ---------------------------------------------------------------
+
+## One `@font-face` rule (CSS Fonts 4 §4): its family (lower case,
+## unquoted), its sources in order (the `url()` text as written, and the
+## `format()` hint, "" without one), its weight range and whether it is
+## italic or oblique, and its `unicode-range` ("" for every character).
+pub struct FontFace
+    pub family str
+    pub urls List[str]
+    pub formats List[str]
+    pub weight_lo int
+    pub weight_hi int
+    pub italic bool
+    pub range str
+
+## The `@font-face` rules of style sheet text `src`, wherever they sit
+## (inside `@media` and `@supports` too).
+pub fn font_faces(src str) List[FontFace]
+    mut out := List[FontFace]()
+    ## A byte scan, not a lowered copy of the whole sheet: most sheets have
+    ## no `@font-face` rule.
+    if not has_font_face(src)
+        return out
+    cs := strip_comments(src).chars()
+    mut i := 0
+    n := cs.len()
+    while i + 10 < n
+        if cs[i] == '@' and font_face_at(cs, i + 1)
+            mut j := i + 10
+            while j < n and cs[j] != '{'
+                j += 1
+            if j >= n
+                break
+            close := block_end(cs, j).min(n)
+            if f := font_face(cs[j + 1..close].join(""))
+                out.push(f)
+            i = close + 1
+        else
+            i += 1
+    out
+
+## Whether `cs` spells `font-face` from `at`, in any case.
+fn font_face_at(cs List[char], at int) bool
+    for k in 0..FONT_FACE_WORD.len()
+        c := cs[at + k]
+        if c != FONT_FACE_WORD[k] and c != FONT_FACE_WORD[k].to_upper()
+            return false
+    true
+
+FONT_FACE_WORD := ['f', 'o', 'n', 't', '-', 'f', 'a', 'c', 'e']
+
+## Whether sheet text `src` has `@font-face` in it, in any case (CSS Syntax
+## 3 §5.4.2: at-rule names are ASCII case-insensitive).
+fn has_font_face(src str) bool
+    b := src.to_bytes()
+    n := b.len()
+    mut i := 0
+    for x in b
+        if x == 64 and i + 10 <= n and font_face_bytes(b, i + 1)
+            return true
+        i += 1
+    false
+
+## Whether `b` spells `font-face` from `at`, in any ASCII case (`| 32`
+## lowers a letter and keeps `-`).
+fn font_face_bytes(b bytes, at int) bool
+    for k in 0..FONT_FACE_LOW.len()
+        if (b[at + k].to_int() | 32) != FONT_FACE_LOW[k]
+            return false
+    true
+
+FONT_FACE_LOW := [102, 111, 110, 116, 45, 102, 97, 99, 101]
+
+fn font_face(body str) FontFace?
+    mut f := FontFace(
+        family: "",
+        urls: [],
+        formats: [],
+        weight_lo: 400,
+        weight_hi: 400,
+        italic: false,
+        range: "",
+    )
+    for part in split_decls(body)
+        colon := part.find(":") else continue
+        name := part.slice(0, colon).trim().to_lower()
+        value := part.slice(colon + 1, part.len()).trim()
+        if name == "font-family"
+            f.family = value.replace("\"", "").replace("'", "").trim().to_lower()
+        elif name == "font-weight"
+            ws := value.to_lower().split(" ").filter(|w| w.trim() != "")
+            if ws.len() > 0
+                f.weight_lo = face_weight(ws[0])
+                f.weight_hi = if ws.len() > 1 then face_weight(ws[1]) else f.weight_lo
+        elif name == "font-style"
+            t := value.to_lower()
+            f.italic = t.starts_with("italic") or t.starts_with("oblique")
+        elif name == "unicode-range"
+            f.range = value.to_lower()
+        elif name == "src"
+            for s in split_top(value)
+                t := s.trim()
+                at := t.to_lower().find("url(") else continue
+                close := t.find(")") else continue
+                if close <= at + 4
+                    continue
+                u := t.slice(at + 4, close).trim().replace("\"", "").replace("'", "")
+                mut fmt := ""
+                if fa := t.to_lower().find("format(")
+                    rest := t.slice(fa + 7, t.len())
+                    fmt = rest
+                        .slice(0, rest.find(")") else rest.len())
+                        .replace("\"", "")
+                        .replace("'", "")
+                        .trim()
+                        .to_lower()
+                f.urls.push(u)
+                f.formats.push(fmt)
+    if f.family == "" or f.urls.len() == 0
+        return none
+    f
+
+fn face_weight(w str) int
+    t := w.trim()
+    if t == "bold"
+        return 700
+    if t == "normal"
+        return 400
+    t.to_int() else ((t.to_float() else 400.0).to_int())
+
+## Whether code point `c` is in a `unicode-range` value `range` ("" holds
+## every character): `U+0-7F`, `U+0025-00FF`, `U+4??`, comma separated.
+pub fn in_range(range str, c int) bool
+    if range == ""
+        return true
+    for part in range.split(",")
+        t := part.trim().to_lower().replace("u+", "")
+        mut lo := 0
+        mut hi := 0
+        if dash := t.find("-")
+            lo = hex_val(t.slice(0, dash))
+            hi = hex_val(t.slice(dash + 1, t.len()))
+        elif t.contains("?")
+            lo = hex_val(t.replace("?", "0"))
+            hi = hex_val(t.replace("?", "f"))
+        else
+            lo = hex_val(t)
+            hi = lo
+        if c >= lo and c <= hi
+            return true
+    false
+
+fn hex_val(s str) int
+    mut v := 0
+    for ch in s.trim().chars()
+        d := ch.to_digit(16) else return v
+        v = v * 16 + d
+    v
+
+@test fn font_face_is_found_in_any_case_and_only_after_an_at()
+    assert(has_font_face("a \{} @font-face \{}"))
+    assert(has_font_face("é@FONT-Face\{"))
+    assert(not has_font_face("@media \{} font-face"))
+    assert(not has_font_face("@font-fac"))
+
+@test fn font_face_rules_give_family_sources_weights_and_ranges()
+    fs := font_faces("@media screen \{ @font-face \{ font-family: 'Inter Var'; src: url(/f/inter.woff2) format('woff2'), url(\"/f/inter.woff\") format(\"woff\"); font-weight: 100 900; font-style: normal; unicode-range: U+0000-00FF, U+4?? } } p \{ color: red }")
+    assert_eq(fs.len(), 1)
+    assert_eq(fs[0].family, "inter var")
+    assert_eq(fs[0].urls, ["/f/inter.woff2", "/f/inter.woff"])
+    assert_eq(fs[0].formats, ["woff2", "woff"])
+    assert_eq((fs[0].weight_lo, fs[0].weight_hi), (100, 900))
+    assert(in_range(fs[0].range, 0x41))
+    assert(in_range(fs[0].range, 0x4a0))
+    assert(not in_range(fs[0].range, 0x3000))
+
+@test fn css_a_compound_filter_skips_elements_without_its_type_and_classes()
+    ## The own filter bits of each compound (`Compound.lo`) reject an
+    ## element or ancestor that lacks its type, id or classes, and agree
+    ## with the tests that read the tree.
+    sheet := parse(
+        "div.a span \{ color: red } div.a.b > p span \{ color: blue } #x .c \{ color: green } p.c \{ width: 1px }",
+        0,
+    )
+    d := html.parse("<div class='a b'><p><span>1</span></p></div><div class=a id=x><span class=c>2</span><p class='c d'>3</p></div>")
+    m := prepare(d)
+    spans := d.all("span")
+    assert_eq(cascade_with(d, spans[0], sheet, m)["color"], "blue")
+    assert_eq(cascade_with(d, spans[1], sheet, m)["color"], "green")
+    p := d.all("p")[1]
+    assert_eq(cascade_with(d, p, sheet, m)["color"], "green")
+    assert_eq(cascade_with(d, p, sheet, m)["width"], "1px")
+    assert(cascade_with(d, d.all("p")[0], sheet, m).get("width") == none)
+    for id in [spans[0], spans[1], p]
+        assert_eq(cascade_with(d, id, sheet, m)["color"], cascade(d, id, sheet)["color"])

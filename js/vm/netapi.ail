@@ -1,16 +1,20 @@
 ## `fetch` and XMLHttpRequest, written in JavaScript over one native hook,
-## `__hostFetch(method, url, "TYPE\nBODY")`, which hands the request to the
+## `__hostFetch(method, url, packed)`, which hands the request to the
 ## browser and returns its number. The browser makes it and answers with
 ## JSON through `net_deliver`, which runs the callback kept for that number
 ## inside the same live engine, so no script runs twice. A request the
 ## browser could not make fails as a network error (TypeError "Failed to
-## fetch"; XHR `onerror`).
+## fetch"; XHR `onerror`). `packed` is four parts split at the first three
+## newlines: the content type, the request headers the page set (name, \u{1},
+## value, \u{1}, ...; forbidden names dropped, Fetch §2.2.2), "b64" when the
+## body is bytes in base64 (else empty), and the body.
 
 NET_PRELUDE := r"""
 (function (g) {
   var hook = g.__hostFetch;
   var wsHook = g.__hostWs;
-  try { delete g.__hostFetch; delete g.__hostWs; } catch (e) {}
+  var latin1Bytes = g.__latin1Bytes;
+  try { delete g.__hostFetch; delete g.__hostWs; delete g.__latin1Bytes; } catch (e) {}
   function lower(s) { return String(s).toLowerCase(); }
   function Headers(init) {
     this._h = {};
@@ -40,7 +44,10 @@ NET_PRELUDE := r"""
     init = init || {};
     var bytes = bodyBytes(body);
     Object.defineProperty(this, "_bytes", { value: bytes, enumerable: false, writable: true });
-    this._body = bytes ? new TextDecoder().decode(bytes) : (body == null ? "" : String(body));
+    // A ReadableStream body is read when a body method first needs it (streams.ail).
+    var stream = g.ReadableStream && body instanceof g.ReadableStream;
+    Object.defineProperty(this, "_rs", { value: stream ? body : null, enumerable: false, writable: true });
+    this._body = bytes ? new TextDecoder().decode(bytes) : (body == null || stream ? "" : String(body));
     if (bytes && g.Blob && body instanceof g.Blob && body.type && !(init.headers && new Headers(init.headers).has("content-type"))) {
       init = Object.assign({}, init, { headers: Object.assign({ "content-type": body.type }, init.headers || {}) });
     }
@@ -71,37 +78,93 @@ NET_PRELUDE := r"""
     if (parts[0] === "" && parts.length === 1) type = "text/plain;charset=US-ASCII";
     var bin;
     try { bin = b64 ? atob(payload.replace(/\s+/g, "")) : decodeURIComponent(payload); } catch (e) { return null; }
-    var bytes = new Uint8Array(bin.length);
-    if (b64) { for (var k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k); }
-    else bytes = new TextEncoder().encode(bin);
+    var bytes = b64 ? latin1Bytes(bin) : new TextEncoder().encode(bin);
     return new Response(bytes, { status: 200, statusText: "OK", headers: { "content-type": type }, url: url });
   }
 
   var pending = {};
-  function ask(method, url, type, body, done) {
-    pending[hook(method, url, type + "\n" + body)] = done;
+  // Fetch §2.2.2 forbidden request-header names: the browser sets these.
+  // Chrome also keeps its own User-Agent.
+  function forbidden(k) {
+    return /^(accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie|cookie2|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|user-agent)$/.test(k) || /^(proxy-|sec-)/.test(k);
+  }
+  function packHeaders(h) {
+    var out = [];
+    if (h) h.forEach(function (v, k) {
+      if (k === "content-type" || forbidden(k)) return;
+      out.push(k, String(v).replace(/[\r\n\u0000\u0001]/g, " "));
+    });
+    return out.join("\u0001");
+  }
+  function b64(bytes) {
+    var s = "";
+    for (var i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, Array.prototype.slice.call(bytes.subarray(i, i + 8192)));
+    return btoa(s);
+  }
+  function ask(method, url, type, ex, headers, done) {
+    var body = ex.bytes ? b64(ex.bytes) : ex.text;
+    var packed = String(type).replace(/[\r\n]/g, " ") + "\n" + packHeaders(headers) + "\n" + (ex.bytes ? "b64" : "") + "\n" + body;
+    pending[hook(method, url, packed)] = done;
+  }
+  // The bytes of a body the host sent in base64 (`b64`: binary, or text
+  // in another charset than UTF-8).
+  function unb64(s) {
+    return latin1Bytes(atob(s));
   }
   Object.defineProperty(g, "__netDeliver", { value: function (id, json) {
     var done = pending[id]; delete pending[id];
     if (done) done(JSON.parse(json));
   }, enumerable: false });
-  function bodyText(b) { return b == null ? "" : (typeof b === "string" ? b : String(b)); }
+  function bodyText(b) { return extractBody(b).text; }
+  // Fetch §5 "extract a body": the text sent and the Content-Type it
+  // implies, and `bytes` for a Blob or a buffer, which cross to the host
+  // in base64. A FormData goes as multipart/form-data (HTML §4.10.21.8),
+  // a Blob with its own type.
+  function extractBody(b) {
+    if (b == null) return { text: "", type: "" };
+    if (typeof b === "string") return { text: b, type: "text/plain;charset=UTF-8" };
+    if (g.URLSearchParams && b instanceof g.URLSearchParams) return { text: String(b), type: "application/x-www-form-urlencoded;charset=UTF-8" };
+    if (g.FormData && b instanceof g.FormData) {
+      var abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", tag = "";
+      for (var i = 0; i < 16; i++) tag += abc.charAt(Math.floor(Math.random() * abc.length));
+      var boundary = "----GarlicFormBoundary" + tag, out = "";
+      var esc = function (n) { return String(n).replace(/\r?\n|\r/g, "\r\n").replace(/"/g, "%22").replace(/\r\n/g, "%0D%0A"); };
+      b.forEach(function (v, k) {
+        out += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + esc(k) + "\"";
+        if (g.Blob && v instanceof g.Blob) out += "; filename=\"" + esc(v.name || "blob") + "\"\r\nContent-Type: " + (v.type || "application/octet-stream") + "\r\n\r\n" + v._text + "\r\n";
+        else out += "\r\n\r\n" + String(v).replace(/\r?\n|\r/g, "\r\n") + "\r\n";
+      });
+      return { text: out + "--" + boundary + "--\r\n", type: "multipart/form-data; boundary=" + boundary };
+    }
+    if (g.Blob && b instanceof g.Blob) return { text: "", bytes: new Uint8Array(b._bytes), type: b.type };
+    if (b instanceof ArrayBuffer) return { text: "", bytes: new Uint8Array(b), type: "" };
+    if (ArrayBuffer.isView(b)) return { text: "", bytes: new Uint8Array(b.buffer, b.byteOffset, b.byteLength), type: "" };
+    if (typeof b === "object" && "append" in b && "toString" in b) return { text: String(b), type: "application/x-www-form-urlencoded;charset=UTF-8" };
+    return { text: String(b), type: "text/plain;charset=UTF-8" };
+  }
 
+  // `fetch(request, init)` reads the method, headers and body of a
+  // Request (Fetch §5.4 "new Request"), with `init` over them.
   g.fetch = function (input, init) {
     init = init || {};
-    var url = typeof input === "string" ? input : (input && input.url) || String(input);
-    var method = String(init.method || (input && input.method) || "GET").toUpperCase();
-    var headers = new Headers(init.headers);
-    var body = method === "GET" || method === "HEAD" ? "" : bodyText(init.body);
-    var type = headers.get("content-type") || (init.body && typeof init.body === "object" && "append" in init.body && "toString" in init.body ? "application/x-www-form-urlencoded;charset=UTF-8" : (body ? "text/plain;charset=UTF-8" : ""));
+    var rq = g.Request && input instanceof g.Request ? input : null;
+    // A Request's own state, through the prototype's getters (an own
+    // property a page defined on the object does not change the request).
+    var rget = function (k) { return Object.getOwnPropertyDescriptor(g.Request.prototype, k).get.call(rq); };
+    var url = rq ? rget("url") : typeof input === "string" ? input : (input && input.url) || String(input);
+    var method = String(init.method || (rq ? rget("method") : "GET")).toUpperCase();
+    var headers = new Headers(init.headers !== undefined ? init.headers : (rq ? rget("headers") : undefined));
+    var src = init.body !== undefined ? init.body : (rq ? rget("_body") : undefined);
+    var ex = method === "GET" || method === "HEAD" ? { text: "", type: "" } : extractBody(src);
+    var type = headers.get("content-type") || ex.type;
     if (/^data:/i.test(url)) {
       var dr = dataResponse(url);
       return dr ? Promise.resolve(dr) : Promise.reject(new TypeError("Failed to fetch"));
     }
     return new Promise(function (resolve, reject) {
-      ask(method, url, type, body, function (r) {
+      ask(method, url, type, ex, headers, function (r) {
         if (r.error) { reject(new TypeError("Failed to fetch")); return; }
-        resolve(new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers, url: r.url, redirected: r.url !== url }));
+        resolve(new Response(r.b64 != null ? unb64(r.b64) : r.body, { status: r.status, statusText: r.statusText, headers: r.headers, url: r.url, redirected: r.url !== url }));
       });
     });
   };
@@ -131,16 +194,22 @@ NET_PRELUDE := r"""
   XHR.prototype.abort = function () { this._aborted = true; this.readyState = 0; this._fire("abort"); };
   XHR.prototype.send = function (body) {
     var self = this, rq = this._req;
-    var b = rq.method === "GET" || rq.method === "HEAD" ? "" : bodyText(body);
-    var type = rq.headers.get("content-type") || (b ? "text/plain;charset=UTF-8" : "");
-    ask(rq.method, rq.url, type, b, function (r) {
+    var ex = rq.method === "GET" || rq.method === "HEAD" ? { text: "", type: "" } : extractBody(body);
+    var type = rq.headers.get("content-type") || ex.type;
+    ask(rq.method, rq.url, type, ex, rq.headers, function (r) {
       if (self._aborted) return;
       if (r.error) { self.readyState = 4; self._fire("readystatechange"); self._fire("error"); self._fire("loadend"); return; }
       self.status = r.status; self.statusText = r.statusText || ""; self.responseURL = r.url; self._h = new Headers(r.headers);
       self.readyState = 2; self._fire("readystatechange");
       self.readyState = 3; self._fire("readystatechange");
       self.responseText = r.body;
-      if (self.responseType === "json") { try { self.response = JSON.parse(r.body); } catch (e) { self.response = null; } }
+      // XHR §4.6.5-4.6.9: the response as the type the page asked for.
+      var rt = self.responseType;
+      if (rt === "json") { try { self.response = JSON.parse(r.body); } catch (e) { self.response = null; } }
+      else if (rt === "arraybuffer" || rt === "blob") {
+        var raw = r.b64 != null ? unb64(r.b64) : new TextEncoder().encode(r.body);
+        self.response = rt === "blob" ? new g.Blob([raw], { type: (self._h.get("content-type") || "").split(";")[0].trim().toLowerCase() }) : raw.buffer;
+      }
       else self.response = r.body;
       self.readyState = 4; self._fire("readystatechange");
       self._fire("load"); self._fire("loadend");
@@ -197,21 +266,41 @@ pub fn Vm.ws_event(mut self, id int, kind str, payload str, code int)
         .replace("\"", "\\\"")
         .replace("\n", "\\n")
         .replace("\r", "\\r")
-    run_script_text("__wsEvent({id}, \"{kind}\", \"{lit}\", {code})")
+    run_script_once("__wsEvent({id}, \"{kind}\", \"{lit}\", {code})")
 
 ## The browser's JSON answer to request `id`, given to the page's callback.
 pub fn Vm.net_deliver(mut self, id int, json str)
+    net_sent.remove(id)
     lit := json
         .replace("\\", "\\\\")
         .replace("\"", "\\\"")
         .replace("\n", "\\n")
         .replace("\r", "\\r")
-    run_script_text("__netDeliver({id}, \"{lit}\")")
+    run_script_once("__netDeliver({id}, \"{lit}\")")
+
+## How long a request takes in virtual time at the most before its answer
+## (a network round trip): timers due later wait for it (`net_hold`).
+pub NET_HOLD_MS := 200.0
+
+## The virtual time timers may run to while requests wait for answers: the
+## oldest one's send time and `NET_HOLD_MS`, as a browser's network answers
+## while its timers wait; `until_ms` when none waits. Without it a page's
+## timeouts (an ad auction's 15 s TTL, an XHR's `timeout`) all fire before
+## any answer comes.
+pub fn Vm.net_hold(self, until_ms float) float
+    mut cap := until_ms
+    for sent in self.net_sent.values()
+        if sent + NET_HOLD_MS < cap
+            cap = sent + NET_HOLD_MS
+    cap
 
 ## Defines `fetch`, `Headers`, `Response` and `XMLHttpRequest` on the
 ## window, then the web APIs of webapi.ail and the media APIs of mediaapi.ail,
 ## which build on them.
 pub fn Vm.net_setup(mut self)
-    run_script_text(NET_PRELUDE)
+    # A binary string's bytes, for `data:` URLs; the prelude takes it off
+    # the global object.
+    global_obj.props.set("__latin1Bytes", hidden(native_fn("bin.TextEncoder.latin1", "", 1)))
+    run_prelude("net")
     web_setup()
     media_setup()

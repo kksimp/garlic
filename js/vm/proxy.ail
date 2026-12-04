@@ -13,17 +13,23 @@ fn Vm.proxy_new(mut self, args List[Value], new_target Value) Value ! Thrown
         return type_error("Cannot create proxy with a non-object as target or handler")
     o := object("Proxy", Value.Null)
     o.prim = target
-    o.props["{PRIVATE}handler"] = hidden(handler)
+    o.props.set("{PRIVATE}handler", hidden(handler))
     if t := obj_of(target)
         if t.call != none
             o.call = Native("proxy")
     Value.Obj(o)
 
+## A property key as a trap sees it (§10.5.8 step 8): a symbol key is the
+## Symbol, not its internal name (`Symbol.iterator` read through a `get`
+## trap that forwards with `Reflect.get`: Stack Overflow's scripts).
+fn key_value(key str) Value
+    if is_symbol(key) then Value.Sym(key) else Value.Str(key)
+
 fn Vm.proxy_target(self, o ref JsObject) Value
     o.prim
 
 fn Vm.proxy_trap(mut self, o ref JsObject, name str) Value ! Thrown
-    handler := o.props["{PRIVATE}handler"].value
+    handler := o.props.at("{PRIVATE}handler").value
     trap := get(handler, name)?
     if is_nullish(trap)
         return Value.Undef
@@ -36,7 +42,7 @@ pub fn Vm.proxy_get(mut self, o ref JsObject, key str, receiver Value) Value ! T
     target := self.proxy_target(o)
     if trap == Value.Undef
         return get_from(obj_of(target) else o, key, receiver)
-    call(trap, o.props["{PRIVATE}handler"].value, [target, Value.Str(key), receiver])
+    call(trap, o.props.at("{PRIVATE}handler").value, [target, key_value(key), receiver])
 
 pub fn Vm.proxy_set(mut self, o ref JsObject, key str, v Value, receiver Value) ! Thrown
     trap := self.proxy_trap(o, "set")?
@@ -44,7 +50,7 @@ pub fn Vm.proxy_set(mut self, o ref JsObject, key str, v Value, receiver Value) 
     if trap == Value.Undef
         put_obj(obj_of(target) else o, key, v, receiver)?
         return
-    call(trap, o.props["{PRIVATE}handler"].value, [target, Value.Str(key), v, receiver])?
+    call(trap, o.props.at("{PRIVATE}handler").value, [target, key_value(key), v, receiver])?
 
 pub fn Vm.proxy_has(mut self, o ref JsObject, key str) bool ! Thrown
     trap := self.proxy_trap(o, "has")?
@@ -54,7 +60,7 @@ pub fn Vm.proxy_has(mut self, o ref JsObject, key str) bool ! Thrown
         if t.class == "Proxy"
             return self.proxy_has(t, key)
         return has_property(t, key)
-    truthy(call(trap, o.props["{PRIVATE}handler"].value, [target, Value.Str(key)])?)
+    truthy(call(trap, o.props.at("{PRIVATE}handler").value, [target, key_value(key)])?)
 
 pub fn Vm.proxy_delete(mut self, o ref JsObject, key str) bool ! Thrown
     trap := self.proxy_trap(o, "deleteProperty")?
@@ -62,7 +68,7 @@ pub fn Vm.proxy_delete(mut self, o ref JsObject, key str) bool ! Thrown
     if trap == Value.Undef
         t := obj_of(target) else return false
         return delete(t, key)
-    truthy(call(trap, o.props["{PRIVATE}handler"].value, [target, Value.Str(key)])?)
+    truthy(call(trap, o.props.at("{PRIVATE}handler").value, [target, key_value(key)])?)
 
 ## The proxy being called or constructed (`native("proxy", f, ...)`).
 fn Vm.proxy_call(
@@ -73,8 +79,8 @@ fn Vm.proxy_call(
     new_target Value,
 ) Value ! Thrown
     target := self.proxy_target(o)
-    handler := o.props["{PRIVATE}handler"].value
-    list := array(args)
+    handler := o.props.at("{PRIVATE}handler").value
+    list := array_of(args)
     if new_target == Value.Undef
         trap := self.proxy_trap(o, "apply")?
         if trap == Value.Undef
@@ -90,13 +96,13 @@ fn Vm.proxy_call(
 
 fn Vm.reflect_setup(mut self)
     r := plain()
-    global_obj.props["Reflect"] = hidden(Value.Obj(r))
+    global_obj.props.set("Reflect", hidden(Value.Obj(r)))
     methods(
         r,
         "Reflect",
         "apply:3 construct:2 defineProperty:3 deleteProperty:2 get:2 set:3 has:2 ownKeys:1 getPrototypeOf:1 setPrototypeOf:2 getOwnPropertyDescriptor:2 isExtensible:1 preventExtensions:1",
     )
-    r.props[well_known("toStringTag")] = Prop(
+    r.props.set(well_known("toStringTag"), Prop(
         value: Str("Reflect"),
         get: Undef,
         set: Undef,
@@ -104,9 +110,9 @@ fn Vm.reflect_setup(mut self)
         enumerable: false,
         writable: false,
         configurable: true,
-    )
+    ))
     c := constructor("Proxy", 2)
-    c.props["length"] = hidden(Num(2.0))
+    c.props.set("length", hidden(Num(2.0)))
 
 fn Vm.reflect_function(mut self, m str, args List[Value]) Value ! Thrown
     a0 := arg_at(args, 0)
@@ -121,41 +127,80 @@ fn Vm.reflect_function(mut self, m str, args List[Value]) Value ! Thrown
         "defineProperty" =>
             if r := object_function("defineProperty", args)
                 r
-                Value.Bool(true)
+                self.vbool(true)
             else err
-                Value.Bool(false)
+                self.vbool(false)
         "deleteProperty" =>
             key := to_key(a1)?
             if o.class == "Proxy"
-                return Value.Bool(self.proxy_delete(o, key)?)
-            Value.Bool(delete(o, key))
+                return self.vbool(self.proxy_delete(o, key)?)
+            self.vbool(delete(o, key))
         "get" => get_from(o, to_key(a1)?, if args.len() > 2 then a2 else a0)
-        "set" =>
-            put_obj(o, to_key(a1)?, a2, if args.len() > 3 then args[3] else a0)?
-            Value.Bool(true)
+        "set" => self.vbool(
+            self.reflect_set(o, to_key(a1)?, a2, if args.len() > 3 then args[3] else a0)?,
+        )
         "has" =>
             key := to_key(a1)?
             if o.class == "Proxy"
-                return Value.Bool(self.proxy_has(o, key)?)
-            Value.Bool(has_property(o, key))
+                return self.vbool(self.proxy_has(o, key)?)
+            self.vbool(has_property(o, key))
         "ownKeys" =>
             names := object_function("getOwnPropertyNames", [a0])?
             mut out := iterate(names)?
             for s in own_symbols(obj_of(self.proxy_unwrap(a0)) else o)
                 out.push(Value.Sym(s))
-            array(out)
+            array(move out)
         "getPrototypeOf" => object_function("getPrototypeOf", [a0])?
         "setPrototypeOf" =>
             if r := object_function("setPrototypeOf", [a0, a1])
                 r
-                Value.Bool(true)
+                self.vbool(true)
             else err
-                Value.Bool(false)
+                self.vbool(false)
         "getOwnPropertyDescriptor" => object_function("getOwnPropertyDescriptor", [a0, a1])?
-        "isExtensible" => Value.Bool(o.extensible)
+        "isExtensible" => self.vbool(is_extensible(o))
         _ =>
-            o.extensible = false
-            Value.Bool(true)
+            set_extensible(o, false)
+            self.vbool(true)
+
+## `Reflect.set(target, key, v, receiver)` (ECMA-262 §10.1.9.2,
+## OrdinarySetWithOwnDescriptor): a setter on `target`'s chain is called on
+## `receiver`; a writable data property, or none, is written to `receiver`,
+## never to `target`; false when the write is refused (a read-only property,
+## a getter alone, a receiver that is no object or cannot take the key).
+## core-js tests `Reflect.set(Object.prototype, "a", 1, t)` with a read-only
+## `t.a`: writing to the target set `Object.prototype.a`, which made every
+## `<a>` a void element to React (BBC News re-rendered on error 137 until its
+## scripts were stopped).
+fn Vm.reflect_set(mut self, target ref JsObject, key str, v Value, receiver Value) bool ! Thrown
+    mut o := target
+    while true
+        if o.class == "Proxy"
+            self.proxy_set(o, key, v, receiver)?
+            return true
+        if p := self.own(o, key)
+            if p.accessor
+                if is_callable(p.set)
+                    call(p.set, receiver, [v])?
+                    return true
+                return false
+            if not p.writable
+                return false
+            break
+        match o.proto
+            Obj(next) => o = next
+            Undef | Null | Bool | Num | Str | Big | Sym => break
+    r := obj_of(receiver) else return false
+    if r.class == "Proxy"
+        put_obj(r, key, v, receiver)?
+        return true
+    if e := self.own(r, key)
+        if e.accessor or not e.writable
+            return false
+    elif not is_extensible(r)
+        return false
+    set_own(r, key, v)?
+    true
 
 fn Vm.proxy_unwrap(self, v Value) Value
     mut cur := v

@@ -22,7 +22,8 @@
 ## copied or refused), nested workers.
 
 ## The structured clone: `__sc.encode(value)` is a JSON string, `__sc.decode`
-## the value again. Cycles and shared references survive; functions, symbols
+## the value again; the preludes after it keep `__sc`, then the setup takes
+## it off the global object. Cycles and shared references survive; functions, symbols
 ## and DOM nodes throw a DataCloneError.
 CLONE_PRELUDE := r"""
 (function (g) {
@@ -30,8 +31,31 @@ CLONE_PRELUDE := r"""
   function b64(buf) { var u = new Uint8Array(buf), s = ""; for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
   function unb64(t) { var s = atob(t), u = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; }
   function cannot(v) { return new DOMException((typeof v === "function" ? String(v) : "#<Object>") + " could not be cloned.", "DataCloneError"); }
-  function encode(value) {
-    var nodes = [], seen = new Map();
+  // Ports in a transfer list (HTML 2.7.6), within one engine: `encode`
+  // moves each to a new port object kept here by number, `decode` takes it.
+  var moved = {}, movedSeq = 0;
+  function transferList(transfer) {
+    if (transfer === undefined || transfer === null) return [];
+    if (typeof transfer !== "object" || typeof transfer[Symbol.iterator] !== "function") throw new TypeError("Failed to execute 'postMessage': The provided value cannot be converted to a sequence.");
+    return Array.from(transfer);
+  }
+  function encode(value, transfer, where, remote) {
+    var fail = "Failed to execute 'postMessage'" + (where ? " on '" + where + "'" : "") + ": ";
+    var nodes = [], seen = new Map(), list = transferList(transfer), ports = new Map(), ids = [];
+    for (var t = 0; t < list.length; t++) {
+      var p = list[t];
+      if (!(g.MessagePort && p instanceof g.MessagePort)) continue;
+      if (ports.has(p)) throw new DOMException(fail + "Message port at index " + t + " is a duplicate of an earlier port.", "DataCloneError");
+      if (p._detached) throw new DOMException(fail + "Port at index " + t + " is already neutered.", "DataCloneError");
+      ports.set(p, 0);
+    }
+    // `remote` sends each port to another engine instead (`Worker`): it
+    // gives the number the other side knows the port by.
+    ports.forEach(function (_, p) {
+      var id = remote ? remote(api.move(p)) : ++movedSeq;
+      if (!remote) moved[id] = api.move(p);
+      ports.set(p, id); ids.push(id);
+    });
     function ref(v) {
       switch (typeof v) {
         case "undefined": return { u: 1 };
@@ -60,7 +84,10 @@ CLONE_PRELUDE := r"""
       nodes.push(null);
       var tag = Object.prototype.toString.call(v);
       if (g.Node && v instanceof g.Node) throw cannot(v);
-      if (g.MessagePort && v instanceof g.MessagePort) throw new DOMException("MessagePort could not be cloned: ports cannot be transferred yet.", "DataCloneError");
+      if (g.MessagePort && v instanceof g.MessagePort) {
+        if (!ports.has(v)) throw new DOMException(fail + "A MessagePort could not be cloned because it was not transferred.", "DataCloneError");
+        n = { k: "pt", i: ports.get(v) }; nodes[i] = n; return i;
+      }
       if (Array.isArray(v)) { n = { k: "a", l: v.length, p: [] }; nodes[i] = n; pairs(v, n); }
       else if (v instanceof Date) { n = { k: "d", t: v.getTime() }; nodes[i] = n; }
       else if (v instanceof RegExp) { n = { k: "r", s: v.source, f: v.flags }; nodes[i] = n; }
@@ -84,7 +111,21 @@ CLONE_PRELUDE := r"""
       return i;
     }
     var top = ref(value);
-    return JSON.stringify({ r: top, n: nodes });
+    return JSON.stringify(ids.length ? { r: top, n: nodes, t: ids, x: remote ? 1 : 0 } : { r: top, n: nodes });
+  }
+  // The ports a message transferred, in order (`MessageEvent.ports`); they
+  // leave the table.
+  function ports(text) {
+    var d = JSON.parse(text), out = [];
+    for (var j = 0; j < (d.t || []).length; j++) { var p = port(d, d.t[j]); if (p) out.push(p); delete moved[key(d, d.t[j])]; }
+    return out;
+  }
+  // A port from another engine is made here on first sight (`api.remote`).
+  function key(d, id) { return d.x ? "r" + id : id; }
+  function port(d, id) {
+    var k = key(d, id);
+    if (!moved[k] && d.x && api.remote) moved[k] = api.remote(id);
+    return moved[k];
   }
   function decode(text) {
     var d = JSON.parse(text), made = [];
@@ -113,13 +154,15 @@ CLONE_PRELUDE := r"""
           break;
         case "ab": o = unb64(n.d); made[i] = o; break;
         case "ta": o = n.t === "DataView" ? new DataView(obj(n.b), n.o, n.l) : new g[n.t](obj(n.b), n.o, n.l); made[i] = o; break;
+        case "pt": o = port(d, n.i); made[i] = o; break;
         case "bl": o = n.name !== undefined ? new g.File([n.x], n.name, { type: n.t, lastModified: n.lm }) : new g.Blob([n.x], { type: n.t }); made[i] = o; break;
       }
       return o;
     }
     return val(d.r);
   }
-  Object.defineProperty(g, "__sc", { value: { encode: encode, decode: decode }, enumerable: false });
+  var api = { encode: encode, decode: decode, ports: ports, move: null, remote: null };
+  Object.defineProperty(g, "__sc", { value: api, enumerable: false, writable: true, configurable: true });
 })(this);
 """
 
@@ -152,26 +195,38 @@ CHANNEL_PRELUDE := r"""
   }
   listen(MessagePort.prototype);
   Object.defineProperty(MessagePort.prototype, "onmessage", { get: function () { return this._onmessage; }, set: function (f) { this._onmessage = f; if (typeof f === "function") this.start(); }, enumerable: true, configurable: true });
-  MessagePort.prototype._receive = function (data) { if (this._closed) return; this._q.push(data); if (this._started) this._flush(); };
+  MessagePort.prototype._receive = function (data) { if (this._moved) return this._moved._receive(data); if (this._closed) return; this._q.push(data); if (this._started) this._flush(); };
   MessagePort.prototype._flush = function () {
     var self = this;
     if (self._flushing) return;
     self._flushing = true;
+    // One message a task (HTML 9.4.4: each is a task of the port's queue),
+    // so what a handler posts waits for the next task, as React's scheduler
+    // expects when it yields.
     setTimeout(function () {
       self._flushing = false;
-      while (self._started && !self._closed && self._q.length) {
+      if (self._started && !self._closed && self._q.length) {
         var data = self._q.shift(), v, ok = true;
         try { v = sc.decode(data); } catch (e) { ok = false; }
-        if (ok) deliver(self, self._onmessage, mkEvent("message", self, { data: v, origin: "", lastEventId: "", source: null, ports: [] }));
+        if (ok) deliver(self, self._onmessage, mkEvent("message", self, { data: v, origin: "", lastEventId: "", source: null, ports: sc.ports(data) }));
         else deliver(self, self.onmessageerror, mkEvent("messageerror", self, { data: null }));
       }
+      if (self._q.length) self._flush();
     }, 0);
   };
   MessagePort.prototype.start = function () { if (!this._started) { this._started = true; if (this._q.length) this._flush(); } };
-  MessagePort.prototype.postMessage = function (message, transfer) {
+  MessagePort.prototype.postMessage = function (message) {
+    var transfer = arguments[1];
     if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.");
-    var data = sc.encode(message);
-    if (!this._closed) this._send(data);
+    var data = sc.encode(message, transfer && !Array.isArray(transfer) && typeof transfer === "object" && !(Symbol.iterator in transfer) ? transfer.transfer : transfer, "MessagePort");
+    if (!this._closed && !this._detached) this._send(data);
+  };
+  // A port moved by a transfer: a new object takes its end of the channel
+  // and the messages waiting for it; the old one is neutered (HTML 9.4.4).
+  sc.move = function (p) {
+    var np = new MessagePort(p._send, TOKEN);
+    np._q = p._q; p._q = []; p._moved = np; p._detached = true; p._send = function () {};
+    return np;
   };
   MessagePort.prototype.close = function () { this._closed = true; this._q = []; };
   Object.defineProperty(MessagePort.prototype, Symbol.toStringTag, { value: "MessagePort", configurable: true });
@@ -195,7 +250,7 @@ CHANNEL_PRELUDE := r"""
   listen(BroadcastChannel.prototype);
   BroadcastChannel.prototype.postMessage = function (message) {
     if (this._closed) throw new DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed.", "InvalidStateError");
-    var data = sc.encode(message), self = this;
+    var data = sc.encode(message, undefined, "BroadcastChannel"), self = this;
     (chans[this.name] || []).slice().forEach(function (c) {
       if (c === self) return;
       setTimeout(function () {
@@ -338,9 +393,27 @@ WORKER_PRELUDE := r"""
       }, function () { fail("Failed to load worker script: " + abs); });
     }
   }
-  Worker.prototype.postMessage = function (message, transfer) {
+  Worker.prototype.postMessage = function (message) {
+    var transfer = arguments[1], w = this;
     if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present.");
-    this._raw(sc.encode(message));
+    if (transfer && !Array.isArray(transfer) && typeof transfer === "object" && !(Symbol.iterator in transfer)) transfer = transfer.transfer;
+    // A port sent to the worker: its end here relays what its partner
+    // posts to the worker, and the worker's posts come back to the partner.
+    // What waited on a port goes after the message that sends it.
+    var waiting = [];
+    this._raw(sc.encode(message, transfer, "Worker", function (np) {
+      var id = ++portSeq;
+      w._xp = w._xp || {};
+      w._xp[id] = np;
+      waiting.push(np);
+      np._receive = function (d) { w._raw("S" + JSON.stringify({ c: "msg", p: id, d: d })); };
+      return id;
+    }));
+    for (var i = 0; i < waiting.length; i++) {
+      var q = waiting[i]._q;
+      waiting[i]._q = [];
+      for (var j = 0; j < q.length; j++) waiting[i]._receive(q[j]);
+    }
   };
   Worker.prototype._raw = function (data) {
     if (this._dead) return;
@@ -356,6 +429,33 @@ WORKER_PRELUDE := r"""
   Worker.prototype.dispatchEvent = function (ev) { fire(this, ev.type, ev); return true; };
   Object.defineProperty(Worker.prototype, Symbol.toStringTag, { value: "Worker", configurable: true });
   g.Worker = Worker;
+  // `window.postMessage` (HTML 9.3.3) to this window, the only one a page
+  // has (`top`, `parent` and `frames` are the window itself): a task that
+  // fires `message` on it, with the ports the transfer list moved.
+  if (g.document) g.postMessage = function postMessage(message) {
+    var targetOrigin = arguments[1], transfer = arguments[2];
+    if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+    if (targetOrigin !== null && typeof targetOrigin === "object") { transfer = targetOrigin.transfer; targetOrigin = targetOrigin.targetOrigin; }
+    targetOrigin = targetOrigin === undefined ? "/" : String(targetOrigin);
+    var here = g.location.origin, want = here;
+    if (targetOrigin !== "*" && targetOrigin !== "/") {
+      try { want = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + targetOrigin + "' in a call to 'postMessage'.", "SyntaxError"); }
+    }
+    var data = sc.encode(message, transfer, "Window");
+    if (targetOrigin !== "*" && want !== here) {
+      // Chromium says so when the message would have arrived.
+      setTimeout(function () { console.error("Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('" + targetOrigin + "') does not match the recipient window's origin ('" + here + "')."); }, 0);
+      return;
+    }
+    setTimeout(function () {
+      var v, ok = true;
+      try { v = sc.decode(data); } catch (e) { ok = false; }
+      var ports = sc.ports(data);
+      var ev = new MessageEvent(ok ? "message" : "messageerror", { data: ok ? v : null, origin: here, source: g });
+      try { Object.defineProperty(ev, "ports", { value: Object.freeze(ports), enumerable: true, configurable: true }); } catch (e) {}
+      g.dispatchEvent(ev);
+    }, 0);
+  };
 
   function SharedWorker(url, options) {
     if (!(this instanceof SharedWorker)) throw new TypeError("Failed to construct 'SharedWorker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
@@ -452,7 +552,12 @@ WORKER_PRELUDE := r"""
 
   Object.defineProperty(g, "__workerEvent", { value: function (id, kind, data) {
     var w = workers[id]; if (!w) return;
-    if (kind === "message" && data.charAt(0) === "S") { if (w._shared) w._shared(data.slice(1)); return; }
+    if (kind === "message" && data.charAt(0) === "S") {
+      var o = JSON.parse(data.slice(1));
+      if (w._xp && w._xp[o.p]) w._xp[o.p]._send(o.d);
+      else if (w._shared) w._shared(data.slice(1));
+      return;
+    }
     if (kind === "message" && data.charAt(0) === "L") { if (w._life) w._life(data.slice(1)); return; }
     if (kind === "message") {
       var v;
@@ -496,7 +601,7 @@ SCOPE_PRELUDE := r"""
   g.onmessage = null; g.onmessageerror = null; g.onerror = null;
   g.postMessage = function (message, transfer) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.");
-    var data = sc.encode(message);
+    var data = sc.encode(message, undefined, "DedicatedWorkerGlobalScope");
     if (!closing) hook("out", 0, data);
   };
   g.close = function () { if (!closing) { closing = true; hook("close", 0, ""); } };
@@ -510,6 +615,11 @@ SCOPE_PRELUDE := r"""
     }
   };
   var ports = {};
+  sc.remote = function (id) {
+    var port = g.__mkPort(function (d) { hook("out", 0, "S" + JSON.stringify({ p: id, d: d })); });
+    ports[id] = port;
+    return port;
+  };
   g.onconnect = null;
   g.skipWaiting = function () { return Promise.resolve(); };
   g.clients = { claim: function () { return Promise.resolve(); }, matchAll: function () { return Promise.resolve([]); }, get: function () { return Promise.resolve(undefined); }, openWindow: function () { return Promise.reject(new TypeError("Failed to open a window.")); } };
@@ -550,7 +660,7 @@ SCOPE_PRELUDE := r"""
     }
     var ev = { type: "message", target: g, currentTarget: g, origin: "", lastEventId: "", source: null, ports: [], defaultPrevented: false,
       preventDefault: function () {}, stopPropagation: function () {}, stopImmediatePropagation: function () {} };
-    try { ev.data = sc.decode(data); } catch (e) { ev.type = "messageerror"; ev.data = null; }
+    try { ev.data = sc.decode(data); ev.ports = sc.ports(data); } catch (e) { ev.type = "messageerror"; ev.data = null; }
     fire(ev.type, ev);
   }, enumerable: false });
   Object.defineProperty(g, "__workerBoot", { value: function (name) {
@@ -571,27 +681,30 @@ fn js_lit(s str) str
 
 ## Defines `Worker` on the page's window (after `net_setup`).
 pub fn Vm.worker_setup(mut self)
-    run_script_text(CLONE_PRELUDE)
-    run_script_text(CHANNEL_PRELUDE)
-    run_script_text(WORKER_PRELUDE)
+    run_prelude("clone")
+    run_prelude("channel")
+    run_prelude("worker")
+    # The preludes keep the clone code; pages do not see it.
+    global_obj.props.remove("__sc")
 
 ## Makes this engine a dedicated worker's: `net_setup` and `dom_setup` must
 ## have run. `name` is the `Worker` option, `url` the script's address.
 pub fn Vm.worker_scope_setup(mut self, name str)
-    run_script_text(CLONE_PRELUDE)
-    run_script_text(CHANNEL_PRELUDE)
-    run_script_text(SCOPE_PRELUDE)
-    run_script_text("__workerBoot(\"{js_lit(name)}\")")
+    run_prelude("clone")
+    run_prelude("channel")
+    run_prelude("scope")
+    global_obj.props.remove("__sc")
+    run_script_once("__workerBoot(\"{js_lit(name)}\")")
 
 ## A message the page posted (encoded by the page's clone code), run through
 ## the worker's `message` handlers.
 pub fn Vm.worker_deliver(mut self, payload str)
-    run_script_text("__workerDeliver(\"{js_lit(payload)}\")")
+    run_script_once("__workerDeliver(\"{js_lit(payload)}\")")
 
 ## An event for the page's `Worker` number `id`: "message" (`payload` the
 ## encoded data), "error" (`payload` the text) or "closed".
 pub fn Vm.worker_event(mut self, id int, kind str, payload str)
-    run_script_text("__workerEvent({id}, \"{kind}\", \"{js_lit(payload)}\")")
+    run_script_once("__workerEvent({id}, \"{kind}\", \"{js_lit(payload)}\")")
 
 ## A `fetch` that worker `id` made, made by the page for it: request `rid`
 ## with `packed` (content type, a newline, the body). The answer goes back
@@ -600,4 +713,4 @@ pub fn Vm.worker_fetch(mut self, id int, rid int, method str, url str, packed st
     at := packed.find("\n") else -1
     kind := if at < 0 then packed else packed.slice(0, at)
     body := if at < 0 then "" else packed.slice(at + 1, packed.chars().len())
-    run_script_text("__workerFetch({id}, {rid}, \"{js_lit(method)}\", \"{js_lit(url)}\", \"{js_lit(kind)}\", \"{js_lit(body)}\")")
+    run_script_once("__workerFetch({id}, {rid}, \"{js_lit(method)}\", \"{js_lit(url)}\", \"{js_lit(kind)}\", \"{js_lit(body)}\")")

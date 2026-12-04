@@ -1,0 +1,450 @@
+## A web font as a plain sfnt (TrueType or CFF) file a window's host can
+## load (std.app `Font`): WOFF tables inflated, WOFF2 tables with their
+## transformed `glyf`, `loca` (WOFF2 §5.1-5.3) and `hmtx` (§5.4) rebuilt,
+## then written with a table directory (OpenType "Font file"). The host then
+## draws `web:` text in the face it was measured in.
+
+use std.compress
+use std.fs
+
+## The sfnt bytes of web font face `name` (`web:ID`), or none when it is
+## not a web font or cannot be rebuilt.
+pub fn Book.host_font(self, name str) bytes?
+    raw := self.web_raw.get(name)?
+    to_sfnt(raw, "Garlic {name.replace(":", " ")}")
+
+## Web font `data` (sfnt, WOFF or WOFF2) as an sfnt file named `family`
+## (a fresh `name` table: subset web fonts often carry none, or one name
+## for several faces, and the host files a font by its family); none for a
+## collection or a font that does not read.
+pub fn to_sfnt(data bytes, family str) bytes?
+    sig := tag_at(data, 0)
+    mut tabs := Map[str, bytes]()
+    mut flavor := u32(data, 4)
+    if sig == "wOFF"
+        tabs = woff1(data)?.tabs
+    elif sig == "wOF2"
+        tabs = woff2_tabs(data)?
+    elif sig == "ttcf"
+        return none
+    else
+        tabs = sfnt_tables(data, 0)?.tabs
+        flavor = u32(data, 0)
+    tabs["name"] = name_table(family, tabs.get("name") else b"")
+    write_sfnt(tabs, flavor)
+
+## The `name` table `old` with its family and style names (IDs 1, 2, 4,
+## 6, 16, 17, 21, 22) replaced by family `family`, style Regular, and the
+## full and PostScript names made of them (Windows platform, Unicode BMP,
+## English); the other names, such as a variable font's instance names, are
+## kept.
+fn name_table(family str, old bytes) bytes
+    ps := family.replace(" ", "-")
+    mut recs := List[(int, int, int, int, bytes)]()
+    for n in [(1, family), (2, "Regular"), (4, family), (6, ps)]
+        mut text := List[u8]()
+        for c in n.1.chars()
+            text.push_u16_be(c.code().min(0xffff))
+        recs.push((3, 1, 0x409, n.0, bytes.from_list(text)))
+    if old.len() >= 6
+        count := u16(old, 2)
+        base := u16(old, 4)
+        for r in 0..count.min(4096)
+            at := 6 + r * 12
+            id := u16(old, at + 6)
+            if [1, 2, 4, 6, 16, 17, 21, 22].contains(id)
+                continue
+            recs.push((u16(old, at), u16(old, at + 2), u16(old, at + 4), id, cut(old, base + u16(old, at + 10), u16(old, at + 8))))
+    mut strings := List[u8]()
+    mut out := List[u8]()
+    out.push_u16_be(0)
+    out.push_u16_be(recs.len())
+    out.push_u16_be(6 + recs.len() * 12)
+    for r in recs
+        out.push_u16_be(r.0)
+        out.push_u16_be(r.1)
+        out.push_u16_be(r.2)
+        out.push_u16_be(r.3)
+        out.push_u16_be(r.4.len())
+        out.push_u16_be(strings.len())
+        strings.push_bytes(r.4)
+    out.extend(strings)
+    bytes.from_list(out)
+
+## The pieces of a WOFF2 file: each table's tag, its bytes as stored
+## (transformed or not) and whether it is transformed; none when malformed
+## or a collection.
+fn woff2_pieces(data bytes)(List[str], List[bytes], List[bool])?
+    n := u16(data, 12)
+    comp_len := u32(data, 20)
+    mut p := 48
+    mut tags := List[str]()
+    mut lens := List[int]()
+    mut transformed := List[bool]()
+    for _ in 0..n.min(512)
+        flags := byte_at(data, p)
+        p += 1
+        ix := flags.bit_and(63)
+        mut tag := ""
+        if ix == 63
+            tag = tag_at(data, p)
+            p += 4
+        elif ix < KNOWN_TAGS.len()
+            tag = KNOWN_TAGS[ix]
+        version := flags >> 6
+        orig := base128(data, p)?
+        p += orig.1
+        mut len := orig.0
+        xf := if tag == "glyf" or tag == "loca" then version == 0 else version != 0
+        if xf
+            tl := base128(data, p)?
+            p += tl.1
+            len = tl.0
+        tags.push(tag)
+        lens.push(len)
+        transformed.push(xf)
+    if tag_at(data, 4) == "ttcf"
+        return none
+    raw := compress.unbrotli(cut(data, p, comp_len)) else return none
+    mut pieces := List[bytes]()
+    mut at := 0
+    for i in 0..tags.len()
+        pieces.push(cut(raw, at, lens[i]))
+        at += lens[i]
+    (tags, pieces, transformed)
+
+## A WOFF2 file's sfnt tables: `glyf` and `loca` rebuilt from the
+## transformed `glyf` (long offsets, so `head` says so), `hmtx` from its
+## transform.
+fn woff2_tabs(data bytes) Map[str, bytes]?
+    got := woff2_pieces(data)?
+    tags := got.0
+    pieces := got.1
+    xfs := got.2
+    mut tabs := Map[str, bytes]()
+    mut tglyf := b""
+    mut thmtx := b""
+    for i in 0..tags.len()
+        if tags[i] == "glyf" and xfs[i]
+            tglyf = pieces[i]
+        elif tags[i] == "loca" and xfs[i]
+            continue
+        elif tags[i] == "hmtx" and xfs[i]
+            thmtx = pieces[i]
+        elif not tabs.contains(tags[i])
+            tabs[tags[i]] = pieces[i]
+    mut mins := List[int]()
+    if tglyf.len() > 0
+        g := glyf_of(tglyf)?
+        tabs["glyf"] = g.0
+        tabs["loca"] = g.1
+        mins = g.2
+        head := tabs.get("head")?
+        if head.len() >= 54
+            ## indexToLocFormat (offset 50) is 1: long offsets.
+            mut hb := List[u8]()
+            hb.push_bytes(head[0..50])
+            hb.push_u16_be(1)
+            hb.push_bytes(head[52..head.len()])
+            tabs["head"] = bytes.from_list(hb)
+    if thmtx.len() > 0
+        hhea := tabs.get("hhea")?
+        maxp := tabs.get("maxp")?
+        tabs["hmtx"] = hmtx_of(thmtx, u16(hhea, 34), u16(maxp, 4), mins)?
+    tabs
+
+## A 255UInt16 at `at` of `b` (WOFF2 §4.1, MicroType Express): (value,
+## length).
+fn u255(b bytes, at int)(int, int)
+    code := byte_at(b, at)
+    if code == 253
+        return (u16(b, at + 1), 3)
+    if code == 255
+        return (byte_at(b, at + 1) + 253, 2)
+    if code == 254
+        return (byte_at(b, at + 1) + 506, 2)
+    (code, 1)
+
+## `base` with the sign bit `flag & 1` gives: positive when set.
+fn signed(flag int, base int) int
+    if flag.bit_and(1) != 0 then base else 0 - base
+
+## The x and y deltas and byte count of a point whose flag (without its
+## on-curve bit) is `f`, its data at `at` of `b` (WOFF2 §5.2, the triplet
+## encoding).
+fn triplet(f int, b bytes, at int)(int, int, int)
+    b0 := byte_at(b, at)
+    if f < 10
+        return (0, signed(f, (f.bit_and(14) << 7) + b0), 1)
+    if f < 20
+        return (signed(f, ((f - 10).bit_and(14) << 7) + b0), 0, 1)
+    if f < 84
+        c := f - 20
+        return (signed(f, 1 + c.bit_and(0x30) + (b0 >> 4)), signed(f >> 1, 1 + (c.bit_and(0x0c) << 2) + b0.bit_and(0x0f)), 1)
+    if f < 120
+        c := f - 84
+        return (signed(f, 1 + ((c / 12) << 8) + b0), signed(f >> 1, 1 + (((c % 12) >> 2) << 8) + byte_at(b, at + 1)), 2)
+    if f < 124
+        b2 := byte_at(b, at + 1)
+        return (signed(f, (b0 << 4) + (b2 >> 4)), signed(f >> 1, (b2.bit_and(0x0f) << 8) + byte_at(b, at + 2)), 3)
+    (signed(f, (b0 << 8) + byte_at(b, at + 1)), signed(f >> 1, (byte_at(b, at + 2) << 8) + byte_at(b, at + 3)), 4)
+
+## A transformed `glyf` (WOFF2 §5.1) rebuilt: the `glyf` table, a long
+## `loca`, and each glyph's xMin (for `hmtx`); none when malformed.
+fn glyf_of(t bytes)(bytes, bytes, List[int])?
+    if t.len() < 36
+        return none
+    n := u16(t, 4)
+    mut sizes := List[int]()
+    for k in 0..7
+        sizes.push(u32(t, 8 + k * 4))
+    mut starts := List[int]()
+    mut at := 36
+    for k in 0..7
+        starts.push(at)
+        at += sizes[k]
+    if at > t.len()
+        return none
+    mut nc := starts[0]
+    mut np := starts[1]
+    mut fl := starts[2]
+    mut gl := starts[3]
+    mut co := starts[4]
+    bbox_bits := starts[5]
+    mut bb := bbox_bits + ((n + 31) / 32) * 4
+    mut ins := starts[6]
+    mut glyf := List[u8]()
+    mut loca := List[u8]()
+    mut mins := List[int]()
+    for g in 0..n
+        loca.push_u32_be(glyf.len())
+        contours := i16(t, nc)
+        nc += 2
+        has_box := byte_at(t, bbox_bits + g / 8).bit_and(0x80 >> (g % 8)) != 0
+        if contours == 0
+            mins.push(0)
+            continue
+        if contours < 0
+            ## A composite: its components as stored, its box always given.
+            if not has_box
+                return none
+            box := cut(t, bb, 8)
+            bb += 8
+            c0 := co
+            mut more := true
+            mut instr := false
+            while more
+                cf := u16(t, co)
+                co += 4
+                co += if cf.bit_and(1) != 0 then 4 else 2
+                if cf.bit_and(8) != 0
+                    co += 2
+                elif cf.bit_and(0x40) != 0
+                    co += 4
+                elif cf.bit_and(0x80) != 0
+                    co += 8
+                instr = instr or cf.bit_and(0x100) != 0
+                more = cf.bit_and(0x20) != 0
+            glyf.push_u16_be(0xffff)
+            glyf.push_bytes(box)
+            glyf.push_bytes(cut(t, c0, co - c0))
+            if instr
+                il := u255(t, gl)
+                gl += il.1
+                glyf.push_u16_be(il.0)
+                glyf.push_bytes(cut(t, ins, il.0))
+                ins += il.0
+            mins.push(i16(box, 0))
+            pad(mut glyf)
+            continue
+        ## A simple glyph: its points from the triplets.
+        mut ends := List[int]()
+        mut total := 0
+        for _ in 0..contours
+            v := u255(t, np)
+            np += v.1
+            total += v.0
+            ends.push(total - 1)
+        mut xs := List[int]()
+        mut ys := List[int]()
+        mut on := List[bool]()
+        mut x := 0
+        mut y := 0
+        for _ in 0..total
+            f := byte_at(t, fl)
+            fl += 1
+            d := triplet(f.bit_and(0x7f), t, gl)
+            gl += d.2
+            x += d.0
+            y += d.1
+            xs.push(x)
+            ys.push(y)
+            on.push(f.bit_and(0x80) == 0)
+        il := u255(t, gl)
+        gl += il.1
+        mut box := List[int]()
+        if has_box
+            box = [i16(t, bb), i16(t, bb + 2), i16(t, bb + 4), i16(t, bb + 6)]
+            bb += 8
+        elif total > 0
+            box = [xs[0], ys[0], xs[0], ys[0]]
+            for k in 1..total
+                box[0] = box[0].min(xs[k])
+                box[1] = box[1].min(ys[k])
+                box[2] = box[2].max(xs[k])
+                box[3] = box[3].max(ys[k])
+        else
+            box = [0, 0, 0, 0]
+        glyf.push_u16_be(contours)
+        for v in box
+            glyf.push_u16_be(v.bit_and(0xffff))
+        for e in ends
+            glyf.push_u16_be(e)
+        glyf.push_u16_be(il.0)
+        glyf.push_bytes(cut(t, ins, il.0))
+        ins += il.0
+        ## Each point's flag (on-curve or not) and full 16-bit deltas.
+        for k in 0..total
+            glyf.push_u8(if on[k] then 1 else 0)
+        mut px := 0
+        for k in 0..total
+            glyf.push_u16_be((xs[k] - px).bit_and(0xffff))
+            px = xs[k]
+        mut py := 0
+        for k in 0..total
+            glyf.push_u16_be((ys[k] - py).bit_and(0xffff))
+            py = ys[k]
+        mins.push(box[0])
+        pad(mut glyf)
+    loca.push_u32_be(glyf.len())
+    (bytes.from_list(glyf), bytes.from_list(loca), mins)
+
+## Pads `b` to a multiple of four bytes.
+fn pad(mut b List[u8])
+    while b.len() % 4 != 0
+        b.push_u8(0)
+
+## A transformed `hmtx` (WOFF2 §5.4) rebuilt for `metrics` long metrics of
+## `glyphs` glyphs: left side bearings it leaves out are the glyphs' xMin
+## (`mins`).
+fn hmtx_of(t bytes, metrics int, glyphs int, mins List[int]) bytes?
+    if t.len() < 1 + metrics * 2
+        return none
+    flags := byte_at(t, 0)
+    mut at := 1
+    mut advs := List[int]()
+    for _ in 0..metrics
+        advs.push(u16(t, at))
+        at += 2
+    mut lsbs := List[int]()
+    for g in 0..metrics
+        if flags.bit_and(1) == 0
+            lsbs.push(i16(t, at))
+            at += 2
+        else
+            lsbs.push(if g < mins.len() then mins[g] else 0)
+    for g in metrics..glyphs
+        if flags.bit_and(2) == 0
+            lsbs.push(i16(t, at))
+            at += 2
+        else
+            lsbs.push(if g < mins.len() then mins[g] else 0)
+    mut out := List[u8]()
+    for g in 0..metrics
+        out.push_u16_be(advs[g])
+        out.push_u16_be(lsbs[g].bit_and(0xffff))
+    for g in metrics..glyphs
+        out.push_u16_be(lsbs[g].bit_and(0xffff))
+    bytes.from_list(out)
+
+## Tables `tabs` as an sfnt file of version `flavor` (0x00010000 for
+## TrueType outlines, `OTTO` for CFF): the table directory sorted by tag,
+## each table's checksum, its data padded to four bytes.
+fn write_sfnt(tabs Map[str, bytes], flavor int) bytes
+    mut tags := List[str]()
+    for k in tabs.keys()
+        if k.chars().len() == 4
+            tags.push(k)
+    tags.sort()
+    n := tags.len()
+    mut pow := 1
+    mut log := 0
+    while pow * 2 <= n
+        pow *= 2
+        log += 1
+    mut out := List[u8]()
+    out.push_u32_be(flavor)
+    out.push_u16_be(n)
+    out.push_u16_be(pow * 16)
+    out.push_u16_be(log)
+    out.push_u16_be(n * 16 - pow * 16)
+    mut off := 12 + n * 16
+    for tag in tags
+        body := tabs[tag]
+        out.push_bytes(tag.to_bytes())
+        out.push_u32_be(checksum(body))
+        out.push_u32_be(off)
+        out.push_u32_be(body.len())
+        off += (body.len() + 3) / 4 * 4
+    for tag in tags
+        out.push_bytes(tabs[tag])
+        pad(mut out)
+    bytes.from_list(out)
+
+## The OpenType checksum of `b`: its big-endian 32-bit words summed.
+fn checksum(b bytes) int
+    mut sum := 0
+    mut k := 0
+    while k < b.len()
+        mut word := 0
+        for j in 0..4
+            word = word * 256 + byte_at(b, k + j)
+        sum = (sum + word).bit_and(0xffffffff)
+        k += 4
+    sum
+
+# ---- Tests -------------------------------------------------------------------
+
+@test fn a_woff2_font_is_rebuilt_as_an_sfnt_the_host_loads() !
+    ## `.notdef`, `A` and `g` of Liberation Sans, its `glyf` transformed.
+    raw := fs.read_bytes("fonts/testdata/ag.woff2")?
+    out := to_sfnt(raw, "Garlic web f9") else
+        assert(false)
+        return
+    t := sfnt_tables(out, 0) else
+        assert(false)
+        return
+    loca := t.tabs["loca"]
+    glyf := t.tabs["glyf"]
+    assert_eq(i16(t.tabs["head"], 50), 1)
+    assert_eq(loca.len(), 16)
+    ## `g`: two contours, its box, 47 points ending at 32 and 46, the first
+    ## at (548, -425).
+    g := u32(loca, 8)
+    assert_eq(
+        [i16(glyf, g), i16(glyf, g + 2), i16(glyf, g + 4), i16(glyf, g + 6), i16(glyf, g + 8)],
+        [2, 86, -425, 1007, 1099],
+    )
+    assert_eq([u16(glyf, g + 10), u16(glyf, g + 12)], [32, 46])
+    il := u16(glyf, g + 14)
+    xs := g + 16 + il + 47
+    assert_eq([i16(glyf, xs), i16(glyf, xs + 47 * 2)], [548, -425])
+    ## Its advance and left side bearing.
+    assert_eq([u16(t.tabs["hmtx"], 8), i16(t.tabs["hmtx"], 10)], [1139, 86])
+    ## The family the host files it by.
+    assert(t.tabs["name"].len() > 0)
+    assert(family_of(t.tabs["name"]) == "Garlic web f9")
+
+## Name ID 1 of `name` table `t` (Windows platform), "" when absent.
+fn family_of(t bytes) str
+    count := u16(t, 2)
+    base := u16(t, 4)
+    for r in 0..count
+        at := 6 + r * 12
+        if u16(t, at) == 3 and u16(t, at + 6) == 1
+            mut cs := List[char]()
+            off := base + u16(t, at + 10)
+            for k in 0..u16(t, at + 8) / 2
+                cs.push(char.from_code(u16(t, off + k * 2)) else '?')
+            return cs.join("")
+    ""

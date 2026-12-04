@@ -30,27 +30,121 @@ pub struct Prop
 ## An object. `class` is its internal kind: "Object", "Array", "Function",
 ## "Error", "Arguments", "Boolean", "Number", "String", "Date", "RegExp".
 ## An array keeps its elements in `elems`; other properties are in `props`,
-## in insertion order.
+## in insertion order (props.ail).
 pub struct JsObject
     pub class str
     pub proto Value
-    pub props Map[str, Prop]
+    pub props Props
     pub elems List[Value]
-    pub extensible bool
     pub call Callable?
     ## A wrapper's primitive (`new Number(1)`), or a Date's time value.
     pub prim Value
     ## A number for agents and traces: objects are numbered as they are made.
     pub id int
+    ## What few objects need (`ObjExtra`); none for the defaults.
+    pub extra ref ObjExtra?
+    ## A function whose `prototype` object is not made yet: it is made on
+    ## the first use of the property, or of the function's own keys
+    ## (`Vm.made_prototype`), with the id kept for it (`id + 1`).
+    pub lazy_proto bool
+
+## The rarely set parts of an object, kept apart so most objects are smaller.
+## Read and set them with `is_extensible`, `set_frozen`, `coll_of`, ...
+pub struct ObjExtra
+    pub extensible bool
     ## Object.freeze: no property may change, elements included.
     pub frozen bool
+    ## A Map's or Set's hash index of `elems` (builtins.ail `coll_find`),
+    ## made once it is large; none for every other object.
+    pub coll ref CollIndex?
+    ## An array that may hold holes (`hole()`): `[, 1]`, `new Array(n)`,
+    ## `delete a[i]`. Only then do element reads check for one.
+    pub holey bool
+    ## [[IsHTMLDDA]] (§B.3.6): `document.all`, which `typeof` calls
+    ## "undefined", ToBoolean false and `==` equal to null and undefined.
+    pub dda bool = false
+
+fn extra_of(o ref JsObject) ref ObjExtra
+    if x := o.extra
+        return x
+    x := ref ObjExtra(extensible: true, frozen: false, coll: none, holey: false)
+    o.extra = x
+    x
+
+pub fn is_extensible(o ref JsObject) bool
+    if x := o.extra then x.extensible else true
+
+pub fn set_extensible(o ref JsObject, b bool)
+    if b == is_extensible(o)
+        return
+    x := extra_of(o)
+    x.extensible = b
+
+pub fn is_frozen(o ref JsObject) bool
+    if x := o.extra then x.frozen else false
+
+pub fn set_frozen(o ref JsObject, b bool)
+    if b == is_frozen(o)
+        return
+    x := extra_of(o)
+    x.frozen = b
+
+pub fn is_holey(o ref JsObject) bool
+    if x := o.extra then x.holey else false
+
+## Whether `o` has [[IsHTMLDDA]] (§B.3.6): only `document.all`.
+pub fn is_dda(o ref JsObject) bool
+    if x := o.extra then x.dda else false
+
+pub fn set_dda(o ref JsObject)
+    x := extra_of(o)
+    x.dda = true
+
+pub fn set_holey(o ref JsObject, b bool)
+    if b == is_holey(o)
+        return
+    x := extra_of(o)
+    x.holey = b
+
+pub fn coll_of(o ref JsObject) ref CollIndex?
+    x := o.extra else return none
+    x.coll
+
+pub fn set_coll(o ref JsObject, c ref CollIndex?)
+    if c == none and o.extra == none
+        return
+    x := extra_of(o)
+    x.coll = c
+
+## Where each key of a large Map or Set is in its `elems`: the key's
+## canonical text (`coll_key`) to its index. It is right while `synced` is
+## `elems.len()`; a change it was not told of leaves it stale (-1), and it
+## is rebuilt after a few lookups by scan.
+pub struct CollIndex
+    pub at Map[str, int]
+    pub synced int
+    pub scans int
 
 ## What calling a function object does.
+## A function's tree, held once by every closure of one function
+## expression (`FnSlot.fc`), not copied into each.
+pub struct FuncCell
+    pub f syntax.Func
+
 pub enum Callable
     ## Code: the function, its scope, the object its `super` starts from
     ## (§10.2.5 HomeObject), whether `new` may call it, and for a class
     ## constructor its field initialisers.
-    Closure(f syntax.Func, env ref Env, home Value, is_ctor bool, class_info ClassInfo?)
+    ## `slot` holds its compiled code (bytecode.ail), shared by the closures
+    ## one function expression makes.
+    Closure(
+        f ref FuncCell,
+        env ref Env,
+        home Value,
+        is_ctor bool,
+        class_info ClassInfo?,
+        slot ref FnSlot,
+    )
     ## A built-in, dispatched by name in `builtins.ail`.
     Native(name str)
     ## `f.bind(this, ...args)` (§10.4.1).
@@ -76,23 +170,103 @@ pub struct Binding
 
 ## A scope (§9.1). A function's scope holds its `this` and arguments.
 pub struct Env
-    pub vars Map[str, Binding]
+    ## Its bindings (props.ail `vt_find`, `env_set`): none until it has one.
+    pub vt ref VarTable?
     pub parent ref Env?
     ## A function's or the script's top scope, where `var` declares.
     pub is_function bool
     ## A scope that binds `this` (not an arrow function's).
     pub has_this bool
     pub strict bool
+    pub this_val Value
+    ## The function object of a function's scope, for `arguments`.
+    pub func ref JsObject?
+    ## The call's arguments, for the tree walker's `arguments`: none for
+    ## other scopes (an empty list is a block of its own in every scope).
+    pub args List[Value]?
+    ## What few scopes need (`EnvExtra`); none for the defaults.
+    pub extra ref EnvExtra?
+
+## The rarely set parts of a scope. Read and set them with `env_object`,
+## `set_env_home`, ...
+pub struct EnvExtra
     ## A `with` object or the global object, whose properties are names here.
     pub object Value
-    pub this_val Value
     ## A derived constructor's `this` before `super()` returns (§9.1.1.3).
     pub this_ready bool
     pub new_target Value
     ## The object a method's `super` looks up from (§10.2.5 HomeObject).
     pub home Value
-    pub func Value
-    pub args List[Value]
+
+fn env_extra(e ref Env) ref EnvExtra
+    if x := e.extra
+        return x
+    x := ref EnvExtra(object: Undef, this_ready: true, new_target: Undef, home: Undef)
+    e.extra = x
+    x
+
+pub fn env_object(e ref Env) Value
+    if x := e.extra then x.object else Value.Undef
+
+pub fn set_env_object(e ref Env, v Value)
+    if v == Value.Undef and e.extra == none
+        return
+    x := env_extra(e)
+    x.object = v
+
+pub fn env_this_ready(e ref Env) bool
+    if x := e.extra then x.this_ready else true
+
+pub fn set_env_this_ready(e ref Env, b bool)
+    if b and e.extra == none
+        return
+    x := env_extra(e)
+    x.this_ready = b
+
+pub fn env_new_target(e ref Env) Value
+    if x := e.extra then x.new_target else Value.Undef
+
+pub fn set_env_new_target(e ref Env, v Value)
+    if v == Value.Undef and e.extra == none
+        return
+    x := env_extra(e)
+    x.new_target = v
+
+## The object `super` starts from in a scope (§10.2.5 HomeObject): its
+## own when set (`set_env_home`), else its function's closure's, which a
+## call need not copy into an `EnvExtra` (`bc_env`).
+pub fn env_home(e ref Env) Value
+    if x := e.extra
+        match x.home
+            Undef => _ := 0
+            Null | Bool | Num | Str | Big | Sym | Obj => return x.home
+    if fo := e.func
+        return closure_home(fo)
+    Value.Undef
+
+## The home object a function object's closure carries, or undefined.
+pub fn closure_home(fo ref JsObject) Value
+    c := fo.call else return Value.Undef
+    match c
+        Closure(_, _, home, _, _, _) => home
+        Native | Bound => Value.Undef
+
+## Whether `home` is the one `fobj`'s closure carries (`env_home` finds it).
+pub fn is_closure_home(fobj ref JsObject?, home Value) bool
+    fo := fobj else return false
+    match closure_home(fo)
+        Undef => return home == Value.Undef
+        Obj(c) =>
+            match home
+                Obj(h) => return c == h
+                Undef | Null | Bool | Num | Str | Big | Sym => return false
+        Null | Bool | Num | Str | Big | Sym => return false
+
+pub fn set_env_home(e ref Env, v Value)
+    if v == Value.Undef and e.extra == none
+        return
+    x := env_extra(e)
+    x.home = v
 
 ## A thrown JavaScript value. `limit` marks a run limit, which no `catch`
 ## can stop.
@@ -103,18 +277,15 @@ pub error struct Thrown "Uncaught {self.text}"
 
 pub fn new_env(parent ref Env?, is_function bool) ref Env
     ref Env(
-        vars: {},
+        vt: none,
         parent: parent,
         is_function: is_function,
         has_this: false,
         strict: if p := parent then p.strict else false,
-        object: Undef,
         this_val: Undef,
-        this_ready: true,
-        new_target: Undef,
-        home: Undef,
-        func: Undef,
-        args: [],
+        func: none,
+        args: none,
+        extra: none,
     )
 
 pub fn data(v Value) Prop
@@ -155,6 +326,24 @@ pub fn is_callable(v Value) bool
         Obj(o) => o.call != none
         Undef | Null | Bool | Num | Str | Big | Sym => false
 
+## A missing element of a sparse array (§10.4.2: an index below `length`
+## that is not a property). It lives only in the `elems` of an array whose
+## `holey` is set and reads as undefined; a symbol key no script can make
+## (theirs are "\u{0}@ID:DESC").
+pub HOLE_KEY := "\u{0}@hole"
+
+pub fn hole() Value
+    Sym(HOLE_KEY)
+
+pub fn is_hole(v Value) bool
+    match v
+        Sym(k) => k == HOLE_KEY
+        Undef | Null | Bool | Num | Str | Big | Obj => false
+
+## The element as a script reads it: a hole is undefined.
+pub fn unhole(v Value) Value
+    if is_hole(v) then Value.Undef else v
+
 ## The key prefix of symbols: a symbol's key is "\u{0}@ID:DESC", so symbols
 ## are property keys with no new kind of key. Only `Value.Sym` carries one;
 ## `string_key` escapes a string that starts the same way.
@@ -193,9 +382,37 @@ pub fn type_of(v Value) str
         Str(_) => "string"
         Big(_) => "bigint"
         Sym(_) => "symbol"
-        Obj(o) => if o.call != none then "function" else "object"
+        Obj(o) => if o.call != none then "function" elif is_dda(o) then "undefined" else "object"
 
-## ToBoolean (§7.1.2).
+## `typeof`'s answers as string values, made once (`Vm.typeofs`), so a
+## `typeof` makes no value: undefined, object, boolean, number, string,
+## bigint, symbol, function.
+pub fn typeof_values() List[Value]
+    [
+        Value.Str("undefined"),
+        Value.Str("object"),
+        Value.Str("boolean"),
+        Value.Str("number"),
+        Value.Str("string"),
+        Value.Str("bigint"),
+        Value.Str("symbol"),
+        Value.Str("function"),
+    ]
+
+## `type_of(v)` as a string value.
+pub fn Vm.type_of_value(self, v Value) Value
+    k := match v
+        Undef => 0
+        Null => 1
+        Bool(_) => 2
+        Num(_) => 3
+        Str(_) => 4
+        Big(_) => 5
+        Sym(_) => 6
+        Obj(o) => if o.call != none then 7 elif is_dda(o) then 0 else 1
+    self.typeofs[k]
+
+## ToBoolean (§7.1.2); an object with [[IsHTMLDDA]] is false (§B.3.6.1).
 pub fn truthy(v Value) bool
     match v
         Undef | Null => false
@@ -204,7 +421,7 @@ pub fn truthy(v Value) bool
         Str(s) => s != ""
         Big(b) => not b.is_zero()
         Sym(_) => true
-        Obj(_) => true
+        Obj(o) => not is_dda(o)
 
 ## StringToNumber (§7.1.4.1.1): decimal, `0x`, `0o`, `0b`, `Infinity`;
 ## blank text is 0, anything else NaN.
@@ -312,15 +529,27 @@ pub fn as_index(x float) int?
 
 ## An array index key (§6.1.7): "0", "1", ... without leading zeros.
 pub fn index_of_key(key str) int?
-    cs := key.chars()
-    if cs.len() == 0 or cs.len() > 10 or cs[0] == '0' and cs.len() > 1
+    # Most keys are names: one that doesn't start with a digit, or is longer
+    # than any index, is answered before making the list of characters.
+    if not starts_with_digit(key) or key.byte_len() > 10
         return none
+    n := key.byte_len()
+    # "0" <= key < "1": a leading zero, which only "0" may have.
+    if n > 1 and key < "1"
+        return none
+    # Each character read in place: no list of them is made.
     mut v := 0
-    for c in cs
+    for i in 0..n
+        c := key.char_at(i) else return none
         if not c.is_digit()
             return none
         v = v * 10 + c.code() - 48
     if v < 4294967295 then v else none
+
+## Whether `key` starts with an ASCII digit, by comparing strings: "0" <=
+## key < ":" holds exactly for those, and allocates nothing.
+pub fn starts_with_digit(key str) bool
+    key >= "0" and key < ":"
 
 ## ToInt32 (§7.1.6).
 pub fn to_int32(x float) int
@@ -347,6 +576,15 @@ pub fn units(s str) List[int]
             out.push(k)
     out
 
+## Whether `s` is ASCII, so that its UTF-16 units are its characters and
+## indexes can use `slice` (O(1) on ASCII text) instead of `units`.
+pub fn is_ascii_text(s str) bool
+    s.byte_len() == s.len()
+
+## The code unit at `i` of ASCII text `s` (`i` inside it).
+pub fn ascii_unit(s str, i int) int
+    (s.slice(i, i + 1).char_at(0) else ' ').code()
+
 ## Code units back to a string; a lone surrogate becomes U+FFFD.
 pub fn from_units(us List[int]) str
     mut out := List[char]()
@@ -367,6 +605,10 @@ pub fn from_units(us List[int]) str
 
 ## The length in UTF-16 code units.
 pub fn unit_len(s str) int
+    # ASCII text (as many bytes as characters) has one unit per character;
+    # both counts are stored with the string.
+    if is_ascii_text(s)
+        return s.len()
     mut n := 0
     for c in s.chars()
         n += if c.code() >= 0x10000 then 2 else 1

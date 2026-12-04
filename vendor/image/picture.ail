@@ -1,0 +1,160 @@
+## Colour pictures for the browser, through `std.image` (ADR 1250): `decode`
+## picks the PNG, JPEG, GIF or WebP decoder by the file's first bytes, never
+## by its address or `Content-Type`, as browsers sniff pictures (WHATWG MIME
+## Sniffing 6.1); `dims` reads the size from the header alone. A JPEG is
+## turned upright by its EXIF orientation (CSS `image-orientation:
+## from-image`, the default); an animation gives its first frame.
+
+use std.image as pix
+use std.image.png
+use std.image.jpeg
+use std.image.gif
+use std.image.webp
+
+## Whether `data` starts like a JPEG file (an SOI marker, then a marker).
+pub fn is_jpeg(data bytes) bool
+    data.len() >= 3 and data[0] == 0xff and data[1] == 0xd8 and data[2] == 0xff
+
+## Whether `data` is a picture `decode` reads, by its first bytes.
+pub fn is_picture(data bytes) bool
+    png.is_png(data) or is_jpeg(data) or gif.is_gif(data) or webp.is_webp(data)
+
+## The picture `data` (PNG, JPEG, GIF or WebP) as RGBA pixels, or none when
+## it is none of them or does not decode.
+pub fn decode(data bytes) pix.Image?
+    if png.is_png(data)
+        img := png.decode_lenient(data) else return none
+        return img
+    if is_jpeg(data)
+        img := jpeg.decode_upright(data) else return none
+        return img
+    if gif.is_gif(data)
+        img := gif.first_frame(data) else return none
+        return img
+    if webp.is_webp(data)
+        img := webp.decode(data) else return none
+        return img
+    none
+
+## `decode` with a JPEG decoded at 1/`denom` of its size, `denom` 1, 2, 4
+## or 8 (std.jpeg.7, the IDCT itself scaled, as libjpeg-turbo and Chromium
+## decode a large photo drawn small), then turned upright; any other
+## picture as `decode` gives it.
+pub fn decode_scaled(data bytes, denom int) pix.Image?
+    if denom == 1 or not is_jpeg(data)
+        return decode(data)
+    img := jpeg.decode_scaled(data, denom) else return none
+    head := jpeg_head(data)
+    jpeg.orient(img, head[2])
+
+## The `[width, height]` of the picture `data` as `decode` gives it, read
+## from its header alone; `[0, 0]` when it is not a picture `decode` reads.
+## The browser sizes an `<img>` with it before decoding the pixels.
+pub fn dims(data bytes) List[int]
+    if png.is_png(data)
+        i := png.info(data) else return [0, 0]
+        return [i.width, i.height]
+    if is_jpeg(data)
+        return jpeg_dims(data)
+    if gif.is_gif(data)
+        i := gif.info(data) else return [0, 0]
+        return [i.width, i.height]
+    if webp.is_webp(data)
+        i := webp.info(data) else return [0, 0]
+        return [i.width, i.height]
+    [0, 0]
+
+## `dims` of a JPEG: the frame header's size, its sides swapped by an EXIF
+## orientation of 5 to 8 (std.jpeg.5), read by walking the markers.
+## `jpeg.info` reads the same header but sets up the decoder's planes (a
+## zeroed buffer the picture's size: 2.4% of apple's load); this keeps its
+## answers, `[0, 0]` where it fails (std.jpeg.1: a baseline, extended or
+## progressive frame of 8-bit samples and 1, 3 or 4 components).
+fn jpeg_dims(d bytes) List[int]
+    head := jpeg_head(d)
+    if head[2] >= 5 and head[2] <= 8
+        return [head[1], head[0]]
+    [head[0], head[1]]
+
+## The frame's `[width, height, orientation]` of the JPEG `d` as stored,
+## `[0, 0, 1]` where `jpeg_dims` fails.
+fn jpeg_head(d bytes) List[int]
+    n := d.len()
+    mut orient := 1
+    mut p := 2
+    while true
+        while p < n and d[p] != 0xff
+            p += 1
+        while p < n and d[p] == 0xff
+            p += 1
+        if p >= n
+            return [0, 0, 1]
+        m := d[p].to_int()
+        p += 1
+        if m == 0xd9
+            return [0, 0, 1]
+        if (m >= 0xd0 and m <= 0xd7) or m == 0x01
+            continue
+        if p + 2 > n
+            return [0, 0, 1]
+        len := d.u16_be(p)
+        seg := p + 2
+        end := p + len
+        if len < 2 or end > n
+            return [0, 0, 1]
+        if m == 0xc0 or m == 0xc1 or m == 0xc2
+            if end - seg < 6 or d[seg] != 8
+                return [0, 0, 1]
+            h := d.u16_be(seg + 1)
+            w := d.u16_be(seg + 3)
+            nc := d[seg + 5].to_int()
+            if h == 0 or w == 0 or w * h > pix.MAX_PIXELS or (nc != 1 and nc != 3 and nc != 4)
+                return [0, 0, 1]
+            if end - seg < 6 + 3 * nc
+                return [0, 0, 1]
+            for i in 0..nc
+                o := seg + 6 + 3 * i
+                hs := d[o + 1].to_int().shr(4)
+                vs := d[o + 1].to_int() & 15
+                if hs < 1 or hs > 4 or vs < 1 or vs > 4 or d[o + 2] > 3
+                    return [0, 0, 1]
+            return [w, h, orient]
+        if m == 0xc3
+            or (m >= 0xc5 and m <= 0xc7)
+            or (m >= 0xc9 and m <= 0xcb)
+            or (m >= 0xcd and m <= 0xcf)
+            or m == 0xda
+            return [0, 0, 1]
+        if m == 0xe1 and len >= 10 and d[seg..(seg + 6)] == b"Exif\x00\x00"
+            orient = exif_orientation(d, seg + 6, end, orient)
+        p = end
+    [0, 0, 1]
+
+## The orientation tag (0x0112) of the EXIF block at `t`, else `was`.
+fn exif_orientation(d bytes, t int, end int, was int) int
+    if t + 8 > end
+        return was
+    le := d[t] == 0x49
+    ifd := t + (if le then d.u32_le(t + 4) else d.u32_be(t + 4))
+    if ifd < t or ifd + 2 > end
+        return was
+    count := if le then d.u16_le(ifd) else d.u16_be(ifd)
+    for i in 0..count
+        e := ifd + 2 + 12 * i
+        if e + 12 > end
+            return was
+        tag := if le then d.u16_le(e) else d.u16_be(e)
+        if tag == 0x112
+            v := if le then d.u16_le(e + 8) else d.u16_be(e + 8)
+            return if v >= 1 and v <= 8 then v else was
+    was
+
+## The pixels of `img` as `0xAARRGGBB` ints, row by row (straight alpha),
+## for code that paints into an int raster (a script's `<canvas>`).
+pub fn argb(img pix.Image) List[int]
+    p := img.pixels
+    mut out := List[int]()
+    for k in 0..img.width * img.height
+        v := p.u32_be(k * 4)
+        out.push(v.shr(8).bit_or(v.bit_and(255).shl(24)))
+    out

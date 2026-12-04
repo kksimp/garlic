@@ -1,0 +1,162 @@
+## Variable fonts (OpenType 1.9 "OpenType Font Variations"): the axes of
+## `fvar`, the `avar` remapping and the `HVAR` advance deltas, so a face is
+## measured at the weight CSS asks for and, as Chromium does with
+## `font-optical-sizing: auto`, at an optical size of the font size in
+## pixels. Outline deltas (`gvar`) are not read: a font without `HVAR`
+## keeps its default advances.
+
+## One axis of `fvar`: its tag and its minimum, default and maximum.
+pub struct Axis
+    pub tag str
+    pub min float
+    pub def float
+    pub max float
+
+fn fixed(b bytes, at int) float
+    u := u32(b, at)
+    v := if u >= 0x80000000 then u - 0x100000000 else u
+    v.to_float() / 65536.0
+
+fn f2dot14(b bytes, at int) float
+    i16(b, at).to_float() / 16384.0
+
+## The axes of an `fvar` table.
+pub fn axes_of(fvar bytes) List[Axis]
+    mut out := List[Axis]()
+    at := u16(fvar, 4)
+    n := u16(fvar, 8)
+    size := u16(fvar, 10)
+    for i in 0..n.min(64)
+        r := at + i * size
+        out.push(Axis(
+            tag: tag_at(fvar, r),
+            min: fixed(fvar, r + 4),
+            def: fixed(fvar, r + 8),
+            max: fixed(fvar, r + 12),
+        ))
+    out
+
+## The normalised coordinates (-1 to 1, after `avar`) of the instance at
+## weight `weight` and optical size `opsz`; the other axes at their
+## defaults.
+pub fn coords_of(axes List[Axis], avar bytes, weight float, opsz float) List[float]
+    mut out := List[float]()
+    mut seg := 8
+    for i in 0..axes.len()
+        a := axes[i]
+        mut v := a.def
+        if a.tag == "wght"
+            v = weight
+        elif a.tag == "opsz"
+            v = opsz
+        v = v.max(a.min).min(a.max)
+        mut n := 0.0
+        if v < a.def and a.def > a.min
+            n = (v - a.def) / (a.def - a.min)
+        elif v > a.def and a.max > a.def
+            n = (v - a.def) / (a.max - a.def)
+        ## `avar`: a piecewise-linear map per axis.
+        if avar.len() > 8 and i < u16(avar, 6)
+            count := u16(avar, seg)
+            mut done := false
+            for k in 1..count
+                x0 := f2dot14(avar, seg + 2 + (k - 1) * 4)
+                y0 := f2dot14(avar, seg + 4 + (k - 1) * 4)
+                x1 := f2dot14(avar, seg + 2 + k * 4)
+                y1 := f2dot14(avar, seg + 4 + k * 4)
+                if not done and n >= x0 and n <= x1
+                    n = if x1 == x0 then y0 else y0 + (n - x0) * (y1 - y0) / (x1 - x0)
+                    done = true
+            seg += 2 + count * 4
+        out.push(n)
+    out
+
+## How much region `r` of the region list at `rl` counts at `coords`.
+fn region_scalar(s bytes, rl int, r int, coords List[float]) float
+    n := u16(s, rl)
+    mut scalar := 1.0
+    for a in 0..n
+        at := rl + 4 + (r * n + a) * 6
+        start := f2dot14(s, at)
+        peak := f2dot14(s, at + 2)
+        end := f2dot14(s, at + 4)
+        if peak == 0.0 or start > peak or peak > end or (start < 0.0 and end > 0.0)
+            continue
+        v := if a < coords.len() then coords[a] else 0.0
+        if v == peak
+            continue
+        if v <= start or v >= end
+            return 0.0
+        scalar = scalar
+            * (if v < peak then (v - start) / (peak - start) else (end - v) / (end - peak))
+    scalar
+
+## The advance delta `HVAR` gives glyph `gid` at `coords`, in font units.
+pub fn hvar_delta(h bytes, gid int, coords List[float]) float
+    if h.len() < 20
+        return 0.0
+    store := u32(h, 4)
+    map := u32(h, 8)
+    mut outer := 0
+    mut inner := gid
+    if map != 0
+        fmt := byte_at(h, map)
+        entry := byte_at(h, map + 1)
+        count := if fmt == 0 then u16(h, map + 2) else u32(h, map + 2)
+        data := map + (if fmt == 0 then 4 else 6)
+        size := (entry >> 4).bit_and(3) + 1
+        bits := entry.bit_and(15) + 1
+        i := gid.min(count - 1).max(0)
+        mut v := 0
+        for b in 0..size
+            v = v * 256 + byte_at(h, data + i * size + b)
+        outer = v >> bits
+        inner = v.bit_and((1 << bits) - 1)
+    rl := store + u32(h, store + 2)
+    if outer >= u16(h, store + 6)
+        return 0.0
+    ivd := store + u32(h, store + 8 + outer * 4)
+    items := u16(h, ivd)
+    if inner >= items
+        return 0.0
+    wd := u16(h, ivd + 2)
+    long := wd.bit_and(0x8000) != 0
+    words := wd.bit_and(0x7fff)
+    nreg := u16(h, ivd + 4)
+    big := if long then 4 else 2
+    small := if long then 2 else 1
+    row := words * big + (nreg - words) * small
+    mut at := ivd + 6 + nreg * 2 + inner * row
+    mut total := 0.0
+    for j in 0..nreg
+        mut d := 0
+        if j < words
+            if long
+                u := u32(h, at)
+                d = if u >= 0x80000000 then u - 0x100000000 else u
+            else
+                d = i16(h, at)
+            at += big
+        else
+            if long
+                d = i16(h, at)
+            else
+                u := byte_at(h, at)
+                d = if u >= 128 then u - 256 else u
+            at += small
+        if d != 0
+            total += d.to_float() * region_scalar(h, rl, u16(h, ivd + 6 + j * 2), coords)
+    total
+
+@test fn region_scalars_follow_the_tent()
+    ## One axis, one region from 0 to 1 peaking at 1: halfway counts half.
+    mut b := List[u8]()
+    b.push_u16_be(1)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(16384)
+    b.push_u16_be(16384)
+    s := bytes.from_list(b)
+    assert_eq(region_scalar(s, 0, 0, [0.5]), 0.5)
+    assert_eq(region_scalar(s, 0, 0, [1.0]), 1.0)
+    assert_eq(region_scalar(s, 0, 0, [-0.5]), 0.0)

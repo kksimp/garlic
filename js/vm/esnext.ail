@@ -1,0 +1,280 @@
+## Recent ECMAScript library additions written in JavaScript over the
+## engine's built-ins, run once per engine at the end of `setup`, so pure
+## scripts and pages both have them: `Object.groupBy`, `Map.groupBy`,
+## `Array.fromAsync`, `String.prototype.isWellFormed` and `toWellFormed`,
+## and `Intl.Locale` (en only for `maximize`/`minimize`).
+use syntax
+
+ESNEXT_PRELUDE := r"""
+(function () {
+  "use strict";
+  function def(obj, name, fn, length) {
+    Object.defineProperty(fn, "length", { value: length, configurable: true });
+    Object.defineProperty(obj, name, { value: fn, writable: true, enumerable: false, configurable: true });
+  }
+  function callable(f) {
+    if (typeof f !== "function") throw new TypeError(String(f) + " is not a function");
+  }
+  function iterable(items) {
+    if (items === null || items === undefined) throw new TypeError(String(items) + " is not iterable (cannot read property Symbol(Symbol.iterator))");
+  }
+  // Set methods (ES2025, §24.2.4): union, intersection, difference,
+  // symmetricDifference, isSubsetOf, isSupersetOf, isDisjointFrom. The
+  // argument is set-like: size, has and keys (§24.2.1.2 GetSetRecord).
+  function setRecord(o) {
+    if (o === null || typeof o !== "object" && typeof o !== "function") throw new TypeError("The 'other' argument must be an object");
+    var size = Number(o.size);
+    if (size !== size) throw new TypeError("The 'size' property must be a number");
+    callable(o.has); callable(o.keys);
+    return { size: size, has: function (v) { return !!o.has(v); }, keys: function () { return o.keys(); } };
+  }
+  function thisSet(s, name) {
+    if (!(s instanceof Set)) throw new TypeError("Method Set.prototype." + name + " called on incompatible receiver " + String(s));
+  }
+  function eachKey(r, f) {
+    var it = r.keys();
+    for (;;) { var n = it.next(); if (n.done) return; if (f(n.value) === false) { if (typeof it["return"] === "function") it["return"](); return; } }
+  }
+  var setMethods = {
+    union: function union(other) { thisSet(this, "union"); var r = setRecord(other), out = new Set(this); eachKey(r, function (v) { out.add(v); }); return out; },
+    intersection: function intersection(other) { thisSet(this, "intersection"); var r = setRecord(other), out = new Set(); this.forEach(function (v) { if (r.has(v)) out.add(v); }); return out; },
+    difference: function difference(other) { thisSet(this, "difference"); var r = setRecord(other), out = new Set(); this.forEach(function (v) { if (!r.has(v)) out.add(v); }); return out; },
+    symmetricDifference: function symmetricDifference(other) { thisSet(this, "symmetricDifference"); var r = setRecord(other), self = this, out = new Set(this); eachKey(r, function (v) { if (self.has(v)) out["delete"](v); else out.add(v); }); return out; },
+    isSubsetOf: function isSubsetOf(other) { thisSet(this, "isSubsetOf"); var r = setRecord(other), ok = true; this.forEach(function (v) { if (!r.has(v)) ok = false; }); return ok; },
+    isSupersetOf: function isSupersetOf(other) { thisSet(this, "isSupersetOf"); var r = setRecord(other), self = this, ok = true; eachKey(r, function (v) { if (!self.has(v)) { ok = false; return false; } }); return ok; },
+    isDisjointFrom: function isDisjointFrom(other) { thisSet(this, "isDisjointFrom"); var r = setRecord(other), self = this, ok = true; eachKey(r, function (v) { if (self.has(v)) { ok = false; return false; } }); return ok; }
+  };
+  Object.keys(setMethods).forEach(function (k) { if (!Set.prototype[k]) def(Set.prototype, k, setMethods[k], 1); });
+  // Promise.try (ES2025, §27.2.4.8).
+  if (!Promise["try"]) def(Promise, "try", function (fn) {
+    var args = Array.prototype.slice.call(arguments, 1), C = this;
+    return new C(function (res) { res(fn.apply(undefined, args)); });
+  }, 1);
+  // Iterator helpers (ES2025, §27.1.3.2, §27.1.4): Iterator.from and the
+  // lazy map, filter, take, drop, flatMap and the eager reduce, toArray,
+  // forEach, some, every, find.
+  if (typeof Iterator === "function" && !Iterator.prototype.map) {
+    var IP = Iterator.prototype;
+    var helperProto = Object.create(IP);
+    var direct = function (o) {
+      if (o === null || typeof o !== "object" && typeof o !== "function") throw new TypeError(String(o) + " is not an object");
+      var next = o.next;
+      return { it: o, next: function () { var r = next.call(o); if (r === null || typeof r !== "object") throw new TypeError("Iterator result " + String(r) + " is not an object"); return r; } };
+    };
+    var close = function (rec) { var f = rec.it["return"]; if (typeof f === "function") f.call(rec.it); };
+    var helper = function (rec, step) {
+      var h = Object.create(helperProto), done = false;
+      h.next = function next() {
+        if (done) return { value: undefined, done: true };
+        var r = step();
+        if (r.done) done = true;
+        return r;
+      };
+      h["return"] = function () { if (!done) { done = true; close(rec); } return { value: undefined, done: true }; };
+      return h;
+    };
+    Object.defineProperty(helperProto, Symbol.toStringTag, { value: "Iterator Helper", configurable: true });
+    var guard = function (rec, f) { try { return f(); } catch (e) { close(rec); throw e; } };
+    def(IP, "map", function map(fn) {
+      var rec = direct(this); callable(fn); var i = 0;
+      return helper(rec, function () { var r = rec.next(); if (r.done) return r; var v = r.value; return { value: guard(rec, function () { return fn(v, i++); }), done: false }; });
+    }, 1);
+    def(IP, "filter", function filter(fn) {
+      var rec = direct(this); callable(fn); var i = 0;
+      return helper(rec, function () { for (;;) { var r = rec.next(); if (r.done) return r; var v = r.value; if (guard(rec, function () { return fn(v, i++); })) return { value: v, done: false }; } });
+    }, 1);
+    var count = function (n, name) { n = Number(n); if (n !== n) throw new RangeError(String(n) + " must be positive"); n = Math.trunc(n); if (n < 0) throw new RangeError(String(n) + " must be positive"); return n; };
+    def(IP, "take", function take(limit) {
+      var rec = direct(this), left = count(limit);
+      return helper(rec, function () { if (left <= 0) { close(rec); return { value: undefined, done: true }; } left--; return rec.next(); });
+    }, 1);
+    def(IP, "drop", function drop(limit) {
+      var rec = direct(this), skip = count(limit);
+      return helper(rec, function () { while (skip > 0) { skip--; var r = rec.next(); if (r.done) return r; } return rec.next(); });
+    }, 1);
+    def(IP, "flatMap", function flatMap(fn) {
+      var rec = direct(this); callable(fn); var i = 0, inner = null;
+      return helper(rec, function () {
+        for (;;) {
+          if (inner) { var x = inner.next(); if (!x.done) return { value: x.value, done: false }; inner = null; }
+          var r = rec.next(); if (r.done) return r; var v = r.value;
+          var m = guard(rec, function () { return fn(v, i++); });
+          var g = m[Symbol.iterator]; inner = direct(typeof g === "function" ? g.call(m) : m);
+        }
+      });
+    }, 1);
+    var each = function (it, f) { var rec = direct(it), i = 0; for (;;) { var r = rec.next(); if (r.done) return; var v = r.value; if (guard(rec, function () { return f(v, i++); }) === false) { close(rec); return; } } };
+    def(IP, "reduce", function reduce(fn) {
+      callable(fn); var acc, has = arguments.length > 1; if (has) acc = arguments[1];
+      each(this, function (v, i) { if (!has) { acc = v; has = true; } else acc = fn(acc, v, i); });
+      if (!has) throw new TypeError("Reduce of empty iterator with no initial value");
+      return acc;
+    }, 1);
+    def(IP, "toArray", function toArray() { var out = []; each(this, function (v) { out.push(v); }); return out; }, 0);
+    def(IP, "forEach", function forEach(fn) { callable(fn); each(this, function (v, i) { fn(v, i); }); }, 1);
+    def(IP, "some", function some(fn) { callable(fn); var ok = false; each(this, function (v, i) { if (fn(v, i)) { ok = true; return false; } }); return ok; }, 1);
+    def(IP, "every", function every(fn) { callable(fn); var ok = true; each(this, function (v, i) { if (!fn(v, i)) { ok = false; return false; } }); return ok; }, 1);
+    def(IP, "find", function find(fn) { callable(fn); var out; each(this, function (v, i) { if (fn(v, i)) { out = v; return false; } }); return out; }, 1);
+    var wrapProto = Object.create(IP);
+    def(Iterator, "from", function from(o) {
+      var g = o !== null && o !== undefined ? o[Symbol.iterator] : undefined;
+      var it = typeof o === "string" || typeof g === "function" ? g.call(o) : o;
+      if (it instanceof Iterator) return it;
+      var rec = direct(it), w = Object.create(wrapProto);
+      w.next = function next() { return rec.next(); };
+      w["return"] = function () { close(rec); return { value: undefined, done: true }; };
+      return w;
+    }, 1);
+  }
+  // Object.groupBy and Map.groupBy (ES2024, §20.1.2.12, §24.1.2.1).
+  def(Object, "groupBy", function groupBy(items, callbackfn) {
+    iterable(items);
+    callable(callbackfn);
+    var out = Object.create(null);
+    var k = 0;
+    for (var v of items) {
+      var key = callbackfn(v, k);
+      k++;
+      if (typeof key !== "symbol") key = String(key);
+      if (Object.prototype.hasOwnProperty.call(out, key)) out[key].push(v);
+      else out[key] = [v];
+    }
+    return out;
+  }, 2);
+  def(Map, "groupBy", function groupBy(items, callbackfn) {
+    iterable(items);
+    callable(callbackfn);
+    var out = new Map();
+    var k = 0;
+    for (var v of items) {
+      var key = callbackfn(v, k);
+      k++;
+      if (key === 0) key = 0;
+      var list = out.get(key);
+      if (list) list.push(v);
+      else out.set(key, [v]);
+    }
+    return out;
+  }, 2);
+  // Array.fromAsync (ES2026, §23.1.2.2): each value awaited, in order.
+  def(Array, "fromAsync", async function fromAsync(items, mapfn, thisArg) {
+    if (mapfn !== undefined) callable(mapfn);
+    iterable(items);
+    var out = [];
+    var k = 0;
+    var x;
+    if (typeof items[Symbol.asyncIterator] === "function") {
+      for await (var v of items) {
+        x = v;
+        if (mapfn !== undefined) x = await mapfn.call(thisArg, x, k);
+        out.push(x);
+        k++;
+      }
+    } else if (typeof items[Symbol.iterator] === "function") {
+      for (var w of items) {
+        x = await w;
+        if (mapfn !== undefined) x = await mapfn.call(thisArg, x, k);
+        out.push(x);
+        k++;
+      }
+    } else {
+      var obj = Object(items);
+      var len = Math.min(Math.max(Math.trunc(Number(obj.length)) || 0, 0), 9007199254740991);
+      for (; k < len; k++) {
+        x = await obj[k];
+        if (mapfn !== undefined) x = await mapfn.call(thisArg, x, k);
+        out.push(x);
+      }
+    }
+    return out;
+  }, 1);
+  // Strings here hold no lone surrogates (an escape of one is U+FFFD), so
+  // every string is well formed (ES2024, §22.1.3.10, §22.1.3.32).
+  def(String.prototype, "isWellFormed", function isWellFormed() {
+    if (this === null || this === undefined) throw new TypeError("String.prototype.isWellFormed called on null or undefined");
+    String(this);
+    return true;
+  }, 0);
+  def(String.prototype, "toWellFormed", function toWellFormed() {
+    if (this === null || this === undefined) throw new TypeError("String.prototype.toWellFormed called on null or undefined");
+    return String(this);
+  }, 0);
+  // Intl.Locale (ECMA-402 §14): a BCP 47 tag's language, script and
+  // region, with its -u- keywords; maximize and minimize know en only.
+  if (typeof Intl === "object" && typeof Intl.Locale !== "function") {
+    var KEYS = { ca: "calendar", co: "collation", hc: "hourCycle", kf: "caseFirst", kn: "numeric", nu: "numberingSystem" };
+    var Locale = function Locale(tag, options) {
+      if (!new.target) throw new TypeError("Constructor Intl.Locale requires 'new'");
+      if (typeof tag !== "string" && !(tag instanceof Locale)) throw new TypeError("First argument to Intl.Locale constructor can't be empty or missing");
+      var parts = String(tag).replace(/_/g, "-").split("-");
+      if (!/^[A-Za-z]{2,3}$|^[A-Za-z]{5,8}$/.test(parts[0])) throw new RangeError("Incorrect locale information provided");
+      var self = { language: parts[0].toLowerCase(), script: undefined, region: undefined };
+      var i = 1;
+      if (i < parts.length && /^[A-Za-z]{4}$/.test(parts[i])) { self.script = parts[i][0].toUpperCase() + parts[i].slice(1).toLowerCase(); i++; }
+      if (i < parts.length && /^([A-Za-z]{2}|[0-9]{3})$/.test(parts[i])) { self.region = parts[i].toUpperCase(); i++; }
+      var ext = {};
+      while (i < parts.length) {
+        if (parts[i].toLowerCase() === "u") {
+          i++;
+          while (i < parts.length && parts[i].length > 1) {
+            var key = parts[i].toLowerCase();
+            i++;
+            var vals = [];
+            while (i < parts.length && parts[i].length > 2) { vals.push(parts[i].toLowerCase()); i++; }
+            if (KEYS[key]) ext[key] = vals.join("-") || "true";
+          }
+        } else i++;
+      }
+      var o = options || {};
+      if (o.language !== undefined) self.language = String(o.language).toLowerCase();
+      if (o.script !== undefined) self.script = String(o.script);
+      if (o.region !== undefined) self.region = String(o.region).toUpperCase();
+      for (var k in KEYS) if (o[KEYS[k]] !== undefined) ext[k] = String(o[KEYS[k]]);
+      Object.defineProperty(this, "_l", { value: self });
+      Object.defineProperty(this, "_x", { value: ext });
+    };
+    var lp = Locale.prototype;
+    var getter = function (name, fn) { Object.defineProperty(lp, name, { get: fn, configurable: true }); };
+    getter("language", function () { return this._l.language; });
+    getter("script", function () { return this._l.script; });
+    getter("region", function () { return this._l.region; });
+    getter("baseName", function () {
+      var l = this._l;
+      return l.language + (l.script ? "-" + l.script : "") + (l.region ? "-" + l.region : "");
+    });
+    Object.keys(KEYS).forEach(function (k) {
+      getter(KEYS[k], function () {
+        var v = this._x[k];
+        if (k === "kn") return v === undefined ? undefined : v === "true";
+        return v;
+      });
+    });
+    lp.toString = function toString() {
+      var keys = Object.keys(this._x).sort();
+      var x = this._x;
+      return this.baseName + (keys.length ? "-u-" + keys.map(function (k) { return x[k] === "true" ? k : k + "-" + x[k]; }).join("-") : "");
+    };
+    lp.maximize = function maximize() {
+      var l = this._l;
+      var t = l.language === "en" ? "en-" + (l.script || "Latn") + "-" + (l.region || "US") : this.baseName;
+      return new Locale(t);
+    };
+    lp.minimize = function minimize() {
+      var l = this._l;
+      if (l.language === "en" && (l.script || "Latn") === "Latn" && (l.region || "US") === "US") return new Locale("en");
+      return new Locale(this.baseName);
+    };
+    lp.toJSON = function toJSON() { return this.toString(); };
+    Object.defineProperty(lp, Symbol.toStringTag, { value: "Intl.Locale", configurable: true });
+    Object.defineProperty(Intl, "Locale", { value: Locale, writable: true, configurable: true });
+  }
+})();
+"""
+
+## Run ESNEXT_PRELUDE. Its steps and errors are not the page's: the step
+## count is put back, and a failure leaves the features missing.
+fn Vm.esnext_setup(mut self)
+    steps := self.step_count
+    prog := self.boot.cache.program("esnext") else return
+    _ := self.run_program(prog) else Value.Undef
+    self.step_count = steps

@@ -9,6 +9,10 @@
 
 CE_DEF := "\u{0}#ce:"
 CE_WAIT := "\u{0}#cw:"
+## The definition's `observedAttributes`, read once by `define` (§4.13.4
+## step 14.9), as "\0a\0b\0": reading the getter and iterating its array
+## at every attribute change was 0.3% of reddit's load.
+CE_OBS := "\u{0}#co:"
 
 fn valid_element_name(name str) bool
     cs := name.chars()
@@ -45,7 +49,7 @@ fn Vm.custom_native(mut self, m str, this_val Value, args List[Value]) Value ! T
         if w := reg.props.get("{CE_WAIT}{name}")
             return w.value
         p := new_promise()
-        reg.props["{CE_WAIT}{name}"] = hidden(Value.Obj(p))
+        reg.props.set("{CE_WAIT}{name}", hidden(Value.Obj(p)))
         return Value.Obj(p)
     if m == "customElements.define"
         ctor := arg_at(args, 1)
@@ -56,7 +60,13 @@ fn Vm.custom_native(mut self, m str, this_val Value, args List[Value]) Value ! T
                 "NotSupportedError",
                 "Failed to execute 'define' on 'CustomElementRegistry': the name \"{name}\" has already been used with this registry",
             )
-        reg.props["{CE_DEF}{name}"] = hidden(ctor)
+        ## Read only when the class has `attributeChangedCallback`.
+        mut observed := List[str]()
+        if not is_nullish(get(get(ctor, "prototype")?, "attributeChangedCallback")?)
+            observed = self.ce_observed(ctor)?
+        reg.props.set("{CE_OBS}{name}", hidden(Value.Str("\u{0}{observed.join("\u{0}")}\u{0}")))
+        reg.props.set("{CE_DEF}{name}", hidden(ctor))
+        self.dom_log("define", -1, -1, -1, name, "")
         if w := reg.props.get("{CE_WAIT}{name}")
             if p := obj_of(w.value)
                 resolve_promise(p, ctor)
@@ -71,10 +81,10 @@ fn Vm.custom_setup(mut self)
     proto := obj_of(proto_of("CustomElementRegistry")) else return
     methods(proto, "bin.customElements", "define:2 get:1 whenDefined:1 upgrade:1")
     bin_tag(proto, "CustomElementRegistry")
-    global_obj.props["customElements"] = hidden(Value.Obj(object(
+    global_obj.props.set("customElements", hidden(Value.Obj(object(
         "CustomElementRegistry",
         Value.Obj(proto),
-    )))
+    ))))
 
 ## The page's registry object.
 fn Vm.ce_registry(self) ref JsObject?
@@ -92,7 +102,7 @@ fn Vm.ce_name_of(self, ctor Value) str?
     reg := self.ce_registry() else return none
     for k in reg.props.keys()
         if name := k.strip_prefix(CE_DEF)
-            if reg.props[k].value == ctor
+            if reg.props.at(k).value == ctor
                 return name
     none
 
@@ -140,7 +150,9 @@ pub fn Vm.ce_upgrade(mut self, id int)
         self.ce_call(id, "connectedCallback", [])
 
 fn Vm.ce_after_upgrade(mut self, id int, ctor Value) Value ! Thrown
-    for name in self.ce_observed(ctor)?
+    for name in self.ce_observed_of(dom[id].tag).split("\u{0}")
+        if name == ""
+            continue
         if v := attr_of(id, name)
             self.ce_call(id, "attributeChangedCallback", [
                 Value.Str(name),
@@ -149,14 +161,23 @@ fn Vm.ce_after_upgrade(mut self, id int, ctor Value) Value ! Thrown
             ])
     Undef
 
-## The class's `observedAttributes`, lower-cased.
+## The `observedAttributes` `define` kept for element name `tag` (`CE_OBS`).
+fn Vm.ce_observed_of(self, tag str) str
+    reg := self.ce_registry() else return ""
+    p := reg.props.get("{CE_OBS}{tag}") else return ""
+    match p.value
+        Str(s) => s
+        _ => ""
+
+## The class's `observedAttributes`, as given (not lowered: an upper-case
+## name never matches an HTML element's attribute, as in Chromium).
 fn Vm.ce_observed(mut self, ctor Value) List[str] ! Thrown
     v := get(ctor, "observedAttributes")?
     mut out := List[str]()
     if is_nullish(v)
         return out
     for x in iterate(v)?
-        out.push(to_string(x)?.to_lower())
+        out.push(to_string(x)?)
     out
 
 ## Run the element's reaction `method` if its class has one; an error is
@@ -175,11 +196,11 @@ fn Vm.ce_invoke(mut self, v Value, method str, args List[Value]) Value ! Thrown
         return Undef
     call(f, v, args)
 
-## `id` and its descendants were put into the document: upgrade the custom
-## elements among them, and tell the ones already upgraded.
+## `id` and its shadow-including descendants were put into the document:
+## upgrade the custom elements among them, and tell the ones already
+## upgraded.
 pub fn Vm.ce_connected(mut self, id int)
-    mut ids := [id]
-    ids.extend(elements_under(id))
+    ids := shadow_including(id)
     for e in ids
         if ce_upgraded.contains(e)
             self.ce_call(e, "connectedCallback", [])
@@ -188,8 +209,7 @@ pub fn Vm.ce_connected(mut self, id int)
 
 ## `id` and its descendants left the document.
 pub fn Vm.ce_disconnected(mut self, id int)
-    mut ids := [id]
-    ids.extend(elements_under(id))
+    ids := shadow_including(id)
     for e in ids
         if ce_upgraded.contains(e)
             self.ce_call(e, "disconnectedCallback", [])
@@ -206,7 +226,7 @@ pub fn Vm.ce_attr_changed(mut self, id int, name str, old str?, fresh str?)
         report_error(err)
 
 fn Vm.ce_attr_reaction(mut self, id int, ctor Value, name str, old str?, fresh str?) Value ! Thrown
-    if not self.ce_observed(ctor)?.contains(name)
+    if not self.ce_observed_of(dom[id].tag).contains("\u{0}{name}\u{0}")
         return Undef
     mut before := Value.Null
     if o := old

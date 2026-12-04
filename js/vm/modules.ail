@@ -83,6 +83,9 @@ pub struct ImportJob
     kind str
     promise ref JsObject
     report bool
+    ## An `import()`: while the document loads, it runs only in a task
+    ## after the `load` event (`import_expr`).
+    dynamic bool = false
 
 pub struct ModState
     mods Map[str, ref ModRec]
@@ -259,12 +262,12 @@ fn Vm.mod_create(mut self, key str, url str, kind str, source str?) ref ModRec
             m.failure = err.value
             return m
         m.locals.push(ExportEntry(exported: "default", local: "default"))
-        m.env.vars["default"] = Binding(value: v, mutable: false, ready: true)
+        env_set(m.env, "default", Binding(value: v, mutable: false, ready: true))
         m.status = "evaluated"
         return m
-    prog := syntax.parse_module(text) else err
+    prog := self.parse_page(text, true) else err
         m.status = "errored"
-        m.failure = make_error("SyntaxError", err.msg)
+        m.failure = make_error_at("SyntaxError", err.msg, "{url}:{err.line}:{err.col}")
         return m
     m.has_tla = prog.has_tla
     mut body := List[syntax.Stmt]()
@@ -405,16 +408,16 @@ fn Vm.mod_instantiate(mut self, m ref ModRec) ! Thrown
     env := new_env(global_env, true)
     env.has_this = true
     env.strict = true
-    env.object = Obj(object("Object", Null))
+    set_env_object(env, Obj(object("Object", Null)))
     meta := object("Object", Null)
-    meta.props["url"] = data(Str(m.url))
+    meta.props.set("url", data(Str(m.url)))
     if m.url.starts_with("file://")
         path := m.url.slice(7, m.url.chars().len())
-        meta.props["filename"] = data(Str(path))
-        meta.props["dirname"] = data(Str(path.slice(0, last_slash_index(path).max(0))))
-    meta.props["resolve"] = data(closure_native("Module.resolve", Str(m.url), [], 1))
-    env.vars["import.meta"] = Binding(value: Obj(meta), mutable: false, ready: true)
-    env.vars["import.url"] = Binding(value: Str(m.url), mutable: false, ready: true)
+        meta.props.set("filename", data(Str(path)))
+        meta.props.set("dirname", data(Str(path.slice(0, last_slash_index(path).max(0)))))
+    meta.props.set("resolve", data(closure_native("Module.resolve", Str(m.url), [], 1)))
+    env_set(env, "import.meta", Binding(value: Obj(meta), mutable: false, ready: true))
+    env_set(env, "import.url", Binding(value: Str(m.url), mutable: false, ready: true))
     m.env = env
     hoist_vars(m.body, env, true)
     declare_block(m.body, env)?
@@ -433,7 +436,7 @@ fn Vm.mod_bind(mut self, m ref ModRec) ! Thrown
     for r in m.reqs
         if r.url == ""
             return type_error("Failed to resolve module specifier \"{r.spec}\". Relative references must start with either \"/\", \"./\", or \"../\".")
-    imported := obj_of(m.env.object) else return
+    imported := obj_of(env_object(m.env)) else return
     for e in m.imports
         r := m.reqs[e.req]
         if e.imported == "*"
@@ -449,7 +452,7 @@ fn Vm.mod_bind(mut self, m ref ModRec) ! Thrown
             self.mod_namespace(res.key)
         getter := closure_native("Module.get", Str(res.key), [Str(res.name), Str(e.local)], 0)
         setter := closure_native("Module.set", Undef, [], 1)
-        imported.props[e.local] = Prop(
+        imported.props.set(e.local, Prop(
             value: Undef,
             get: getter,
             set: setter,
@@ -457,7 +460,7 @@ fn Vm.mod_bind(mut self, m ref ModRec) ! Thrown
             enumerable: true,
             writable: false,
             configurable: false,
-        )
+        ))
     for e in m.indirect
         if e.imported != "*"
             r := m.reqs[e.req]
@@ -475,10 +478,12 @@ fn Vm.resolve_export(mut self, key str, name str, mut seen List[str]) Resolution
         return Resolution(kind: "missing", key: "", name: "")
     seen.push(id)
     m := modules.mods.get(key) else return Resolution(kind: "missing", key: "", name: "")
-    for e in m.locals
-        if e.exported == name
-            return Resolution(kind: "found", key: key, name: e.local)
-    for e in m.indirect
+    # By index: a `for` over a record's lists copies them, per import.
+    for k in 0..m.locals.len()
+        if m.locals[k].exported == name
+            return Resolution(kind: "found", key: key, name: m.locals[k].local)
+    for k in 0..m.indirect.len()
+        e := m.indirect[k]
         if e.exported == name
             dep := m.reqs[e.req].key
             if e.imported == "*"
@@ -521,7 +526,7 @@ fn Vm.read_ref(self, r Resolution) Value?
     m := modules.mods.get(r.key) else return none
     if r.name == "*namespace*"
         return m.ns
-    b := m.env.vars.get(r.name) else return none
+    b := vt_get(m.env.vt, r.name) else return none
     if not b.ready
         return none
     b.value
@@ -542,7 +547,7 @@ fn Vm.mod_namespace(mut self, key str) Value
         res := self.resolve_export(key, n, mut seen)
         if res.kind == "found"
             m.nsmap[n] = res
-            ns.props[n] = Prop(
+            ns.props.set(n, Prop(
                 value: Undef,
                 get: Undef,
                 set: Undef,
@@ -550,10 +555,10 @@ fn Vm.mod_namespace(mut self, key str) Value
                 enumerable: true,
                 writable: true,
                 configurable: false,
-            )
+            ))
             if res.name == "*namespace*"
                 self.mod_namespace(res.key)
-    ns.props[well_known("toStringTag")] = Prop(
+    ns.props.set(well_known("toStringTag"), Prop(
         value: Str("Module"),
         get: Undef,
         set: Undef,
@@ -561,9 +566,9 @@ fn Vm.mod_namespace(mut self, key str) Value
         enumerable: false,
         writable: false,
         configurable: false,
-    )
-    ns.extensible = false
-    ns.frozen = true
+    ))
+    set_extensible(ns, false)
+    set_frozen(ns, true)
     m.ns
 
 ## An own property of a namespace object: its export's current value.
@@ -618,6 +623,16 @@ pub fn Vm.run_inline_module(mut self, source str)
     external_scripts[url] = source
     self.mod_start(url, "", true)
 
+## Tells the browser of module `url` now (`early_asks`), unless the
+## channel is full; it still comes in `host_requests` as well.
+fn Vm.ask_early(self, url str)
+    if self.early_asks.len() == 0
+        return
+    ch := self.early_asks[0]
+    select
+        ch.send(EarlyAsk(tag: self.early_tag, url: url)) => return
+        after 0 => return
+
 ## Go on with `job` as far as the sources at hand allow. False when it still
 ## waits for the browser to fetch a module.
 fn Vm.mod_try_job(mut self, job ImportJob) bool
@@ -634,12 +649,20 @@ fn Vm.mod_try_job(mut self, job ImportJob) bool
                     node: -1,
                     text: "",
                 ))
+                self.ask_early(u)
+        return false
+    ## An `import()` target's fetch ends in a task of its own (HTML §8.1.4.2
+    ## "fetch a single module script" runs in parallel), and `import()`
+    ## does not delay the `load` event (§8.4.1.1): Chromium runs MDN's
+    ## chunks after `load`, which came 1.5 s later in Garlic while they ran
+    ## from a microtask of `index.js` because their sources were at hand.
+    if job.dynamic and ready_state != "complete"
         return false
     if linked := self.mod_link(job.key)
         linked
     else err
         if job.report
-            job.promise.props["{PRIVATE}handled"] = hidden(Bool(true))
+            job.promise.props.set("{PRIVATE}handled", hidden(Bool(true)))
             report_error(err)
         reject_promise(job.promise, err.value)
         return true
@@ -737,7 +760,7 @@ fn Vm.run_finish(mut self, id int, r ref EvalRun, ok bool, v Value)
         resolve_promise(r.promise, ns)
         return
     if r.report
-        r.promise.props["{PRIVATE}handled"] = hidden(Bool(true))
+        r.promise.props.set("{PRIVATE}handled", hidden(Bool(true)))
         report_error(thrown(v))
     reject_promise(r.promise, v)
 
@@ -760,8 +783,9 @@ fn Vm.mod_tla(mut self, m ref ModRec) Value ! Thrown
         is_async: true,
         is_gen: false,
         strict: true,
-        pos: syntax.Pos(line: 1, col: 1, offset: 0),
-        text: "",
+        pos: syntax.at(1, 1),
+        text: syntax.no_text(),
+        scope: syntax.no_func_scope(),
     )
     cur_url = m.url
     fv := make_function(fun, m.env, Undef, "normal")
@@ -806,11 +830,30 @@ pub fn Vm.import_expr(mut self, arg syntax.Expr?, opts syntax.Expr?, env ref Env
         kind: job_kind,
         promise: promise,
         report: false,
+        dynamic: true,
     )
     # The module loads and runs in a later job, never inside this call.
     modules.jobs.push(job)
     microtasks.push(closure_native("Module.kick", Undef, [], 0))
+    if ready_state != "complete"
+        ## While the document loads the microtask only asks for what is
+        ## missing (`mod_try_job`); the graph runs in a task, which comes
+        ## after `load` (and `load_complete` queues one more).
+        self.mod_kick_later()
     Obj(promise)
+
+## A task that tries the waiting imports again (`mod_kick`).
+pub fn Vm.mod_kick_later(mut self)
+    timer_seq += 1
+    timers.push(Timer(
+        id: timer_seq,
+        due: clock_ms,
+        seq: timer_seq,
+        callback: closure_native("Module.kick", Undef, [], 0),
+        args: [],
+        every: 0.0,
+        level: 0,
+    ))
 
 pub fn Vm.module_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
     match m

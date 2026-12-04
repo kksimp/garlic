@@ -80,10 +80,41 @@ fn translate(pattern str, flags str) str
         i += 1
     out.join("")
 
+## Compiled patterns by "{flags}/{source}" (`regexp_parts`), shared by
+## copies of the Vm: each pattern is compiled once per page, and its matcher
+## (with its program and tables) is only ever passed by `ref`, never copied.
+pub struct RegexCache
+    pub at Map[str, ref Matcher]
+    ## The code units of the string searched last by any pattern, which
+    ## every `Matcher` shares: pages test one string against many patterns.
+    pub units ref UnitsMemo
+
+pub struct UnitsMemo
+    text str
+    us List[int]
+    ready bool
+
+pub fn new_regex_cache() ref RegexCache
+    ref RegexCache(at: {}, units: ref UnitsMemo(text: "", us: [], ready: false))
+
+## Patterns kept at most; past it the cache starts again empty.
+REGEX_CACHE_MAX := 2000
+
 fn Vm.regexp_parts(mut self, v Value) RegexParts ! Thrown
     o := obj_of(v) else return type_error("not a regular expression")
     src := plain_string(o, "source") else ""
     fl := plain_string(o, "flags") else ""
+    global := fl.contains('g') or fl.contains('y')
+    key := "{fl}/{src}"
+    if m := self.rx.at.get(key)
+        return RegexParts(o: o, re: m, global: global)
+    m := self.compile_matcher(src, fl)?
+    if self.rx.at.len() >= REGEX_CACHE_MAX
+        self.rx.at = {}
+    self.rx.at[key] = m
+    RegexParts(o: o, re: m, global: global)
+
+fn Vm.compile_matcher(mut self, src str, fl str) ref Matcher ! Thrown
     re := regex.compile(translate(src, fl)) else err
         # Lookaround and backreferences need the backtracking engine.
         bp := bt_compile(src, fl)
@@ -92,21 +123,61 @@ fn Vm.regexp_parts(mut self, v Value) RegexParts ! Thrown
                 "SyntaxError",
                 "Invalid regular expression: /{src}/{fl}: {err.message}",
             )
-        return RegexParts(
-            o: o,
-            re: Matcher(re: none, bt: bp),
-            global: fl.contains('g') or fl.contains('y'),
+        blank := regex.compile("") else return throw_error(
+            "SyntaxError",
+            "Invalid regular expression: /{src}/{fl}",
         )
-    RegexParts(o: o, re: Matcher(re: re, bt: none), global: fl.contains('g') or fl.contains('y'))
+        return ref Matcher(
+            re: blank,
+            bt: bp,
+            use_bt: true,
+            bt_try: false,
+            bt_over: 0,
+            memo: none,
+            shared: self.rx.units,
+        )
+    bp := bt_compile(src, fl)
+    ref Matcher(
+        re: re,
+        bt: bp,
+        use_bt: false,
+        bt_try: bp.failed == ""
+            and not fl.contains('u')
+            and not fl.contains('v')
+            and not src.contains("\\p")
+            and not src.contains("\\P")
+            and not src.contains("\\u\{"),
+        bt_over: 0,
+        memo: none,
+        shared: self.rx.units,
+    )
 
-## A compiled pattern: std.regex when it can run it, else the backtracker.
-struct Matcher
-    re regex.Regex?
-    bt BtProg?
+## A compiled pattern: std.regex when it can run it, else the backtracker
+## (`use_bt`; `re` is then an empty pattern).
+pub struct Matcher
+    re regex.Regex
+    bt BtProg
+    use_bt bool
+    ## Whether the backtracker is tried first on a pattern std.regex runs:
+    ## a std.regex search copies the compiled pattern, tables and all, so a
+    ## short one costs more there (Stack Overflow: 300k searches). A search
+    ## that passes its step budget goes to std.regex, and after
+    ## `BT_TRY_MISSES` of them the pattern stays there. Not for patterns the
+    ## backtracker does not read as JavaScript does (`u`, `v`, `\p`).
+    bt_try bool
+    bt_over int
+    ## The string searched last, measured (`subject`): an `exec` loop
+    ## over one string measures it once.
+    memo Subject?
+    ## The backtracker's subject in code units, shared by every pattern:
+    ## an `exec` or `replace` loop over one long text (highlight.js), or
+    ## many patterns over one string, convert it once. Searches read it in
+    ## place (`bt_subject`); a copy per pattern cost a list copy per search.
+    shared ref UnitsMemo
 
 struct RegexParts
     o ref JsObject
-    re Matcher
+    re ref Matcher
     global bool
 
 ## One match: where it is in code units, and its groups.
@@ -116,40 +187,146 @@ struct Found
     groups List[str?]
     named Map[str, str]
 
+## A string about to be searched, measured once: ASCII text and text with
+## no character outside the Basic Multilingual Plane have one code unit per
+## character, so their slices serve as code-unit slices; other text keeps
+## its code units. A search loop measures once, not per match.
+struct Subject
+    s str
+    bmp bool
+    n int
+    us List[int]
+
+fn subject(s str) Subject
+    if is_ascii_text(s)
+        return Subject(s: s, bmp: true, n: s.len(), us: [])
+    n := unit_len(s)
+    if n == s.len()
+        return Subject(s: s, bmp: true, n: n, us: [])
+    Subject(s: s, bmp: false, n: n, us: units(s))
+
+BT_TRY_MISSES := 4
+
 ## The first match at or after code unit `from`.
-fn find_from(m Matcher, s str, from int) Found?
-    us := units(s)
-    if from > us.len()
+fn find_from(m ref Matcher, s str, from int) Found?
+    find_in(m, memo_subject(m, s), from)
+
+## `subject(s)`, kept with `m` for the next call on the same text: a script
+## that runs `exec` in a loop over a long text that is not ASCII (MDN's
+## Fluent messages, 14,700 calls) counted its code units on every call.
+fn memo_subject(m ref Matcher, s str) Subject
+    if is_ascii_text(s)
+        return Subject(s: s, bmp: true, n: s.len(), us: [])
+    if memo := m.memo
+        if memo.s == s
+            return memo
+    sub := subject(s)
+    m.memo = sub
+    sub
+
+fn find_in(m ref Matcher, sub Subject, from int) Found?
+    if from > sub.n
         return none
-    if prog := m.bt
-        c2 := bt_find(prog, s, from) else return none
+    if m.use_bt
+        bt_subject(m.shared, sub)
+        c2 := bt_find_units(m.bt, m.shared.us, from) else return none
         return Found(start: c2.start, end: c2.end, groups: c2.groups, named: c2.named)
-    re := m.re else return none
-    tail := from_units(us[from..])
-    c := regex.captures(re, tail) else return none
+    # Case folding beyond ASCII differs between the engines: ASCII text only then.
+    if m.bt_try and (not m.bt.icase or (sub.bmp and sub.s.len() == sub.n))
+        bt_subject(m.shared, sub)
+        mut st := BtState(steps: 0, limit: 2000 + 4 * (sub.n - from), over: false)
+        got := bt_search(m.bt, m.shared.us, from, mut st)
+        if not st.over
+            c3 := got else return none
+            return Found(start: c3.start, end: c3.end, groups: c3.groups, named: c3.named)
+        m.bt_over += 1
+        if m.bt_over >= BT_TRY_MISSES
+            m.bt_try = false
+    tail := if sub.bmp then sub.s.slice(from, sub.n) else from_units(sub.us[from..])
+    c := regex.captures(m.re, tail) else return none
+    groups := if c.groups.len() > 1 then c.groups[1..] else List[str?]()
+    if sub.bmp
+        return Found(start: from + c.start, end: from + c.end, groups: groups, named: c.named)
     before := unit_len(tail.slice(0, c.start))
     len := unit_len(tail.slice(c.start, c.end))
-    groups := if c.groups.len() > 1 then c.groups[1..] else List[str?]()
     Found(start: from + before, end: from + before + len, groups: groups, named: c.named)
 
-## The match array `exec` returns (§22.2.7.2 RegExpBuiltinExec).
-fn Vm.match_array(mut self, f Found, s str) Value
-    us := units(s)
-    mut items := [Value.Str(from_units(us[f.start..f.end]))]
+## Make `sub` the backtracker's subject in `sh`, in code units, unless the
+## last search, by any pattern, was of the same string.
+fn bt_subject(sh ref UnitsMemo, sub Subject)
+    if sh.ready and sh.text == sub.s
+        return
+    sh.us = if sub.bmp then units(sub.s) else sub.us
+    sh.text = sub.s
+    sh.ready = true
+
+## Code units `a` to `b` of `s` as a string.
+fn unit_slice(sub Subject, a int, b int) str
+    if sub.bmp
+        return sub.s.slice(a, b)
+    from_units(sub.us[a..b])
+
+## Whether a RegExp has the `d` flag, whose matches carry `indices`.
+fn Vm.has_indices(self, o ref JsObject) bool
+    (self.plain_string(o, "flags") else "").contains('d')
+
+## The match array `exec` returns (§22.2.7.2 RegExpBuiltinExec); with
+## `indices` (the `d` flag) its `indices` too.
+fn Vm.match_array_in(mut self, f Found, sub Subject, indices bool) Value
+    s := sub.s
+    mut items := [Value.Str(unit_slice(sub, f.start, f.end))]
     for g in f.groups
         items.push(if t := g then Value.Str(t) else Undef)
-    a := array(items)
+    a := array(move items)
     if o := obj_of(a)
-        o.props["index"] = data(Num(f.start.to_float()))
-        o.props["input"] = data(Str(s))
+        o.props.set("index", data(Num(f.start.to_float())))
+        o.props.set("input", data(Str(s)))
         if f.named.len() == 0
-            o.props["groups"] = data(Undef)
+            o.props.set("groups", data(Undef))
         else
             g := plain()
             for k in f.named.keys()
-                g.props[k] = data(Str(f.named[k]))
-            o.props["groups"] = data(Obj(g))
+                g.props.set(k, data(Str(f.named[k])))
+            o.props.set("groups", data(Obj(g)))
+        if indices
+            o.props.set("indices", data(self.match_indices(
+                f,
+                if sub.bmp then units(s) else sub.us,
+            )))
     a
+
+## The `indices` of a match (§22.2.7.8 MakeMatchIndicesIndexPairArray). The
+## matchers report each group's text, not where it was, so a group's pair is
+## where its text first occurs in the match: exact unless the text repeats
+## there before the group.
+fn Vm.match_indices(mut self, f Found, us List[int]) Value
+    whole := from_units(us[f.start..f.end])
+    mut pairs := [array(move [Value.Num(f.start.to_float()), Value.Num(f.end.to_float())])]
+    for g in f.groups
+        if t := g
+            at := whole.find(t) else 0
+            start := f.start + unit_len(whole.slice(0, at))
+            end := start + unit_len(t)
+            pairs.push(array(move [Value.Num(start.to_float()), Value.Num(end.to_float())]))
+        else
+            pairs.push(Undef)
+    out := array(move pairs)
+    if o := obj_of(out)
+        if f.named.len() == 0
+            o.props.set("groups", data(Undef))
+        else
+            named := plain()
+            for k in f.named.keys()
+                text := f.named[k]
+                found_at := whole.find(text) else 0
+                first := f.start + unit_len(whole.slice(0, found_at))
+                last := first + unit_len(text)
+                named.props.set(k, data(array(move [
+                    Value.Num(first.to_float()),
+                    Value.Num(last.to_float()),
+                ])))
+            o.props.set("groups", data(Obj(named)))
+    out
 
 fn Vm.last_index(mut self, o ref JsObject) int ! Thrown
     n := to_number(get(Obj(o), "lastIndex")?)?
@@ -175,23 +352,26 @@ fn Vm.regexp_method(mut self, m str, this_val Value, args List[Value]) Value ! T
     match m
         "test" =>
             s := to_string(arg_at(args, 0))?
-            Value.Bool(self.exec_found(this_val, s)? != none)
+            self.vbool(self.exec_found(this_val, s)? != none)
         "exec" =>
             s := to_string(arg_at(args, 0))?
             f := self.exec_found(this_val, s)? else return Null
-            self.match_array(f, s)
+            ro := obj_of(this_val) else return Null
+            d := self.has_indices(ro)
+            p := self.regexp_parts(this_val)?
+            self.match_array_in(f, memo_subject(p.re, s), d)
         "toString" =>
             o := obj_of(this_val) else return Value.Str("/(?:)/")
             Value.Str("/{plain_string(o, "source") else ""}/{plain_string(o, "flags") else ""}")
         _ => return type_error("RegExp.prototype.{m} is not supported yet")
 
 ## Every match from the start, as `g` finds them (§22.2.6.8 step 6).
-fn all_matches(re Matcher, s str) List[Found]
+fn all_matches(re ref Matcher, s str) List[Found]
     mut out := List[Found]()
     mut from := 0
-    n := unit_len(s)
-    while from <= n
-        f := find_from(re, s, from) else break
+    sub := memo_subject(re, s)
+    while from <= sub.n
+        f := find_in(re, sub, from) else break
         out.push(f)
         from = if f.end == f.start then f.end + 1 else f.end
     out
@@ -213,29 +393,33 @@ fn Vm.regexp_string_method(mut self, m str, s str, pattern Value) Value ! Thrown
                 set_own(p.o, "lastIndex", Num(0.0))?
                 if found.len() == 0
                     return Null
-                us := units(s)
-                return array([Value.Str(from_units(us[f.start..f.end])) for f in found])
+                sub := memo_subject(p.re, s)
+                return array(move [Value.Str(unit_slice(sub, f.start, f.end)) for f in found])
             f := find_from(p.re, s, 0) else return Null
-            self.match_array(f, s)
+            d := self.has_indices(p.o)
+            self.match_array_in(f, memo_subject(p.re, s), d)
         _ =>
             if not p.global
                 return type_error("String.prototype.matchAll called with a non-global RegExp argument")
-            array([self.match_array(f, s) for f in all_matches(p.re, s)])
+            d := self.has_indices(p.o)
+            sub := memo_subject(p.re, s)
+            array(move [self.match_array_in(f, sub, d) for f in all_matches(p.re, s)])
 
 fn Vm.regexp_split(mut self, rv Value, s str, limit int) Value ! Thrown
     p := self.regexp_parts(rv)?
     us := units(s)
     mut out := List[Value]()
     if limit == 0
-        return array(out)
+        return array(move out)
     if us.len() == 0
         if find_from(p.re, s, 0) != none
-            return array(out)
-        return array([Value.Str(s)])
+            return array(move out)
+        return array(move [Value.Str(s)])
     mut start := 0
     mut q := 0
+    sub := subject(s)
     while q < us.len()
-        f := find_from(p.re, s, q) else break
+        f := find_in(p.re, sub, q) else break
         if f.end == f.start and f.start >= us.len()
             break
         if f.end == start or (f.end == f.start and f.start == start)
@@ -243,47 +427,131 @@ fn Vm.regexp_split(mut self, rv Value, s str, limit int) Value ! Thrown
             continue
         out.push(Str(from_units(us[start..f.start])))
         if out.len() >= limit
-            return array(out)
+            return array(move out)
         for g in f.groups
             out.push(if t := g then Value.Str(t) else Undef)
             if out.len() >= limit
-                return array(out)
+                return array(move out)
         start = f.end
         q = if f.end == f.start then f.end + 1 else f.end
     out.push(Str(from_units(us[start..])))
-    array(out)
+    array(move out)
+
+## The `groups` object of a match: every named group, undefined if it did
+## not take part.
+fn Vm.named_groups(mut self, f Found, names List[str]) Value
+    g := plain()
+    for k in names
+        g.props.set(k, data(if t := f.named.get(k) then Value.Str(t) else Undef))
+    Value.Obj(g)
+
+## The names of a pattern's named groups, in order: each `(?<name>` outside
+## a class and not escaped (lookbehinds are `(?<=` and `(?<!`).
+fn group_names(src str) List[str]
+    cs := src.chars()
+    mut out := List[str]()
+    mut in_class := false
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == '\\'
+            i += 2
+            continue
+        if in_class
+            in_class = c != ']'
+        elif c == '['
+            in_class = true
+        elif c == '('
+            and i + 3 < cs.len()
+            and cs[i + 1] == '?'
+            and cs[i + 2] == '<'
+            and cs[i + 3] != '='
+            and cs[i + 3] != '!'
+            mut j := i + 3
+            while j < cs.len() and cs[j] != '>'
+                j += 1
+            out.push(src.slice(i + 3, j))
+        i += 1
+    out
+
+## GetSubstitution's `$<name>` (§22.2.6.11 step 12): the named group's text,
+## with each `$` doubled so `expand_replacement` keeps it literal. Without
+## named groups `$<` is literal text.
+fn expand_named(rep str, named Map[str, str], has_named bool) str
+    if not has_named or not rep.contains("$<")
+        return rep
+    cs := rep.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        if cs[i] == '$' and i + 1 < cs.len() and cs[i + 1] == '$'
+            out.push("$$")
+            i += 2
+            continue
+        if cs[i] == '$' and i + 1 < cs.len() and cs[i + 1] == '<'
+            mut j := i + 2
+            while j < cs.len() and cs[j] != '>'
+                j += 1
+            if j < cs.len()
+                name := rep.slice(i + 2, j)
+                out.push((named.get(name) else "").replace("$", "$$"))
+                i = j + 1
+                continue
+        out.push("{cs[i]}")
+        i += 1
+    out.join("")
 
 fn Vm.regexp_replace(mut self, rv Value, s str, replacement Value, all bool) Value ! Thrown
     p := self.regexp_parts(rv)?
     if all and not p.global
         return type_error("replaceAll must be called with a global RegExp")
-    us := units(s)
+    callable := is_callable(replacement)
+    # ToString of a replacement string comes before the search (§22.2.6.11
+    # step 7), once.
+    rep := if callable then "" else to_string(replacement)?
     found := if p.global then all_matches(
         p.re,
         s,
     ) else (if f := find_from(p.re, s, 0) then [f] else List[Found]())
     if p.global
         set_own(p.o, "lastIndex", Num(0.0))?
+    if found.len() == 0
+        return Value.Str(s)
+    # ASCII text is sliced where it stands; other text through its code
+    # units, converted once.
+    ascii := is_ascii_text(s)
+    us := if ascii then List[int]() else units(s)
+    names := group_names(plain_string(p.o, "source") else "")
+    # The text before and after a match only when `$`` or `$'` asks for it:
+    # each is a copy of most of the string.
+    wants_before := rep.contains("$`")
+    wants_after := rep.contains("$'")
     mut out := List[str]()
     mut last := 0
     for f in found
-        out.push(from_units(us[last..f.start]))
-        matched := from_units(us[f.start..f.end])
-        if is_callable(replacement)
+        out.push(if ascii then s.slice(last, f.start) else from_units(us[last..f.start]))
+        matched := if ascii then s.slice(f.start, f.end) else from_units(us[f.start..f.end])
+        if callable
             mut cargs := [Value.Str(matched)]
             for g in f.groups
                 cargs.push(if t := g then Value.Str(t) else Undef)
             cargs.push(Num(f.start.to_float()))
             cargs.push(Str(s))
+            if names.len() > 0
+                cargs.push(self.named_groups(f, names))
             out.push(to_string(call(replacement, Undef, cargs)?)?)
         else
-            out.push(expand_replacement(
-                to_string(replacement)?,
-                matched,
-                from_units(us[0..f.start]),
-                from_units(us[f.end..]),
-                f.groups,
-            ))
+            r := expand_named(rep, f.named, names.len() > 0)
+            if not r.contains("$")
+                out.push(r)
+            else
+                mut before := ""
+                mut after := ""
+                if wants_before
+                    before = if ascii then s.slice(0, f.start) else from_units(us[0..f.start])
+                if wants_after
+                    after = if ascii then s.slice(f.end, s.len()) else from_units(us[f.end..])
+                out.push(expand_replacement(r, matched, before, after, f.groups))
         last = f.end
-    out.push(from_units(us[last..]))
+    out.push(if ascii then s.slice(last, s.len()) else from_units(us[last..]))
     Value.Str(out.join(""))

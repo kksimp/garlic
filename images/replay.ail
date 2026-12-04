@@ -1,0 +1,198 @@
+## Recording and replaying a load's network (docs/garlic-browser.md,
+## "Script benchmark"). With `GARLIC_RECORD=DIR` every request `request`
+## sends is kept in `DIR/net/`; with `GARLIC_REPLAY=DIR` requests are
+## answered from there and nothing goes to the network, so a page's scripts
+## see the same bytes on every run (`tools/jsbench.sh`). A request is found
+## by its method, address and body, else by its method and address alone,
+## else by its method and the shape of its address (`url_shape`: ids, times
+## and random numbers in it differ from run to run; logged as `near`); a
+## request that was never recorded fails as a refused connection.
+##
+## A replayed answer comes after the latency of `replay_delay_ms`
+## (`GARLIC_REPLAY_DELAY` ms per request, plus its bytes at
+## `GARLIC_REPLAY_MBPS`), the model `tools/loadbench.sh --replay` gives
+## Chromium too, and with `GARLIC_REPLAY_LOG=1` each answer prints
+## `replay: MS METHOD STATUS BYTES URL` (MS since 1970, as it is handed
+## over), `replay: MS near METHOD URL` before an answer found by shape, or
+## `replay: MS miss METHOD URL` to standard error.
+
+use std.net
+use std.fs
+use std.hash
+use std.time
+use std.io
+
+## The recording directory being written, or "".
+pub fn record_dir() str
+    env.get("GARLIC_RECORD") else ""
+
+## The recording directory being replayed, or "".
+pub fn replay_dir() str
+    env.get("GARLIC_REPLAY") else ""
+
+## Whether a recording is written or replayed: the page's clock and random
+## numbers then repeat (`fixed_clock`).
+pub fn replaying() bool
+    record_dir() != "" or replay_dir() != ""
+
+## The page clock (ms since 1970) a recorded load runs at: the time of the
+## recording, kept in `DIR/clock.txt`, so dates and timestamps in requests
+## are the same when replayed. `now` when not recording or replaying.
+pub fn fixed_clock(now int) int
+    dir := if replay_dir() != "" then replay_dir() else record_dir()
+    if dir == ""
+        return now
+    file := "{dir}/clock.txt"
+    if fs.exists(file)
+        t := fs.read_text(file) else return now
+        return t.trim().to_int() else now
+    if record_dir() != ""
+        fs.make_dir(dir) else return now
+        fs.write_text(file, "{now}\n") else return now
+    now
+
+fn key_of(method str, url str, body str) str
+    hash.sha256("{method} {url}\n{body}")
+
+## Keeps what `method` `url` (with `body`) got: `r`, or the failure `err`,
+## unless an answer to the same request is kept already.
+pub fn record(method str, url str, body str, r net.RawResponse?, err str)
+    dir := "{record_dir()}/net"
+    fs.make_dir(dir) else return
+    mut meta := ["{method} {url}"]
+    if got := r
+        meta.push("status {got.status}")
+        for name in got.all_headers.keys()
+            for v in got.all_headers[name]
+                meta.push("h {name}: {v}")
+    else
+        meta.push("error {err}")
+    text := meta.join("\n")
+    data := if got := r then got.data else b""
+    for key in [key_of(method, url, body), key_of(method, url, "")]
+        ## The first answer is kept: a page that asks again (a service
+        ## worker fetching the page itself) may get a different one.
+        if fs.exists("{dir}/{key}.meta")
+            continue
+        fs.write_text("{dir}/{key}.meta", text) else return
+        fs.write_bytes("{dir}/{key}.body", data) else return
+
+## The ms a replayed answer of `n` bytes waits: `GARLIC_REPLAY_DELAY`
+## (ms, 0 when unset) plus the bytes at `GARLIC_REPLAY_MBPS` (megabits a
+## second, none when unset or 0).
+pub fn replay_delay_ms(n int) int
+    d := (env.get("GARLIC_REPLAY_DELAY") else "0").trim().to_int() else 0
+    mbps := (env.get("GARLIC_REPLAY_MBPS") else "0").trim().to_int() else 0
+    delay_for(n, d, mbps)
+
+## `d` ms plus `n` bytes at `mbps` megabits a second (125 bytes a ms each).
+fn delay_for(n int, d int, mbps int) int
+    if mbps <= 0
+        return d.max(0)
+    d.max(0) + n / (mbps * 125)
+
+## Waits as a network answer would: `recv_for` on a channel nothing is sent
+## on suspends the task alone, as a socket read does (a 16-fetch test: 106
+## ms for 16 answers of 100 ms). `time.sleep_ms` held a pool thread, so a
+## replay fetched 3 at a time on 4 cores where the network fetches all.
+fn replay_wait(n int)
+    wait := replay_delay_ms(n)
+    if wait > 0
+        never := Channel[int](1)
+        _ := never.recv_for(wait) else 0
+
+fn replay_log(line str)
+    if (env.get("GARLIC_REPLAY_LOG") else "") == "1"
+        io.eprint("replay: {time.now_ms()} {line}")
+
+## What the recording says `method` `url` (with `body`) got.
+pub fn replay(method str, url str, body str) net.RawResponse ! net.NetError
+    dir := "{replay_dir()}/net"
+    mut key := key_of(method, url, body)
+    if not fs.exists("{dir}/{key}.meta")
+        key = key_of(method, url, "")
+    if not fs.exists("{dir}/{key}.meta")
+        if near := near_key(dir, method, url)
+            replay_log("near {method} {url}")
+            key = near
+    meta := fs.read_text("{dir}/{key}.meta") else
+        replay_log("miss {method} {url}")
+        return net.NetError(url: url, kind: Refused, message: "not in the recording")
+    mut status := 0
+    mut headers := Map[str, str]()
+    mut all := Map[str, List[str]]()
+    for line in meta.lines()
+        if line.starts_with("status ")
+            status = line.slice(7, line.chars().len()).to_int() else 0
+        elif line.starts_with("error ")
+            replay_wait(0)
+            replay_log("{method} 0 0 {url}")
+            return net.NetError(url: url, kind: Other, message: line.slice(6, line.chars().len()))
+        elif line.starts_with("h ")
+            rest := line.slice(2, line.chars().len())
+            at := rest.find(": ") else continue
+            name := rest.slice(0, at)
+            v := rest.slice(at + 2, rest.chars().len())
+            if not headers.contains(name)
+                headers[name] = v
+            mut vs := all.get(name) else List[str]()
+            vs.push(v)
+            all[name] = vs
+    data := fs.read_bytes("{dir}/{key}.body") else b""
+    replay_wait(data.len())
+    replay_log("{method} {status} {data.len()} {url}")
+    net.RawResponse(status: status, headers: headers, data: data, all_headers: all)
+
+## `url` with each run of ASCII letters and digits that holds a digit made
+## `#`: beacons and pings carry times, random numbers and fresh ids that
+## differ from the recording (`tools/loadbench/chrome.js` has the same rule).
+fn url_shape(url str) str
+    mut out := List[str]()
+    mut run := List[str]()
+    mut digit := false
+    for c in url.chars()
+        n := c.code()
+        if (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122)
+            run.push("{c}")
+            if n <= 57
+                digit = true
+            continue
+        out.push(if digit then "#" else run.join(""))
+        run = List[str]()
+        digit = false
+        out.push("{c}")
+    out.push(if digit then "#" else run.join(""))
+    out.join("")
+
+## The key of the first recorded request (by file name) with `method` and an
+## address of `url`'s shape, if any. Read only when nothing else matched.
+fn near_key(dir str, method str, url str) str?
+    want := "{method} {url_shape(url)}"
+    names := fs.list_dir(dir) else return none
+    for name in names.sorted()
+        if not name.ends_with(".meta")
+            continue
+        text := fs.read_text("{dir}/{name}") else continue
+        lines := text.lines()
+        if lines.len() == 0
+            continue
+        head := lines[0]
+        at := head.find(" ") else continue
+        if "{head.slice(0, at)} {url_shape(head.slice(at + 1, head.chars().len()))}" == want
+            return name.slice(0, name.chars().len() - 5)
+    none
+
+@test fn url_shape_hides_numbers_and_ids()
+    assert(url_shape("https://a.b/c?random=1796093491019&en=x") == "https://a.b/c?random=#&en=x")
+    assert(url_shape("https://t.m/e/1/2932bedb-ef19-42c9") == "https://t.m/e/#/#-#-#")
+    assert(url_shape("https://a.b/c?random=17&en=x") == url_shape("https://a.b/c?random=99&en=x"))
+    assert(url_shape("https://a.b/c?en=x") != url_shape("https://a.b/c?en=y"))
+
+@test fn replay_delay_is_latency_plus_bytes_at_the_rate()
+    assert(delay_for(5000, 40, 0) == 40)
+    assert(delay_for(5000, 40, 8) == 45)
+    assert(delay_for(0, -3, 0) == 0)
+
+@test fn replay_key_ignores_nothing()
+    assert(key_of("GET", "https://a/", "") != key_of("POST", "https://a/", ""))
+    assert(key_of("POST", "https://a/", "x") != key_of("POST", "https://a/", ""))

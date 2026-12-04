@@ -1,0 +1,66 @@
+## Requests made in a fetch lane (docs/garlic-browser.md, "Connections").
+##
+## Every request goes through std.net's keep-alive pool, which is safe
+## across tasks (std.net.19): requests to one origin that overlap are
+## streams of one HTTP/2 connection (std.net.31), and TLS sessions are
+## resumed (std.tls.5). The pool also decodes `gzip`, `deflate` and `br`
+## bodies itself when the request sets no `Accept-Encoding` (std.net.26).
+
+use std.net
+
+## Requests sent again by `request` after a reset, added up by every
+## lane of a batch; copies share them. std.net counts connections and
+## handshakes itself (`net.stats`, printed as `net.*` at the load's end).
+pub struct NetTally
+    cell Mutex[List[int]]
+
+pub fn new_tally() NetTally
+    NetTally(cell: Mutex([0]))
+
+## Requests sent again after a reset.
+pub fn NetTally.retries(self) int
+    self.cell.get()[0]
+
+fn NetTally.retried(self)
+    cell := self.cell
+    with cell as mut v
+        v[0] += 1
+
+## `net.request_bytes`, with a `GET` or `HEAD` that fails with kind
+## `closed` sent once more, as browsers retry an idempotent request on a
+## connection that drops: an HTTP proxy that loses its tunnel can only reset
+## (ddg-html in the parity runs, "connection failed" from the proxy's
+## address after about 10 s, 1 load in 3). A `tls` failure is not retried
+## since ail fixed the resumption race under concurrent handshakes
+## (kksimp/ail#1739, std.tls.5): 6 tasks, 60 requests to a server with
+## tickets on, 24 `bad_record_mac` at ail 30d0318d, none now.
+pub fn request(method str, url str, o net.Options, nt NetTally) net.RawResponse ! net.NetError
+    if replay_dir() != ""
+        return replay(method, url, o.body)
+    if record_dir() != ""
+        r := sent(method, url, o, nt) else err
+            record(method, url, o.body, none, "{err.kind}: {err.message}")
+            return err
+        record(method, url, o.body, r, "")
+        return r
+    sent(method, url, o, nt)
+
+## Whether a failure of kind `kind` sends `method` once more (`request`).
+fn retried_on(kind net.NetKind, method str) bool
+    kind == Closed and (method == "GET" or method == "HEAD")
+
+@test fn a_reset_retries_only_idempotent_requests()
+    assert(retried_on(Closed, "GET"))
+    assert(retried_on(Closed, "HEAD"))
+    assert(not retried_on(Tls, "GET"))
+    assert(not retried_on(Closed, "POST"))
+    assert(not retried_on(Refused, "GET"))
+    assert(not retried_on(TimedOut, "GET"))
+
+fn sent(method str, url str, o net.Options, nt NetTally) net.RawResponse ! net.NetError
+    r := net.request_bytes(method, url, o) else err
+        if not retried_on(err.kind, method)
+            return err
+        nt.retried()
+        return net.request_bytes(method, url, o)
+    r

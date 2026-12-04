@@ -16,7 +16,9 @@ use syntax
 use vm
 
 fn main() !
-    mut args := env.args()
+    # `--no-bytecode` (anywhere) keeps every function on the tree walker;
+    # the engine reads it itself (vm `new_bc_state`).
+    mut args := env.args().filter(|a| a != "--no-bytecode")
     if args.len() < 2
         usage()
     mode := args.remove_at(0)
@@ -50,6 +52,7 @@ fn main() !
                     fs.read_text(path)?,
                     max_steps,
                     true,
+                    env.get("GARLIC_LAZY_ALL") != none,
                 )
                 if out.failed
                     io.eprint(out.message)
@@ -82,7 +85,7 @@ fn main() !
         io.exit(1)
 
 fn usage()
-    io.eprint("usage: ail run js (--tokens | --ast [--loc] | --check | --run [--max-steps N]) FILE... | --test DIR | --test262 DIR | --test-run DIR | --page [--url URL] [--map MAP] [--trace] FILE | --test-page DIR")
+    io.eprint("usage: ail run js (--tokens | --ast [--loc] | --check | --run [--max-steps N]) FILE... | --test DIR | --test262 DIR | --test-run DIR | --page [--url URL] [--map MAP] [--trace] FILE | --test-page DIR [--no-bytecode]")
     io.exit(2)
 
 ## One file's output for `mode`.
@@ -95,6 +98,9 @@ fn run(mode str, source str, loc bool, module bool) str ! syntax.JsError
             "ok"
 
 fn parse_goal(source str, module bool) syntax.Program ! syntax.JsError
+    # GARLIC_LAZY_ALL: bodies skipped as a page's scripts are (measuring).
+    if env.get("GARLIC_LAZY_ALL") != none
+        return syntax.parse_lazy(source, module, true)
     if module
         return syntax.parse_module(source)
     syntax.parse(source)
@@ -140,8 +146,9 @@ struct RunResult
     message str
 
 ## Parse and run one script in a new interpreter.
-fn run_script(source str, max_steps int, echo bool) RunResult
-    prog := syntax.parse(source) else err
+## `lazy` parses it as a long page script is (`syntax.parse_lazy`).
+fn run_script(source str, max_steps int, echo bool, lazy bool) RunResult
+    prog := syntax.parse_lazy(source, false, lazy) else err
         return RunResult(lines: [], failed: true, message: "{err}")
     mut machine := vm.new_vm()
     machine.echo = echo
@@ -243,10 +250,12 @@ fn test_runs(dir str) !bool
             continue
         file := path.join(dir, name)
         stem := name.slice(0, name.chars().len() - (if is_module then 4 else 3))
+        # A `lazy-` program runs with its bodies parsed on first call.
         out := if is_module then run_module_file(file, 10000000, false) else run_script(
             fs.read_text(file)?,
             10000000,
             false,
+            name.starts_with("lazy-") or env.get("GARLIC_LAZY_ALL") != none,
         )
         mut lines := out.lines
         if out.failed
@@ -358,7 +367,9 @@ fn test_pages(dir str) !bool
         file := path.join(dir, name)
         stem := name.slice(0, name.chars().len() - 5)
         html := fs.read_text(file)?
-        actual := run_page_with(html, 10000000, "", page_files(dir)?, false).join("\n").trim()
+        # `trace-NAME.html` runs with error positions on, as Garlic does.
+        trace := stem.starts_with("trace-")
+        actual := run_page_with(html, 10000000, "", page_files(dir)?, trace).join("\n").trim()
         expected := fs.read_text(path.join(dir, "{stem}.out"))?.trim()
         if actual == expected
             passed += 1

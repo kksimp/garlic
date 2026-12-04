@@ -1,0 +1,187 @@
+## What a function's scope holds before its body runs, found once when it
+## is parsed (`Func.vars`, `Func.slots`) instead of on every call
+## (§10.2.11 FunctionDeclarationInstantiation).
+
+## The names `body` declares with `var` (§8.2.6 VarDeclaredNames), without
+## entering nested functions, each once in order; in sloppy code a function
+## declared in a block also has one (Annex B.3.2.1).
+pub fn var_names(body List[Stmt], strict bool) List[str]
+    mut all := List[str]()
+    for s in body
+        stmt_vars(s, strict, true, mut all)
+    # Each once, in order: a set, not a search of the list per name (a
+    # bundle's function can declare thousands).
+    mut out := List[str]()
+    if all.len() <= 16
+        for n in all
+            if not out.contains(n)
+                out.push(n)
+        return out
+    mut seen := Set[str]()
+    for n in all
+        if seen.add(n)
+            out.push(n)
+    out
+
+fn stmt_vars(s Stmt, strict bool, top bool, mut out List[str])
+    match s
+        Var(d) =>
+            if d.kind == "var"
+                decl_vars(d, mut out)
+        FuncDecl(f) =>
+            if not top and not strict
+                if name := f.name
+                    add_name(name, mut out)
+        If(_, yes, no, _) =>
+            stmt_vars(yes, strict, false, mut out)
+            if n := no
+                stmt_vars(n, strict, false, mut out)
+        Block(b, _) => list_vars(b, strict, mut out)
+        For(init, _, _, b, _) =>
+            stmt_vars(b, strict, false, mut out)
+            if i := init
+                match i
+                    InitDecl(d) =>
+                        if d.kind == "var"
+                            decl_vars(d, mut out)
+                    InitExpr => return
+        ForIn(left, _, b, _, _, _) =>
+            left_vars(left, mut out)
+            stmt_vars(b, strict, false, mut out)
+        While(_, b, _) => stmt_vars(b, strict, false, mut out)
+        DoWhile(b, _, _) => stmt_vars(b, strict, false, mut out)
+        Try(block, _, handler, finalizer, _) =>
+            list_vars(block, strict, mut out)
+            if h := handler
+                list_vars(h, strict, mut out)
+            if f := finalizer
+                list_vars(f, strict, mut out)
+        Switch(_, cases, _) =>
+            for c in cases
+                list_vars(c.body, strict, mut out)
+        Labeled(_, b, _) => stmt_vars(b, strict, top, mut out)
+        With(_, b, _) => stmt_vars(b, strict, false, mut out)
+        Exp | ClassDecl | Return | Empty | Break | Continue | Throw | Debugger | Module => return
+
+fn left_vars(left ForLeft, mut out List[str])
+    match left
+        LeftDecl(d) =>
+            if d.kind == "var"
+                decl_vars(d, mut out)
+        LeftPat => return
+
+fn list_vars(body List[Stmt], strict bool, mut out List[str])
+    for s in body
+        stmt_vars(s, strict, false, mut out)
+
+fn decl_vars(d VarDecl, mut out List[str])
+    for decl in d.decls
+        pat_vars(decl.target, mut out)
+
+fn pat_vars(p Pat, mut out List[str])
+    match p
+        PatId(name, _) => add_name(name, mut out)
+        PatTarget => return
+        PatObj(props, rest, _) =>
+            for prop in props
+                pat_vars(prop.value, mut out)
+            if r := rest
+                pat_vars(r, mut out)
+        PatArr(items, rest, _) =>
+            for item in items
+                if it := item
+                    pat_vars(it, mut out)
+            if r := rest
+                pat_vars(r, mut out)
+        PatDefault(target, _, _) => pat_vars(target, mut out)
+
+fn add_name(name str, mut out List[str])
+    out.push(name)
+
+## The scope a function with `params` and `body` (strict code when
+## `strict`) starts each call with.
+pub fn func_scope(params List[Pat], body List[Stmt], strict bool) ref FuncScope
+    vars := var_names(body, strict)
+    ref FuncScope(
+        vars: vars,
+        slots: name_list(slot_names(params, vars)),
+        lazy: false,
+        done: false,
+        src: no_text(),
+        line: 0,
+        col: 0,
+        ctx: 0,
+        use_strict: false,
+        names: [],
+        body: [],
+    )
+
+## No hoisting: a function whose callers bind its scope themselves.
+pub fn no_func_scope() ref FuncScope
+    ref FuncScope(
+        vars: [],
+        slots: name_list([]),
+        lazy: false,
+        done: false,
+        src: no_text(),
+        line: 0,
+        col: 0,
+        ctx: 0,
+        use_strict: false,
+        names: [],
+        body: [],
+    )
+
+## `xs` with an index of positions when it is long (`NAME_INDEX`).
+pub fn name_list(xs List[str]) ref NameList
+    if xs.len() <= NAME_INDEX
+        return ref NameList(xs: xs, index: none)
+    mut at := Map[str, int]()
+    for i in 0..xs.len()
+        at[xs[i]] = i
+    ref NameList(xs: xs, index: ref NameIndex(at: at))
+
+## A call's bindings in order when every parameter is a plain name and no
+## two are the same: the parameters, then the `var`s that are not
+## parameters (`vars`). Empty otherwise: such a call binds its parameters
+## one by one.
+pub fn slot_names(params List[Pat], vars List[str]) List[str]
+    mut out := List[str]()
+    for p in params
+        match p
+            PatId(name, _) =>
+                if out.contains(name)
+                    return []
+                out.push(name)
+            PatTarget | PatObj | PatArr | PatDefault => return []
+    if out.len() == 0
+        return vars
+    # `vars` holds each name once: only the parameters need checking.
+    params_only := out
+    for v in vars
+        if not params_only.contains(v)
+            out.push(v)
+    out
+
+@test fn var_names_skip_nested_functions()
+    prog := parse(r"function f(a) { var x = 1; if (a) { var y; function g() { var z; } } for (var i of a) {} }") else
+        assert(false)
+        return
+    match prog.body[0]
+        FuncDecl(f) =>
+            assert_eq(f.scope.vars, ["x", "y", "g", "i"])
+            assert_eq(f.scope.slots.xs, ["a", "x", "y", "g", "i"])
+        Exp | Var | ClassDecl | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+            assert(false)
+
+@test fn slots_need_plain_distinct_parameters()
+    prog := parse(r"function f(a, {b}) { var c; } function g(a, a) {} function h(a, b) { 'use strict'; { function k() {} } var a; }") else
+        assert(false)
+        return
+    mut slots := List[List[str]]()
+    for s in prog.body
+        match s
+            FuncDecl(f) => slots.push(f.scope.slots.xs)
+            Exp | Var | ClassDecl | Return | If | Block | Empty | For | ForIn | While | DoWhile | Break | Continue | Throw | Try | Switch | Labeled | With | Debugger | Module =>
+                continue
+    assert_eq(slots, [[], [], ["a", "b"]])

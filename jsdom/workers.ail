@@ -35,6 +35,8 @@ pub struct Slot
     pub outbox Mutex[List[str]]
     pub wake Channel[int]
     pub sleeping Atomic[bool]
+    ## The process's parsed preludes (shared with the pool).
+    pub preludes vm.Preludes
 
 pub struct Pool
     pub slots List[Slot]
@@ -43,10 +45,14 @@ pub struct Pool
     ## Where the window hears of new output.
     pub gui app.Inbox
     pub use_gui bool
+    ## The preludes parsed once for every engine of the process: pages,
+    ## workers and tabs (js/vm/preludes.ail).
+    pub preludes vm.Preludes
 
 ## A pool of `n` slots; `use_gui` says whether to wake the window through
 ## `gui` (a program with no window polls instead).
 pub fn new_pool(gui app.Inbox, use_gui bool, n int) Pool
+    preludes := vm.new_preludes()
     mut slots := List[Slot]()
     mut ids := List[int]()
     for i in 0..n
@@ -57,9 +63,10 @@ pub fn new_pool(gui app.Inbox, use_gui bool, n int) Pool
             outbox: Mutex(List[str]()),
             wake: Channel[int](1),
             sleeping: Atomic(false),
+            preludes: preludes,
         ))
         ids.push(i)
-    Pool(slots: slots, free: Mutex(ids), gui: gui, use_gui: use_gui)
+    Pool(slots: slots, free: Mutex(ids), gui: gui, use_gui: use_gui, preludes: preludes)
 
 ## A pool with no threads: `new Worker` then fails with an error event.
 pub fn no_pool() Pool
@@ -102,7 +109,10 @@ pub fn cut(s str, sep str)(str, str)
     (s.slice(0, at), s.slice(at + 1, s.chars().len()))
 
 ## The thread's loop: runs the workers it is given, one after another.
+## The first thread parses the preludes first, while the page loads.
 pub fn worker_slot(s Slot, free Mutex[List[int]], gui app.Inbox, use_gui bool)
+    if s.idx == 0
+        s.preludes.warm()
     jobs := s.jobs
     for job in jobs
         run_worker(s, job, gui, use_gui)
@@ -135,6 +145,22 @@ fn park(s Slot)
         return
     s.wake.recv()
 
+## `park` for at most `ms` milliseconds, when a timer is due then. It waits
+## on the channel rather than sleeping: a sleep holds its pool thread, and
+## with one thread (AIL_THREADS=1) the page's own tasks (a web font's fetch)
+## then never ran.
+fn park_for(s Slot, ms int)
+    s.sleeping.store(true)
+    if s.inbox.get().len() > 0
+        if not s.sleeping.cas(true, false)
+            s.wake.recv()
+        return
+    if _ := s.wake.recv_for(ms)
+        return
+    if not s.sleeping.cas(true, false)
+        # The page took the flag as the time ran out and is sending the token.
+        s.wake.recv()
+
 ## One worker, from its script to its end.
 fn run_worker(s Slot, job str, gui app.Inbox, use_gui bool)
     parts := job.split("\n")
@@ -145,11 +171,12 @@ fn run_worker(s Slot, job str, gui app.Inbox, use_gui bool)
     s.outbox.set(List[str]())
     script := parts[2]
     base := parts[3]
-    mut m := vm.new_vm()
+    mut m := vm.new_vm_with(s.preludes)
     m.step_limit = WORKER_STEPS
     m.location_href = if script.starts_with("blob:")
         or script.starts_with("data:") then base else script
-    m.clock_ms = time.now_ms().to_float()
+    m.set_clock(time.now_ms().to_float())
+    m.rand_state = random_seed()
     m.page_start_ms = m.clock_ms
     m.dom_setup()
     m.net_setup()
@@ -160,7 +187,7 @@ fn run_worker(s Slot, job str, gui app.Inbox, use_gui bool)
     mut ending := false
     while true
         mut stop := false
-        m.clock_ms = time.now_ms().to_float()
+        m.set_clock(time.now_ms().to_float())
         for msg in s.inbox.swap(List[str]())
             head := cut(msg, "\t")
             rest := cut(head.1, "\t")
@@ -176,7 +203,7 @@ fn run_worker(s Slot, job str, gui app.Inbox, use_gui bool)
                 m.net_deliver(reply.0.to_int() else 0, reply.1)
         if stop
             break
-        m.clock_ms = time.now_ms().to_float()
+        m.set_clock(time.now_ms().to_float())
         m.run_event_loop(m.clock_ms, 10000)
         mut out := List[str]()
         for line in m.console_out[logs..]
@@ -204,6 +231,6 @@ fn run_worker(s Slot, job str, gui app.Inbox, use_gui bool)
                 if t.due < next
                     next = t.due
             wait := (next - m.clock_ms).to_int()
-            time.sleep_ms(wait.max(1).min(20))
+            park_for(s, wait.max(1).min(20))
         else
             park(s)

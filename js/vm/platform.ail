@@ -610,9 +610,1322 @@ PLATFORM_PRELUDE := r"""
     g.IDBFactory = function IDBFactory() { throw new TypeError("Illegal constructor"); };
     g.IDBVersionChangeEvent = function IDBVersionChangeEvent(type, init) { var e = new Event(type); e.oldVersion = init ? init.oldVersion : 0; e.newVersion = init ? init.newVersion : null; return e; };
   }
+
+  // ---- The CSS namespace (CSSOM §7.1 escape, CSS Conditional 3 §6.1 supports)
+  if (!g.CSS) {
+    var hex = function (c) { return "\\" + c.toString(16) + " "; };
+    var css = {
+      escape: function (value) {
+        if (arguments.length === 0) throw new TypeError("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present.");
+        var s = String(value), out = "", first = s.length > 0 ? s.charCodeAt(0) : 0;
+        for (var i = 0; i < s.length; i++) {
+          var c = s.charCodeAt(i);
+          if (c === 0) out += "\uFFFD";
+          else if ((c >= 1 && c <= 31) || c === 127) out += hex(c);
+          else if (i === 0 && c >= 48 && c <= 57) out += hex(c);
+          else if (i === 1 && c >= 48 && c <= 57 && first === 45) out += hex(c);
+          else if (i === 0 && c === 45 && s.length === 1) out += "\\" + s.charAt(i);
+          else if (c >= 128 || c === 45 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) out += s.charAt(i);
+          else out += "\\" + s.charAt(i);
+        }
+        return out;
+      },
+      // Garlic's style engine keeps most properties; a condition holds when
+      // each property it names is a real one, `selector()` holds but for
+      // `:has()`, which Garlic drops.
+      supports: function (a, b) {
+        function known(prop, val) {
+          prop = String(prop).trim().toLowerCase();
+          if (prop.indexOf("--") === 0) return true;
+          if (/^-(moz|ms|o)-/.test(prop)) return false;
+          if (val !== undefined && /^\s*$/.test(String(val))) return false;
+          return /^-?[a-z][a-z-]*$/.test(prop);
+        }
+        if (arguments.length >= 2) return known(a, b);
+        var cond = String(a);
+        var sel = cond.match(/selector\((.*)\)/);
+        if (sel) return sel[1].indexOf(":has(") < 0;
+        var decls = cond.match(/\(\s*-?-?[a-zA-Z][\w-]*\s*:[^()]*(\([^()]*\)[^()]*)*\)/g);
+        if (!decls) return false;
+        for (var i = 0; i < decls.length; i++) {
+          var d = decls[i].slice(1, -1), at = d.indexOf(":");
+          if (!known(d.slice(0, at), d.slice(at + 1)) && !/\bor\b/.test(cond)) return false;
+        }
+        return true;
+      },
+      registerProperty: function () {}
+    };
+    tag(css, "CSS");
+    g.CSS = css;
+  }
+
+  // ---- <style> element sheets (CSSOM §6.1): insertRule, deleteRule and
+  // cssRules, as CSS-in-JS libraries (styled-components, emotion,
+  // react-native-web) drive them. The rules a script inserts are not in the
+  // element's text, so they are mirrored, once per microtask, into its
+  // data-garlic-rules attribute, which Garlic's style engine reads after the
+  // text (css.document_sheet).
+  if (g.HTMLElement && g.CSSStyleSheet) {
+    var splitRules = function (text) {
+      var out = [], depth = 0, start = 0, quote = "";
+      text = String(text).replace(/\/\*[\s\S]*?\*\//g, "");
+      for (var i = 0; i < text.length; i++) {
+        var c = text.charAt(i);
+        if (quote) { if (c === "\\") i++; else if (c === quote) quote = ""; continue; }
+        if (c === "\\") { i++; continue; }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === "{") depth++;
+        else if (c === "}" && depth > 0) { depth--; if (depth === 0) { var r = text.slice(start, i + 1).trim(); if (r) out.push(r); start = i + 1; } }
+      }
+      return out;
+    };
+    var makeRule = function (sheet, text) {
+      var at = text.indexOf("{");
+      var rule = Object.create(g.CSSStyleRule ? g.CSSStyleRule.prototype : Object.prototype);
+      rule.cssText = text;
+      rule.selectorText = at >= 0 ? text.slice(0, at).trim() : "";
+      rule.parentStyleSheet = sheet;
+      rule.type = text.charAt(0) === "@" ? (text.indexOf("@media") === 0 ? 4 : 0) : 1;
+      return rule;
+    };
+    var sheetOf = function (el) {
+      if (el.__garlicSheet) return el.__garlicSheet;
+      var sheet = Object.create(g.CSSStyleSheet.prototype);
+      var rules = [], added = [], due = false;
+      var flush = function () {
+        due = false;
+        el.setAttribute("data-garlic-rules", added.map(function (r) { return r.cssText; }).join("\n"));
+      };
+      var later = function () { if (!due) { due = true; Promise.resolve().then(flush); } };
+      splitRules(el.textContent || "").forEach(function (t) { rules.push(makeRule(sheet, t)); });
+      var list = Object.create(g.CSSRuleList ? g.CSSRuleList.prototype : Object.prototype);
+      Object.defineProperty(list, "length", { get: function () { return rules.length; } });
+      list.item = function (i) { return rules[i] || null; };
+      var proxyList = typeof Proxy === "function" ? new Proxy(list, {
+        get: function (t, k) { if (typeof k === "string" && /^\d+$/.test(k)) return rules[+k]; return t[k]; },
+        has: function (t, k) { if (typeof k === "string" && /^\d+$/.test(k)) return +k < rules.length; return k in t; }
+      }) : list;
+      Object.defineProperty(sheet, "cssRules", { get: function () { return proxyList; } });
+      Object.defineProperty(sheet, "rules", { get: function () { return proxyList; } });
+      sheet.ownerNode = el;
+      sheet.type = "text/css";
+      sheet.disabled = false;
+      sheet.href = null;
+      sheet.media = { mediaText: el.getAttribute("media") || "", length: 0 };
+      sheet.insertRule = function (text, index) {
+        if (arguments.length === 0) throw new TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
+        index = index === undefined ? 0 : index >>> 0;
+        if (index > rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + rules.length + ").", "IndexSizeError");
+        var parts = splitRules(text);
+        if (parts.length !== 1 && !/^\s*@(import|charset|namespace|layer)[^{]*;\s*$/.test(String(text))) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", "SyntaxError");
+        var rule = makeRule(sheet, parts.length ? parts[0] : String(text).trim());
+        rules.splice(index, 0, rule);
+        added.push(rule);
+        later();
+        return index;
+      };
+      sheet.deleteRule = function (index) {
+        index = index >>> 0;
+        if (index >= rules.length) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + (rules.length - 1) + ").", "IndexSizeError");
+        var gone = rules.splice(index, 1)[0], at = added.indexOf(gone);
+        if (at >= 0) { added.splice(at, 1); later(); }
+      };
+      sheet.addRule = function (sel, style, index) { return sheet.insertRule(sel + "{" + style + "}", index === undefined ? rules.length : index), -1; };
+      sheet.removeRule = function (index) { sheet.deleteRule(index === undefined ? 0 : index); };
+      Object.defineProperty(el, "__garlicSheet", { value: sheet, enumerable: false });
+      return sheet;
+    };
+    Object.defineProperty(g.HTMLElement.prototype, "sheet", {
+      get: function () { return this.tagName === "STYLE" && this.isConnected !== false ? sheetOf(this) : null; },
+      configurable: true
+    });
+  }
+
+  // ---- Constructed style sheets (CSSOM §6.1.2) ---------------------------
+  // `new CSSStyleSheet()` with replace, replaceSync, insertRule and
+  // deleteRule. Such a sheet applies through adoptedStyleSheets (below): the
+  // text of a document's or shadow root's adopted sheets goes to Garlic's
+  // style engine through __adoptSheets, again whenever one of them changes.
+  // A sheet keeps the text it was given and splits it into rules only when
+  // a script asks for cssRules or edits them, so a framework's megabyte of
+  // CSS costs no JavaScript time.
+  var adoptSheets = g.__adoptSheets, SHEET = Symbol("sheet"), sheetCount = 0;
+  var hitsUnder = g.__hitsUnder;
+  try { delete g.__adoptSheets; delete g.__hitsUnder; } catch (e) {}
+  if (g.CSSStyleSheet && splitRules && makeRule) {
+    var SheetProto = g.CSSStyleSheet.prototype;
+    var CSSStyleSheet = function CSSStyleSheet(options) {
+      if (!new.target) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      var sheet = this, state = { text: "", rules: null, owners: [], id: ++sheetCount, version: 0 };
+      var all = function () {
+        if (!state.rules) state.rules = splitRules(state.text).map(function (t) { return makeRule(sheet, t); });
+        return state.rules;
+      };
+      var changed = function () { state.version++; state.owners.slice().forEach(function (o) { o(); }); };
+      state.cssText = function () {
+        return state.rules ? state.rules.map(function (r) { return r.cssText; }).join("\n") : state.text;
+      };
+      Object.defineProperty(sheet, SHEET, { value: state });
+      var list = Object.create(g.CSSRuleList ? g.CSSRuleList.prototype : Object.prototype);
+      Object.defineProperty(list, "length", { get: function () { return all().length; } });
+      list.item = function (i) { return all()[i] || null; };
+      var proxyList = typeof Proxy === "function" ? new Proxy(list, {
+        get: function (t, k) { if (typeof k === "string" && /^\d+$/.test(k)) return all()[+k]; return t[k]; },
+        has: function (t, k) { if (typeof k === "string" && /^\d+$/.test(k)) return +k < all().length; return k in t; }
+      }) : list;
+      Object.defineProperty(sheet, "cssRules", { get: function () { return proxyList; } });
+      Object.defineProperty(sheet, "rules", { get: function () { return proxyList; } });
+      options = options || {};
+      sheet.ownerNode = null;
+      sheet.href = null;
+      sheet.type = "text/css";
+      sheet.disabled = !!options.disabled;
+      sheet.media = { mediaText: typeof options.media === "string" ? options.media : "", length: 0 };
+      sheet.replaceSync = function (text) {
+        // @import rules are ignored in a constructed sheet (CSSOM §6.1.2).
+        state.text = String(text).replace(/@import[^;]*;/gi, "");
+        state.rules = null;
+        changed();
+      };
+      sheet.replace = function (text) {
+        try { sheet.replaceSync(text); return Promise.resolve(sheet); } catch (e) { return Promise.reject(e); }
+      };
+      sheet.insertRule = function (text, index) {
+        var rules = all();
+        index = index === undefined ? 0 : index >>> 0;
+        if (index > rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + rules.length + ").", "IndexSizeError");
+        var parts = splitRules(text);
+        if (parts.length !== 1) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", "SyntaxError");
+        rules.splice(index, 0, makeRule(sheet, parts[0]));
+        changed();
+        return index;
+      };
+      sheet.deleteRule = function (index) {
+        var rules = all();
+        index = index >>> 0;
+        if (index >= rules.length) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + (rules.length - 1) + ").", "IndexSizeError");
+        rules.splice(index, 1);
+        changed();
+      };
+    };
+    CSSStyleSheet.prototype = SheetProto;
+    Object.defineProperty(SheetProto, "constructor", { value: CSSStyleSheet, writable: true, configurable: true });
+    g.CSSStyleSheet = CSSStyleSheet;
+  }
+
+  // An adoptedStyleSheets list for `node` (the document or a shadow root):
+  // a setter that takes constructed sheets only (CSSOM §6.1.2.1), and a
+  // flush, once per microtask, of the text of the sheets that are not
+  // disabled, each in its media query. The key names the sheets and their
+  // versions, so Garlic parses the sheets of a component's thousand shadow
+  // roots once (css.document_sheet).
+  function adoption(node, what) {
+    var sheets = [], due = false;
+    var flush = function () {
+      due = false;
+      if (typeof adoptSheets !== "function") return;
+      var keys = [], texts = [];
+      sheets.forEach(function (sh) {
+        var st = sh[SHEET];
+        if (!st || sh.disabled) return;
+        var m = sh.media && sh.media.mediaText;
+        keys.push(st.id + "." + st.version + (m ? "@" + m : ""));
+        texts.push(m ? "@media " + m + " {\n" + st.cssText() + "\n}" : st.cssText());
+      });
+      adoptSheets(node, keys.join(" "), texts.length === 1 ? texts[0] : texts.join("\n"));
+    };
+    var later = function () { if (!due) { due = true; Promise.resolve().then(flush); } };
+    return {
+      get: function () { return sheets; },
+      set: function (v) {
+        if (v === null || v === undefined || typeof v[Symbol.iterator] !== "function") throw new TypeError("Failed to set the 'adoptedStyleSheets' property on '" + what + "': The provided value cannot be converted to a sequence.");
+        var next = Array.from(v);
+        next.forEach(function (sh) {
+          if (!sh || !sh[SHEET]) throw new DOMException("Failed to set the 'adoptedStyleSheets' property on '" + what + "': Can't adopt non-constructed stylesheets.", "NotAllowedError");
+        });
+        sheets.forEach(function (sh) {
+          var o = sh[SHEET].owners, at = o.indexOf(later);
+          if (at >= 0) o.splice(at, 1);
+        });
+        sheets = next;
+        sheets.forEach(function (sh) { if (sh[SHEET].owners.indexOf(later) < 0) sh[SHEET].owners.push(later); });
+        later();
+      }
+    };
+  }
+
+  // ---- adoptedStyleSheets on Document and ShadowRoot (CSSOM §6.1.2.1) -----
+  // An accessor on each prototype, as in Chrome, so lit adopts one parsed
+  // sheet per component instead of writing a <style> into every instance.
+  var ADOPTION = Symbol("adoption");
+  [["Document", g.Document], ["ShadowRoot", g.ShadowRoot]].forEach(function (pair) {
+    var C = pair[1];
+    if (typeof C !== "function" || !C.prototype || "adoptedStyleSheets" in C.prototype) return;
+    var state = function (node) {
+      if (!node[ADOPTION]) Object.defineProperty(node, ADOPTION, { value: adoption(node, pair[0]) });
+      return node[ADOPTION];
+    };
+    Object.defineProperty(C.prototype, "adoptedStyleSheets", {
+      get: function () { return state(this).get(); },
+      set: function (v) { state(this).set(v); },
+      enumerable: true,
+      configurable: true
+    });
+  });
+
+  // ---- AbortSignal.abort, timeout and any (DOM §3.2) ----------------------
+  if (typeof g.AbortSignal === "function" && typeof g.AbortController === "function" && !g.AbortSignal.timeout) {
+    var signalStatic = function (name, fn) {
+      Object.defineProperty(g.AbortSignal, name, { value: fn, writable: true, configurable: true });
+    };
+    signalStatic("abort", function abort(reason) {
+      var c = new g.AbortController();
+      c.abort(reason);
+      return c.signal;
+    });
+    signalStatic("timeout", function timeout(ms) {
+      var c = new g.AbortController();
+      g.setTimeout(function () { c.abort(new DOMException("signal timed out", "TimeoutError")); }, Number(ms) || 0);
+      return c.signal;
+    });
+    signalStatic("any", function any(signals) {
+      var c = new g.AbortController();
+      var list = Array.from(signals);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].aborted) { c.abort(list[i].reason); return c.signal; }
+      }
+      list.forEach(function (s) {
+        s.addEventListener("abort", function () { if (!c.signal.aborted) c.abort(s.reason); });
+      });
+      return c.signal;
+    });
+  }
+
+  // ---- Geometry: DOMPoint, DOMRect, DOMMatrix (Geometry Interfaces 1) ----
+  // State lives under symbols, so Object.keys of each is empty as in Chrome.
+  var GK = Symbol("geometry");
+  function num(v, d) { return v === undefined ? d : Number(v); }
+  function getset(proto, names, at, ro) {
+    names.forEach(function (n, i) {
+      var d = { get: function () { return this[GK][at(i)]; }, enumerable: true, configurable: true };
+      if (!ro) d.set = function (v) { this[GK][at(i)] = Number(v); };
+      Object.defineProperty(proto, n, d);
+    });
+  }
+  function same(i) { return i; }
+  function iface(C, name, parent) {
+    if (parent) Object.setPrototypeOf(C.prototype, parent.prototype);
+    tag(C.prototype, name);
+    g[name] = C;
+  }
+  function DOMPointReadOnly(x, y, z, w) { this[GK] = [num(x, 0), num(y, 0), num(z, 0), num(w, 1)]; }
+  getset(DOMPointReadOnly.prototype, ["x", "y", "z", "w"], same, true);
+  DOMPointReadOnly.prototype.toJSON = function () { return { x: this.x, y: this.y, z: this.z, w: this.w }; };
+  DOMPointReadOnly.prototype.matrixTransform = function (m) { return new DOMMatrixReadOnly(m).transformPoint(this); };
+  DOMPointReadOnly.fromPoint = function (p) { p = p || {}; return new this(p.x, p.y, p.z, p.w); };
+  function DOMPoint(x, y, z, w) { DOMPointReadOnly.call(this, x, y, z, w); }
+  iface(DOMPointReadOnly, "DOMPointReadOnly");
+  iface(DOMPoint, "DOMPoint", DOMPointReadOnly);
+  getset(DOMPoint.prototype, ["x", "y", "z", "w"], same, false);
+  DOMPoint.fromPoint = DOMPointReadOnly.fromPoint;
+
+  function DOMRectReadOnly(x, y, w, h) { this[GK] = [num(x, 0), num(y, 0), num(w, 0), num(h, 0)]; }
+  getset(DOMRectReadOnly.prototype, ["x", "y", "width", "height"], same, true);
+  var edges = {
+    top: function (r) { return Math.min(r.y, r.y + r.height); },
+    bottom: function (r) { return Math.max(r.y, r.y + r.height); },
+    left: function (r) { return Math.min(r.x, r.x + r.width); },
+    right: function (r) { return Math.max(r.x, r.x + r.width); }
+  };
+  Object.keys(edges).forEach(function (k) {
+    Object.defineProperty(DOMRectReadOnly.prototype, k, { get: function () { return edges[k](this); }, enumerable: true, configurable: true });
+  });
+  // Layout rects (getBoundingClientRect) carry their numbers as own fields.
+  DOMRectReadOnly.prototype.toJSON = function () {
+    return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+  };
+  DOMRectReadOnly.fromRect = function (r) { r = r || {}; return new this(r.x, r.y, r.width, r.height); };
+  function DOMRect(x, y, w, h) { DOMRectReadOnly.call(this, x, y, w, h); }
+  iface(DOMRectReadOnly, "DOMRectReadOnly");
+  iface(DOMRect, "DOMRect", DOMRectReadOnly);
+  getset(DOMRect.prototype, ["x", "y", "width", "height"], same, false);
+  DOMRect.fromRect = DOMRectReadOnly.fromRect;
+
+  // A matrix is 16 numbers, m11 m12 m13 m14 m21 ... m44 (column-major).
+  var IDENT = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  function mul(a, b) {
+    var o = new Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) {
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    }
+    return o;
+  }
+  function m2d(a, b, c, d, e, f) { return [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]; }
+  function rad(v) {
+    var m = /^(-?[\d.]+(?:e-?\d+)?)(deg|rad|grad|turn)?$/.exec(v);
+    if (!m) throw new SyntaxError("bad angle " + v);
+    var n = parseFloat(m[1]), u = m[2] || "deg";
+    return u === "deg" ? n * Math.PI / 180 : u === "grad" ? n * Math.PI / 200 : u === "turn" ? n * 2 * Math.PI : n;
+  }
+  function axisRot(x, y, z, angle) {
+    var len = Math.sqrt(x * x + y * y + z * z);
+    if (len === 0) return IDENT.slice();
+    x /= len; y /= len; z /= len;
+    var s = Math.sin(angle), c = Math.cos(angle), t = 1 - c;
+    return [t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
+            t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+            t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1];
+  }
+  // A CSS transform list (CSS Transforms 1 §7) as a matrix and whether it is 2D.
+  function parseTransform(text) {
+    var s = String(text).trim();
+    if (s === "" || s === "none") return { m: IDENT.slice(), is2D: true };
+    var re = /([a-zA-Z0-9]+)\(([^)]*)\)/g, m, out = IDENT.slice(), flat = true, seen = 0;
+    while ((m = re.exec(s))) {
+      seen += m[0].length;
+      var args = m[2].split(/\s*,\s*|\s+/).filter(function (x) { return x !== ""; });
+      var px = args.map(function (x) { return parseFloat(x); });
+      var t;
+      switch (m[1].toLowerCase()) {
+        case "matrix": t = m2d(px[0], px[1], px[2], px[3], px[4], px[5]); break;
+        case "matrix3d": t = px.slice(0, 16); flat = false; break;
+        case "translate": t = m2d(1, 0, 0, 1, px[0], px[1] || 0); break;
+        case "translatex": t = m2d(1, 0, 0, 1, px[0], 0); break;
+        case "translatey": t = m2d(1, 0, 0, 1, 0, px[0]); break;
+        case "translate3d": t = IDENT.slice(); t[12] = px[0]; t[13] = px[1]; t[14] = px[2]; flat = flat && !px[2]; break;
+        case "scale": t = m2d(px[0], 0, 0, args.length > 1 ? px[1] : px[0], 0, 0); break;
+        case "scalex": t = m2d(px[0], 0, 0, 1, 0, 0); break;
+        case "scaley": t = m2d(1, 0, 0, px[0], 0, 0); break;
+        case "rotate": case "rotatez": var a = rad(args[0]); t = m2d(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0); break;
+        case "skew": t = m2d(1, Math.tan(rad(args[1] || "0")), Math.tan(rad(args[0])), 1, 0, 0); break;
+        case "skewx": t = m2d(1, 0, Math.tan(rad(args[0])), 1, 0, 0); break;
+        case "skewy": t = m2d(1, Math.tan(rad(args[0])), 0, 1, 0, 0); break;
+        default: throw new DOMException("Failed to construct 'DOMMatrix': Failed to parse '" + s + "'.", "SyntaxError");
+      }
+      if (t.length !== 16 || t.some(function (x) { return x !== x; })) throw new DOMException("Failed to construct 'DOMMatrix': Failed to parse '" + s + "'.", "SyntaxError");
+      out = mul(out, t);
+    }
+    if (seen === 0) throw new DOMException("Failed to construct 'DOMMatrix': Failed to parse '" + s + "'.", "SyntaxError");
+    return { m: out, is2D: flat };
+  }
+  function DOMMatrixReadOnly(init) {
+    var m = IDENT.slice(), flat = true;
+    if (typeof init === "string") { var p = parseTransform(init); m = p.m; flat = p.is2D; }
+    else if (init && init[GK] && init[GK].m) { m = init[GK].m.slice(); flat = init[GK].is2D; }
+    else if (init && typeof init.length === "number") {
+      var a = Array.prototype.map.call(init, Number);
+      if (a.length === 6) m = m2d(a[0], a[1], a[2], a[3], a[4], a[5]);
+      else if (a.length === 16) { m = a; flat = false; }
+      else throw new TypeError("Failed to construct 'DOMMatrix': The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.");
+    } else if (init && typeof init === "object") {
+      var o = init;
+      m = m2d(num(o.m11 !== undefined ? o.m11 : o.a, 1), num(o.m12 !== undefined ? o.m12 : o.b, 0), num(o.m21 !== undefined ? o.m21 : o.c, 0),
+              num(o.m22 !== undefined ? o.m22 : o.d, 1), num(o.m41 !== undefined ? o.m41 : o.e, 0), num(o.m42 !== undefined ? o.m42 : o.f, 0));
+      flat = o.is2D !== false;
+    }
+    this[GK] = { m: m, is2D: flat };
+  }
+  var MP = DOMMatrixReadOnly.prototype;
+  var mnames = [];
+  for (var mi = 1; mi <= 4; mi++) for (var mj = 1; mj <= 4; mj++) mnames.push("m" + mi + mj);
+  function defMatrix(proto, ro) {
+    function prop(n, i) {
+      var d = { get: function () { return this[GK].m[i]; }, enumerable: true, configurable: true };
+      if (!ro) d.set = function (v) { this[GK].m[i] = Number(v); if (!(i === 0 || i === 1 || i === 4 || i === 5 || i === 12 || i === 13) && Number(v) !== IDENT[i]) this[GK].is2D = false; };
+      Object.defineProperty(proto, n, d);
+    }
+    mnames.forEach(prop);
+    ["a", "b", "c", "d", "e", "f"].forEach(function (n, k) { prop(n, [0, 1, 4, 5, 12, 13][k]); });
+  }
+  defMatrix(MP, true);
+  Object.defineProperty(MP, "is2D", { get: function () { return this[GK].is2D; }, enumerable: true, configurable: true });
+  Object.defineProperty(MP, "isIdentity", { get: function () { var m = this[GK].m; return m.every(function (x, i) { return x === IDENT[i]; }); }, enumerable: true, configurable: true });
+  function make(C, m, flat) { var o = Object.create(C.prototype); o[GK] = { m: m, is2D: flat }; return o; }
+  function invert(m) {
+    var inv = new Array(16), det;
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (det === 0) return null;
+    return inv.map(function (x) { return x / det; });
+  }
+  // Each operation returns what the matrix becomes; the *Self forms of
+  // DOMMatrix store it, the plain forms return a new DOMMatrix.
+  var ops = {
+    multiply: function (s, o) { var b = new DOMMatrixReadOnly(o)[GK]; return [mul(s.m, b.m), s.is2D && b.is2D]; },
+    preMultiply: function (s, o) { var b = new DOMMatrixReadOnly(o)[GK]; return [mul(b.m, s.m), s.is2D && b.is2D]; },
+    translate: function (s, x, y, z) { var t = IDENT.slice(); t[12] = num(x, 0); t[13] = num(y, 0); t[14] = num(z, 0); return [mul(s.m, t), s.is2D && !t[14]]; },
+    scale: function (s, sx, sy, sz, ox, oy, oz) {
+      sx = num(sx, 1); sy = num(sy, sx); sz = num(sz, 1); ox = num(ox, 0); oy = num(oy, 0); oz = num(oz, 0);
+      var t = IDENT.slice(); t[0] = sx; t[5] = sy; t[10] = sz;
+      var a = IDENT.slice(); a[12] = ox; a[13] = oy; a[14] = oz;
+      var b = IDENT.slice(); b[12] = -ox; b[13] = -oy; b[14] = -oz;
+      return [mul(mul(mul(s.m, a), t), b), s.is2D && sz === 1 && oz === 0];
+    },
+    rotate: function (s, rx, ry, rz) {
+      if (ry === undefined && rz === undefined) { rz = num(rx, 0); rx = 0; ry = 0; }
+      rx = num(rx, 0); ry = num(ry, 0); rz = num(rz, 0);
+      var m = s.m, k = Math.PI / 180;
+      if (rz) m = mul(m, axisRot(0, 0, 1, rz * k));
+      if (ry) m = mul(m, axisRot(0, 1, 0, ry * k));
+      if (rx) m = mul(m, axisRot(1, 0, 0, rx * k));
+      return [m, s.is2D && !rx && !ry];
+    },
+    rotateAxisAngle: function (s, x, y, z, a) { return [mul(s.m, axisRot(num(x, 0), num(y, 0), num(z, 0), num(a, 0) * Math.PI / 180)), s.is2D && !num(x, 0) && !num(y, 0)]; },
+    skewX: function (s, a) { return [mul(s.m, m2d(1, 0, Math.tan(num(a, 0) * Math.PI / 180), 1, 0, 0)), s.is2D]; },
+    skewY: function (s, a) { return [mul(s.m, m2d(1, Math.tan(num(a, 0) * Math.PI / 180), 0, 1, 0, 0)), s.is2D]; },
+    invert: function (s) { var i = invert(s.m); return i ? [i, s.is2D] : [IDENT.map(function () { return NaN; }), false]; },
+    flipX: function (s) { return [mul(s.m, m2d(-1, 0, 0, 1, 0, 0)), s.is2D]; },
+    flipY: function (s) { return [mul(s.m, m2d(1, 0, 0, -1, 0, 0)), s.is2D]; }
+  };
+  function DOMMatrix(init) { DOMMatrixReadOnly.call(this, init); }
+  iface(DOMMatrixReadOnly, "DOMMatrixReadOnly");
+  iface(DOMMatrix, "DOMMatrix", DOMMatrixReadOnly);
+  defMatrix(DOMMatrix.prototype, false);
+  Object.keys(ops).forEach(function (k) {
+    var name = k === "invert" ? "inverse" : k;
+    if (k !== "preMultiply") MP[name] = function () {
+      var r = ops[k].apply(null, [this[GK]].concat(Array.prototype.slice.call(arguments)));
+      return make(DOMMatrix, r[0], r[1]);
+    };
+    DOMMatrix.prototype[k + "Self"] = function () {
+      var r = ops[k].apply(null, [this[GK]].concat(Array.prototype.slice.call(arguments)));
+      this[GK] = { m: r[0], is2D: r[1] };
+      return this;
+    };
+  });
+  DOMMatrix.prototype.setMatrixValue = function (s) { this[GK] = parseTransform(s); return this; };
+  MP.transformPoint = function (p) {
+    p = p || {};
+    var m = this[GK].m, x = num(p.x, 0), y = num(p.y, 0), z = num(p.z, 0), w = num(p.w, 1);
+    return new DOMPoint(m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+                        m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w);
+  };
+  MP.toFloat32Array = function () { return new Float32Array(this[GK].m); };
+  MP.toFloat64Array = function () { return new Float64Array(this[GK].m); };
+  MP.toString = function () {
+    var m = this[GK].m;
+    return this.is2D ? "matrix(" + [m[0], m[1], m[4], m[5], m[12], m[13]].join(", ") + ")" : "matrix3d(" + m.join(", ") + ")";
+  };
+  MP.toJSON = function () {
+    var o = { a: this.a, b: this.b, c: this.c, d: this.d, e: this.e, f: this.f }, t = this;
+    mnames.forEach(function (n) { o[n] = t[n]; });
+    o.is2D = this.is2D; o.isIdentity = this.isIdentity;
+    return o;
+  };
+  [DOMMatrixReadOnly, DOMMatrix].forEach(function (C) {
+    C.fromMatrix = function (o) { return new C(o); };
+    C.fromFloat32Array = C.fromFloat64Array = function (a) { return new C(Array.from(a)); };
+  });
+  g.WebKitCSSMatrix = DOMMatrix;
+
+  // ---- Range and StaticRange (DOM §5) -------------------------------------
+  var RK = Symbol("range");
+  function domErr(msg, name) { return new DOMException(msg, name); }
+  function nodeLength(n) { var t = n.nodeType; return t === 3 || t === 4 || t === 7 || t === 8 ? n.data.length : n.childNodes.length; }
+  function indexIn(n) { var i = 0; while ((n = n.previousSibling)) i++; return i; }
+  function rootOf(n) { while (n.parentNode) n = n.parentNode; return n; }
+  function isText(n) { var t = n.nodeType; return t === 3 || t === 4 || t === 7 || t === 8; }
+  // -1, 0 or 1: boundary point (a, ao) against (b, bo) (DOM §5.2).
+  function cmpPoint(a, ao, b, bo) {
+    if (a === b) return ao === bo ? 0 : ao < bo ? -1 : 1;
+    if (b.compareDocumentPosition(a) & 4) return -cmpPoint(b, bo, a, ao);
+    if (a.contains(b)) {
+      var child = b;
+      while (child.parentNode !== a) child = child.parentNode;
+      if (indexIn(child) < ao) return 1;
+    }
+    return -1;
+  }
+  function AbstractRange() { throw new TypeError("Illegal constructor"); }
+  ["startContainer", "startOffset", "endContainer", "endOffset"].forEach(function (n, i) {
+    Object.defineProperty(AbstractRange.prototype, n, { get: function () { return this[RK][i]; }, enumerable: true, configurable: true });
+  });
+  Object.defineProperty(AbstractRange.prototype, "collapsed", {
+    get: function () { var r = this[RK]; return r[0] === r[2] && r[1] === r[3]; }, enumerable: true, configurable: true
+  });
+  iface(AbstractRange, "AbstractRange");
+  function StaticRange(init) {
+    if (!init || !init.startContainer || !init.endContainer) throw new TypeError("Failed to construct 'StaticRange': required member startContainer is undefined.");
+    this[RK] = [init.startContainer, Number(init.startOffset) || 0, init.endContainer, Number(init.endOffset) || 0];
+  }
+  iface(StaticRange, "StaticRange", AbstractRange);
+  function Range() { this[RK] = [doc, 0, doc, 0]; }
+  iface(Range, "Range", AbstractRange);
+  var doc = g.document;
+  var RP = Range.prototype;
+  ["START_TO_START", "START_TO_END", "END_TO_END", "END_TO_START"].forEach(function (n, i) { Range[n] = RP[n] = i; });
+  function checkPoint(node, offset, what) {
+    if (!node || typeof node.nodeType !== "number") throw new TypeError("Failed to execute '" + what + "' on 'Range': parameter 1 is not of type 'Node'.");
+    if (node.nodeType === 10) throw domErr("Failed to execute '" + what + "' on 'Range': The node provided is of type 'DocumentType'.", "InvalidNodeTypeError");
+    offset = Number(offset) >>> 0;
+    if (offset > nodeLength(node)) throw domErr("Failed to execute '" + what + "' on 'Range': The offset " + offset + " is larger than the node's length (" + nodeLength(node) + ").", "IndexSizeError");
+    return offset;
+  }
+  function setBoundary(r, start, node, offset) {
+    var s = r[RK];
+    if (start) {
+      s[0] = node; s[1] = offset;
+      if (rootOf(node) !== rootOf(s[2]) || cmpPoint(node, offset, s[2], s[3]) > 0) { s[2] = node; s[3] = offset; }
+    } else {
+      s[2] = node; s[3] = offset;
+      if (rootOf(node) !== rootOf(s[0]) || cmpPoint(node, offset, s[0], s[1]) < 0) { s[0] = node; s[1] = offset; }
+    }
+  }
+  function parentOf(n, what) {
+    var p = n && n.parentNode;
+    if (!p) throw domErr("Failed to execute '" + what + "' on 'Range': the given Node has no parent.", "InvalidNodeTypeError");
+    return p;
+  }
+  RP.setStart = function (n, o) { setBoundary(this, true, n, checkPoint(n, o, "setStart")); };
+  RP.setEnd = function (n, o) { setBoundary(this, false, n, checkPoint(n, o, "setEnd")); };
+  RP.setStartBefore = function (n) { setBoundary(this, true, parentOf(n, "setStartBefore"), indexIn(n)); };
+  RP.setStartAfter = function (n) { setBoundary(this, true, parentOf(n, "setStartAfter"), indexIn(n) + 1); };
+  RP.setEndBefore = function (n) { setBoundary(this, false, parentOf(n, "setEndBefore"), indexIn(n)); };
+  RP.setEndAfter = function (n) { setBoundary(this, false, parentOf(n, "setEndAfter"), indexIn(n) + 1); };
+  RP.collapse = function (toStart) {
+    var s = this[RK];
+    if (toStart) { s[2] = s[0]; s[3] = s[1]; } else { s[0] = s[2]; s[1] = s[3]; }
+  };
+  RP.selectNode = function (n) { var p = parentOf(n, "selectNode"), i = indexIn(n); this[RK] = [p, i, p, i + 1]; };
+  RP.selectNodeContents = function (n) { checkPoint(n, 0, "selectNodeContents"); this[RK] = [n, 0, n, nodeLength(n)]; };
+  Object.defineProperty(RP, "commonAncestorContainer", {
+    get: function () { var n = this[RK][0], e = this[RK][2]; while (n !== e && !n.contains(e)) n = n.parentNode; return n; },
+    enumerable: true, configurable: true
+  });
+  RP.cloneRange = function () { var r = new Range(); r[RK] = this[RK].slice(); return r; };
+  RP.detach = function () {};
+  RP.compareBoundaryPoints = function (how, src) {
+    var a = this[RK], b = src[RK];
+    if (rootOf(a[0]) !== rootOf(b[0])) throw domErr("Failed to execute 'compareBoundaryPoints' on 'Range': The source range is in a different document than this range.", "WrongDocumentError");
+    switch (Number(how)) {
+      case 0: return cmpPoint(a[0], a[1], b[0], b[1]);
+      case 1: return cmpPoint(a[2], a[3], b[0], b[1]);
+      case 2: return cmpPoint(a[2], a[3], b[2], b[3]);
+      case 3: return cmpPoint(a[0], a[1], b[2], b[3]);
+    }
+    throw domErr("Failed to execute 'compareBoundaryPoints' on 'Range': The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.", "NotSupportedError");
+  };
+  RP.comparePoint = function (n, o) {
+    var s = this[RK];
+    if (rootOf(n) !== rootOf(s[0])) throw domErr("Failed to execute 'comparePoint' on 'Range': The node provided and the Range are not in the same tree.", "WrongDocumentError");
+    o = checkPoint(n, o, "comparePoint");
+    if (cmpPoint(n, o, s[0], s[1]) < 0) return -1;
+    if (cmpPoint(n, o, s[2], s[3]) > 0) return 1;
+    return 0;
+  };
+  RP.isPointInRange = function (n, o) {
+    var s = this[RK];
+    if (rootOf(n) !== rootOf(s[0])) return false;
+    o = checkPoint(n, o, "isPointInRange");
+    return cmpPoint(n, o, s[0], s[1]) >= 0 && cmpPoint(n, o, s[2], s[3]) <= 0;
+  };
+  RP.intersectsNode = function (n) {
+    var s = this[RK];
+    if (rootOf(n) !== rootOf(s[0])) return false;
+    var p = n.parentNode;
+    if (!p) return true;
+    var i = indexIn(n);
+    return cmpPoint(p, i, s[2], s[3]) < 0 && cmpPoint(p, i + 1, s[0], s[1]) > 0;
+  };
+  function contained(n, s) { return rootOf(n) === rootOf(s[0]) && cmpPoint(n, 0, s[0], s[1]) > 0 && cmpPoint(n, nodeLength(n), s[2], s[3]) < 0; }
+  RP.toString = function () {
+    var s = this[RK], out = "";
+    if (s[0] === s[2] && s[0].nodeType === 3) return s[0].data.slice(s[1], s[3]);
+    if (s[0].nodeType === 3) out += s[0].data.slice(s[1]);
+    var top = this.commonAncestorContainer;
+    (function walk(n) {
+      for (var c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) { if (c !== s[0] && c !== s[2] && contained(c, s)) out += c.data; }
+        else walk(c);
+      }
+    })(top);
+    if (s[2].nodeType === 3 && s[2] !== s[0]) out += s[2].data.slice(0, s[3]);
+    return out;
+  };
+  // Clone, extract or delete the contents (DOM §5.5 "extract" and "clone").
+  function contents(range, mode) {
+    var s = range[RK], frag = doc.createDocumentFragment();
+    if (s[0] === s[2] && s[1] === s[3]) return frag;
+    var sn = s[0], so = s[1], en = s[2], eo = s[3];
+    if (sn === en && isText(sn)) {
+      var c = sn.cloneNode(false); c.data = sn.data.slice(so, eo);
+      if (mode !== 2) frag.appendChild(c);
+      if (mode !== 0) sn.data = sn.data.slice(0, so) + sn.data.slice(eo);
+      if (mode !== 0) { s[2] = sn; s[3] = so; }
+      return frag;
+    }
+    var common = sn;
+    while (common !== en && !common.contains(en)) common = common.parentNode;
+    var first = null, last = null, kids = [];
+    for (var k = common.firstChild; k; k = k.nextSibling) {
+      if (contained(k, s)) kids.push(k);
+      else if (k !== sn && k.contains(sn) && !k.contains(en) || k === sn && !sn.contains(en)) first = k;
+      else if (k !== en && k.contains(en) && !k.contains(sn) || k === en && !en.contains(sn)) last = k;
+    }
+    if (sn.contains(en)) first = null;
+    if (en.contains(sn)) last = null;
+    var newNode = sn, newOffset = so;
+    if (!sn.contains(en)) {
+      var ref = sn;
+      while (ref.parentNode && !ref.parentNode.contains(en)) ref = ref.parentNode;
+      newNode = ref.parentNode; newOffset = indexIn(ref) + 1;
+    }
+    function sub(a, ao, b, bo, into) {
+      var r = new Range(); r[RK] = [a, ao, b, bo];
+      into.appendChild(contents(r, mode));
+    }
+    if (first) {
+      if (isText(first)) {
+        var c1 = sn.cloneNode(false); c1.data = sn.data.slice(so);
+        frag.appendChild(c1);
+        if (mode !== 0) sn.data = sn.data.slice(0, so);
+      } else {
+        var f1 = first.cloneNode(false); frag.appendChild(f1);
+        sub(sn, so, first, nodeLength(first), f1);
+      }
+    }
+    kids.forEach(function (k) { frag.appendChild(mode === 0 ? k.cloneNode(true) : k); });
+    if (last) {
+      if (isText(last)) {
+        var c2 = en.cloneNode(false); c2.data = en.data.slice(0, eo);
+        frag.appendChild(c2);
+        if (mode !== 0) en.data = en.data.slice(eo);
+      } else {
+        var l1 = last.cloneNode(false); frag.appendChild(l1);
+        sub(last, 0, en, eo, l1);
+      }
+    }
+    if (mode !== 0) range[RK] = [newNode, newOffset, newNode, newOffset];
+    return frag;
+  }
+  RP.cloneContents = function () { return contents(this, 0); };
+  RP.extractContents = function () { return contents(this, 1); };
+  RP.deleteContents = function () { contents(this, 2); };
+  RP.insertNode = function (node) {
+    var s = this[RK], sn = s[0], parent, ref;
+    if (isText(sn)) {
+      parent = parentOf(sn, "insertNode");
+      ref = doc.createTextNode(sn.data.slice(s[1]));
+      sn.data = sn.data.slice(0, s[1]);
+      parent.insertBefore(ref, sn.nextSibling);
+    } else {
+      parent = sn; ref = sn.childNodes[s[1]] || null;
+    }
+    var count = node.nodeType === 11 ? node.childNodes.length : 1;
+    var collapsed = s[0] === s[2] && s[1] === s[3];
+    parent.insertBefore(node, ref);
+    var at = ref ? indexIn(ref) : parent.childNodes.length;
+    if (collapsed) { s[2] = parent; s[3] = at; }
+    if (!isText(sn)) { s[0] = parent; s[1] = at - count; }
+  };
+  RP.surroundContents = function (n) {
+    var frag = this.extractContents();
+    while (n.firstChild) n.removeChild(n.firstChild);
+    this.insertNode(n);
+    n.appendChild(frag);
+    this.selectNode(n);
+  };
+  RP.createContextualFragment = function (html) {
+    var t = doc.createElement("template");
+    t.innerHTML = String(html);
+    var frag = doc.createDocumentFragment();
+    while (t.content.firstChild) frag.appendChild(t.content.firstChild);
+    return frag;
+  };
+  function rangeElement(r) { var n = r.commonAncestorContainer; return n.nodeType === 1 ? n : n.parentElement || doc.documentElement; }
+  RP.getBoundingClientRect = function () {
+    var b = rangeElement(this).getBoundingClientRect();
+    return this.collapsed ? new DOMRect(b.left, b.top, 0, b.height) : new DOMRect(b.left, b.top, b.width, b.height);
+  };
+  RP.getClientRects = function () { var b = this.getBoundingClientRect(); return b.width || b.height ? [b] : []; };
+  if (doc) {
+    Object.getPrototypeOf(doc).createRange = function createRange() { return new Range(); };
+  }
+
+  // ---- Option and Audio (HTML §4.10.10, §4.8.9) ---------------------------
+  if (doc && typeof g.HTMLOptionElement === "function") {
+    var Option = function Option(text, value, defaultSelected, selected) {
+      if (!new.target) throw new TypeError("Failed to construct 'Option': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      var o = doc.createElement("option");
+      if (text !== undefined && String(text) !== "") o.appendChild(doc.createTextNode(String(text)));
+      if (value !== undefined) o.setAttribute("value", String(value));
+      if (defaultSelected) o.setAttribute("selected", "");
+      if (selected) o.selected = true;
+      return o;
+    };
+    Option.prototype = g.HTMLOptionElement.prototype;
+    g.Option = Option;
+  }
+  if (doc && typeof g.HTMLAudioElement === "function") {
+    var Audio = function Audio(src) {
+      if (!new.target) throw new TypeError("Failed to construct 'Audio': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      var a = doc.createElement("audio");
+      a.setAttribute("preload", "auto");
+      if (src !== undefined) a.setAttribute("src", String(src));
+      return a;
+    };
+    Audio.prototype = g.HTMLAudioElement.prototype;
+    g.Audio = Audio;
+  }
+
+  // ---- Element scrolling (CSSOM View §7) ---------------------------------
+  // Garlic does not scroll inside elements: the root element's position is
+  // the window's, and any other element keeps the numbers a script stores.
+  var EP = g.Element && g.Element.prototype;
+  if (EP && !("scrollTop" in EP)) {
+    var SK = Symbol("scroll");
+    var isRoot = function (el) { return el === doc.documentElement; };
+    ["scrollLeft", "scrollTop"].forEach(function (n, i) {
+      Object.defineProperty(EP, n, {
+        get: function () {
+          if (isRoot(this)) return i ? g.scrollY : g.scrollX;
+          return this[SK] ? this[SK][i] : 0;
+        },
+        set: function (v) {
+          v = Number(v) || 0;
+          if (isRoot(this)) { g.scrollTo(i ? g.scrollX : v, i ? v : g.scrollY); return; }
+          if (!this[SK]) Object.defineProperty(this, SK, { value: [0, 0], writable: true });
+          this[SK][i] = Math.max(0, v);
+        },
+        enumerable: true,
+        configurable: true
+      });
+    });
+    var scrollArgs = function (el, a, b, by) {
+      var left = el.scrollLeft, top = el.scrollTop;
+      if (a !== null && typeof a === "object") {
+        if (a.left !== undefined) left = (by ? left : 0) + Number(a.left);
+        if (a.top !== undefined) top = (by ? top : 0) + Number(a.top);
+      } else if (a !== undefined) {
+        left = (by ? left : 0) + (Number(a) || 0); top = (by ? top : 0) + (Number(b) || 0);
+      }
+      el.scrollLeft = left; el.scrollTop = top;
+    };
+    EP.scrollTo = EP.scroll = function scrollTo(a, b) { scrollArgs(this, a, b, false); };
+    EP.scrollBy = function scrollBy(a, b) { scrollArgs(this, a, b, true); };
+    if (doc && !("scrollingElement" in doc)) {
+      Object.defineProperty(Object.getPrototypeOf(doc), "scrollingElement", { get: function () { return this.documentElement; }, enumerable: true, configurable: true });
+    }
+  }
+
+  // ---- DOMTokenList is iterable (DOM §7.1) -------------------------------
+  var TP = g.DOMTokenList && g.DOMTokenList.prototype;
+  if (TP && !TP[Symbol.iterator]) {
+    var tokens = function (l) { var out = []; for (var i = 0; i < l.length; i++) out.push(l.item(i)); return out; };
+    TP.values = TP[Symbol.iterator] = function values() { return tokens(this)[Symbol.iterator](); };
+    TP.keys = function keys() { return tokens(this).keys(); };
+    TP.entries = function entries() { return tokens(this).entries(); };
+    TP.forEach = function forEach(cb, thisArg) { var l = this; tokens(l).forEach(function (v, i) { cb.call(thisArg, v, i, l); }); };
+    TP.supports = function supports() { throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens."); };
+    TP.toString = function toString() { return this.value; };
+  }
+
+  // ---- Fonts (CSS Font Loading 3) -----------------------------------------
+  // Garlic draws with its own fonts: a FontFace loads at once, and
+  // document.fonts is always loaded.
+  if (doc && !("fonts" in doc)) {
+    var FontFace = function FontFace(family, source, descriptors) {
+      if (!new.target) throw new TypeError("Failed to construct 'FontFace': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      descriptors = descriptors || {};
+      this.family = String(family);
+      ["style", "weight", "stretch", "unicodeRange", "featureSettings", "display"].forEach(function (k) {
+        this[k] = descriptors[k] !== undefined ? String(descriptors[k]) : { unicodeRange: "U+0-10FFFF", display: "auto" }[k] || "normal";
+      }, this);
+      this.status = "unloaded";
+      var face = this;
+      this.loaded = new Promise(function (res) { face._done = res; });
+    };
+    FontFace.prototype.load = function () { this.status = "loaded"; this._done(this); return this.loaded; };
+    iface(FontFace, "FontFace");
+    var faces = new Set();
+    var fonts = new g.EventTarget();
+    Object.setPrototypeOf(fonts, (function () { function FontFaceSet() { throw new TypeError("Illegal constructor"); } FontFaceSet.prototype = Object.create(g.EventTarget.prototype); iface(FontFaceSet, "FontFaceSet"); return FontFaceSet.prototype; })());
+    var fontsReady = Promise.resolve(fonts);
+    Object.defineProperties(fonts, {
+      status: { get: function () { return "loaded"; } },
+      ready: { get: function () { return fontsReady; } },
+      size: { get: function () { return faces.size; } },
+      onloading: { value: null, writable: true },
+      onloadingdone: { value: null, writable: true },
+      onloadingerror: { value: null, writable: true }
+    });
+    fonts.add = function (f) { faces.add(f); return fonts; };
+    fonts["delete"] = function (f) { return faces["delete"](f); };
+    fonts.clear = function () { faces.clear(); };
+    fonts.has = function (f) { return faces.has(f); };
+    fonts.forEach = function (cb, t) { faces.forEach(function (f) { cb.call(t, f, f, fonts); }); };
+    fonts.values = fonts.keys = fonts[Symbol.iterator] = function () { return faces.values(); };
+    fonts.entries = function () { return faces.entries(); };
+    fonts.check = function () { return true; };
+    fonts.load = function () { return Promise.resolve([]); };
+    Object.defineProperty(Object.getPrototypeOf(doc), "fonts", { get: function () { return fonts; }, enumerable: true, configurable: true });
+  }
+
+  // ---- Document, window and element odds and ends -------------------------
+  if (doc) {
+    var DP = Object.getPrototypeOf(Object.getPrototypeOf(doc)) || Object.getPrototypeOf(doc);
+    var docGet = function (name, fn) { if (!(name in doc)) Object.defineProperty(DP, name, { get: fn, enumerable: true, configurable: true }); };
+    docGet("contentType", function () { return "text/html"; });
+    // ParentNode on the document (DOM §4.2.6): its element children.
+    var docKids = function (d) {
+      var out = [], c = d.childNodes || [];
+      for (var i = 0; i < c.length; i++) if (c[i].nodeType === 1) out.push(c[i]);
+      return out;
+    };
+    docGet("children", function () { var k = docKids(this); k.item = function (i) { return k[i] || null; }; k.namedItem = function (n) { for (var i = 0; i < k.length; i++) if (k[i].id === n || k[i].getAttribute("name") === n) return k[i]; return null; }; return k; });
+    docGet("firstElementChild", function () { return docKids(this)[0] || null; });
+    docGet("lastElementChild", function () { var k = docKids(this); return k[k.length - 1] || null; });
+    docGet("childElementCount", function () { return docKids(this).length; });
+    var opened = new Date(), pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    var modified = pad(opened.getMonth() + 1) + "/" + pad(opened.getDate()) + "/" + opened.getFullYear() + " " + pad(opened.getHours()) + ":" + pad(opened.getMinutes()) + ":" + pad(opened.getSeconds());
+    docGet("lastModified", function () { return modified; });
+    if (!("dir" in doc)) Object.defineProperty(DP, "dir", {
+      get: function () { var r = this.documentElement; return r ? r.dir : ""; },
+      set: function (v) { var r = this.documentElement; if (r) r.dir = v; },
+      enumerable: true, configurable: true
+    });
+    var designMode = "off";
+    if (!("designMode" in doc)) Object.defineProperty(DP, "designMode", {
+      get: function () { return designMode; },
+      set: function (v) { v = String(v).toLowerCase(); if (v === "on" || v === "off") designMode = v; },
+      enumerable: true, configurable: true
+    });
+    ["execCommand", "queryCommandSupported", "queryCommandEnabled", "queryCommandState", "queryCommandIndeterminate"].forEach(function (n) {
+      if (!(n in doc)) DP[n] = function () { return false; };
+    });
+    if (!("queryCommandValue" in doc)) DP.queryCommandValue = function () { return ""; };
+    // The topmost element under a point: the last in tree order whose box
+    // holds it (Garlic's boxes do not record stacking).
+    var hits = function (x, y) {
+      var out = [doc.documentElement];
+      if (doc.body) out = out.concat([doc.body], hitsUnder(doc.body, x, y));
+      return out.reverse();
+    };
+    if (!("elementFromPoint" in doc)) {
+      DP.elementFromPoint = function (x, y) {
+        x = Number(x); y = Number(y);
+        if (!(x >= 0 && y >= 0 && x <= g.innerWidth && y <= g.innerHeight)) return null;
+        return hits(x, y)[0] || null;
+      };
+      DP.elementsFromPoint = function (x, y) {
+        x = Number(x); y = Number(y);
+        if (!(x >= 0 && y >= 0 && x <= g.innerWidth && y <= g.innerHeight)) return [];
+        return hits(x, y);
+      };
+    }
+    if (!("createAttribute" in doc)) DP.createAttribute = function (name) {
+      var a = Object.create(g.Attr ? g.Attr.prototype : Object.prototype);
+      name = String(name).toLowerCase();
+      a.name = a.localName = a.nodeName = name; a.value = a.nodeValue = ""; a.nodeType = 2;
+      a.namespaceURI = null; a.prefix = null; a.ownerElement = null; a.specified = true;
+      return a;
+    };
+  }
+  if (EP) {
+    if (!("setAttributeNode" in EP)) EP.setAttributeNode = function (a) { var old = this.getAttributeNode(a.name); this.setAttribute(a.name, a.value); return old; };
+    if (!("getAttributeNode" in EP)) EP.getAttributeNode = function (n) { return this.attributes.getNamedItem(n); };
+    // Web Animations (§4.4 Animation, §6.4 Animatable.animate): an effect
+    // runs on the page's clock and finishes after delay + duration x
+    // iterations; a `forwards`/`both` fill leaves the last keyframe on the
+    // element's style. Infinite animations never finish.
+    var Anim = function Animation(effect) {
+      this.effect = effect || null; this.timeline = doc ? doc.timeline || null : null;
+      this.playState = "idle"; this.currentTime = null; this.startTime = null; this.playbackRate = 1;
+      this.pending = false; this.id = ""; this.onfinish = null; this.oncancel = null; this.onremove = null;
+      this.replaceState = "active"; this._t = 0; this._l = {};
+      var a = this; this.finished = new Promise(function (r, j) { a._fr = r; a._fj = j; });
+      this.finished["catch"](function () {});
+      this.ready = Promise.resolve(this);
+    };
+    Object.defineProperty(Anim.prototype, Symbol.toStringTag, { value: "Animation", configurable: true });
+    Anim.prototype.addEventListener = function (t, f) { (this._l[t] = this._l[t] || []).push(f); };
+    Anim.prototype.removeEventListener = function (t, f) { var l = this._l[t] || []; var i = l.indexOf(f); if (i >= 0) l.splice(i, 1); };
+    Anim.prototype.dispatchEvent = function (ev) {
+      var h = this["on" + ev.type]; if (typeof h === "function") h.call(this, ev);
+      var l = (this._l[ev.type] || []).slice(); for (var i = 0; i < l.length; i++) l[i].call(this, ev);
+      return true;
+    };
+    Anim.prototype._end = function () {
+      var e = this.effect, k = e && e._frames, el = e && e.target;
+      if (el && k && (e._fill === "forwards" || e._fill === "both") && el.style) {
+        for (var p in k) if (p !== "offset" && p !== "easing" && p !== "composite") { try { el.style[p] = k[p]; } catch (x) {} }
+      }
+      this.playState = "finished"; this.currentTime = e ? e._total : 0;
+      var ev = { type: "finish", target: this, currentTime: this.currentTime, timelineTime: null };
+      this.dispatchEvent(ev); this._fr(this);
+    };
+    Anim.prototype.play = function () {
+      var a = this, e = this.effect, total = e ? e._total : 0;
+      if (this.playState === "running") return;
+      this.playState = "running"; this.currentTime = 0;
+      if (total === Infinity) return;
+      clearTimeout(this._t);
+      this._t = setTimeout(function () { if (a.playState === "running") a._end(); }, total / (Math.abs(this.playbackRate) || 1));
+    };
+    Anim.prototype.pause = function () { clearTimeout(this._t); this.playState = "paused"; };
+    Anim.prototype.finish = function () { clearTimeout(this._t); if (this.playState !== "finished") this._end(); };
+    Anim.prototype.cancel = function () {
+      clearTimeout(this._t);
+      if (this.playState === "idle") return;
+      this.playState = "idle"; this.currentTime = null;
+      var err = new (g.DOMException || Error)("The user aborted a request.", "AbortError");
+      var j = this._fj, a = this; this.finished = new Promise(function (r, jj) { a._fr = r; a._fj = jj; });
+      this.finished["catch"](function () {});
+      j(err);
+      this.dispatchEvent({ type: "cancel", target: this, currentTime: null, timelineTime: null });
+    };
+    Anim.prototype.reverse = function () { this.playbackRate = -this.playbackRate; this.play(); };
+    Anim.prototype.updatePlaybackRate = function (r) { this.playbackRate = r; };
+    Anim.prototype.persist = function () { this.replaceState = "persisted"; };
+    Anim.prototype.commitStyles = function () {
+      var e = this.effect, k = e && e._frames, el = e && e.target;
+      if (el && k && el.style) for (var p in k) if (p !== "offset" && p !== "easing" && p !== "composite") { try { el.style[p] = k[p]; } catch (x) {} }
+    };
+    var KE = function KeyframeEffect(target, frames, opts) {
+      this.target = target || null; this.pseudoElement = null; this.composite = "replace";
+      var o = typeof opts === "number" ? { duration: opts } : (opts || {});
+      var dur = typeof o.duration === "number" ? o.duration : 0, it = o.iterations === undefined ? 1 : o.iterations;
+      this._fill = o.fill || "auto";
+      this._total = (o.delay || 0) + (it === Infinity ? Infinity : dur * it) + (o.endDelay || 0);
+      this._timing = { delay: o.delay || 0, endDelay: o.endDelay || 0, fill: this._fill, iterationStart: 0, iterations: it, duration: dur, direction: o.direction || "normal", easing: o.easing || "linear" };
+      var last = {};
+      if (Array.isArray(frames)) { if (frames.length) { for (var i = 0; i < frames.length; i++) for (var q in frames[i]) last[q] = frames[i][q]; } }
+      else if (frames && typeof frames === "object") for (var p in frames) { var v = frames[p]; last[p] = Array.isArray(v) ? v[v.length - 1] : v; }
+      this._frames = last; this._raw = frames;
+    };
+    KE.prototype.getTiming = function () { return this._timing; };
+    KE.prototype.getComputedTiming = function () { var t = {}; for (var k in this._timing) t[k] = this._timing[k]; t.endTime = this._total; t.activeDuration = this._total; t.progress = null; t.currentIteration = null; return t; };
+    KE.prototype.updateTiming = function (t) { for (var k in t) this._timing[k] = t[k]; };
+    KE.prototype.getKeyframes = function () { return Array.isArray(this._raw) ? this._raw.slice() : [this._frames]; };
+    KE.prototype.setKeyframes = function (f) { KE.call(this, this.target, f, this._timing); };
+    // HTMLHyperlinkElementUtils (HTML §4.6.3): `a` and `area` take apart
+    // their `href` as `URL` does; a setter writes the changed URL back.
+    [g.HTMLAnchorElement, g.HTMLAreaElement].forEach(function (C) {
+      var P = C && C.prototype;
+      if (!P || "pathname" in P || !g.URL) return;
+      var parse = function (el) {
+        var h = el.getAttribute("href");
+        if (h === null) return null;
+        try { return new g.URL(h, doc.baseURI || g.location.href); } catch (x) { return null; }
+      };
+      ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"].forEach(function (n) {
+        Object.defineProperty(P, n, {
+          get: function () { var u = parse(this); return u ? u[n] : ""; },
+          set: function (v) {
+            var u = parse(this); if (!u) return;
+            var q = { protocol: u.protocol, host: u.host, pathname: u.pathname, search: u.search, hash: u.hash };
+            v = String(v);
+            if (n === "protocol") q.protocol = v.replace(/:.*$/, "") + ":";
+            else if (n === "host") q.host = v;
+            else if (n === "hostname") q.host = v + (u.port ? ":" + u.port : "");
+            else if (n === "port") q.host = u.hostname + (v ? ":" + v : "");
+            else if (n === "pathname") q.pathname = v.charAt(0) === "/" ? v : "/" + v;
+            else if (n === "search") q.search = v === "" ? "" : (v.charAt(0) === "?" ? v : "?" + v);
+            else if (n === "hash") q.hash = v === "" ? "" : (v.charAt(0) === "#" ? v : "#" + v);
+            else return;
+            this.setAttribute("href", q.protocol + "//" + q.host + q.pathname + q.search + q.hash);
+          },
+          enumerable: true, configurable: true
+        });
+      });
+      Object.defineProperty(P, "origin", { get: function () { var u = parse(this); return u ? u.origin : ""; }, enumerable: true, configurable: true });
+    });
+    if (!g.Animation) g.Animation = Anim;
+    if (!g.KeyframeEffect) g.KeyframeEffect = KE;
+    var running = [];
+    EP.animate = function (frames, opts) {
+      var a = new Anim(new KE(this, frames, opts));
+      if (opts && typeof opts === "object" && opts.id) a.id = String(opts.id);
+      running = running.filter(function (r) { return r.playState === "running" || r.playState === "paused"; });
+      running.push(a); a.play(); return a;
+    };
+    EP.getAnimations = function () {
+      var out = [];
+      for (var i = 0; i < running.length; i++) { var a = running[i]; if (a.effect && a.effect.target === this && (a.playState === "running" || a.playState === "paused")) out.push(a); }
+      return out;
+    };
+    if (doc && !doc.getAnimations) Object.getPrototypeOf(doc).getAnimations = function () { return running.filter(function (a) { return a.playState === "running" || a.playState === "paused"; }); };
+    if (!("checkVisibility" in EP)) EP.checkVisibility = function (o) {
+      for (var e = this; e && e.nodeType === 1; e = e.parentElement) {
+        var cs = g.getComputedStyle(e);
+        if (cs.display === "none") return false;
+        if (o && (o.visibilityProperty || o.checkVisibilityCSS) && e === this && cs.visibility === "hidden") return false;
+        if (o && (o.opacityProperty || o.checkOpacity) && cs.opacity === "0") return false;
+      }
+      return this.isConnected;
+    };
+    var HP = g.HTMLElement && g.HTMLElement.prototype;
+    if (HP && !("isContentEditable" in HP)) {
+      Object.defineProperty(HP, "contentEditable", {
+        get: function () { var v = this.getAttribute("contenteditable"); if (v === null) return "inherit"; v = v.toLowerCase(); return v === "" || v === "true" ? "true" : v === "false" ? "false" : v === "plaintext-only" ? v : "inherit"; },
+        set: function (v) { v = String(v).toLowerCase(); if (v === "inherit") this.removeAttribute("contenteditable"); else this.setAttribute("contenteditable", v); },
+        enumerable: true, configurable: true
+      });
+      Object.defineProperty(HP, "isContentEditable", {
+        get: function () {
+          if (doc.designMode === "on") return true;
+          for (var e = this; e && e.nodeType === 1; e = e.parentElement) { var c = e.contentEditable; if (c !== "inherit") return c !== "false"; }
+          return false;
+        },
+        enumerable: true, configurable: true
+      });
+      Object.defineProperty(HP, "draggable", {
+        get: function () { var v = this.getAttribute("draggable"); if (v === "true") return true; if (v === "false") return false; return this.tagName === "IMG" || (this.tagName === "A" && this.hasAttribute("href")); },
+        set: function (v) { this.setAttribute("draggable", v ? "true" : "false"); },
+        enumerable: true, configurable: true
+      });
+      Object.defineProperty(HP, "inert", {
+        get: function () { return this.hasAttribute("inert"); },
+        set: function (v) { if (v) this.setAttribute("inert", ""); else this.removeAttribute("inert"); },
+        enumerable: true, configurable: true
+      });
+    }
+    // ARIA reflection (ARIA 1.2 §10.1): nullable strings.
+    if (!("ariaLabel" in EP)) {
+      ["role", "ariaAtomic", "ariaAutoComplete", "ariaBusy", "ariaChecked", "ariaColCount", "ariaColIndex", "ariaColSpan", "ariaCurrent",
+       "ariaDescription", "ariaDisabled", "ariaExpanded", "ariaHasPopup", "ariaHidden", "ariaKeyShortcuts", "ariaLabel", "ariaLevel",
+       "ariaLive", "ariaModal", "ariaMultiLine", "ariaMultiSelectable", "ariaOrientation", "ariaPlaceholder", "ariaPosInSet", "ariaPressed",
+       "ariaReadOnly", "ariaRequired", "ariaRoleDescription", "ariaRowCount", "ariaRowIndex", "ariaRowSpan", "ariaSelected", "ariaSetSize",
+       "ariaSort", "ariaValueMax", "ariaValueMin", "ariaValueNow", "ariaValueText"].forEach(function (n) {
+        var attr = n === "role" ? "role" : "aria-" + n.slice(4).toLowerCase();
+        Object.defineProperty(EP, n, {
+          get: function () { return this.getAttribute(attr); },
+          set: function (v) { if (v === null) this.removeAttribute(attr); else this.setAttribute(attr, String(v)); },
+          enumerable: true, configurable: true
+        });
+      });
+    }
+  }
+  if (!("origin" in g) && g.location) {
+    Object.defineProperty(g, "origin", { get: function () { return g.location.origin; }, set: function (v) { Object.defineProperty(g, "origin", { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: true, configurable: true });
+  }
+  var winData = { name: "", status: "", closed: false, frameElement: null, length: 0 };
+  Object.keys(winData).forEach(function (k) { if (!(k in g)) g[k] = winData[k]; });
+  ["print", "stop"].forEach(function (k) { if (!(k in g)) g[k] = function () {}; });
+
+  // ---- XMLSerializer (DOM Parsing §3.2) -----------------------------------
+  if (!g.XMLSerializer) {
+    var esc = function (s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); };
+    var XMLSerializer = function XMLSerializer() {};
+    XMLSerializer.prototype.serializeToString = function (n) {
+      if (!n || typeof n.nodeType !== "number") throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+      switch (n.nodeType) {
+        case 1:
+          var html = n.outerHTML;
+          return n.hasAttribute("xmlns") || !n.namespaceURI ? html : html.replace(/^<([^\s>\/]+)/, function (m) { return m + ' xmlns="' + n.namespaceURI + '"'; });
+        case 3: return esc(n.data);
+        case 8: return "<!--" + n.data + "-->";
+        case 9: return (n.doctype ? "<!DOCTYPE " + n.doctype.name + ">" : "") + (n.documentElement ? n.documentElement.outerHTML : "");
+        case 10: return "<!DOCTYPE " + n.name + ">";
+        default: var out = ""; for (var c = n.firstChild; c; c = c.nextSibling) out += this.serializeToString(c); return out;
+      }
+    };
+    iface(XMLSerializer, "XMLSerializer");
+  }
+
+  // ---- visualViewport (CSSOM View §8) and scheduler (Prioritized Task Scheduling) --
+  if (!("visualViewport" in g) && g.EventTarget) {
+    var VisualViewport = function VisualViewport() { throw new TypeError("Illegal constructor"); };
+    VisualViewport.prototype = Object.create(g.EventTarget.prototype);
+    iface(VisualViewport, "VisualViewport");
+    var vv = new g.EventTarget();
+    Object.setPrototypeOf(vv, VisualViewport.prototype);
+    var vvGet = { width: function () { return g.innerWidth; }, height: function () { return g.innerHeight; }, scale: function () { return 1; },
+      offsetLeft: function () { return 0; }, offsetTop: function () { return 0; }, pageLeft: function () { return g.scrollX; }, pageTop: function () { return g.scrollY; } };
+    Object.keys(vvGet).forEach(function (k) { Object.defineProperty(VisualViewport.prototype, k, { get: vvGet[k], enumerable: true, configurable: true }); });
+    vv.onresize = vv.onscroll = vv.onscrollend = null;
+    g.visualViewport = vv;
+  }
+  if (!("scheduler" in g)) {
+    var Scheduler = function Scheduler() { throw new TypeError("Illegal constructor"); };
+    iface(Scheduler, "Scheduler");
+    var sch = Object.create(Scheduler.prototype);
+    sch.postTask = function postTask(cb, opts) {
+      opts = opts || {};
+      var signal = opts.signal;
+      return new Promise(function (res, rej) {
+        if (signal && signal.aborted) { rej(signal.reason); return; }
+        var id = g.setTimeout(function () { try { res(cb()); } catch (e) { rej(e); } }, Number(opts.delay) || 0);
+        if (signal && signal.addEventListener) signal.addEventListener("abort", function () { g.clearTimeout(id); rej(signal.reason); });
+      });
+    };
+    sch["yield"] = function () { return new Promise(function (res) { g.setTimeout(res, 0); }); };
+    g.scheduler = sch;
+  }
+  if (typeof g.matchMedia === "function" && !g.MediaQueryList) {
+    var mqlProto = Object.getPrototypeOf(g.matchMedia("all"));
+    if (mqlProto && mqlProto !== Object.prototype) {
+      var MediaQueryList = function MediaQueryList() { throw new TypeError("Illegal constructor"); };
+      MediaQueryList.prototype = mqlProto;
+      iface(MediaQueryList, "MediaQueryList");
+    }
+  }
+
+  // ---- Feature tests (HTML, Intersection Observer, WebSockets) ------------
+  // Loaders pick a page's modern bundle by probing these; each is what
+  // Garlic does, not a stub that claims more.
+  var reflectBool = function (P, prop, attr) {
+    if (P && !(prop in P)) Object.defineProperty(P, prop, {
+      get: function () { return this.hasAttribute(attr); },
+      set: function (v) { if (v) this.setAttribute(attr, ""); else this.removeAttribute(attr); },
+      enumerable: true, configurable: true
+    });
+  };
+  var reflectEnum = function (P, prop, values, missing) {
+    if (P && !(prop in P)) Object.defineProperty(P, prop, {
+      get: function () { var v = String(this.getAttribute(prop) || "").toLowerCase(); return values.indexOf(v) >= 0 ? v : missing; },
+      set: function (v) { this.setAttribute(prop, String(v)); },
+      enumerable: true, configurable: true
+    });
+  };
+  if (g.HTMLScriptElement) {
+    // HTML §4.12.1: Garlic runs modules and import maps and skips
+    // `nomodule` scripts.
+    reflectBool(g.HTMLScriptElement.prototype, "noModule", "nomodule");
+    if (!g.HTMLScriptElement.supports) {
+      Object.defineProperty(g.HTMLScriptElement, "supports", { value: function supports(type) {
+        if (arguments.length === 0) throw new TypeError("Failed to execute 'supports' on 'HTMLScriptElement': 1 argument required, but only 0 present.");
+        type = String(type);
+        return type === "classic" || type === "module" || type === "importmap";
+      }, writable: true, configurable: true });
+    }
+  }
+  // HTML §2.5.7 lazy loading: Garlic fetches every picture, as for "eager".
+  if (g.HTMLImageElement) reflectEnum(g.HTMLImageElement.prototype, "loading", ["lazy", "eager"], "eager");
+  // HTML §4.8.4.4 `complete`: a picture from the markup counts as available
+  // (Garlic fetches it to draw, outside the scripts); one a script points
+  // elsewhere is not until it settles (`Vm.img_settle_later` and
+  // `Vm.img_settle` give it its own value). BBC News hides its grey
+  // placeholders when the hydrated picture is complete.
+  if (g.HTMLImageElement && !Object.getOwnPropertyDescriptor(g.HTMLImageElement.prototype, "complete"))
+    Object.defineProperty(g.HTMLImageElement.prototype, "complete", { get: function () { return true; }, enumerable: true, configurable: true });
+  if (g.HTMLIFrameElement) reflectEnum(g.HTMLIFrameElement.prototype, "loading", ["lazy", "eager"], "eager");
+  // Intersection Observer §2.3: the entries given to the callback.
+  if (g.IntersectionObserver && !g.IntersectionObserverEntry) {
+    var IntersectionObserverEntry = function IntersectionObserverEntry(init) {
+      if (!new.target) throw new TypeError("Failed to construct 'IntersectionObserverEntry': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      init = init || {};
+      for (var k in init) this[k] = init[k];
+    };
+    ["time", "rootBounds", "boundingClientRect", "intersectionRect", "isIntersecting", "intersectionRatio", "target"].forEach(function (k) {
+      Object.defineProperty(IntersectionObserverEntry.prototype, k, { value: undefined, writable: true, enumerable: true, configurable: true });
+    });
+    iface(IntersectionObserverEntry, "IntersectionObserverEntry");
+  }
+  // WebSockets §10: the event of a closed socket.
+  if (g.Event && !g.CloseEvent) {
+    var CloseEvent = function CloseEvent(type, init) {
+      if (!new.target) throw new TypeError("Failed to construct 'CloseEvent': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      if (arguments.length === 0) throw new TypeError("Failed to construct 'CloseEvent': 1 argument required, but only 0 present.");
+      init = init || {};
+      var e = new Event(type, init);
+      Object.setPrototypeOf(e, new.target.prototype);
+      Object.defineProperty(e, "wasClean", { value: !!init.wasClean, enumerable: true });
+      Object.defineProperty(e, "code", { value: (Number(init.code) || 0) & 65535, enumerable: true });
+      Object.defineProperty(e, "reason", { value: init.reason === undefined ? "" : String(init.reason), enumerable: true });
+      return e;
+    };
+    iface(CloseEvent, "CloseEvent", g.Event);
+    Object.setPrototypeOf(CloseEvent, g.Event);
+  }
+  // HTML §4.10.20 constraint validation: ValidityState for the form
+  // controls. Garlic checks `required`, `pattern`, `minlength`/`maxlength`
+  // and a custom message; type and range checks always pass.
+  if (!g.ValidityState) {
+    var ValidityState = function ValidityState() { throw new TypeError("Illegal constructor"); };
+    var FLAGS = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
+    FLAGS.concat(["valid"]).forEach(function (k) {
+      Object.defineProperty(ValidityState.prototype, k, { get: function () { return this[GVK][k]; }, enumerable: true, configurable: true });
+    });
+    var GVK = Symbol("validity");
+    iface(ValidityState, "ValidityState");
+    var CUSTOM = Symbol("customValidity");
+    var barred = function (el) {
+      var t = String(el.getAttribute("type") || "").toLowerCase(), tag = el.localName;
+      if (el.hasAttribute("disabled") || (tag === "input" && el.hasAttribute("readonly"))) return true;
+      if (tag === "input" && (t === "hidden" || t === "reset" || t === "button")) return true;
+      if (tag === "button" && (t === "reset" || t === "button")) return true;
+      return tag === "fieldset" || tag === "output" || tag === "object";
+    };
+    var compute = function (el) {
+      var f = {}, tag = el.localName, t = String(el.getAttribute("type") || "").toLowerCase();
+      FLAGS.forEach(function (k) { f[k] = false; });
+      var custom = el[CUSTOM] || "";
+      f.customError = custom !== "";
+      if (!barred(el) && tag !== "button") {
+        var v = tag === "select" || tag === "textarea" || tag === "input" ? String(el.value === undefined ? "" : el.value) : "";
+        if (el.hasAttribute("required")) {
+          if (t === "checkbox" || t === "radio") f.valueMissing = !el.checked;
+          else f.valueMissing = v === "";
+        }
+        if (v !== "" && tag === "input" && el.hasAttribute("pattern")) {
+          try { f.patternMismatch = !new RegExp("^(?:" + el.getAttribute("pattern") + ")$", "u").test(v); } catch (e) {}
+        }
+      }
+      f.valid = !FLAGS.some(function (k) { return f[k]; });
+      return f;
+    };
+    var message = function (el, f) {
+      if (f.customError) return el[CUSTOM];
+      if (f.valueMissing) return el.localName === "select" ? "Please select an item in the list." : (/^(checkbox)$/i.test(el.getAttribute("type") || "") ? "Please check this box if you want to proceed." : "Please fill out this field.");
+      if (f.patternMismatch) return "Please match the requested format.";
+      return "";
+    };
+    ["HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLButtonElement", "HTMLFieldSetElement", "HTMLOutputElement", "HTMLObjectElement"].forEach(function (name) {
+      var C = g[name]; if (!C) return;
+      var P = C.prototype;
+      if (!("validity" in P)) Object.defineProperty(P, "validity", { get: function () {
+        var s = Object.create(ValidityState.prototype); s[GVK] = compute(this); return s;
+      }, enumerable: true, configurable: true });
+      if (!("willValidate" in P)) Object.defineProperty(P, "willValidate", { get: function () { return !barred(this); }, enumerable: true, configurable: true });
+      if (!("validationMessage" in P)) Object.defineProperty(P, "validationMessage", { get: function () { return barred(this) ? "" : message(this, compute(this)); }, enumerable: true, configurable: true });
+      P.setCustomValidity = function setCustomValidity(m) { this[CUSTOM] = String(m); };
+      P.checkValidity = function checkValidity() {
+        if (barred(this) || compute(this).valid) return true;
+        this.dispatchEvent(new Event("invalid", { cancelable: true }));
+        return false;
+      };
+      P.reportValidity = function reportValidity() { return this.checkValidity(); };
+    });
+  }
+
+  // ---- requestIdleCallback's deadline (Cooperative Scheduling §4) ---------
+  // The virtual clock stands still inside a script, so each check of the
+  // time left spends a tenth of a millisecond of the 50 ms idle period:
+  // loops that run "while time remains" end.
+  if (typeof g.requestIdleCallback === "function" && !g.cancelIdleCallback) {
+    var ric = g.requestIdleCallback;
+    function IdleDeadline() { throw new TypeError("Illegal constructor"); }
+    iface(IdleDeadline, "IdleDeadline");
+    g.requestIdleCallback = function requestIdleCallback(cb, opts) {
+      if (typeof cb !== "function") throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': The callback provided as parameter 1 is not a function.");
+      return ric.call(g, function () {
+        var left = 50, dl = Object.create(IdleDeadline.prototype);
+        Object.defineProperty(dl, "didTimeout", { value: false, enumerable: true });
+        dl.timeRemaining = function timeRemaining() { left = Math.max(0, left - 0.1); return left; };
+        cb(dl);
+      }, opts);
+    };
+    g.cancelIdleCallback = function cancelIdleCallback(id) { g.clearTimeout(id); };
+  }
 })(this);
 """
 
 ## Defines the platform APIs of PLATFORM_PRELUDE on the window.
 pub fn Vm.platform_setup(mut self)
-    run_script_text(PLATFORM_PRELUDE)
+    run_prelude("platform")

@@ -13,8 +13,11 @@ fn byte_at(buf ref JsObject, i int) int
     (num_of(buf.elems[i]) else 0.0).to_int()
 
 fn prop_int(o ref JsObject, key str) int
-    p := o.props.get(key) else return 0
-    (num_of(p.value) else 0.0).to_int()
+    # By position: no `Prop` is made to read one number.
+    i := o.props.find(key)
+    if i < 0
+        return 0
+    (num_of(o.props.value_at(i)) else 0.0).to_int()
 
 pub fn view_off(o ref JsObject) int
     prop_int(o, VIEW_OFF)
@@ -51,6 +54,46 @@ pub fn view_own(o ref JsObject, key str) Prop?
     e := elem_of(o.class)
     data(read_at(buf, view_off(o) + i * e.size, e, true))
 
+## `a[i]` on a typed array `o` for an index `i` (§10.4.5.15
+## TypedArrayGetElement): the element, or undefined past its end, with no
+## key made and parsed back. A byte comes from the number cache.
+pub fn Vm.view_index_get(self, o ref JsObject, i int) Value
+    if i >= view_len(o)
+        return Undef
+    buf := obj_of(o.prim) else return Undef
+    c := o.class
+    if c == "Uint8Array" or c == "Uint8ClampedArray"
+        return self.int_num(byte_at(buf, view_off(o) + i))
+    if c == "Int8Array"
+        b := byte_at(buf, view_off(o) + i)
+        return self.int_num(if b >= 128 then b - 256 else b)
+    e := elem_of(c)
+    read_at(buf, view_off(o) + i * e.size, e, true)
+
+## `a[i] = v` on a typed array `o` for an index `i` (§10.4.5.16
+## TypedArraySetElement): out of range writes nothing. A byte-sized element
+## (but clamped) is stored from the number cache.
+pub fn Vm.view_index_set(mut self, o ref JsObject, i int, v Value) ! Thrown
+    c := o.class
+    if c == "Uint8Array" or c == "Int8Array"
+        x := to_number(v)?
+        if i < view_len(o)
+            buf := obj_of(o.prim) else return
+            buf.elems[view_off(o) + i] = self.int_num(to_uint32(x).bit_and(255))
+        return
+    self.view_store(o, i, v)?
+
+## A typed array, the object `v` when it is one.
+pub fn typed_of(v Value) ref JsObject?
+    match v
+        Obj(o) => if is_view(o) and o.class != "DataView" then o else none
+        Undef | Null | Bool | Num | Str | Big | Sym => none
+
+## The index a number key names, none for any other key.
+pub fn num_index(kv Value) int?
+    n := num_of(kv) else return none
+    as_index(n)
+
 ## The index keys of a typed array, for `own_keys`; none for any other object.
 pub fn view_keys(o ref JsObject) List[str]
     mut out := List[str]()
@@ -62,9 +105,15 @@ pub fn view_keys(o ref JsObject) List[str]
 pub fn view_values(o ref JsObject) List[Value]
     mut out := List[Value]()
     buf := obj_of(o.prim) else return out
-    e := elem_of(o.class)
     base := view_off(o)
-    for i in 0..view_len(o)
+    n := view_len(o)
+    # A Uint8Array's stored bytes are its values: no byte list per element.
+    if o.class == "Uint8Array" or o.class == "Uint8ClampedArray"
+        for i in 0..n
+            out.push(buf.elems[base + i])
+        return out
+    e := elem_of(o.class)
+    for i in 0..n
         out.push(read_at(buf, base + i * e.size, e, true))
     out
 
@@ -81,15 +130,44 @@ pub fn Vm.view_set(mut self, o ref JsObject, key str, v Value) ! Thrown
         return
     x := to_number(v)?
     i := index_of_key(key) else return
-    if i >= view_len(o)
+    self.view_put(o, i, x)
+
+## Writes number `x` as element `i` of typed array `o` (not a BigInt
+## one); out-of-range indexes are ignored. A one-byte element is stored
+## without building its byte list.
+fn Vm.view_put(mut self, o ref JsObject, i int, x float)
+    if i < 0 or i >= view_len(o)
         return
+    c := o.class
+    if c == "Uint8Array" or c == "Int8Array" or c == "Uint8ClampedArray"
+        # No `Elem` made, and the byte from the number cache.
+        buf := obj_of(o.prim) else return
+        buf.elems[view_off(o) + i] = self.int_num(if c == "Uint8ClampedArray" then clamp_byte(x) else low_byte(x))
+        return
+    e := elem_of(c)
     buf := obj_of(o.prim) else return
-    write_at(buf, view_off(o) + i * e.size, e, x, true)
+    at := view_off(o) + i * e.size
+    write_at(buf, at, e, x, true)
+
+## ToUint8 of `x` (§7.1.11): its integer part modulo 256, 0 when not finite.
+fn low_byte(x float) int
+    if not is_finite(x)
+        return 0
+    t := trunc(x)
+    (t - (t / 256.0).floor() * 256.0).to_int().bit_and(255)
+
+## Element `i` of typed array `o` set to `v` (§10.4.5.16
+## TypedArraySetElement), by number rather than by key.
+fn Vm.view_store(mut self, o ref JsObject, i int, v Value) ! Thrown
+    if o.class.starts_with("Big")
+        self.view_set(o, "{i}", v)?
+        return
+    self.view_put(o, i, to_number(v)?)
 
 fn Vm.store_values(mut self, o ref JsObject, items List[Value]) ! Thrown
     n := items.len().min(view_len(o))
     for i in 0..n
-        self.view_set(o, "{i}", items[i])?
+        self.view_store(o, i, items[i])?
 
 fn Vm.to_index(mut self, v Value) int ! Thrown
     if v == Undef
@@ -111,15 +189,17 @@ fn Vm.new_buffer(mut self, n int, proto Value) ref JsObject ! Thrown
     if n > MAX_BYTES
         return range_error("Array buffer allocation failed")
     b := object("ArrayBuffer", proto)
+    # One cached zero for every byte: no number made per byte.
+    zero := self.int_num(0)
     for _ in 0..n
-        b.elems.push(Value.Num(0.0))
+        b.elems.push(zero)
     b
 
 fn Vm.make_view(mut self, class str, buf ref JsObject, off int, len int, proto Value) ref JsObject
     o := object(class, proto)
     o.prim = Value.Obj(buf)
-    o.props[VIEW_OFF] = hidden(Value.Num(off.to_float()))
-    o.props[VIEW_LEN] = hidden(Value.Num(len.to_float()))
+    o.props.set(VIEW_OFF, hidden(Value.Num(off.to_float())))
+    o.props.set(VIEW_LEN, hidden(Value.Num(len.to_float())))
     o
 
 ## A new Uint8Array holding `bs`.
@@ -333,12 +413,12 @@ pub fn Vm.bin_native(
 fn Vm.buffer_native(mut self, t str, this_val Value, args List[Value]) Value ! Thrown
     if t == "isView"
         if o := obj_of(arg_at(args, 0))
-            return Value.Bool(is_view(o) or o.class == "DataView")
-        return Value.Bool(false)
+            return self.vbool(is_view(o) or o.class == "DataView")
+        return self.vbool(false)
     o := self.this_kind(this_val, "ArrayBuffer")?
     match t
         "get.byteLength" | "get.maxByteLength" => Value.Num(o.elems.len().to_float())
-        "get.resizable" => Value.Bool(false)
+        "get.resizable" => self.vbool(false)
         "prototype.slice" =>
             len := o.elems.len()
             start := relative(arg_at(args, 0), len, 0)?
@@ -387,7 +467,7 @@ fn Vm.typed_method(mut self, t str, this_val Value, args List[Value]) Value ! Th
             ) else return type_error("Invalid typed array result")
             self.view_from_values(o.class, o.proto, arr.elems)
         "fill" | "reverse" | "copyWithin" =>
-            tmp := obj_of(array(view_values(o))) else return Undef
+            tmp := obj_of(array(move view_values(o))) else return Undef
             mut args2 := List[Value]()
             if t == "fill"
                 if big_kind(elem_of(o.class))
@@ -407,7 +487,7 @@ fn Vm.typed_method(mut self, t str, this_val Value, args List[Value]) Value ! Th
             if a0 == Undef
                 self.store_values(o, sorted_default(o))?
                 return this_val
-            tmp := obj_of(array(view_values(o))) else return Undef
+            tmp := obj_of(array(move view_values(o))) else return Undef
             array_method("sort", Value.Obj(tmp), args)?
             self.store_values(o, tmp.elems)?
             this_val
@@ -417,7 +497,7 @@ fn Vm.typed_method(mut self, t str, this_val Value, args List[Value]) Value ! Th
             if off + items.len() > view_len(o)
                 return range_error("offset is out of bounds")
             for i in 0..items.len()
-                self.view_set(o, "{off + i}", items[i])?
+                self.view_store(o, off + i, items[i])?
             Undef
         "subarray" =>
             len := view_len(o)
@@ -475,7 +555,7 @@ fn Vm.bin_ctor(mut self, name str, length int) ref JsObject
     proto := object("Object", proto_of("Object"))
     protos[name] = Value.Obj(proto)
     c := obj_of(native_fn("bin.new.{name}", name, length)) else return proto
-    c.props["prototype"] = Prop(
+    c.props.set("prototype", Prop(
         value: Value.Obj(proto),
         get: Undef,
         set: Undef,
@@ -483,14 +563,14 @@ fn Vm.bin_ctor(mut self, name str, length int) ref JsObject
         enumerable: false,
         writable: false,
         configurable: false,
-    )
-    proto.props["constructor"] = hidden(Value.Obj(c))
+    ))
+    proto.props.set("constructor", hidden(Value.Obj(c)))
     ctors[name] = Value.Obj(c)
-    global_obj.props[name] = hidden(Value.Obj(c))
+    global_obj.props.set(name, hidden(Value.Obj(c)))
     c
 
 fn Vm.bin_tag(mut self, p ref JsObject, name str)
-    p.props[well_known("toStringTag")] = Prop(
+    p.props.set(well_known("toStringTag"), Prop(
         value: Value.Str(name),
         get: Undef,
         set: Undef,
@@ -498,7 +578,7 @@ fn Vm.bin_tag(mut self, p ref JsObject, name str)
         enumerable: false,
         writable: false,
         configurable: true,
-    )
+    ))
 
 pub fn Vm.bin_setup(mut self)
     ab := self.bin_ctor("ArrayBuffer", 1)
@@ -522,7 +602,7 @@ pub fn Vm.bin_setup(mut self)
     for name in ["buffer", "byteLength", "byteOffset", "length"]
         getter(ta_proto, name, "bin.TypedArray.get.{name}")
     getter(ta_proto, well_known("toStringTag"), "bin.TypedArray.get.tag")
-    ta_proto.props[ITERATOR] = hidden(native_fn("bin.TypedArray.prototype.values", "values", 0))
+    ta_proto.props.set(ITERATOR, hidden(native_fn("bin.TypedArray.prototype.values", "values", 0)))
     for name in typed_names()
         c := self.bin_ctor(name, 3)
         p := obj_of(proto_of(name)) else continue

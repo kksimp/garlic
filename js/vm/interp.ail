@@ -2,6 +2,7 @@
 ## expressions (§13), functions (§10.2, §15.2) and classes (§15.7).
 use syntax
 use std.bigint
+use std.time
 
 pub struct Vm
     pub global_obj ref JsObject
@@ -17,12 +18,81 @@ pub struct Vm
     pub trace bool
     ## The script or module running, and its latest statement (when `trace`).
     pub cur_url str
-    pub cur_pos syntax.Pos
+    pub cur_stmt syntax.Stmt
+    ## The strings object of each tagged template site, by script and
+    ## place: a site gives the same object every time (§13.2.8.4
+    ## GetTemplateObject), which lit's template cache is keyed on.
+    pub template_objects Map[str, Value] = {}
     pub step_count int
+    ## Nanoseconds spent parsing page scripts and lazy function bodies
+    ## (`parse_page`, `ready`) and compiling bytecode (`bc_code`,
+    ## `run_program`, generator bodies): Garlic's `script.parse` and
+    ## `script.compile` (`--timings`).
+    pub parse_ns int = 0
+    pub compile_ns int = 0
+    ## The elements by tag under a node (`descendants_by_tag`), kept while
+    ## the tree does not change.
+    pub tag_lists ref TagLists
+    ## Functions `bc_code` has made ready: one in `TIME_EVERY` is timed and
+    ## counts for that many (a clock read costs as much as a small compile).
+    pub fns_readied int = 0
+    ## Samples of the running script and function by "URL NAME", one per
+    ## `DEADLINE_STEPS` statements while `prof_on` (Garlic's `--js-prof`).
+    pub prof Map[str, int]
+    pub prof_on bool
+    ## The id of the built-in `String.prototype.charCodeAt`, which compiled
+    ## calls run in place (`fast_native`): string hashing loops call it per
+    ## character.
+    pub cca_id int
+    ## The ids of `Array.isArray`, `String.prototype.toString` and `valueOf`,
+    ## and `Object.prototype.hasOwnProperty`, which compiled calls also run in
+    ## place (`fast_native`), with no argument list.
+    pub isarray_id int = -1
+    pub strtos_id int = -1
+    pub strval_id int = -1
+    pub hasown_id int = -1
+    ## The id of the built-in `Function.prototype.call`: a compiled call of
+    ## it on compiled code pushes the callee's frame in the same loop.
+    pub fcall_id int
+    ## The same for `Function.prototype.apply` with an array's arguments.
+    pub fapply_id int
     ## 0 for no limit.
     pub step_limit int
+    ## Wall-clock time (`time.now_ms()`) past which a statement stops the
+    ## page's scripts as the step limit does, checked every `DEADLINE_STEPS`
+    ## steps; 0 for none. `timed_out` says it fired.
+    pub deadline int
+    pub timed_out bool
     pub next_id int
+    ## The shape scripts' objects start from (props.ail).
+    pub root_shape ref Shape
+    ## The shape of a function's own `length` and `name` (`fn_props`).
+    pub fn_shape ref Shape?
+    ## A class constructor's and its prototype's (`class_props`).
+    pub class_shape ref Shape?
+    pub class_proto_shape ref Shape?
+    ## The shape of every RegExp object (`make_regexp`), once one is made.
+    pub rx_shape ref Shape?
     pub call_depth int
+    ## The script calls in progress when `trace` is on, outermost first, for
+    ## the stack an error records (`stack_text`).
+    pub calls List[str]
+    ## Why the tree walker runs what it runs now, for GARLIC_TREE_COUNT: a
+    ## refused function's reason, or a fallback node's kind ("" outside).
+    pub tree_why str
+    ## Beside each of `calls` (a function's own name): the function object
+    ## (the global object for none), whose given `name` a frame shows when
+    ## it has no name of its own (`frame_name`, only when a stack is made),
+    ## and the caller's script and statement.
+    pub call_fns List[ref JsObject]
+    pub call_urls List[str]
+    pub call_stmts List[syntax.Stmt]
+    ## Past this many script calls in progress, a call throws RangeError
+    ## "Maximum call stack size exceeded", which scripts can catch.
+    pub max_depth int
+    ## Closures and classes made so far: a loop whose turn made none can
+    ## keep its turn's scope (`for_loop`, `for_in`).
+    pub closures_made int
     ## Set when `?.` meets null or undefined, until its chain ends (§13.3.9).
     pub chain_shorted bool
     pub rand_state int
@@ -30,6 +100,9 @@ pub struct Vm
     pub busy Set[int]
     ## What Date.now() reads, in milliseconds since 1970: fixed, so runs repeat.
     pub clock_ms float
+    ## `step_count` when `clock_ms` was last set: the clock moves on with the
+    ## statements run since (`Vm.now_ms`).
+    pub clock_steps int
     ## The local time zone of `Date` and `Intl`: "UTC" or an IANA name (date.ail).
     pub zone str
     ## The page (dom.ail): its nodes by id, the log of changes scripts made,
@@ -38,6 +111,18 @@ pub struct Vm
     ## Border boxes of elements from the browser's last layout, by node:
     ## x, y, width, height in page pixels (dom.ail, `measure`).
     pub rects Map[int, List[float]]
+    ## Whether the browser lays the page out while it loads and says so
+    ## with `measure` (`--pixels-dump`): IntersectionObserver then answers
+    ## from those boxes only (weak.ail).
+    pub layout_driven bool
+    ## IntersectionObserver reports the last `measure` queued.
+    pub io_queued int
+    ## Whether a script read the layout (a box, `offsetWidth`,
+    ## `elementFromPoint`) since the last `measure`: the browser then lays
+    ## the page out for it (`wants_layout`).
+    pub geometry_read bool
+    ## Whether an observer took a target since the last `measure`.
+    pub observed_new bool
     ## How far the page is scrolled, for viewport-relative rectangles.
     pub scroll_y float
     ## The browser window's page area in CSS pixels, set by `viewport`
@@ -48,10 +133,43 @@ pub struct Vm
     pub view_dpr float
     pub page_h float
     pub view_set bool
+    ## Whether the system colour scheme is dark, for `matchMedia` (dom.ail,
+    ## `Vm.scheme`); light until the browser says.
+    pub dark bool
+    ## Whether a media query list matches a `w` x `h` CSS pixel window,
+    ## dark when the bool is true, for `matchMedia` (dom.ail). The browser
+    ## sets its CSS evaluator (jsdom `begin`); `no_media` until it does.
+    pub media fn(str, int, int, bool) bool
+    ## The page's style sheets as the browser resolves them, for
+    ## `getComputedStyle` (dom.ail): an element's computed values by node and
+    ## tag (`no_computed` until the browser sets it; jsdom `Session.styles`),
+    ## given the tree changes since it was last asked, so an element a script
+    ## just made, or a sheet it just added, is known.
+    pub computed fn(int, str, List[Mutation]) Map[str, str]
+    ## How much of `mutations` `computed` has been given.
+    pub computed_seen int
+    ## `display_of`'s answers from `computed` by node, valid while
+    ## `display_gen` is `dom_gen` and `display_muts` the log's length.
+    pub displays Map[int, str]
+    pub display_gen int
+    pub display_muts int
+    ## Bumped by every change `dom_log` sees, recorded or not, and by every
+    ## layout (`measure`): with `dom_gen`, when answers about boxes go stale.
+    pub change_gen int
+    ## `unmeasured_width`'s answers by node, valid while `widths_key` is
+    ## `dom_gen + change_gen` (both only grow).
+    pub widths Map[int, float]
+    pub widths_key int
+    ## Custom property `--name` of an element in the browser's styles by
+    ## node, "" when none (`getPropertyValue` on a computed style; not in
+    ## `computed`, which would copy hundreds per question on some pages).
+    pub custom_style fn(int, str) str
     pub mutations List[Mutation]
     pub recording bool
     pub node_objs Map[int, Value]
     pub style_objs Map[int, Value]
+    ## `document.all` (collections.ail), made on first use.
+    pub all_coll Value
     ## Form fields' current values ("on"/"off" for checkboxes).
     pub field_values Map[int, str]
     pub listeners List[Listener]
@@ -61,8 +179,24 @@ pub struct Vm
     ## While set, inserted nodes gather in `mo_held` for one record.
     pub mo_hold bool
     pub mo_held List[int]
+    ## Whether `MO_MARK` waits in `microtasks`, so a record does not search
+    ## the queue for it.
+    pub mo_marked bool
+    ## Slot changes (shadow.ail, `slot_note`): the shadow roots whose slots'
+    ## assigned nodes may have changed since the last check, whether a check
+    ## is queued, and each slot's assigned nodes as last signalled.
+    pub slot_roots List[int]
+    pub slot_marked bool
+    pub slot_seen Map[int, List[int]]
     ## Template element id -> its content fragment.
     pub template_frags Map[int, int]
+    ## Shadow host -> its shadow root, root -> host, root -> "open" or
+    ## "closed" (shadow.ail).
+    pub shadow_roots Map[int, int]
+    pub shadow_hosts Map[int, int]
+    pub shadow_modes Map[int, str]
+    ## The browser's HTML parser (markup.ail), when it gave one.
+    pub html_parser List[any HtmlParser]
     pub timers List[Timer]
     pub timer_seq int
     pub timer_level int
@@ -71,13 +205,45 @@ pub struct Vm
     ## Set while an `error` event runs, so a failing handler can't recurse.
     pub in_error bool
     pub microtasks List[Value]
+    ## The next microtask to run: the queue is consumed from here and
+    ## compacted when a run ends, so a job is not a shift of the whole list.
+    pub micro_head int
+    ## Bumped by every tree change and `id` attribute change.
+    pub dom_gen int
+    ## Bumped when the whole tree is replaced, for the `getElementById`
+    ## index: `id_index` (the first element in tree order with each id)
+    ## and `id_count` (how many in the tree have it), valid while `id_gen`
+    ## matches. Tree and `id` changes keep a valid index up to date
+    ## (`Vm.ids_enter`, `Vm.ids_leave`) instead of rebuilding it.
+    pub tree_gen int
+    ## `rect_of`'s text sizes by node, valid while `sizes_gen` matches
+    ## `dom_gen` (a text node's new data bumps `dom_gen` too).
+    pub text_sizes Map[int, List[int]]
+    pub sizes_gen int
+    pub id_index Map[str, int]
+    pub id_count Map[str, int]
+    pub id_gen int
+    ## Parsed selectors by their text, for querySelector and friends.
+    pub sel_cache Map[str, List[List[Compound]]]
     pub started_scripts Set[int]
+    ## The classic script element running now, for `document.currentScript`;
+    ## -1 in modules, callbacks and between scripts.
+    pub cur_script int
     ## Custom elements (customelements.ail): the nodes whose upgrade is
     ## constructing them now, innermost last, and the nodes upgraded so far.
     pub ce_upgrading List[int]
     pub ce_upgraded Set[int]
     ## Requests for the browser: navigations, script fetches, dialogs.
     pub host_requests List[HostRequest]
+    ## Where a module the page imports is told to the browser the moment
+    ## it is asked for (`ask_early`), tagged `early_tag`: its fetch starts
+    ## while the script that imported it runs on, as Chromium's does, not
+    ## when the browser next reads `host_requests`.
+    pub early_asks List[Channel[EarlyAsk]] = []
+    pub early_tag int = 0
+    ## The page's requests the browser has not answered yet (`__hostFetch`,
+    ## `net_deliver`), by number: the virtual time each was sent at.
+    pub net_sent Map[int, float] = {}
     ## Sources of external scripts the browser already fetched, by URL.
     pub external_scripts Map[str, str]
     pub cookies Map[str, str]
@@ -91,7 +257,9 @@ pub struct Vm
     ## Generators and async functions stopped part way (gen.ail), by id, and
     ## the compiled bodies they run.
     pub frames Map[int, Frame]
-    pub codes List[Code]
+    pub codes List[ref Code]
+    ## Compiled bodies by function source and place (gen.ail `code_for`).
+    pub code_keys Map[str, int]
     pub frame_seq int
     ## Generators running now, to catch one that resumes itself.
     pub running Set[int]
@@ -101,6 +269,87 @@ pub struct Vm
     pub modules ref ModState
     ## The 2D canvases' bitmaps (canvas2d.ail).
     pub cvs ref CanvasState
+    ## Each native name's dispatch group, found on its first call
+    ## (builtins.ail `native_route`); shared by copies of the Vm.
+    pub routes ref NativeRoutes
+    ## The shared prelude trees and the preludes installed on first touch (preludes.ail).
+    pub boot ref Boot
+    ## The UTF-16 units of the non-ASCII strings indexed last (string.ail
+    ## `unit_at`); shared by copies of the Vm.
+    pub ucache ref UnitCache
+    ## Compiled regular expressions (regexp.ail `regexp_parts`).
+    pub rx ref RegexCache
+    ## The bytecode switch and counts (exec.ail).
+    pub bc ref BcState
+    ## Compiled code's instructions, constants, names, statements and inline
+    ## caches, for every function compiled so far (exec.ail `bc_install`).
+    pub bc_ops List[int]
+    pub bc_consts List[Value]
+    pub bc_names List[str]
+    pub bc_stmts List[syntax.Stmt]
+    pub bc_ic_kind List[int]
+    pub bc_ic_index List[int]
+    pub bc_ic_aux List[int]
+    pub bc_ic_shape List[ref Shape]
+    pub bc_ic_holder List[ref JsObject]
+    pub bc_ic_shape2 List[ref Shape]
+    ## Each long all-number `BC_CASETAB`'s index by its pc (`casetab_index`).
+    pub bc_casemaps Map[int, ref CaseIndex]
+    ## `true` and `false`, made once.
+    pub v_true Value
+    ## `typeof`'s answers, made once (`type_of_value`).
+    pub typeofs List[Value]
+    ## `style_key`'s answers by CSS property name.
+    pub camel_keys Map[str, str]
+    ## `this` of a sloppy call with none: the global object.
+    pub v_global Value
+    ## Each installed code's places and sizes, META ints a row (exec.ail).
+    pub bc_meta List[int]
+    ## Small whole numbers, boxed once (exec.ail `Vm.num`).
+    pub bc_nums List[Value]
+    pub v_false Value
+    ## The bytecode loop's state (exec.ail `bc_run`): the register stack,
+    ## the frames and handlers, and the running frame.
+    pub lv_regs List[Value]
+    ## The frames waiting for a call to return, `lv_nf` of them (exec.ail
+    ## `bc_enter`): FI ints each in `lv_fi`, and one entry each in the
+    ## other lists. Entries past `lv_nf` are stale and reused.
+    pub lv_nf int
+    pub lv_fi List[int]
+    pub lv_fc List[ref BCode]
+    pub lv_fe List[ref Env]
+    pub lv_ft List[Value]
+    ## The frames' function objects; the global object stands for none (FI_FO).
+    pub lv_fo List[ref JsObject]
+    pub lv_hs List[BHandler]
+    pub lv_code ref BCode
+    ## The running code's meta row (`bc_meta`), and its places.
+    pub lv_mi int
+    pub lv_cs int
+    pub lv_ks int
+    pub lv_ns int
+    pub lv_ics int
+    pub lv_ss int
+    pub lv_env ref Env
+    pub lv_this Value
+    pub lv_fobj ref JsObject?
+    pub lv_args List[Value]
+    ## A call from bytecode leaves its arguments in the caller's registers:
+    ## the first one's register and their count, read by `ARGUMENTS` and
+    ## `REST`; -1 when `lv_args` holds them.
+    pub lv_argr int = -1
+    pub lv_argn int = 0
+    ## `crypto`'s random bytes not handed out yet: `rand_pool` from `rand_at`
+    ## on (`random_bytes`).
+    pub rand_pool List[int] = []
+    pub rand_at int = 0
+    pub lv_pending Thrown
+    pub lv_ret Value
+    ## The generator or async frame the loop runs at its floor (exec.ail
+    ## `bc_resume`), and why the loop stopped: 0 a return, 1 a `yield`,
+    ## 2 an `await`, 3 a generator's parameters bound.
+    pub lv_gen ref BcGen?
+    pub lv_susp int
 
 ## How a statement ended (§6.2.4 Completion Records); a throw is the `Thrown` error.
 pub enum Flow
@@ -110,36 +359,154 @@ pub enum Flow
     Brk(label str)
     Cont(label str)
 
+## A script call in progress (when tracing): the function's name, and where
+## its caller was (script and statement) when it called.
+## The name a call's frame shows in a `stack`: the function's own, else the
+## `name` it was given (§10.2.9 SetFunctionName: `var f = function () {}`,
+## methods, accessors), else "<anonymous>".
+pub fn frame_name(name str, fobj ref JsObject?) str
+    if name != ""
+        return name
+    fo := fobj else return "<anonymous>"
+    p := fo.props.get("name") else return "<anonymous>"
+    if p.accessor
+        return "<anonymous>"
+    s := str_of(p.value) else return "<anonymous>"
+    if s == "" then "<anonymous>" else s
+
+## A call starts while tracing: `calls` and the lists beside it.
+pub fn Vm.call_push(mut self, name str, fobj ref JsObject?, url str, stmt syntax.Stmt)
+    self.calls.push(name)
+    self.call_fns.push(fobj else self.global_obj)
+    self.call_urls.push(url)
+    self.call_stmts.push(stmt)
+
+pub fn Vm.call_pop(mut self)
+    self.calls.pop()
+    self.call_fns.pop()
+    self.call_urls.pop()
+    self.call_stmts.pop()
+
+## The name call `k` shows in a `stack`.
+fn Vm.call_name(self, k int) str
+    fo := self.call_fns[k]
+    frame_name(self.calls[k], if fo == self.global_obj then none else fo)
+
+## How many frames an error's `stack` lists, as V8 does by default.
+STACK_FRAMES := 10
+
 ## A function to call and the `this` it gets.
 struct Callee
     f Value
     this_val Value
 
-MAX_DEPTH := 350
+## The default of `Vm.max_depth`: script calls in progress at once, with a
+## native call counting NATIVE_DEPTH. Node allows about 10,800 simple ones.
+## What bounds it for real is the native stack (8 MiB less a 1 MiB reserve,
+## ADR 0535) over the native bytes one level takes, measured on x86-64:
+## 550 to 630 for `f(n - 1)`, 1,000 to 1,500 with statements or expressions
+## nested around the call, and 1,000 to 1,900 more for a native between two
+## script calls (`[n].map(f)`, `sort`, an iterator, `call`). The sizes move
+## by about 15% from one build to the next. Past the stack the program
+## traps or crashes instead of throwing, so this stays below it with room
+## for the heavier levels (`testdata/run/deep-recursion.js`). An exact limit
+## needs the stack pointer, which AIL does not expose to programs.
+pub MAX_DEPTH := 4000
+
+## What one native call in progress counts toward `call_depth` (builtins.ail
+## `Vm.native`).
+pub NATIVE_DEPTH := 2
+
+## The longest string a script may make, in bytes: V8's limit in code
+## units (2^29 - 24). Longer throws RangeError "Invalid string length".
+pub MAX_STRING := 536870888
+
+## The most elements an array keeps (2^26): there are no sparse arrays yet,
+## so a longer `length` or a higher index throws RangeError "Invalid array
+## length" instead of allocating every hole.
+pub MAX_DENSE := 67108864
 
 ## The key prefix of private names (`#x`): no script can write a NUL then a
 ## `#` by accident, and keys with it are left out of every key list.
 pub PRIVATE := "\u{0}#"
+
+## How often, in steps, `tick` and `exec_in` read the clock for `deadline`.
+DEADLINE_STEPS := 4096
 
 ## Count a step, failing past the run limit.
 pub fn Vm.tick(mut self) ! Thrown
     self.step_count += 1
     if self.step_limit > 0 and self.step_count > self.step_limit
         return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
+    if self.prof_on and self.step_count % DEADLINE_STEPS == 0
+        self.prof_sample()
+    if self.deadline > 0 and self.step_count % DEADLINE_STEPS == 0 and self.past_deadline()
+        return self.time_limit()
+
+## Counts the running script and function (`prof`), every
+## `DEADLINE_STEPS` statements while `prof_on`.
+fn Vm.prof_sample(mut self)
+    name := if self.calls.len() > 0 then self.call_name(self.calls.len() - 1) else "(top)"
+    key := "{self.cur_url} {name}"
+    self.prof[key] = (self.prof.get(key) else 0) + 1
+
+## Whether the wall clock is past `deadline`; it sets `timed_out` then.
+fn Vm.past_deadline(mut self) bool
+    if time.now_ms() >= self.deadline
+        self.timed_out = true
+        return true
+    false
+
+## The run limit `deadline` sets: it stops the page's scripts as the step
+## limit does.
+fn Vm.time_limit(self) Thrown
+    Thrown(value: Undef, text: "time limit reached", limit: true)
 
 # ---------------------------------------------------------------- errors
 
 ## Where an error is made: "url:line:col" when tracing, else "<anonymous>".
 pub fn Vm.at_text(self) str
-    if self.trace and self.cur_pos.line > 0
-        return "{self.cur_url}:{self.cur_pos.line}:{self.cur_pos.col}"
+    if self.trace
+        p := stmt_pos(self.cur_stmt)
+        if syntax.line_of(p) > 0
+            return "{self.cur_url}:{syntax.line_of(p)}:{syntax.col_of(p)}"
     "<anonymous>"
+
+## The frames of an error's `stack` below its first line, innermost first,
+## as V8 writes them: "\n    at f (url:line:col)", a script's top level as
+## "\n    at url:line:col". Without tracing, one "<anonymous>" frame.
+pub fn Vm.stack_text(self) str
+    if not self.trace or self.calls.len() == 0
+        return "\n    at {self.at_text()}"
+    mut out := List[str]()
+    mut url := self.cur_url
+    mut stmt := self.cur_stmt
+    mut k := self.calls.len()
+    while out.len() < STACK_FRAMES
+        p := stmt_pos(stmt)
+        place := if syntax.line_of(p) > 0 then "{url}:{syntax.line_of(p)}:{syntax.col_of(p)}" else "<anonymous>"
+        if k == 0
+            out.push("\n    at {place}")
+            break
+        out.push("\n    at {self.call_name(k - 1)} ({place})")
+        url = self.call_urls[k - 1]
+        stmt = self.call_stmts[k - 1]
+        k -= 1
+    out.join("")
 
 ## A new error object of a built-in kind ("TypeError", ...).
 pub fn Vm.make_error(mut self, kind str, msg str) Value
     o := object("Error", proto_of(kind))
-    o.props["message"] = hidden(Str(msg))
-    o.props["stack"] = hidden(Str("{kind}: {msg}\n    at {self.at_text()}"))
+    o.props.set("message", hidden(Str(msg)))
+    o.props.set("stack", hidden(Str("{kind}: {msg}{self.stack_text()}")))
+    Obj(o)
+
+## A new error of `kind` that happened at `at` ("url:line:col"), not where
+## the script runs now: a syntax error in a module's own file.
+pub fn Vm.make_error_at(mut self, kind str, msg str, at str) Value
+    o := object("Error", proto_of(kind))
+    o.props.set("message", hidden(Str(msg)))
+    o.props.set("stack", hidden(Str("{kind}: {msg}\n    at {at}")))
     Obj(o)
 
 pub fn Vm.throw_error(mut self, kind str, msg str) Thrown
@@ -164,7 +531,9 @@ pub fn Vm.uncaught_text(self, err Thrown) str
         return err.text
     "Uncaught {self.error_text(err.value)}{self.error_where(err.value)}"
 
-## " (at url:line:col)" for an error made while tracing.
+## Where an error made while tracing came from: " (at url:line:col)" for a
+## script's top level, else its stack a frame a line, innermost first
+## ("\n    at f (url:line:col)"), as Chrome's console shows it.
 pub fn Vm.error_where(self, v Value) str
     if not self.trace
         return ""
@@ -175,7 +544,10 @@ pub fn Vm.error_where(self, v Value) str
     parts := stack.split("\n    at ")
     if parts.len() < 2 or parts[1] == "<anonymous>"
         return ""
-    " (at {parts[1]})"
+    rest := ["\n    at {parts[k]}" for k in 2..parts.len()].join("")
+    if parts[1].ends_with(")")
+        return "\n    at {parts[1]}{rest}"
+    " (at {parts[1]}){rest}"
 
 ## "TypeError: x is not a function" for an error, the value otherwise; reads
 ## data properties only, so it can't run code.
@@ -272,9 +644,11 @@ pub fn Vm.wrap(mut self, class str, v Value) ref JsObject
 ## IsLooselyEqual (§7.2.14): `==`.
 pub fn Vm.loose_eq(mut self, a Value, b Value) bool ! Thrown
     if type_of(a) == type_of(b) and is_obj(a) == is_obj(b)
-        return a == b
+        return strict_eq(a, b)
+    ## An object with [[IsHTMLDDA]] is loosely equal to null and undefined
+    ## (§B.3.6.2).
     if is_nullish(a) or is_nullish(b)
-        return is_nullish(a) and is_nullish(b)
+        return (is_nullish(a) or dda_val(a)) and (is_nullish(b) or dda_val(b))
     if type_of(a) == "boolean"
         return self.loose_eq(Num(self.to_number(a)?), b)
     if type_of(b) == "boolean"
@@ -288,6 +662,21 @@ pub fn Vm.loose_eq(mut self, a Value, b Value) bool ! Thrown
     if type_of(a) == "symbol" or type_of(b) == "symbol"
         return false
     self.to_number(a)? == self.to_number(b)?
+
+fn dda_val(v Value) bool
+    o := obj_of(v) else return false
+    is_dda(o)
+
+## IsStrictlyEqual (§7.2.16): numbers compare as IEEE doubles, so NaN is
+## unequal to itself and -0 equals 0. Two copies of one `Value.Num(NaN)` must
+## be compared by their numbers: a plain `a == b` on them answers true.
+pub fn strict_eq(a Value, b Value) bool
+    match a
+        Num(x) =>
+            match b
+                Num(y) => x == y
+                Undef | Null | Bool | Str | Big | Sym | Obj => false
+        Undef | Null | Bool | Str | Big | Sym | Obj => a == b
 
 ## SameValueZero (§7.2.11): `===` except that NaN equals NaN.
 pub fn same_value_zero(a Value, b Value) bool
@@ -337,8 +726,8 @@ fn this_scope(env ref Env) ref Env
 pub fn Vm.declare_var(mut self, env ref Env, name str)
     scope := var_scope(env)
     if scope == self.global_env
-        if self.global_obj.props.get(name) == none
-            self.global_obj.props[name] = Prop(
+        if not self.global_obj.props.contains(name)
+            self.global_obj.props.set(name, Prop(
                 value: Undef,
                 get: Undef,
                 set: Undef,
@@ -346,41 +735,54 @@ pub fn Vm.declare_var(mut self, env ref Env, name str)
                 enumerable: true,
                 writable: true,
                 configurable: false,
-            )
+            ))
         return
-    if scope.vars.get(name) == none
-        scope.vars[name] = Binding(value: Undef, mutable: true, ready: true)
+    if not vt_contains(scope.vt, name)
+        env_set(scope, name, Binding(value: Undef, mutable: true, ready: true))
 
 ## Give `name` its value in `env` itself (`let`, `const`, parameters).
 pub fn init_binding(env ref Env, name str, v Value, mutable bool)
-    env.vars[name] = Binding(value: v, mutable: mutable, ready: true)
+    env_set(env, name, Binding(value: v, mutable: mutable, ready: true))
 
-## The value of a name (§9.1.2.1 ResolveBinding, then GetValue).
+## The value of a name (§9.1.2.1 ResolveBinding, then GetValue). A binding
+## is read in place (`vars[name].value`): binding it with `get` would copy
+## the `Binding` struct on every read.
 pub fn Vm.lookup(mut self, name str, env ref Env) Value ! Thrown
     mut e := env
     while true
-        if b := e.vars.get(name)
-            if not b.ready
+        i := vt_find(e.vt, name)
+        if i >= 0
+            if not vt_ready_at(e.vt, i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            return b.value
+            return vt_value_at(e.vt, i)
         if name == "arguments" and e.has_this and e.is_function and e != self.global_env
-            if is_obj(e.func)
-                args := self.make_arguments(e.args)
-                e.vars["arguments"] = Binding(value: args, mutable: true, ready: true)
+            if e.func != none
+                args := self.make_arguments(e.args else [])
+                env_set(e, "arguments", Binding(value: args, mutable: true, ready: true))
                 return args
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
+            # The global object's own data properties: what has_property
+            # and get_from would find, with one map lookup.
+            if o.class == "global"
+                j := o.props.find(name)
+                if j >= 0 and not o.props.is_accessor_at(j)
+                    return o.props.value_at(j)
             if has_property(o, name)
-                return get_from(o, name, e.object)
+                return get_from(o, name, env_object(e))
         e = e.parent else break
+    ## The window's named properties: an element by its id (HTML §7.2.2.3).
+    if self.dom.len() > 0
+        if found := self.named_element(name)
+            return found
     return self.reference_error("{name} is not defined")
 
 ## `typeof name`: "undefined" for a name that isn't declared (§13.5.3.1).
 pub fn Vm.is_declared(self, name str, env ref Env) bool
     mut e := env
     while true
-        if e.vars.get(name) != none
+        if vt_contains(e.vt, name)
             return true
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             if has_property(o, name)
                 return true
         e = e.parent else return false
@@ -390,37 +792,40 @@ pub fn Vm.is_declared(self, name str, env ref Env) bool
 pub fn Vm.assign_name(mut self, name str, v Value, env ref Env) ! Thrown
     mut e := env
     while true
-        if b := e.vars.get(name)
-            if not b.ready
+        i := vt_find(e.vt, name)
+        if i >= 0
+            if not vt_ready_at(e.vt, i)
                 return self.reference_error("Cannot access '{name}' before initialization")
-            if not b.mutable
+            if not vt_mutable_at(e.vt, i)
                 return self.type_error("Assignment to constant variable.")
-            e.vars[name] = Binding(value: v, mutable: true, ready: true)
+            # Ready and mutable: only the value changes.
+            vt_set_value_at(e.vt, i, v)
             return
-        if o := obj_of(e.object)
+        if o := obj_of(env_object(e))
             if has_property(o, name) or e.parent == none
                 if e.parent == none and not has_property(o, name) and env.strict
                     return self.reference_error("{name} is not defined")
-                put_obj(o, name, v, e.object)?
+                put_obj(o, name, v, env_object(e))?
                 return
         e = e.parent else break
     put_obj(self.global_obj, name, v, Obj(global_obj))?
 
 pub fn copy_env(e ref Env) ref Env
     ref Env(
-        vars: e.vars,
+        vt: vt_copy(e.vt),
         parent: e.parent,
         is_function: e.is_function,
         has_this: e.has_this,
         strict: e.strict,
-        object: e.object,
         this_val: e.this_val,
-        this_ready: e.this_ready,
-        new_target: e.new_target,
-        home: e.home,
         func: e.func,
         args: e.args,
+        extra: copy_extra(e.extra),
     )
+
+fn copy_extra(x ref EnvExtra?) ref EnvExtra?
+    y := x else return none
+    ref EnvExtra(object: y.object, this_ready: y.this_ready, new_target: y.new_target, home: y.home)
 
 pub fn Vm.make_arguments(mut self, args List[Value]) Value
     o := object("Arguments", proto_of("Object"))
@@ -510,14 +915,14 @@ fn Vm.declare_lexical(mut self, s syntax.Stmt, env ref Env) ! Thrown
             if d.kind != "var"
                 for decl in d.decls
                     for name in pattern_names(decl.target)
-                        env.vars[name] = Binding(
+                        env_set(env, name, Binding(
                             value: Undef,
                             mutable: d.kind != "const",
                             ready: false,
-                        )
+                        ))
         ClassDecl(c) =>
             if name := c.name
-                env.vars[name] = Binding(value: Undef, mutable: true, ready: false)
+                env_set(env, name, Binding(value: Undef, mutable: true, ready: false))
         FuncDecl(f) =>
             fv := self.make_function(f, env, Undef, "normal")
             name := f.name else ""
@@ -535,6 +940,20 @@ pub fn Vm.run_program(mut self, prog syntax.Program) Value ! Thrown
     self.global_env.strict = prog.strict
     self.hoist_vars(prog.body, self.global_env, true)
     self.declare_block(prog.body, self.global_env)?
+    if self.bc.on
+        t0 := time.mono_ns()
+        if code := compile_program(prog)
+            self.compile_ns += time.mono_ns() - t0
+            self.bc_install(code)
+            self.bc.compiled += 1
+            return self.bc_program(code)
+        else err
+            self.compile_ns += time.mono_ns() - t0
+            self.bc.refused += 1
+            if self.bc.debug
+                io.eprint("bytecode: refused a script: {err.why}")
+            if self.bc.tree_count
+                self.tree_why = "script {err.why}"
     mut last := Value.Undef
     for s in prog.body
         f := self.exec(s, self.global_env)?
@@ -559,28 +978,48 @@ fn needs_scope(body List[syntax.Stmt]) bool
 pub fn Vm.exec_block(mut self, body List[syntax.Stmt], env ref Env) Flow ! Thrown
     self.declare_block(body, env)?
     for s in body
-        f := self.exec(s, env)?
+        f := self.exec_in(s, env, none)?
         if f != Normal
             return f
     Normal
 
 pub fn Vm.exec(mut self, s syntax.Stmt, env ref Env) Flow ! Thrown
-    self.exec_in(s, env, [])
+    self.exec_in(s, env, none)
 
 ## What a loop does with its body's completion: "next", "break", or "out"
 ## (leave the loop with it) (§14.7.1.1 LoopContinues).
-fn loop_action(f Flow, labels List[str]) str
+fn loop_action(f Flow, labels List[str]?) str
     match f
         Normal => "next"
-        Cont(l) => if l == "" or labels.contains(l) then "next" else "out"
-        Brk(l) => if l == "" or labels.contains(l) then "break" else "out"
+        Cont(l) => if l == "" or has_label(labels, l) then "next" else "out"
+        Brk(l) => if l == "" or has_label(labels, l) then "break" else "out"
         Ret => "out"
 
-## A statement with the labels in front of it (§14.13).
-fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]) Flow ! Thrown
-    self.tick()?
+## Whether `l` is one of a loop's labels (none: an unlabelled statement).
+fn has_label(labels List[str]?, l str) bool
+    if ls := labels
+        return ls.contains(l)
+    false
+
+## A statement with the labels in front of it (§14.13); none when it has
+## none, so a plain statement allocates no list.
+fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]?) Flow ! Thrown
+    # `tick`, written out: this runs for every statement.
+    self.step_count += 1
+    if self.bc.tree_count
+        k := if self.tree_why == "" then "other" else self.tree_why
+        self.bc.tree_steps[k] = (self.bc.tree_steps.get(k) else 0) + 1
+    if self.step_count > self.step_limit and self.step_limit > 0
+        return Thrown(value: Undef, text: "step limit of {self.step_limit} reached", limit: true)
+    if self.step_count % DEADLINE_STEPS == 0
+        if self.prof_on
+            self.prof_sample()
+        if self.deadline > 0 and self.past_deadline()
+            return self.time_limit()
     if self.trace
-        self.cur_pos = stmt_pos(s)
+        # The statement itself (shared, not copied); `at_text` finds its
+        # position only when an error is made.
+        self.cur_stmt = s
     match s
         Exp(e, _) =>
             self.eval(e, env)?
@@ -591,17 +1030,10 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]) Flow ! Thr
         FuncDecl(f) =>
             # Annex B.3.2.1: a sloppy block function is also copied to its `var`.
             if not env.is_function and not env.strict
-                if name := f.name
-                    v := self.lookup(name, env)?
-                    scope := var_scope(env)
-                    if scope == self.global_env
-                        put_obj(self.global_obj, name, v, Obj(global_obj))?
-                    else
-                        init_binding(scope, name, v, true)
+                self.block_function_var(f, env)?
             Normal
         ClassDecl(c) =>
-            v := self.make_class(c, env)?
-            init_binding(env, c.name else "", v, true)
+            init_binding(env, c.name else "", self.make_class(c, env)?, true)
             Normal
         Return(value, _) =>
             if v := value
@@ -609,15 +1041,15 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]) Flow ! Thr
             Ret(Undef)
         If(test, yes, no, _) =>
             if truthy(self.eval(test, env)?)
-                return self.exec(yes, env)
+                return self.exec_in(yes, env, none)
             if n := no
-                return self.exec(n, env)
+                return self.exec_in(n, env, none)
             Normal
         Block(body, _) =>
             if needs_scope(body)
                 return self.exec_block(body, new_env(env, false))
             for st in body
-                f := self.exec(st, env)?
+                f := self.exec_in(st, env, none)?
                 if f != Normal
                     return f
             Normal
@@ -625,26 +1057,8 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]) Flow ! Thr
         Debugger | Module => Normal
         For(init, test, update, body, _) => self.for_loop(init, test, update, body, env, labels)
         ForIn(left, right, body, of, _, _) => self.for_in(left, right, body, of, env, labels)
-        While(test, body, _) =>
-            while truthy(self.eval(test, env)?)
-                f := self.exec(body, env)?
-                act := loop_action(f, labels)
-                if act == "break"
-                    break
-                if act == "out"
-                    return f
-            Normal
-        DoWhile(body, test, _) =>
-            while true
-                f := self.exec(body, env)?
-                act := loop_action(f, labels)
-                if act == "break"
-                    break
-                if act == "out"
-                    return f
-                if not truthy(self.eval(test, env)?)
-                    break
-            Normal
+        While(test, body, _) => self.while_loop(test, body, false, env, labels)
+        DoWhile(body, test, _) => self.while_loop(test, body, true, env, labels)
         Break(label, _) => Brk(label else "")
         Continue(label, _) => Cont(label else "")
         Throw(value, _) => return self.thrown(self.eval(value, env)?)
@@ -656,21 +1070,57 @@ fn Vm.exec_in(mut self, s syntax.Stmt, env ref Env, labels List[str]) Flow ! Thr
             env,
         )
         Switch(disc, cases, _) => self.switch_statement(disc, cases, env)
-        Labeled(label, body, _) =>
-            mut inner := labels
-            inner.push(label)
-            f := self.exec_in(body, env, inner)?
-            match f
-                Brk(l) =>
-                    if l == label
-                        return Normal
-                    f
-                Normal | Ret | Cont => f
+        Labeled(label, body, _) => self.labeled(label, body, env, labels)
         With(object, body, _) =>
-            o := self.to_object(self.eval(object, env)?)?
             w := new_env(env, false)
-            w.object = Obj(o)
-            self.exec(body, w)
+            set_env_object(w, Obj(self.to_object(self.eval(object, env)?)?))
+            self.exec_in(body, w, none)
+
+# The statements with loops or several steps run in functions of their own,
+# so that `exec_in`, which every nested call passes through, keeps a small
+# native frame.
+
+## Annex B.3.2.1: a sloppy block function is also copied to its `var`.
+fn Vm.block_function_var(mut self, f syntax.Func, env ref Env) ! Thrown
+    name := f.name else return
+    v := self.lookup(name, env)?
+    scope := var_scope(env)
+    if scope == self.global_env
+        put_obj(self.global_obj, name, v, Obj(global_obj))?
+    else
+        init_binding(scope, name, v, true)
+
+## `while` and, with `test_after`, `do-while` (§14.7.2, §14.7.3).
+fn Vm.while_loop(
+    mut self,
+    test syntax.Expr,
+    body syntax.Stmt,
+    test_after bool,
+    env ref Env,
+    labels List[str]?,
+) Flow ! Thrown
+    while test_after or truthy(self.eval(test, env)?)
+        f := self.exec_in(body, env, none)?
+        act := loop_action(f, labels)
+        if act == "break"
+            break
+        if act == "out"
+            return f
+        if test_after and not truthy(self.eval(test, env)?)
+            break
+    Normal
+
+## A labelled statement (§14.13.4).
+fn Vm.labeled(mut self, label str, body syntax.Stmt, env ref Env, labels List[str]?) Flow ! Thrown
+    mut inner := labels else List[str]()
+    inner.push(label)
+    f := self.exec_in(body, env, inner)?
+    match f
+        Brk(l) =>
+            if l == label
+                return Normal
+            f
+        Normal | Ret | Cont => f
 
 ## `var`, `let` and `const` declarations (§14.3.1.2, §14.3.2.1).
 fn Vm.var_decl(mut self, d syntax.VarDecl, env ref Env) ! Thrown
@@ -693,20 +1143,27 @@ fn Vm.for_loop(
     update syntax.Expr?,
     body syntax.Stmt,
     env ref Env,
-    labels List[str],
+    labels List[str]?,
 ) Flow ! Thrown
-    loop_env := new_env(env, false)
+    # Only a `let` or `const` head has a scope of its own (§14.7.4.2); a
+    # `var` head or an expression runs in the enclosing one.
+    mut loop_env := env
     mut per_iteration := false
     if i := init
         match i
             InitDecl(d) =>
                 if d.kind != "var"
+                    loop_env = new_env(env, false)
                     self.declare_lexical(syntax.Stmt.Var(d), loop_env)?
                     per_iteration = d.kind == "let"
                 self.var_decl(d, loop_env)?
             InitExpr(e) => self.eval(e, loop_env)?
     # §14.7.4.4 CreatePerIterationEnvironment: closures see each turn's `let`.
+    # Only a closure (or class) made since the last copy can have seen the
+    # turn's scope; with none made, the copy would be unobservable, so the
+    # scope goes on as it is.
     mut iter_env := if per_iteration then copy_env(loop_env) else loop_env
+    mut made := self.closures_made
     while true
         if t := test
             if not truthy(self.eval(t, iter_env)?)
@@ -717,8 +1174,9 @@ fn Vm.for_loop(
             break
         if act == "out"
             return f
-        if per_iteration
+        if per_iteration and self.closures_made != made
             iter_env = copy_env(iter_env)
+        made = self.closures_made
         if u := update
             self.eval(u, iter_env)?
     Normal
@@ -731,7 +1189,7 @@ fn Vm.for_in(
     body syntax.Stmt,
     of bool,
     env ref Env,
-    labels List[str],
+    labels List[str]?,
 ) Flow ! Thrown
     mut head_env := env
     if d := left_decl(left)
@@ -759,8 +1217,19 @@ fn Vm.for_in(
             Bool | Num | Str | Big | Sym | Obj =>
                 for k in for_in_keys(self.to_object(subject)?)
                     items.push(Str(k))
+    # Each turn binds in a new scope, unless no closure was made since the
+    # last one (then nothing can see the old scope) and the head binds a
+    # plain name, which the next turn overwrites.
+    reuse := simple_left(left)
+    mut iter_env := new_env(env, false)
+    mut made := self.closures_made
+    mut turns := 0
     for item in items
-        f := self.loop_turn(left, item, body, env)?
+        if turns > 0 and (not reuse or self.closures_made != made)
+            iter_env = new_env(env, false)
+        made = self.closures_made
+        turns += 1
+        f := self.loop_turn(left, item, body, iter_env)?
         act := loop_action(f, labels)
         if act == "break"
             break
@@ -768,15 +1237,24 @@ fn Vm.for_in(
             return f
     Normal
 
-## One turn of a `for-in` or `for-of` body with `item` bound.
+## Whether a `for-in`/`for-of` head binds one plain name in the turn's
+## scope (or nothing there), so that scope can serve the next turn.
+fn simple_left(left syntax.ForLeft) bool
+    match left
+        LeftDecl(d) =>
+            match d.decls[0].target
+                PatId => true
+                PatTarget | PatObj | PatArr | PatDefault => false
+        LeftPat => true
+
+## One turn of a `for-in` or `for-of` body with `item` bound in `iter_env`.
 fn Vm.loop_turn(
     mut self,
     left syntax.ForLeft,
     item Value,
     body syntax.Stmt,
-    env ref Env,
+    iter_env ref Env,
 ) Flow ! Thrown
-    iter_env := new_env(env, false)
     match left
         LeftDecl(d) => self.bind_pattern(d.decls[0].target, item, iter_env, d.kind)?
         LeftPat(p) => self.bind_pattern(p, item, iter_env, "assign")?
@@ -790,9 +1268,13 @@ fn Vm.for_of_lazy(
     it Value,
     body syntax.Stmt,
     env ref Env,
-    labels List[str],
+    labels List[str]?,
 ) Flow ! Thrown
     next := get(it, "next")?
+    reuse := simple_left(left)
+    mut iter_env := new_env(env, false)
+    mut made := self.closures_made
+    mut turns := 0
     while true
         r := self.call(next, it, [])?
         if not is_obj(r)
@@ -800,7 +1282,11 @@ fn Vm.for_of_lazy(
         if truthy(get(r, "done")?)
             break
         item := get(r, "value")?
-        f := self.loop_turn(left, item, body, env) else err
+        if turns > 0 and (not reuse or self.closures_made != made)
+            iter_env = new_env(env, false)
+        made = self.closures_made
+        turns += 1
+        f := self.loop_turn(left, item, body, iter_env) else err
             if not err.limit
                 self.close_iterator(it) else ignored
                     return err
@@ -848,7 +1334,7 @@ fn Vm.try_statement(
             catch_env := new_env(env, false)
             if p := param
                 for name in pattern_names(p)
-                    catch_env.vars[name] = Binding(value: Undef, mutable: true, ready: true)
+                    env_set(catch_env, name, Binding(value: Undef, mutable: true, ready: true))
                 self.bind_pattern(p, err.value, catch_env, "let")?
             if f2 := self.exec_block(h, new_env(catch_env, false))
                 flow = f2
@@ -879,7 +1365,7 @@ fn Vm.switch_statement(
     mut start := -1
     for i in 0..cases.len()
         if t := cases[i].test
-            if self.eval(t, block)? == v
+            if strict_eq(self.eval(t, block)?, v)
                 start = i
                 break
     if start < 0
@@ -925,7 +1411,7 @@ pub fn Vm.bind_pattern(mut self, p syntax.Pat, v Value, env ref Env, mode str) !
                     self.bind_pattern(item, x, env, mode)?
             if r := rest
                 tail := if items.len() < xs.len() then xs[items.len()..] else List[Value]()
-                self.bind_pattern(r, array(tail), env, mode)?
+                self.bind_pattern(r, array(move tail), env, mode)?
         PatObj(props, rest, _) =>
             if is_nullish(v)
                 return self.type_error("Cannot destructure '{describe(v)}' as it is {describe(v)}.")
@@ -939,7 +1425,7 @@ pub fn Vm.bind_pattern(mut self, p syntax.Pat, v Value, env ref Env, mode str) !
                 src := self.to_object(v)?
                 for k in enum_keys(src)
                     if not used.contains(k)
-                        copy.props[k] = data(get(v, k)?)
+                        copy.props.set(k, data(get(v, k)?))
                 self.bind_pattern(r, Obj(copy), env, mode)?
 
 ## Assign to an assignment target expression: a name or a property.
@@ -949,10 +1435,28 @@ fn Vm.assign_to(mut self, target syntax.Expr, v Value, env ref Env) ! Thrown
         Paren(inner, _) => self.assign_to(inner, v, env)?
         Member(object, prop, computed, _, _) =>
             base := self.member_base(object, env)?
+            if computed and is_array_value(base)
+                kv := self.eval(prop, env)?
+                if not array_fast_set(base, kv, v)
+                    put(base, self.to_key(kv)?, v)?
+                return
             key := self.member_key(prop, computed, env)?
             put(base, key, v)?
         Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
             return self.syntax_error("Invalid left-hand side in assignment")
+
+## `f` with its body, which `syntax.parse_lazy` may have left to its first
+## call: a syntax error in it is thrown by that call.
+pub fn Vm.ready(mut self, f syntax.Func) syntax.Func ! Thrown
+    if not f.scope.lazy
+        return f
+    t0 := time.mono_ns()
+    if g := syntax.ready_body(f)
+        self.parse_ns += time.mono_ns() - t0
+        return g
+    else err
+        self.parse_ns += time.mono_ns() - t0
+        return self.syntax_error(err.msg)
 
 pub fn Vm.syntax_error(mut self, msg str) Thrown
     self.throw_error("SyntaxError", msg)
@@ -984,20 +1488,24 @@ fn is_anonymous_fn(e syntax.Expr) bool
         Paren | Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | PrivName | Yield | Await =>
             false
 
+## Whether `v` is the empty string (no `Str("")` made to compare with).
+fn is_empty_str(v Value) bool
+    match v
+        Str(t) => t == ""
+        Undef | Null | Bool | Num | Big | Sym | Obj => false
+
+## A private method's name is its source text, `#m` (§10.2.9 SetFunctionName
+## step 3: the description of the Private Name).
 fn set_fn_name(v Value, name str)
+    if name.contains(PRIVATE)
+        set_fn_name(v, name.replace(PRIVATE, "#"))
+        return
     match v
         Obj(o) =>
-            if p := o.props.get("name")
-                if p.value == Str("")
-                    o.props["name"] = Prop(
-                        value: Str(name),
-                        get: Undef,
-                        set: Undef,
-                        accessor: false,
-                        enumerable: false,
-                        writable: false,
-                        configurable: true,
-                    )
+            i := o.props.find("name")
+            if i >= 0 and not o.props.is_accessor_at(i) and is_empty_str(o.props.value_at(i))
+                # Same attributes (configurable only): the value alone changes.
+                o.props.set_value_at(i, Str(name))
         Undef | Null | Bool | Num | Str | Big | Sym => return
 
 pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
@@ -1008,70 +1516,23 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
             b := bigint.parse(digits) else err
                 return self.syntax_error("Invalid BigInt literal")
             Value.Big(b)
-        Bool(value, _) => Value.Bool(value)
+        Bool(value, _) => self.vbool(value)
         Null => Value.Null
         Ident(name, _) =>
             if name == "undefined"
                 return Undef
             self.lookup(name, env)
         This => self.this_value(env)
-        Template(quasis, exprs, _) =>
-            mut out := quasis[0].cooked else ""
-            for i in 0..exprs.len()
-                part := self.to_string(self.eval(exprs[i], env)?)?
-                rest := quasis[i + 1].cooked else ""
-                out = "{out}{part}{rest}"
-            Value.Str(out)
-        Tagged(tag, quasis, exprs, _) =>
-            target := self.callee_of(tag, env)?
-            if self.chain_shorted
-                return Undef
-            mut cooked := List[Value]()
-            mut raws := List[Value]()
-            for q in quasis
-                cooked.push(if c := q.cooked then Value.Str(c) else Undef)
-                raws.push(Value.Str(q.raw))
-            strings := array(cooked)
-            if so := obj_of(strings)
-                so.props["raw"] = hidden(array(raws))
-            mut args := [strings]
-            for x in exprs
-                args.push(self.eval(x, env)?)
-            self.call_named(target.f, target.this_val, args, tag)
+        Template(quasis, exprs, _) => self.eval_template(quasis, exprs, env)
+        Tagged(tag, quasis, exprs, _) => self.eval_tagged(tag, quasis, exprs, env)
         Regex(pattern, flags, _) => self.make_regexp(pattern, flags)
-        Array(items, _, _) =>
-            mut out := List[Value]()
-            for item in items
-                if x := item
-                    if operand := spread_of(x)
-                        out.extend(iterate(self.eval(operand, env)?)?)
-                    else
-                        out.push(self.eval(x, env)?)
-                else
-                    out.push(Undef)
-            array(out)
+        Array(items, _, _) => self.eval_array(items, env)
         Object(props, _) => self.object_literal(props, env)
-        Function(f) =>
-            if name := f.name
-                # A named function expression sees its own name (§15.2.5).
-                inner := new_env(env, false)
-                fv := self.make_function(f, inner, Undef, "normal")
-                init_binding(inner, name, fv, false)
-                return fv
-            self.make_function(f, env, Undef, "normal")
+        Function(f) => self.eval_function(f, env)
         Arrow(f) => self.make_function(f, env, Undef, "arrow")
         ClassExpr(c) => self.make_class(c, env)
         Unary(op, operand, _) => self.unary(op, operand, env)
-        Update(op, prefix, operand, _) =>
-            cur := self.eval(operand, env)?
-            if is_big_val(cur)
-                stepped := big_step(cur, op)
-                self.assign_to(operand, stepped, env)?
-                return if prefix then stepped else cur
-            old := self.to_number(cur)?
-            v := if op == "++" then old + 1.0 else old - 1.0
-            self.assign_to(operand, Num(v), env)?
-            Value.Num(if prefix then v else old)
+        Update(op, prefix, operand, _) => self.eval_update(op, prefix, operand, env)
         Binary(op, left, right, _) =>
             a := self.eval(left, env)?
             b := self.eval(right, env)?
@@ -1088,36 +1549,15 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
             if truthy(self.eval(test, env)?)
                 return self.eval(yes, env)
             self.eval(no, env)
-        Call(callee, args, optional, _) =>
-            if syntax.expr_kind(callee) == "Super"
-                return self.super_call(args, env)
-            target := self.callee_of(callee, env)?
-            if self.chain_shorted
-                return Undef
-            if optional and is_nullish(target.f)
-                self.chain_shorted = true
-                return Undef
-            xs := self.eval_args(args, env)?
-            if is_direct_eval(callee, target.f)
-                return direct_eval(arg_at(xs, 0), env)
-            self.call_named(target.f, target.this_val, xs, callee)
-        New(callee, args, _) =>
-            f := self.eval(callee, env)?
-            xs := self.eval_args(args, env)?
-            if not self.is_constructor(f)
-                return self.type_error("{expr_text(callee)} is not a constructor")
-            self.construct(f, xs, f)
-        Member(object, prop, computed, optional, _) =>
-            base := self.member_base(object, env)?
-            if self.chain_shorted
-                return Undef
-            if optional and is_nullish(base)
-                self.chain_shorted = true
-                return Undef
-            key := self.member_key(prop, computed, env)?
-            if syntax.expr_kind(object) == "Super"
-                return self.get_super(key, env)
-            get(base, key)
+        Call(callee, args, optional, _) => self.eval_call(callee, args, optional, env)
+        New(callee, args, _) => self.eval_new(callee, args, env)
+        Member(object, prop, computed, optional, _) => self.eval_member(
+            object,
+            prop,
+            computed,
+            optional,
+            env,
+        )
         Seq(items, _) =>
             mut last := Value.Undef
             for x in items
@@ -1128,17 +1568,159 @@ pub fn Vm.eval(mut self, e syntax.Expr, env ref Env) Value ! Thrown
             self.chain_shorted = false
             v
         Paren(inner, _) => self.eval(inner, env)
-        NewTarget => this_scope(env).new_target
+        NewTarget => env_new_target(this_scope(env))
         Super => return self.syntax_error("'super' keyword unexpected here")
         Spread => return self.syntax_error("Unexpected token '...'")
         PrivName(name, _) => Value.Str("{PRIVATE}{name}")
         Yield | Await => return self.syntax_error("yield and await run only in compiled code")
         Import(arg, opts, _) => import_expr(arg, opts, env)
 
+# The larger kinds of expression are evaluated by functions of their own, so
+# that `eval`, which every nested call passes through, keeps a small native
+# frame: a script's recursion depth is bounded by the native stack.
+
+fn Vm.eval_template(
+    mut self,
+    quasis List[syntax.Quasi],
+    exprs List[syntax.Expr],
+    env ref Env,
+) Value ! Thrown
+    mut out := quasis[0].cooked else ""
+    for i in 0..exprs.len()
+        part := self.to_string(self.eval(exprs[i], env)?)?
+        rest := quasis[i + 1].cooked else ""
+        out = "{out}{part}{rest}"
+    Value.Str(out)
+
+fn Vm.eval_tagged(
+    mut self,
+    tag syntax.Expr,
+    quasis List[syntax.Quasi],
+    exprs List[syntax.Expr],
+    env ref Env,
+) Value ! Thrown
+    target := self.callee_of(tag, env)?
+    if self.chain_shorted
+        return Undef
+    ## The site: the script, the place in it, and the raw text, which tells
+    ## apart two sources that `eval` ran at one place.
+    site := "{self.cur_url}\u{0}{int(syntax.expr_pos(tag))}\u{0}{[q.raw for q in quasis].join("\u{0}")}"
+    mut strings := Value.Undef
+    if had := self.template_objects.get(site)
+        strings = had
+    else
+        strings = Obj(self.template_object(quasis))
+        self.template_objects[site] = strings
+    mut args := [strings]
+    for x in exprs
+        args.push(self.eval(x, env)?)
+    self.call_named(target.f, target.this_val, args, tag)
+
+## A new strings array of a tagged template (§13.2.8.4 GetTemplateObject):
+## the cooked strings, with the raw ones as its `raw`.
+fn Vm.template_object(mut self, quasis List[syntax.Quasi]) ref JsObject
+    mut cooked := List[Value]()
+    mut raws := List[Value]()
+    for q in quasis
+        cooked.push(if c := q.cooked then Value.Str(c) else Undef)
+        raws.push(Value.Str(q.raw))
+    so := self.object_of("Array", self.proto_of("Array"), move cooked)
+    so.props.set("raw", hidden(array(move raws)))
+    so
+
+fn Vm.eval_array(mut self, items List[syntax.Expr?], env ref Env) Value ! Thrown
+    mut out := List[Value]()
+    mut holes := false
+    for item in items
+        if x := item
+            if operand := spread_of(x)
+                out.extend(iterate(self.eval(operand, env)?)?)
+            else
+                out.push(self.eval(x, env)?)
+        else
+            # An elision is a hole (§13.2.4.1).
+            out.push(hole())
+            holes = true
+    holey_array(move out, holes)
+
+fn Vm.eval_function(mut self, f syntax.Func, env ref Env) Value
+    if name := f.name
+        # A named function expression sees its own name (§15.2.5).
+        inner := new_env(env, false)
+        fv := self.make_function(f, inner, Undef, "normal")
+        init_binding(inner, name, fv, false)
+        return fv
+    self.make_function(f, env, Undef, "normal")
+
+fn Vm.eval_update(mut self, op str, prefix bool, operand syntax.Expr, env ref Env) Value ! Thrown
+    cur := self.eval(operand, env)?
+    if is_big_val(cur)
+        stepped := big_step(cur, op)
+        self.assign_to(operand, stepped, env)?
+        return if prefix then stepped else cur
+    old := self.to_number(cur)?
+    v := if op == "++" then old + 1.0 else old - 1.0
+    self.assign_to(operand, Num(v), env)?
+    Value.Num(if prefix then v else old)
+
+fn Vm.eval_call(
+    mut self,
+    callee syntax.Expr,
+    args List[syntax.Expr],
+    optional bool,
+    env ref Env,
+) Value ! Thrown
+    if is_super(callee)
+        return self.super_call(args, env)
+    target := self.callee_of(callee, env)?
+    if self.chain_shorted
+        return Undef
+    if optional and is_nullish(target.f)
+        self.chain_shorted = true
+        return Undef
+    xs := self.eval_args(args, env)?
+    if is_direct_eval(callee, target.f)
+        return direct_eval(arg_at(xs, 0), env)
+    # `call_named`, written out: one native frame less per script call.
+    if not is_callable(target.f)
+        return self.type_error("{expr_text(callee)} is not a function")
+    self.call(target.f, target.this_val, xs)
+
+fn Vm.eval_new(mut self, callee syntax.Expr, args List[syntax.Expr], env ref Env) Value ! Thrown
+    f := self.eval(callee, env)?
+    xs := self.eval_args(args, env)?
+    if not self.is_constructor(f)
+        return self.type_error("{expr_text(callee)} is not a constructor")
+    self.construct(f, xs, f)
+
+fn Vm.eval_member(
+    mut self,
+    object syntax.Expr,
+    prop syntax.Expr,
+    computed bool,
+    optional bool,
+    env ref Env,
+) Value ! Thrown
+    base := self.member_base(object, env)?
+    if self.chain_shorted
+        return Undef
+    if optional and is_nullish(base)
+        self.chain_shorted = true
+        return Undef
+    if computed and is_indexed_value(base) and not is_super(object)
+        kv := self.eval(prop, env)?
+        if fast := array_fast_get(base, kv)
+            return fast
+        return get(base, self.to_key(kv)?)
+    key := self.member_key(prop, computed, env)?
+    if is_super(object)
+        return self.get_super(key, env)
+    get(base, key)
+
 ## The object a member expression reads from; `super.x` reads from the
 ## home object's prototype (§13.3.7.1).
 fn Vm.member_base(mut self, object syntax.Expr, env ref Env) Value ! Thrown
-    if syntax.expr_kind(object) == "Super"
+    if is_super(object)
         return self.this_value(env)
     self.eval(object, env)
 
@@ -1151,9 +1733,64 @@ fn Vm.member_key(mut self, prop syntax.Expr, computed bool, env ref Env) str ! T
         Num | Str | Big | Template | Tagged | Regex | Bool | Null | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Member | Seq | Spread | Chain | Paren | Yield | Await =>
             self.to_key(self.eval(prop, env)?)
 
+## Whether an expression is `super` (no text made, unlike `expr_kind`).
+fn is_super(e syntax.Expr) bool
+    match e
+        Super => true
+        Paren | Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Member | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
+            false
+
+## Whether `v` is an array or `arguments` object, whose index properties
+## are the elements themselves (§10.4.2, §10.4.4).
+fn is_array_value(v Value) bool
+    match v
+        Obj(o) => o.class == "Array" or o.class == "Arguments"
+        Undef | Null | Bool | Num | Str | Big | Sym => false
+
+## Whether `a[i]` on `v` may take `array_fast_get`: an array, `arguments`
+## or ASCII text.
+fn is_indexed_value(v Value) bool
+    match v
+        Obj(o) => o.class == "Array" or o.class == "Arguments"
+        Str(s) => is_ascii_text(s)
+        Undef | Null | Bool | Num | Big | Sym => false
+
+## `a[i]` for an array `a` and a number `i` that is an index inside it: the
+## element, without making the key "i" and parsing it back. On ASCII text,
+## the character at `i` (one UTF-16 unit, §10.4.3.5).
+fn array_fast_get(base Value, kv Value) Value?
+    n := num_of(kv) else return none
+    i := as_index(n) else return none
+    match base
+        Obj(o) =>
+            if i < o.elems.len()
+                # A hole reads through the prototype: the slow path.
+                if is_holey(o) and is_hole(o.elems[i])
+                    return none
+                return o.elems[i]
+            none
+        Str(s) =>
+            if i < s.len() and is_ascii_text(s)
+                return Value.Str(s.slice(i, i + 1))
+            none
+        Undef | Null | Bool | Num | Big | Sym => none
+
+## `a[i] = v` for an index inside an unfrozen array: the element is an own
+## writable data property, so no setter on the prototype chain can apply.
+fn array_fast_set(base Value, kv Value, v Value) bool
+    o := obj_of(base) else return false
+    if is_frozen(o)
+        return false
+    n := num_of(kv) else return false
+    i := as_index(n) else return false
+    if i >= o.elems.len()
+        return false
+    o.elems[i] = v
+    true
+
 ## `super[key]` with the current `this` as the receiver.
 fn Vm.get_super(mut self, key str, env ref Env) Value ! Thrown
-    home := this_scope(env).home
+    home := env_home(this_scope(env))
     match home
         Obj(h) =>
             match h.proto
@@ -1164,7 +1801,7 @@ fn Vm.get_super(mut self, key str, env ref Env) Value ! Thrown
 ## `this` (§9.4.4 ResolveThisBinding).
 fn Vm.this_value(mut self, env ref Env) Value ! Thrown
     scope := this_scope(env)
-    if not scope.this_ready
+    if not env_this_ready(scope)
         return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
     scope.this_val
 
@@ -1178,8 +1815,13 @@ fn Vm.callee_of(mut self, callee syntax.Expr, env ref Env) Callee ! Thrown
             if optional and is_nullish(base)
                 self.chain_shorted = true
                 return Callee(f: Undef, this_val: Undef)
+            if computed and is_array_value(base) and not is_super(object)
+                kv := self.eval(prop, env)?
+                if fast := array_fast_get(base, kv)
+                    return Callee(f: fast, this_val: base)
+                return Callee(f: get(base, self.to_key(kv)?)?, this_val: base)
             key := self.member_key(prop, computed, env)?
-            if syntax.expr_kind(object) == "Super"
+            if is_super(object)
                 return Callee(f: self.get_super(key, env)?, this_val: base)
             Callee(f: get(base, key)?, this_val: base)
         Paren(inner, _) =>
@@ -1235,19 +1877,24 @@ pub fn expr_text(e syntax.Expr) str
 fn Vm.unary(mut self, op str, operand syntax.Expr, env ref Env) Value ! Thrown
     if op == "typeof"
         if name := ident_name(operand)
-            if not self.is_declared(name, env)
-                return Value.Str("undefined")
-        return Value.Str(type_of(self.eval(operand, env)?))
+            # One walk up the scopes when the name is found; a name that
+            # is not declared anywhere is "undefined" (§13.5.3.1).
+            v := self.lookup(name, env) else err
+                if not self.is_declared(name, env)
+                    return Value.Str("undefined")
+                return err
+            return self.type_of_value(v)
+        return self.type_of_value(self.eval(operand, env)?)
     if op == "delete"
-        return Value.Bool(self.delete_expr(operand, env)?)
+        return self.vbool(self.delete_expr(operand, env)?)
     v := self.eval(operand, env)?
     if is_big_val(v) and (op == "-" or op == "~" or op == "+")
         return big_unary(op, v)
     match op
-        "!" => Value.Bool(not truthy(v))
+        "!" => self.vbool(not truthy(v))
         "-" => Value.Num(-self.to_number(v)?)
         "+" => Value.Num(self.to_number(v)?)
-        "~" => Value.Num(to_int32(self.to_number(v)?).bit_not().to_float())
+        "~" => Value.Num(int32_of(self.to_number(v)?).bit_not().to_float())
         "void" => Undef
         _ => return self.syntax_error("Unknown operator {op}")
 
@@ -1261,8 +1908,15 @@ fn ident_name(e syntax.Expr) str?
 ## `delete` (§13.5.1.2).
 fn Vm.delete_expr(mut self, operand syntax.Expr, env ref Env) bool ! Thrown
     match operand
-        Member(object, prop, computed, _, _) =>
+        Member(object, prop, computed, optional, _) =>
             base := self.eval(object, env)?
+            # `delete a?.b` is true when the chain stops short (§13.5.1.2
+            # step 1: the reference is not a Reference, the value is undefined).
+            if self.chain_shorted
+                return true
+            if optional and is_nullish(base)
+                self.chain_shorted = true
+                return true
             key := self.member_key(prop, computed, env)?
             o := self.to_object(base)?
             ok := if o.class == "Proxy" then proxy_delete(o, key)? else delete(o, key)
@@ -1290,12 +1944,12 @@ pub fn Vm.binary(mut self, op str, a Value, b Value) Value ! Thrown
                         "+" => return Value.Num(x + y)
                         "-" => return Value.Num(x - y)
                         "*" => return Value.Num(x * y)
-                        "<" => return Value.Bool(x < y)
-                        ">" => return Value.Bool(x > y)
-                        "<=" => return Value.Bool(x <= y)
-                        ">=" => return Value.Bool(x >= y)
-                        "===" | "==" => return Value.Bool(x == y)
-                        "!==" | "!=" => return Value.Bool(x != y)
+                        "<" => return self.vbool(x < y)
+                        ">" => return self.vbool(x > y)
+                        "<=" => return self.vbool(x <= y)
+                        ">=" => return self.vbool(x >= y)
+                        "===" | "==" => return self.vbool(x == y)
+                        "!==" | "!=" => return self.vbool(x != y)
                         "%" =>
                             if x >= 0.0
                                 and y > 0.0
@@ -1305,9 +1959,56 @@ pub fn Vm.binary(mut self, op str, a Value, b Value) Value ! Thrown
                                 and y.floor() == y
                                 return Value.Num((x.to_int() % y.to_int()).to_float())
                             return Value.Num(fmod(x, y))
+                        "/" => return Value.Num(x / y)
+                        "&" => return Value.Num(int32_of(x).bit_and(int32_of(y)).to_float())
+                        "|" => return Value.Num(int32_of(x).bit_or(int32_of(y)).to_float())
+                        "^" => return Value.Num(int32_of(x).bit_xor(int32_of(y)).to_float())
+                        "<<" =>
+                            k := int32_of(y).bit_and(31)
+                            return Value.Num(to_int32(int32_of(x).shl(k).bit_and(0xFFFFFFFF).to_float()).to_float())
+                        ">>" => return Value.Num(int32_of(x).shr(int32_of(y).bit_and(31)).to_float())
+                        ">>>" =>
+                            u := int32_of(x).bit_and(0xFFFFFFFF)
+                            return Value.Num(u.shr(int32_of(y).bit_and(31)).to_float())
                         _ => return self.binary_slow(op, a, b)
-                Undef | Null | Bool | Str | Big | Sym | Obj => return self.binary_slow(op, a, b)
-        Undef | Null | Bool | Str | Big | Sym | Obj => return self.binary_slow(op, a, b)
+                Str(y) =>
+                    if op == "+"
+                        return Value.Str("{syntax.number_to_string(x)}{y}")
+                    return self.binary_slow(op, a, b)
+                Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
+        # Strings: concatenation and comparison need no ToPrimitive either.
+        Str(x) =>
+            match b
+                Str(y) =>
+                    match op
+                        "+" => return self.concat(x, y)
+                        "===" | "==" => return self.vbool(x == y)
+                        "!==" | "!=" => return self.vbool(x != y)
+                        "<" => return self.vbool(x < y)
+                        ">" => return self.vbool(y < x)
+                        "<=" => return self.vbool(not (y < x))
+                        ">=" => return self.vbool(not (x < y))
+                        _ => return self.binary_slow(op, a, b)
+                Num(y) =>
+                    if op == "+"
+                        return Value.Str("{x}{syntax.number_to_string(y)}")
+                    return self.binary_slow(op, a, b)
+                Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
+        Undef | Null | Bool | Big | Sym | Obj => return self.binary_slow(op, a, b)
+
+## ToInt32 (§7.1.6) with no float arithmetic for a number already in the
+## int32 range (truncation toward zero is what ToInt32 does there).
+fn int32_of(x float) int
+    if x > -2147483649.0 and x < 2147483648.0
+        return x.to_int()
+    to_int32(x)
+
+## `x + y` on two strings, RangeError past MAX_STRING. Out of `binary`, so
+## its frame, which every nested expression takes, stays small.
+fn Vm.concat(mut self, x str, y str) Value ! Thrown
+    if x.byte_len() + y.byte_len() > MAX_STRING
+        return self.range_error("Invalid string length")
+    Value.Str("{x}{y}")
 
 fn Vm.binary_slow(mut self, op str, a Value, b Value) Value ! Thrown
     if (is_big_val(a) or is_big_val(b)) and big_op(op)
@@ -1324,18 +2025,18 @@ fn Vm.binary_slow(mut self, op str, a Value, b Value) Value ! Thrown
         "/" => Value.Num(self.to_number(a)? / self.to_number(b)?)
         "%" => Value.Num(fmod(self.to_number(a)?, self.to_number(b)?))
         "**" => Value.Num(pow(self.to_number(a)?, self.to_number(b)?))
-        "==" => Value.Bool(self.loose_eq(a, b)?)
-        "!=" => Value.Bool(not self.loose_eq(a, b)?)
-        "===" => Value.Bool(a == b)
-        "!==" => Value.Bool(a != b)
-        "<" => Value.Bool(self.less_than(a, b, true)? else false)
-        ">" => Value.Bool(self.less_than(b, a, false)? else false)
+        "==" => self.vbool(self.loose_eq(a, b)?)
+        "!=" => self.vbool(not self.loose_eq(a, b)?)
+        "===" => self.vbool(strict_eq(a, b))
+        "!==" => self.vbool(not strict_eq(a, b))
+        "<" => self.vbool(self.less_than(a, b, true)? else false)
+        ">" => self.vbool(self.less_than(b, a, false)? else false)
         "<=" =>
             r := self.less_than(b, a, false)?
-            Value.Bool(r == false)
+            self.vbool(r == false)
         ">=" =>
             r := self.less_than(a, b, true)?
-            Value.Bool(r == false)
+            self.vbool(r == false)
         "&" => Value.Num(to_int32(self.to_number(a)?).bit_and(to_int32(self.to_number(b)?)).to_float())
         "|" => Value.Num(to_int32(self.to_number(a)?).bit_or(to_int32(self.to_number(b)?)).to_float())
         "^" => Value.Num(to_int32(self.to_number(a)?).bit_xor(to_int32(self.to_number(b)?)).to_float())
@@ -1351,14 +2052,14 @@ fn Vm.binary_slow(mut self, op str, a Value, b Value) Value ! Thrown
             x := to_uint32(self.to_number(a)?)
             k := to_uint32(self.to_number(b)?).bit_and(31)
             Value.Num(x.shr(k).to_float())
-        "instanceof" => Value.Bool(self.instance_of(a, b)?)
+        "instanceof" => self.vbool(self.instance_of(a, b)?)
         "in" =>
             match b
                 Obj(o) =>
                     key := self.to_key(a)?
                     if o.class == "Proxy"
-                        return Value.Bool(proxy_has(o, key)?)
-                    Value.Bool(has_property(o, key))
+                        return self.vbool(proxy_has(o, key)?)
+                    self.vbool(has_property(o, key))
                 Undef | Null | Bool | Num | Str | Big | Sym =>
                     return self.type_error("Cannot use 'in' operator to search for '{self.to_string(a)?}' in {self.to_string(b)?}")
         _ => return self.syntax_error("Unknown operator {op}")
@@ -1392,6 +2093,10 @@ pub fn Vm.instance_of(mut self, v Value, target Value) bool ! Thrown
 
 ## `=`, `+=`, `&&=` and the rest (§13.15.2).
 fn Vm.assignment(mut self, op str, target syntax.Pat, value syntax.Expr, env ref Env) Value ! Thrown
+    if it := index_target(target)
+        if op == "="
+            return self.assign_index(it.object, it.prop, value, env)
+        return self.compound_index(op, it.object, it.prop, value, env)
     if op == "="
         # A property's object and key come before the value (§13.15.2).
         if r := self.member_target(target, env)?
@@ -1423,11 +2128,92 @@ fn Vm.assignment(mut self, op str, target syntax.Pat, value syntax.Expr, env ref
             return old
         result = self.eval_named(value, single_name(target), env)?
     else
-        result = self.binary(op.slice(0, op.chars().len() - 1), old, self.eval(value, env)?)?
+        result = self.binary(op.slice(0, op.len() - 1), old, self.eval(value, env)?)?
     if is_member
         put(base, key, result)?
     else
         self.assign_to(t, result, env)?
+    result
+
+## The object and key expressions of a computed member target `o[k]`
+## (not `super[k]`), for the index fast paths of `assignment`.
+struct IndexTarget
+    object syntax.Expr
+    prop syntax.Expr
+
+fn index_target(target syntax.Pat) IndexTarget?
+    match target
+        PatTarget(t) =>
+            match t
+                Member(object, prop, computed, _, _) =>
+                    if computed and not is_super(object)
+                        return IndexTarget(object: object, prop: prop)
+                    none
+                Paren | Num | Str | Big | Template | Tagged | Regex | Bool | Null | Ident | This | Super | NewTarget | Import | Array | Object | Function | Arrow | ClassExpr | Unary | Update | Binary | Logical | Assign | Cond | Call | New | Seq | Spread | Chain | PrivName | Yield | Await =>
+                    none
+        PatId | PatObj | PatArr | PatDefault => none
+
+## `o[k] = value` (§13.15.2): the object, the key, then the value. A number
+## key needs no conversion that could run code, so on an array it is used
+## as the index itself, with no key text made and parsed back.
+fn Vm.assign_index(
+    mut self,
+    object syntax.Expr,
+    prop syntax.Expr,
+    value syntax.Expr,
+    env ref Env,
+) Value ! Thrown
+    base := self.eval(object, env)?
+    kv := self.eval(prop, env)?
+    if is_array_value(base) and num_of(kv) != none
+        x := self.eval(value, env)?
+        if not array_fast_set(base, kv, x)
+            self.put(base, self.to_key(kv)?, x)?
+        return x
+    key := self.to_key(kv)?
+    v := self.eval(value, env)?
+    self.put(base, key, v)?
+    v
+
+## `o[k] op= value`, as `assignment` does it for any member, with the
+## element read and written directly when `o` is an array and `k` an index
+## inside it.
+fn Vm.compound_index(
+    mut self,
+    op str,
+    object syntax.Expr,
+    prop syntax.Expr,
+    value syntax.Expr,
+    env ref Env,
+) Value ! Thrown
+    base := self.eval(object, env)?
+    kv := self.eval(prop, env)?
+    mut direct := false
+    mut key := ""
+    mut old := Value.Undef
+    if is_array_value(base)
+        if hit := array_fast_get(base, kv)
+            direct = true
+            old = hit
+    if not direct
+        key = self.to_key(kv)?
+        old = self.get(base, key)?
+    mut result := old
+    if op == "&&=" or op == "||=" or op == "??="
+        keep := match op
+            "&&=" => not truthy(old)
+            "||=" => truthy(old)
+            _ => not is_nullish(old)
+        if keep
+            return old
+        result = self.eval(value, env)?
+    else
+        result = self.binary(op.slice(0, op.len() - 1), old, self.eval(value, env)?)?
+    if direct
+        if array_fast_set(base, kv, result)
+            return result
+        key = self.to_key(kv)?
+    self.put(base, key, result)?
     result
 
 ## The object and key of an assignment to a property, or none.
@@ -1486,7 +2272,7 @@ pub fn Vm.literal_prop(mut self, o ref JsObject, p syntax.Prop, env ref Env) ! T
                     acc.get = fv
                 else
                     acc.set = fv
-                o.props[k] = acc
+                o.props.set(k, acc)
             else
                 set_fn_name(fv, k)
                 define(o, k, data(fv))?
@@ -1508,55 +2294,97 @@ fn is_computed(k syntax.Key) bool
 ## A function object (§10.2.3 OrdinaryFunctionCreate). `kind` is "normal"
 ## (has a `prototype` and can be `new`ed), "arrow" or "method".
 pub fn Vm.make_function(mut self, f syntax.Func, env ref Env, home Value, kind str) Value
+    self.make_function_slot(f, env, home, kind, self.bc_slot_of(f))
+
+## As `make_function`, with the slot that holds its compiled code.
+pub fn Vm.make_function_slot(
+    mut self,
+    f syntax.Func,
+    env ref Env,
+    home Value,
+    kind str,
+    slot ref FnSlot,
+) Value
+    self.closures_made += 1
     o := object("Function", proto_of("Function"))
     is_ctor := kind == "normal" and not f.is_gen and not f.is_async
-    o.call = Closure(f: f, env: env, home: home, is_ctor: is_ctor, class_info: none)
-    o.props["length"] = Prop(
-        value: Num(param_count(f).to_float()),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
+    o.call = Closure(
+        f: func_cell(slot, f),
+        env: env,
+        home: home,
+        is_ctor: is_ctor,
+        class_info: none,
+        slot: slot,
     )
-    o.props["name"] = Prop(
-        value: Str(f.name else ""),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    )
+    if self.trace
+        ## The script it was made in, for the stack of an error in it.
+        o.prim = Str(self.cur_url)
+    if not slot.named
+        slot.len_v = Value.Num(param_count(f).to_float())
+        slot.name_v = Value.Str(f.name else "")
+        slot.named = true
+    length := slot.len_v
+    name := slot.name_v
+    # `length` and `name` are configurable only; `prototype` is writable only
+    # (§10.2.4 SetFunctionLength, §10.2.9 SetFunctionName, §10.2.5 MakeConstructor).
     if is_ctor
-        proto := plain()
-        proto.props["constructor"] = hidden(Obj(o))
-        o.props["prototype"] = Prop(
-            value: Obj(proto),
-            get: Undef,
-            set: Undef,
-            accessor: false,
-            enumerable: false,
-            writable: true,
-            configurable: false,
-        )
+        # The `prototype` object waits for its first use (`made_prototype`):
+        # most closures never construct. Its id is kept now.
+        self.next_id += 1
+        o.lazy_proto = true
+        o.props.t = self.fn_props(length, name)
     elif f.is_gen
         # Each generator function has its own prototype for the generators
         # it makes (§27.3.4.3, §27.4.4.3), with no `constructor`.
-        o.props["prototype"] = Prop(
-            value: Obj(object(
-                "Object",
-                proto_of(if f.is_async then "AsyncGenerator" else "Generator"),
-            )),
-            get: Undef,
-            set: Undef,
-            accessor: false,
-            enumerable: false,
-            writable: true,
-            configurable: false,
+        gp := object("Object", proto_of(if f.is_async then "AsyncGenerator" else "Generator"))
+        o.props = props_of(
+            self.root_shape,
+            ["length", "name", "prototype"],
+            [CONFIGURABLE, CONFIGURABLE, WRITABLE],
+            [length, name, Obj(gp)],
         )
+    else
+        o.props.t = self.fn_props(length, name)
     Obj(o)
+
+## A function's own `length` and `name`, with the shape of every function's,
+## as the table its `props` take in place (a new `Props` is a block more).
+fn Vm.fn_props(mut self, length Value, name Value) ref PropTable
+    if sh := self.fn_shape
+        return prop_table2(sh, length, name)
+    sh := shape_child(shape_child(self.root_shape, "length", CONFIGURABLE), "name", CONFIGURABLE)
+    self.fn_shape = sh
+    prop_table2(sh, length, name)
+
+## A class's explicit `constructor` method: the last, as the parser keeps
+## at most one.
+fn class_ctor(c syntax.Class) syntax.Func?
+    mut i := c.members.len() - 1
+    while i >= 0
+        if c.members[i].kind == "constructor"
+            if f := c.members[i].f
+                return f
+        i -= 1
+    none
+
+## A class constructor's own `length`, `name` and `prototype` (`make_class`).
+fn Vm.class_props(mut self, length Value, name Value, proto Value) ref PropTable
+    sh := self.class_shape else
+        sized := shape_child(self.root_shape, "length", CONFIGURABLE)
+        made := shape_child(shape_child(sized, "name", CONFIGURABLE), "prototype", 0)
+        self.class_shape = made
+        made
+    t := prop_table2(sh, length, name)
+    t.push(proto)
+    t
+
+## A class prototype's own `constructor`, hidden (`make_class`).
+fn Vm.class_proto_props(mut self, ctor Value) ref PropTable
+    sh := self.class_proto_shape else
+        made := shape_child(self.root_shape, "constructor", WRITABLE + CONFIGURABLE)
+        self.class_proto_shape = made
+        made
+    prop_table1(sh, ctor)
 
 ## The number of parameters before the first default or rest (§15.1.5).
 fn param_count(f syntax.Func) int
@@ -1572,7 +2400,7 @@ pub fn Vm.is_constructor(self, v Value) bool
         Obj(o) =>
             if c := o.call
                 return match c
-                    Closure(_, _, _, is_ctor, _) => is_ctor
+                    Closure(_, _, _, is_ctor, _, _) => is_ctor
                     Native(name) => native_is_ctor(name)
                     Bound(target, _, _) => self.is_constructor(target)
             false
@@ -1590,14 +2418,61 @@ pub fn Vm.call(mut self, f Value, this_val Value, args List[Value]) Value ! Thro
             mut all := bound_args
             all.extend(args)
             self.call(target, bound_this, all)
-        Closure(fun, scope, home, _, info) =>
+        Closure(fc, scope, home, _, info, slot) =>
             if info != none
-                name := fun.name else "anonymous"
+                name := fc.f.name else "anonymous"
                 return self.type_error("Class constructor {name} cannot be invoked without 'new'")
-            env := self.function_env(o, fun, scope, home, this_val, Undef)
-            if fun.is_gen or fun.is_async
-                return start_resumable(o, fun, env, args)
-            self.run_body(fun, env, args)
+            if code := self.bc_code(o)
+                if code.resumable
+                    return self.bc_start_resumable(o, fc.f, code, scope, home, this_val, args)
+                return self.bc_call(o, code, scope, home, this_val, args, Undef)
+            if self.bc.tree_count
+                return self.call_tree_counted(o, fc.f, slot, scope, home, this_val, args)
+            self.call_tree(o, fc.f, scope, home, this_val, args)
+
+## `call_tree` for GARLIC_TREE_COUNT, with why the function runs there; out
+## of `call`, whose frame each nested call repeats.
+fn Vm.call_tree_counted(
+    mut self,
+    o ref JsObject,
+    f syntax.Func,
+    slot ref FnSlot,
+    scope ref Env,
+    home Value,
+    this_val Value,
+    args List[Value],
+) Value ! Thrown
+    why := self.tree_why
+    self.tree_why = "fn {if self.bc.on then slot.why else "off"}"
+    r := self.call_tree(o, f, scope, home, this_val, args) else err
+        self.tree_why = why
+        return err
+    self.tree_why = why
+    r
+
+## A closure's call on the tree walker.
+fn Vm.call_tree(
+    mut self,
+    o ref JsObject,
+    f syntax.Func,
+    scope ref Env,
+    home Value,
+    this_val Value,
+    args List[Value],
+) Value ! Thrown
+    env := self.function_env(o, f, scope, home, this_val, Undef)
+    if f.is_gen or f.is_async
+        # An async function runs to its first `await` now: count it.
+        saved := self.call_depth
+        if saved >= self.max_depth
+            return self.range_error("Maximum call stack size exceeded")
+        self.call_depth += 1
+        r := start_resumable(o, f, env, args) else err
+            self.call_depth = saved
+            return err
+        self.call_depth = saved
+        return r
+    self.run_body(f, env, args)
 
 ## A function's scope for one call (§10.2.1.1 PrepareForOrdinaryCall,
 ## §10.2.1.2 OrdinaryCallBindThis).
@@ -1612,25 +2487,30 @@ fn Vm.function_env(
 ) ref Env
     env := new_env(scope, true)
     env.strict = fun.strict
-    env.func = Obj(fobj)
+    env.func = fobj
     if not fun.is_arrow
         env.has_this = true
-        env.home = home
-        env.new_target = new_target
+        set_env_home(env, home)
+        set_env_new_target(env, new_target)
         if fun.strict
             env.this_val = this_val
         else
             env.this_val = match this_val
                 Undef | Null => Obj(global_obj)
-                Bool | Num | Str | Big | Sym | Obj => this_val
+                Bool | Num | Str | Big | Sym =>
+                    o := self.to_object(this_val) else return env
+                    Obj(o)
+                Obj => this_val
     env
 
 ## Bind the parameters and run the body (§10.2.11 FunctionDeclarationInstantiation).
 fn Vm.run_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value ! Thrown
     saved := self.call_depth
-    if self.call_depth >= MAX_DEPTH
+    if self.call_depth >= self.max_depth
         return self.range_error("Maximum call stack size exceeded")
     self.call_depth += 1
+    if self.trace
+        return self.run_traced(fun, env, args, saved)
     if v := self.run_params_and_body(fun, env, args)
         self.call_depth = saved
         return v
@@ -1638,17 +2518,58 @@ fn Vm.run_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value !
         self.call_depth = saved
         return err
 
-fn Vm.run_params_and_body(mut self, fun syntax.Func, env ref Env, args List[Value]) Value ! Thrown
-    env.args = args
-    for i in 0..fun.params.len()
-        v := if i < args.len() then args[i] else Undef
-        self.bind_pattern(fun.params[i], v, env, "param")?
+## `run_body` while tracing: the call is on `calls` while it runs, in the
+## script that made the function (`make_function` keeps it), and the
+## caller's script and statement are back when it ends.
+fn Vm.run_traced(mut self, fun syntax.Func, env ref Env, args List[Value], saved int) Value ! Thrown
+    outer_url := self.cur_url
+    outer_stmt := self.cur_stmt
+    self.call_push(fun.name else "", env.func, outer_url, outer_stmt)
+    if fo := env.func
+        if u := str_of(fo.prim)
+            self.cur_url = u
+    if v := self.run_params_and_body(fun, env, args)
+        self.end_traced(outer_url, outer_stmt, saved)
+        return v
+    else err
+        self.end_traced(outer_url, outer_stmt, saved)
+        return err
+
+fn Vm.end_traced(mut self, url str, stmt syntax.Stmt, saved int)
+    self.call_pop()
+    self.cur_url = url
+    self.cur_stmt = stmt
+    self.call_depth = saved
+
+fn Vm.run_params_and_body(
+    mut self,
+    lazy_fun syntax.Func,
+    env ref Env,
+    args List[Value],
+) Value ! Thrown
+    fun := self.ready(lazy_fun)?
+    # Kept for `arguments` (`lookup`), which an arrow's scope never answers
+    # (no `this` of its own): an arrow call copies no list.
+    if not fun.is_arrow
+        env.args = args
+    n := fun.params.len()
+    if fun.scope.slots.xs.len() > 0
+        # Plain parameters (`Func.slots`): the scope's table made at once,
+        # parameters then `var`s, with no binding added one at a time.
+        env.vt = slot_vars(fun.scope.slots, n, args)
+    else
+        for i in 0..n
+            v := if i < args.len() then args[i] else Undef
+            self.bind_pattern(fun.params[i], v, env, "param")?
     if r := fun.rest
-        tail := if fun.params.len() < args.len() then args[fun.params.len()..] else List[Value]()
-        self.bind_pattern(r, array(tail), env, "param")?
+        tail := if n < args.len() then args[n..] else List[Value]()
+        self.bind_pattern(r, array(move tail), env, "param")?
     if body := fun.expr
         return self.eval(body, env)
-    self.hoist_vars(fun.body, env, true)
+    if fun.scope.slots.xs.len() == 0
+        for name in fun.scope.vars
+            if not vt_contains(env.vt, name)
+                env_set(env, name, Binding(value: Undef, mutable: true, ready: true))
     f := self.exec_block(fun.body, env)?
     match f
         Ret(v) => v
@@ -1667,10 +2588,22 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
             all.extend(args)
             nt := if new_target == f then target else new_target
             self.construct(target, all, nt)
-        Closure(fun, scope, home, is_ctor, info) =>
+        Closure(fc, scope, home, is_ctor, info, _) =>
             if not is_ctor
-                return self.type_error("{fun.name else "anonymous"} is not a constructor")
+                return self.type_error("{fc.f.name else "anonymous"} is not a constructor")
             derived := if i := info then i.derived else false
+            if code := self.bc_code(o)
+                if derived
+                    return self.bc_construct_derived(o, code, scope, home, args, new_target)
+                proto := get(new_target, "prototype")?
+                obj := Value.Obj(object(
+                    "Object",
+                    if is_obj(proto) then proto else proto_of("Object"),
+                ))
+                if i := info
+                    self.init_fields(obj, i)?
+                result := self.bc_call(o, code, scope, home, obj, args, new_target)?
+                return if is_obj(result) then result else obj
             mut this_obj := Value.Undef
             if not derived
                 proto := get(new_target, "prototype")?
@@ -1678,18 +2611,18 @@ pub fn Vm.construct(mut self, f Value, args List[Value], new_target Value) Value
                 this_obj = Value.Obj(obj)
                 if i := info
                     self.init_fields(this_obj, i)?
-            env := self.function_env(o, fun, scope, home, this_obj, new_target)
-            env.this_ready = not derived
+            env := self.function_env(o, fc.f, scope, home, this_obj, new_target)
+            set_env_this_ready(env, not derived)
             mut result := Value.Undef
             if derived and info_implicit(info)
                 result = self.super_construct(env, args)?
             else
-                result = self.run_body(fun, env, args)?
+                result = self.run_body(fc.f, env, args)?
             if is_obj(result)
                 return result
             if derived and result != Value.Undef
                 return self.type_error("Derived constructors may only return object or undefined")
-            if not env.this_ready
+            if not env_this_ready(env)
                 return self.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
             env.this_val
 
@@ -1704,17 +2637,15 @@ fn Vm.super_call(mut self, args List[syntax.Expr], env ref Env) Value ! Thrown
     self.super_construct(this_scope(env), xs)
 
 fn Vm.super_construct(mut self, fenv ref Env, args List[Value]) Value ! Thrown
-    f := match fenv.func
-        Obj(x) => x
-        Undef | Null | Bool | Num | Str | Big | Sym => return self.syntax_error("'super' keyword unexpected here")
+    f := fenv.func else return self.syntax_error("'super' keyword unexpected here")
     parent := f.proto
     if not self.is_constructor(parent)
         return self.type_error("Super constructor {describe(parent)} of anonymous class is not a constructor")
-    result := self.construct(parent, args, fenv.new_target)?
-    if fenv.this_ready
+    result := self.construct(parent, args, env_new_target(fenv))?
+    if env_this_ready(fenv)
         return self.reference_error("Super constructor may only be called once")
     fenv.this_val = result
-    fenv.this_ready = true
+    set_env_this_ready(fenv, true)
     if c := f.call
         if i := class_info_of(c)
             self.init_fields(result, i)?
@@ -1728,7 +2659,7 @@ fn Vm.init_fields(mut self, obj Value, info ClassInfo) ! Thrown
     env := new_env(info.scope, true)
     env.has_this = true
     env.this_val = obj
-    env.home = info.home
+    set_env_home(env, info.home)
     env.strict = true
     for i in 0..info.fields.len()
         m := info.fields[i]
@@ -1742,11 +2673,12 @@ fn Vm.init_fields(mut self, obj Value, info ClassInfo) ! Thrown
 
 ## A class (§15.7.14 ClassDefinitionEvaluation).
 fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
+    self.closures_made += 1
     class_env := new_env(env, false)
     class_env.strict = true
     name := c.name else ""
     if name != ""
-        class_env.vars[name] = Binding(value: Undef, mutable: false, ready: false)
+        env_set(class_env, name, Binding(value: Undef, mutable: false, ready: false))
     mut proto_parent := proto_of("Object")
     mut ctor_parent := proto_of("Function")
     derived := c.superclass != none
@@ -1762,7 +2694,9 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         else
             return self.type_error("Class extends value {describe(sv)} is not a constructor or null")
     proto := object("Object", proto_parent)
-    mut ctor_fn := syntax.Func(
+    explicit := class_ctor(c)
+    implicit := explicit == none
+    mut ctor_fn := explicit else syntax.Func(
         name: c.name,
         params: [],
         rest: none,
@@ -1774,28 +2708,29 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
         strict: true,
         pos: c.pos,
         text: c.text,
+        scope: self.no_scope(),
     )
-    mut implicit := true
-    for m in c.members
-        if m.kind == "constructor"
-            if f := m.f
-                ctor_fn = f
-                ctor_fn.text = c.text
-                ctor_fn.name = c.name
-                implicit = false
+    ctor_fn.text = c.text
+    ctor_fn.name = c.name
     # Instance fields: their keys are computed now, their values per `new`.
     mut fields := List[syntax.ClassMember]()
     mut field_keys := List[str]()
-    for m in c.members
+    for mi in 0..c.members.len()
+        m := c.members[mi]
         if m.kind == "field" and not m.is_static
             fields.push(m)
             field_keys.push(if k := m.key then self.prop_key(k, class_env)? else "")
     ctor := object("Function", ctor_parent)
+    if self.trace
+        ## The script it was made in, as `make_function_slot`.
+        ctor.prim = Str(self.cur_url)
+    ctor_slot := self.bc_slot_of(ctor_fn)
     ctor.call = Closure(
-        f: ctor_fn,
+        f: func_cell(ctor_slot, ctor_fn),
         env: class_env,
         home: Obj(proto),
         is_ctor: true,
+        slot: ctor_slot,
         class_info: ClassInfo(
             fields: fields,
             field_keys: field_keys,
@@ -1805,35 +2740,17 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
             scope: class_env,
         ),
     )
-    ctor.props["length"] = Prop(
-        value: Num(param_count(ctor_fn).to_float()),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    )
-    ctor.props["name"] = Prop(
-        value: Str(name),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: true,
-    )
-    ctor.props["prototype"] = Prop(
-        value: Obj(proto),
-        get: Undef,
-        set: Undef,
-        accessor: false,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-    )
-    proto.props["constructor"] = hidden(Obj(ctor))
-    for m in c.members
+    if not ctor_slot.named
+        ctor_slot.len_v = Value.Num(param_count(ctor_fn).to_float())
+        ctor_slot.name_v = Value.Str(name)
+        ctor_slot.named = true
+    # `length` and `name` configurable only, `prototype` none of the three
+    # (§15.7.14), and the prototype's `constructor` hidden: every class's
+    # take the same shapes, made once.
+    ctor.props.t = self.class_props(ctor_slot.len_v, ctor_slot.name_v, Obj(proto))
+    proto.props.t = self.class_proto_props(Obj(ctor))
+    for mi in 0..c.members.len()
+        m := c.members[mi]
         if m.kind == "method" or m.kind == "get" or m.kind == "set"
             target := if m.is_static then ctor else proto
             key := if k := m.key then self.prop_key(k, class_env)? else ""
@@ -1841,7 +2758,7 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
             fv := self.make_function(f, class_env, Obj(target), "method")
             if m.kind == "method"
                 set_fn_name(fv, key)
-                target.props[key] = hidden(fv)
+                target.props.set(key, hidden(fv))
             else
                 set_fn_name(fv, "{m.kind} {key}")
                 mut acc := target.props.get(key) else Prop(
@@ -1867,16 +2784,17 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
                     acc.get = fv
                 else
                     acc.set = fv
-                target.props[key] = acc
+                target.props.set(key, acc)
     if name != ""
         init_binding(class_env, name, Obj(ctor), false)
     # Static fields and blocks run in order, with `this` the class.
     static_env := new_env(class_env, true)
     static_env.has_this = true
     static_env.this_val = Obj(ctor)
-    static_env.home = Obj(ctor)
+    set_env_home(static_env, Obj(ctor))
     static_env.strict = true
-    for m in c.members
+    for mi in 0..c.members.len()
+        m := c.members[mi]
         if m.is_static and m.kind == "field"
             key := if k := m.key then self.prop_key(k, static_env)? else ""
             mut v := Value.Undef
@@ -1894,10 +2812,34 @@ fn Vm.make_class(mut self, c syntax.Class, env ref Env) Value ! Thrown
 ## the regex engine arrives.
 fn Vm.make_regexp(mut self, pattern str, flags str) Value
     o := object("RegExp", proto_of("RegExp"))
-    o.props["source"] = hidden(Str(pattern))
-    o.props["flags"] = hidden(Str(flags))
-    o.props["global"] = hidden(Bool(flags.contains("g")))
-    o.props["lastIndex"] = Prop(
+    # A literal in a loop makes one per pass: the values go straight into
+    # the first one's shape, not key by key through transitions.
+    if sh := self.rx_shape
+        o.props = Props(t: prop_table(sh, [
+            Str(pattern),
+            Str(flags),
+            Bool(flags.contains("g")),
+            Bool(flags.contains("i")),
+            Bool(flags.contains("m")),
+            Bool(flags.contains("s")),
+            Bool(flags.contains("u")),
+            Bool(flags.contains("v")),
+            Bool(flags.contains("y")),
+            Bool(flags.contains("d")),
+            Num(0.0),
+        ]))
+        return Obj(o)
+    o.props.put("source", hidden(Str(pattern)), self.root_shape)
+    o.props.put("flags", hidden(Str(flags)), self.root_shape)
+    o.props.put("global", hidden(Bool(flags.contains("g"))), self.root_shape)
+    o.props.put("ignoreCase", hidden(Bool(flags.contains("i"))), self.root_shape)
+    o.props.put("multiline", hidden(Bool(flags.contains("m"))), self.root_shape)
+    o.props.put("dotAll", hidden(Bool(flags.contains("s"))), self.root_shape)
+    o.props.put("unicode", hidden(Bool(flags.contains("u"))), self.root_shape)
+    o.props.put("unicodeSets", hidden(Bool(flags.contains("v"))), self.root_shape)
+    o.props.put("sticky", hidden(Bool(flags.contains("y"))), self.root_shape)
+    o.props.put("hasIndices", hidden(Bool(flags.contains("d"))), self.root_shape)
+    o.props.set("lastIndex", Prop(
         value: Num(0.0),
         get: Undef,
         set: Undef,
@@ -1905,7 +2847,10 @@ fn Vm.make_regexp(mut self, pattern str, flags str) Value
         enumerable: false,
         writable: true,
         configurable: false,
-    )
+    ))
+    if t := o.props.t
+        if t.shape.shared and t.shape.keys.len() == 11
+            self.rx_shape = t.shape
     Obj(o)
 
 # --------------------------------------------------------------- helpers
@@ -1943,7 +2888,7 @@ fn bound_target(c Callable) Value?
 
 fn class_info_of(c Callable) ClassInfo?
     match c
-        Closure(_, _, _, _, info) => info
+        Closure(_, _, _, _, info, _) => info
         Native | Bound => none
 
 ## A property reference: the base value (in `f`) and the key.

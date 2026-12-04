@@ -534,9 +534,120 @@ MEDIA_PRELUDE := r"""
   OfflineAudioContext.prototype.suspend = function () { return Promise.resolve(); };
   tag(OfflineAudioContext, "OfflineAudioContext");
   g.OfflineAudioContext = OfflineAudioContext; g.webkitOfflineAudioContext = OfflineAudioContext;
+
+  // <audio> and <video>: Garlic decodes no media, so a source fails as in a
+  // browser that supports none of its formats (HTML §4.8.11.5, the
+  // "dedicated media source failure steps"): `load()`, `play()` or a new
+  // `src` leads to `loadstart`, then `error` with MEDIA_ERR_SRC_NOT_SUPPORTED,
+  // and `play()` rejects with NotSupportedError. A page then shows its own
+  // fallback: apple's hero drops its inline video for the still picture.
+  var MP = g.HTMLMediaElement && g.HTMLMediaElement.prototype;
+  if (MP) {
+    function MediaError(code) { this.code = code; this.message = code === 4 ? "MEDIA_ELEMENT_ERROR: Format error" : ""; }
+    var errs = { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 };
+    Object.keys(errs).forEach(function (k) {
+      Object.defineProperty(MediaError, k, { value: errs[k], enumerable: true });
+      Object.defineProperty(MediaError.prototype, k, { value: errs[k], enumerable: true });
+    });
+    tag(MediaError, "MediaError");
+    g.MediaError = MediaError;
+    var consts = { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 };
+    Object.keys(consts).forEach(function (k) {
+      Object.defineProperty(g.HTMLMediaElement, k, { value: consts[k], enumerable: true });
+      Object.defineProperty(MP, k, { value: consts[k], enumerable: true });
+    });
+    function TimeRanges() {}
+    TimeRanges.prototype.length = 0;
+    TimeRanges.prototype.start = TimeRanges.prototype.end = function () { throw new DOMException("The index provided (0) is greater than or equal to the maximum bound (0).", "IndexSizeError"); };
+    tag(TimeRanges, "TimeRanges");
+    g.TimeRanges = TimeRanges;
+    function st(el) {
+      if (!Object.prototype.hasOwnProperty.call(el, "_media"))
+        Object.defineProperty(el, "_media", { value: { paused: true, error: null, net: 0, at: 0, muted: el.hasAttribute("muted"), volume: 1, rate: 1, drate: 1, plays: [], gen: 0 }, enumerable: false });
+      return el._media;
+    }
+    function fire(el, type) { el.dispatchEvent(new Event(type)); }
+    function hasSource(el) {
+      if (el.hasAttribute("src")) return true;
+      for (var c = el.firstElementChild; c; c = c.nextElementSibling) if (c.localName === "source") return true;
+      return false;
+    }
+    function rejectPlays(s) {
+      var ps = s.plays; s.plays = [];
+      ps.forEach(function (p) { p(new DOMException("The element has no supported sources.", "NotSupportedError")); });
+    }
+    // The media element load algorithm, then resource selection, which
+    // fails: no format is supported.
+    function load(el) {
+      var s = st(el);
+      var gen = ++s.gen;
+      if (s.plays.length) { var ps = s.plays; s.plays = []; ps.forEach(function (p) { p(new DOMException("The play() request was interrupted by a new load request.", "AbortError")); }); }
+      if (s.net === 1 || s.net === 2) setTimeout(function () { fire(el, "abort"); }, 0);
+      if (s.net !== 0) { s.net = 0; setTimeout(function () { fire(el, "emptied"); }, 0); }
+      s.error = null; s.at = 0; s.paused = true;
+      if (!hasSource(el)) return;
+      s.net = 2;
+      setTimeout(function () {
+        if (gen !== s.gen) return;
+        fire(el, "loadstart");
+        s.error = new MediaError(4);
+        s.net = 3;
+        fire(el, "error");
+        rejectPlays(s);
+      }, 0);
+    }
+    MP.load = function () { load(this); };
+    MP.play = function () {
+      var s = st(this), el = this;
+      if (s.error && s.error.code === 4) return Promise.reject(new DOMException("The element has no supported sources.", "NotSupportedError"));
+      var p = new Promise(function (res, rej) { s.plays.push(rej); });
+      if (s.net === 0) load(this);
+      if (s.paused) { s.paused = false; setTimeout(function () { fire(el, "play"); fire(el, "waiting"); }, 0); }
+      return p;
+    };
+    MP.pause = function () {
+      var s = st(this), el = this;
+      if (s.net === 0) load(this);
+      if (!s.paused) { s.paused = true; setTimeout(function () { fire(el, "timeupdate"); fire(el, "pause"); }, 0); }
+    };
+    function ro(name, f) { Object.defineProperty(MP, name, { get: f, configurable: true, enumerable: true }); }
+    function rw(name, f, set) { Object.defineProperty(MP, name, { get: f, set: set, configurable: true, enumerable: true }); }
+    ro("paused", function () { return st(this).paused; });
+    ro("ended", function () { return false; });
+    ro("seeking", function () { return false; });
+    ro("error", function () { return st(this).error; });
+    ro("networkState", function () { return st(this).net; });
+    ro("readyState", function () { return 0; });
+    ro("duration", function () { return NaN; });
+    ro("currentSrc", function () { return ""; });
+    ro("buffered", function () { return new TimeRanges(); });
+    ro("played", function () { return new TimeRanges(); });
+    ro("seekable", function () { return new TimeRanges(); });
+    rw("currentTime", function () { return st(this).at; }, function (v) { st(this).at = +v || 0; });
+    rw("muted", function () { return st(this).muted; }, function (v) { var s = st(this); if (s.muted !== !!v) { s.muted = !!v; fire(this, "volumechange"); } });
+    rw("volume", function () { return st(this).volume; }, function (v) {
+      v = +v; if (!(v >= 0 && v <= 1)) throw new DOMException("The volume provided (" + v + ") is outside the range [0, 1].", "IndexSizeError");
+      var s = st(this); if (s.volume !== v) { s.volume = v; fire(this, "volumechange"); }
+    });
+    rw("playbackRate", function () { return st(this).rate; }, function (v) { st(this).rate = +v; });
+    rw("defaultPlaybackRate", function () { return st(this).drate; }, function (v) { st(this).drate = +v; });
+    ["autoplay", "loop", "controls", "defaultMuted"].forEach(function (n) {
+      var a = n === "defaultMuted" ? "muted" : n;
+      rw(n, function () { return this.hasAttribute(a); }, function (v) { if (v) this.setAttribute(a, ""); else this.removeAttribute(a); });
+    });
+    ["preload", "crossOrigin"].forEach(function (n) {
+      var a = n.toLowerCase();
+      rw(n, function () { var v = this.getAttribute(a); return v === null ? (n === "preload" ? "auto" : null) : v; }, function (v) { this.setAttribute(a, String(v)); });
+    });
+    // A new `src` runs the load algorithm.
+    var srcDesc = Object.getOwnPropertyDescriptor(MP, "src");
+    if (srcDesc && srcDesc.set) {
+      Object.defineProperty(MP, "src", { get: srcDesc.get, set: function (v) { srcDesc.set.call(this, v); load(this); }, configurable: true, enumerable: true });
+    }
+  }
 })(this);
 """
 
 ## Defines the media, WebRTC and Web Audio APIs of MEDIA_PRELUDE.
 pub fn Vm.media_setup(mut self)
-    run_script_text(MEDIA_PRELUDE)
+    run_prelude("media")

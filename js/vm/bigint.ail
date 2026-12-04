@@ -60,12 +60,11 @@ fn parse_big_string(text str) bigint.BigInt?
             'b' | 'B' => 2
             _ => 0
         if radix > 0
-            mut v := bigint.from_int(0)
-            r := bigint.from_int(radix)
+            mut limbs := List[int]()
             for c in cs[2..]
                 d := c.to_digit(radix) else return none
-                v = v.mul(r).add(bigint.from_int(d))
-            return v
+                mul_add32(mut limbs, radix, d)
+            return from_mag32(limbs, false)
     mut start := 0
     if cs[0] == '+' or cs[0] == '-'
         start = 1
@@ -129,76 +128,203 @@ fn big_loose_eq(a Value, b Value) bool
     c := big_compare(a, b) else return false
     c == 0
 
+# Shifts, bitwise operators, `asIntN`/`asUintN`, radix text and byte forms
+# work on the magnitude as base-2^32 limbs, least significant first
+# (`mag32`): std.bigint keeps base-10^9 limbs and has no bit operations
+# (garlic parity plan-scripts, ail issue 5), and going through its division
+# costs a bisection per limb.
+
+LIMB := 4294967296
+LIMB_MASK := 0xFFFFFFFF
+
+## The magnitude of `x` in base-2^32 limbs, read from its decimal text nine
+## digits at a time.
+fn mag32(x bigint.BigInt) List[int]
+    if x.is_zero()
+        return []
+    t := x.abs().to_text()
+    n := t.len()
+    mut out := List[int]()
+    mut i := 0
+    first := n % 9
+    mut step := if first == 0 then 9 else first
+    while i < n
+        chunk := t.slice(i, i + step).to_int() else 0
+        mul_add32(mut out, if step == 9 then 1000000000 else pow10(step), chunk)
+        i += step
+        step = 9
+    out
+
+fn pow10(k int) int
+    mut p := 1
+    for _ in 0..k
+        p *= 10
+    p
+
+## `limbs = limbs * m + a` in place, for `m` and `a` below 2^31.
+fn mul_add32(mut limbs List[int], m int, a int)
+    mut carry := a
+    for i in 0..limbs.len()
+        cur := limbs[i] * m + carry
+        limbs[i] = cur.bit_and(LIMB_MASK)
+        carry = cur.shr(32)
+    while carry > 0
+        limbs.push(carry.bit_and(LIMB_MASK))
+        carry = carry.shr(32)
+
+## `limbs / d` in place, for `d` below 2^31; the remainder.
+fn div_small32(mut limbs List[int], d int) int
+    mut rem := 0
+    mut i := limbs.len() - 1
+    while i >= 0
+        cur := rem.shl(32) + limbs[i]
+        limbs[i] = cur / d
+        rem = cur % d
+        i -= 1
+    while limbs.len() > 0 and limbs[limbs.len() - 1] == 0
+        limbs.pop()
+    rem
+
+## The BigInt with magnitude `limbs` (base 2^32), negative when `neg`.
+fn from_mag32(limbs List[int], neg bool) bigint.BigInt
+    mut cur := limbs
+    while cur.len() > 0 and cur[cur.len() - 1] == 0
+        cur.pop()
+    if cur.len() == 0
+        return bigint.from_int(0)
+    if cur.len() == 1
+        v := bigint.from_int(cur[0])
+        return if neg then v.negate() else v
+    mut parts := List[str]()
+    while cur.len() > 0
+        r := div_small32(mut cur, 1000000000)
+        parts.push(if cur.len() > 0 then "{r}".pad_left(9, '0') else "{r}")
+    parts.reverse()
+    v := bigint.parse(parts.join("")) else return bigint.from_int(0)
+    if neg then v.negate() else v
+
+## `x` in two's complement over `n` limbs (`n` larger than its magnitude).
+fn twos32(x bigint.BigInt, n int) List[int]
+    mut m := mag32(x)
+    if x.is_negative()
+        # -|x| is the complement of |x| - 1.
+        mut i := 0
+        while m[i] == 0
+            m[i] = LIMB_MASK
+            i += 1
+        m[i] -= 1
+    while m.len() < n
+        m.push(0)
+    if x.is_negative()
+        for i in 0..n
+            m[i] = m[i].bit_xor(LIMB_MASK)
+    m
+
+## The BigInt `n` limbs of two's complement stand for.
+fn from_twos32(limbs List[int]) bigint.BigInt
+    n := limbs.len()
+    if n == 0 or limbs[n - 1].shr(31) == 0
+        return from_mag32(limbs, false)
+    # Negative: the magnitude is the complement plus one.
+    mut m := [l.bit_xor(LIMB_MASK) for l in limbs]
+    mut i := 0
+    while i < n
+        m[i] += 1
+        if m[i] < LIMB
+            break
+        m[i] = 0
+        i += 1
+    from_mag32(m, true)
+
 ## `x >> k` (floor division by 2^k).
 fn big_shr(x bigint.BigInt, k int) bigint.BigInt
-    qr := big_divmod(x, big_pow(bigint.from_int(2), k))
-    if x.is_negative() and not qr.rem.is_zero()
-        return qr.quo.sub(big_one())
-    qr.quo
-
-fn big_limbs32(x bigint.BigInt, n int) List[int]
-    base := bigint.from_int(4294967296)
+    neg := x.is_negative()
+    # floor(-a / 2^k) is -(((a - 1) >> k) + 1).
+    a := if neg then x.abs().sub(big_one()) else x
+    m := mag32(a)
+    words := k / 32
+    bits := k % 32
     mut out := List[int]()
-    mut cur := x
-    for _ in 0..n
-        qr := big_divmod(cur, base)
-        out.push(qr.rem.as_int() else 0)
-        cur = qr.quo
-    out
+    for i in words..m.len()
+        lo := m[i].shr(bits)
+        hi := if bits > 0 and i + 1 < m.len() then m[i + 1].shl(32 - bits).bit_and(LIMB_MASK) else 0
+        out.push(lo.bit_or(hi))
+    r := from_mag32(out, false)
+    if neg then r.add(big_one()).negate() else r
+
+## `x << k`, for `k` at least 0.
+fn big_shl(x bigint.BigInt, k int) bigint.BigInt
+    m := mag32(x)
+    if m.len() == 0
+        return x
+    words := k / 32
+    bits := k % 32
+    mut out := [0 for _ in 0..words]
+    mut carry := 0
+    for l in m
+        v := l.shl(bits)
+        out.push(v.bit_and(LIMB_MASK).bit_or(carry))
+        carry = v.shr(32)
+    if carry > 0
+        out.push(carry)
+    from_mag32(out, x.is_negative())
 
 ## `&`, `|` and `^` on two's complement (§6.1.6.2.18-20).
 fn big_bitop(op str, x bigint.BigInt, y bigint.BigInt) bigint.BigInt
-    digits := x.abs().to_text().chars().len().max(y.abs().to_text().chars().len())
-    n := digits * 4 / 32 + 2
-    two := bigint.from_int(2)
-    m := big_pow(two, 32 * n)
-    xl := big_limbs32(if x.is_negative() then x.add(m) else x, n)
-    yl := big_limbs32(if y.is_negative() then y.add(m) else y, n)
-    base := bigint.from_int(4294967296)
-    mut r := bigint.from_int(0)
-    mut i := n - 1
-    while i >= 0
+    n := mag32(x).len().max(mag32(y).len()) + 1
+    xl := twos32(x, n)
+    yl := twos32(y, n)
+    mut r := List[int]()
+    for i in 0..n
         w := match op
             "&" => xl[i].bit_and(yl[i])
             "|" => xl[i].bit_or(yl[i])
             _ => xl[i].bit_xor(yl[i])
-        r = r.mul(base).add(bigint.from_int(w))
-        i -= 1
-    if r >= big_pow(two, 32 * n - 1)
-        return r.sub(m)
-    r
+        r.push(w)
+    from_twos32(r)
+
+## The low `bits` bits of `x` in two's complement, as limbs.
+fn low_bits32(x bigint.BigInt, bits int) List[int]
+    n := (bits + 31) / 32
+    mut m := twos32(x, n.max(mag32(x).len() + 1))
+    while m.len() > n
+        m.pop()
+    r := bits % 32
+    if r > 0
+        m[n - 1] = m[n - 1].bit_and(1.shl(r) - 1)
+    m
 
 ## BigInt.asUintN(bits, x) (§21.2.2.2).
 fn big_as_uint(bits int, x bigint.BigInt) bigint.BigInt
     if bits == 0
         return bigint.from_int(0)
-    m := big_pow(bigint.from_int(2), bits)
-    r := big_divmod(x, m).rem
-    if r.is_negative()
-        return r.add(m)
-    r
+    from_mag32(low_bits32(x, bits), false)
 
 fn big_as_int(bits int, x bigint.BigInt) bigint.BigInt
     if bits == 0
         return bigint.from_int(0)
-    r := big_as_uint(bits, x)
-    m := big_pow(bigint.from_int(2), bits)
-    if r >= big_pow(bigint.from_int(2), bits - 1)
-        return r.sub(m)
-    r
+    m := low_bits32(x, bits)
+    r := (bits - 1) % 32
+    top := m[m.len() - 1]
+    if top.shr(r).bit_and(1) == 0
+        return from_mag32(m, false)
+    # The sign bit is set: sign-extend to whole limbs.
+    mut ext := m
+    if r < 31
+        ext[ext.len() - 1] = top.bit_or(LIMB_MASK - (1.shl(r + 1) - 1))
+    from_twos32(ext)
 
 fn big_radix_text(x bigint.BigInt, radix int) str
     if x.is_zero()
         return "0"
+    if radix == 10
+        return x.to_text()
     digits := "0123456789abcdefghijklmnopqrstuvwxyz".chars()
-    r := bigint.from_int(radix)
+    mut cur := mag32(x)
     mut out := List[str]()
-    mut cur := x.abs()
-    while not cur.is_zero()
-        qr := big_divmod(cur, r)
-        d := qr.rem.as_int() else 0
+    while cur.len() > 0
+        d := div_small32(mut cur, radix)
         out.push("{digits[d]}")
-        cur = qr.quo
     if x.is_negative()
         out.push("-")
     out.reverse()
@@ -232,9 +358,9 @@ pub fn Vm.big_binary(mut self, op str, a Value, b Value) Value ! Thrown
     pb := to_primitive(b, "default")?
     if op == "==" or op == "!="
         eq := big_loose_eq(pa, pb)
-        return Value.Bool(if op == "==" then eq else not eq)
+        return self.vbool(if op == "==" then eq else not eq)
     if op == "<" or op == ">" or op == "<=" or op == ">="
-        c := big_compare(pa, pb) else return Value.Bool(false)
+        c := big_compare(pa, pb) else return self.vbool(false)
         mut holds := c >= 0
         if op == "<"
             holds = c < 0
@@ -242,7 +368,7 @@ pub fn Vm.big_binary(mut self, op str, a Value, b Value) Value ! Thrown
             holds = c > 0
         elif op == "<="
             holds = c <= 0
-        return Value.Bool(holds)
+        return self.vbool(holds)
     if op == "+" and (type_of(pa) == "string" or type_of(pb) == "string")
         return Value.Str("{to_string(pa)?}{to_string(pb)?}")
     if not (is_big_val(pa) and is_big_val(pb))
@@ -271,7 +397,7 @@ pub fn Vm.big_binary(mut self, op str, a Value, b Value) Value ! Thrown
             left := (op == "<<") == (k >= 0)
             n := k.abs()
             if left
-                return big_value(x.mul(big_pow(bigint.from_int(2), n)))
+                return big_value(big_shl(x, n))
             big_value(big_shr(x, n))
         _ => type_error("BigInts have no unsigned right shift, use >> instead")
 
@@ -358,25 +484,26 @@ pub fn big_kind(e Elem) bool
 ## The element stored in 8 little-endian bytes of a BigInt64Array or a
 ## BigUint64Array.
 pub fn big_from_bytes(bs List[int], e Elem) Value
-    base := bigint.from_int(256)
-    mut v := bigint.from_int(0)
-    mut i := bs.len() - 1
-    while i >= 0
-        v = v.mul(base).add(bigint.from_int(bs[i]))
-        i -= 1
+    mut limbs := List[int]()
+    mut i := 0
+    while i < bs.len()
+        mut w := 0
+        for j in 0..4
+            if i + j < bs.len()
+                w = w.bit_or(bs[i + j].shl(8 * j))
+        limbs.push(w)
+        i += 4
+    v := from_mag32(limbs, false)
     if e.kind == "b"
         return big_value(big_as_int(64, v))
     big_value(v)
 
 pub fn big_to_bytes(v Value) List[int]
-    r := big_as_uint(64, big_of(v))
-    base := bigint.from_int(256)
+    m := low_bits32(big_of(v), 64)
     mut out := List[int]()
-    mut cur := r
-    for _ in 0..8
-        qr := big_divmod(cur, base)
-        out.push(qr.rem.as_int() else 0)
-        cur = qr.quo
+    for k in 0..8
+        w := if k / 4 < m.len() then m[k / 4] else 0
+        out.push(w.shr(8 * (k % 4)).bit_and(255))
     out
 
 ## The default sort of a BigInt64Array: numeric.
@@ -410,3 +537,28 @@ pub fn Vm.big_setup(mut self)
     methods(c, "bin.BigInt", "asIntN:2 asUintN:2")
     methods(p, "bin.BigInt", "toString:0 valueOf:0 toLocaleString:0")
     bin_tag(p, "BigInt")
+
+@test fn bigint_bit_operations_match_twos_complement()
+    a := bigint.parse("123456789012345678901234567890") else return
+    b := bigint.parse("-987654321098765432109876543210") else return
+    assert_eq(big_bitop("&", a, b).to_text(), "121512828827855409466171785234")
+    assert_eq(big_bitop("|", a, b).to_text(), "-985710360914275162674813760554")
+    assert_eq(big_bitop("^", a, b).to_text(), "-1107223189742130572140985545788")
+    assert_eq(big_bitop("&", bigint.from_int(-1), bigint.from_int(255)).to_text(), "255")
+    assert_eq(big_bitop("^", bigint.from_int(-5), bigint.from_int(3)).to_text(), "-8")
+    assert_eq(big_shr(b, 70).to_text(), "-836575751")
+    assert_eq(big_shr(bigint.from_int(-1), 3).to_text(), "-1")
+    assert_eq(big_shr(a, 3).to_text(), "15432098626543209862654320986")
+    assert_eq(big_shl(b, 40).to_text(), "-1085937410271303761123130376111227100200960")
+    assert_eq(big_as_uint(64, bigint.from_int(-1)).to_text(), "18446744073709551615")
+    assert_eq(big_as_int(64, bigint.parse("18446744073709551615") else a).to_text(), "-1")
+    assert_eq(big_as_int(8, bigint.from_int(255)).to_text(), "-1")
+    assert_eq(big_as_int(8, bigint.from_int(127)).to_text(), "127")
+    assert_eq(big_as_uint(3, bigint.from_int(-1)).to_text(), "7")
+    assert_eq(big_as_int(33, bigint.parse("8589934591") else a).to_text(), "-1")
+    assert_eq(big_radix_text(b, 16), "-c7748819dffb62438d1c67eea")
+    assert_eq(big_radix_text(bigint.from_int(255), 2), "11111111")
+    assert_eq(
+        (parse_big_string("0xffffffffffffffffffff") else a).to_text(),
+        "1208925819614629174706175",
+    )

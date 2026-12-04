@@ -1,0 +1,520 @@
+## The built-in preludes (the web APIs written in JavaScript: netapi,
+## webapi, streams, canvas2d, webgl, platform, mediaapi, workers, esnext)
+## parsed once per process and run from the tree by every engine: pages,
+## workers and tabs. A syntax tree is a value no engine changes, so one
+## parse serves them all. WebGL, the largest (a third of the steps and
+## parse time of starting an engine), is installed on first touch.
+use syntax
+
+## Parsed preludes by name, shared by every engine made with `new_vm_with`
+## from one set: copies share the cache, threads included.
+pub struct Preludes
+    progs Mutex[Map[str, syntax.Program]]
+    ## Pages' parsed scripts and modules, by source text (`script`).
+    scripts Mutex[ScriptCache]
+    ## Scripts `script` parsed lazily, for `parse_whole` to parse again with
+    ## every function body, off the page's thread (`run_whole`).
+    whole Channel[WholeJob]
+    ## Whether `script` sends them there: only with GARLIC_WHOLE_PARSE=1
+    ## (`with_whole_parse`). A whole tree keeps every body parsed, the ones
+    ## that never run too: on BBC News the live heap went from 363 to 472 MB
+    ## and script time rose on four sites of five (jsbench, replay).
+    whole_on bool
+    ## Whether lanes parse the bodies of the scripts they fetch too
+    ## (`whole_ahead`): only with GARLIC_AHEAD_BODIES=1.
+    bodies_on bool
+
+## A script for `run_whole`: its source and whether it is a module.
+pub struct WholeJob
+    source str
+    module bool
+
+## An empty set.
+pub fn new_preludes() Preludes
+    Preludes(
+        progs: Mutex(Map[str, syntax.Program]()),
+        scripts: Mutex(ScriptCache(
+            classic: {},
+            modules: {},
+            order: [],
+            bytes: 0,
+            parses: 0,
+            taken: {},
+            ahead: {},
+            ahead_on: true,
+        )),
+        whole: Channel[WholeJob](WHOLE_QUEUE),
+        whole_on: env.get("GARLIC_WHOLE_PARSE") == "1",
+        bodies_on: env.get("GARLIC_AHEAD_BODIES") == "1",
+    )
+
+## `p` with the whole parse on (`run_whole`), as GARLIC_WHOLE_PARSE=1 sets it.
+pub fn with_whole_parse(p Preludes) Preludes
+    mut q := p
+    q.whole_on = true
+    q
+
+## Parsed page scripts, so a script that runs again (the same bundle in two
+## elements, a reload, another tab) is not parsed again. Classic scripts and
+## modules parse differently, so each has its own table. The oldest go once
+## the sources pass `SCRIPT_CACHE_BYTES`.
+pub struct ScriptCache
+    classic Map[str, syntax.Program]
+    modules Map[str, syntax.Program]
+    ## Sources in the order they were added, and whether each is a module.
+    order List[(str, bool)]
+    bytes int
+    ## Sources parsed for the cache, hits not counted.
+    parses int
+    ## Sources an engine took the tree of (`script`), `m ` before a module's:
+    ## `whole_ahead` replaces only a tree no engine holds.
+    taken Set[str]
+    ## The bodies `whole_ahead` parsed for each such tree, for `drop_ahead`.
+    ahead Map[str, List[ref syntax.FuncScope]]
+    ## Whether `whole_ahead` parses: from `open_ahead` (a load starts) to
+    ## `drop_ahead` (its scripts are in).
+    ahead_on bool
+
+## Sources shorter than this parse faster than they are worth keeping.
+SCRIPT_CACHE_MIN := 512
+SCRIPT_CACHE_BYTES := 32000000
+
+## How many lazily parsed scripts wait for `run_whole` at most; more are
+## left lazy.
+WHOLE_QUEUE := 64
+
+## The longest script `run_whole` parses again whole: a longer one's bodies
+## stay lazy (the parse would take seconds, and the tree would be large).
+WHOLE_MAX := 4000000
+
+## Scripts this long skip their function bodies until each is first
+## called (`syntax.parse_lazy`); GARLIC_LAZY_ALL skips them in every
+## script, to test the lazy parse on small ones.
+pub LAZY_MIN := 16384
+
+## The longest script `script_ahead` parses with every function body.
+AHEAD_WHOLE_MAX := 1500000
+
+fn parse_page_script(source str, module bool, whole bool) syntax.Program ! syntax.JsError
+    syntax.parse_lazy(
+        source,
+        module,
+        not whole and (source.byte_len() >= LAZY_MIN or env.get("GARLIC_LAZY_ALL") != none),
+    )?
+
+## The tree of a page's script or module `source`: parsed once, then shared
+## by every engine made from this set, as the preludes are.
+pub fn Preludes.script(self, source str, module bool) syntax.Program ! syntax.JsError
+    p := self.cached_script(source, module, false)?
+    n := source.byte_len()
+    if self.bodies_on and n >= LAZY_MIN and n <= AHEAD_WHOLE_MAX
+        with self.scripts as mut c
+            c.taken.add(taken_key(source, module))
+    p
+
+fn taken_key(source str, module bool) str
+    if module then "m {source}" else source
+
+## `script` for a thread that parses a script while it downloads, off the
+## page's thread, as Chromium streams it; the engine does not take it yet.
+pub fn Preludes.script_ahead(self, source str, module bool) syntax.Program ! syntax.JsError
+    self.cached_script(source, module, false)
+
+## After `script_ahead`, on the same thread: parses the bodies the lazy
+## tree skipped too (`syntax.parse_ahead`), up to `AHEAD_WHOLE_MAX`, and
+## puts that tree in the cache in place of the lazy one if no engine took
+## that yet. On apple, BBC, DuckDuckGo and GitHub 75 to 94% of the lazily
+## parsed bytes were parsed again on a first call, on the page's thread.
+## A held body goes with its first compile, and the rest with `drop_ahead`
+## (a whole tree kept every body as long as the script: x's live heap +54
+## MB, BBC's +34); held so, x's and BBC's live heap matched lazy lanes'.
+## Done in place of `script_ahead`, the longer parse held the load's start
+## back (BBC's load +500 ms: the engine starts early only while no lane
+## parses). Off unless `bodies_on`: in 3 paired rounds on x, BBC, apple and
+## GitHub (a 4-core machine, others' jobs running) the page's parse time
+## fell (apple 84 -> 4 ms) but no load came sooner, and CPU time rose
+## 0.1-0.8 s and peak RSS up to 119 MB (GitHub).
+pub fn Preludes.whole_ahead(self, source str, module bool)
+    n := source.byte_len()
+    if not self.bodies_on or n < LAZY_MIN or n > AHEAD_WHOLE_MAX
+        return
+    key := taken_key(source, module)
+    mut held := false
+    with self.scripts as mut c
+        held = c.taken.contains(key) or not c.ahead_on
+    if held
+        return
+    a := syntax.parse_ahead(source, module) else return
+    with self.scripts as mut c
+        if c.taken.contains(key) or not c.ahead_on
+            return
+        if module
+            if not c.modules.contains(source)
+                return
+            c.modules[source] = a.prog
+        else
+            if not c.classic.contains(source)
+                return
+            c.classic[source] = a.prog
+        c.ahead[key] = a.scopes
+
+## Lets go of the bodies `whole_ahead` parsed that no call took yet
+## (`syntax.drop_ahead`): a later first call parses its body itself. The
+## window calls it once a load's scripts are in, on the page's thread;
+## scripts after that are parsed lazily, as `script_ahead` does, until
+## `open_ahead`: a late script's held bodies would stay to the load's end,
+## when the heap is largest.
+pub fn Preludes.drop_ahead(self)
+    mut all := List[List[ref syntax.FuncScope]]()
+    with self.scripts as mut c
+        c.ahead_on = false
+        for k in c.ahead.keys()
+            all.push(c.ahead[k])
+        c.ahead = {}
+    for scopes in all
+        syntax.drop_ahead(scopes)
+
+## Lets `whole_ahead` parse again: the window calls it as a load starts.
+pub fn Preludes.open_ahead(self)
+    with self.scripts as mut c
+        c.ahead_on = true
+
+fn Preludes.cached_script(self, source str, module bool, whole bool) syntax.Program ! syntax.JsError
+    n := source.byte_len()
+    if n < SCRIPT_CACHE_MIN or n > SCRIPT_CACHE_BYTES
+        return parse_page_script(source, module, whole)?
+    with self.scripts as mut c
+        if module
+            if q := c.modules.get(source)
+                return q
+        elif q := c.classic.get(source)
+            return q
+    p := parse_page_script(source, module, whole)?
+    with self.scripts as mut c
+        if module
+            c.modules[source] = p
+        else
+            c.classic[source] = p
+        c.order.push((source, module))
+        c.bytes += n
+        c.parses += 1
+        mut drop := 0
+        while c.bytes > SCRIPT_CACHE_BYTES and drop < c.order.len()
+            old := c.order[drop]
+            if old.1
+                c.modules.remove(old.0)
+            else
+                c.classic.remove(old.0)
+            c.taken.remove(taken_key(old.0, old.1))
+            c.ahead.remove(taken_key(old.0, old.1))
+            c.bytes -= old.0.byte_len()
+            drop += 1
+        if drop > 0
+            c.order = c.order[drop..]
+    ## With `whole_on`, its function bodies are parsed on another thread
+    ## (`run_whole`), so an
+    ## engine that takes the tree later calls them with no parse of its
+    ## own; one that took it already parses each on its first call.
+    if self.whole_on and not whole and n >= LAZY_MIN and n <= WHOLE_MAX
+        _ := offer(self.whole, WholeJob(source: source, module: module))
+    p
+
+## Sends `job` on `ch` unless it is full: whether it went.
+fn offer(ch Channel[WholeJob], job WholeJob) bool
+    select
+        ch.send(job) => return true
+        after 0 => return false
+    false
+
+## Parses the scripts `script` parsed lazily again, with every function
+## body (`syntax.parse_lazy` with no skipping), and puts each tree in the
+## cache in place of the lazy one, until `whole` closes. Chromium compiles
+## scripts off its main thread the same way; a lazy body parsed on the
+## page's thread cost 200 to 400 ms of a load (x, GitHub, DuckDuckGo).
+pub fn Preludes.run_whole(self)
+    for job in self.whole
+        self.parse_whole(job.source, job.module)
+
+## `run_whole` for the next script waiting, if any: whether there was one.
+pub fn Preludes.whole_one(self) bool
+    job := self.whole.try_recv() else return false
+    self.parse_whole(job.source, job.module)
+    true
+
+## `run_whole` for one script: its whole tree replaces the lazy one, if the
+## cache still holds that.
+pub fn Preludes.parse_whole(self, source str, module bool)
+    p := syntax.parse_lazy(source, module, false) else return
+    with self.scripts as mut c
+        if module
+            if c.modules.contains(source)
+                c.modules[source] = p
+        elif c.classic.contains(source)
+            c.classic[source] = p
+
+## Closes `whole`: `run_whole` ends once the scripts in it are parsed.
+pub fn Preludes.close_whole(self)
+    self.whole.close()
+
+## `Preludes.script` from this engine's set, its time added to `parse_ns`.
+pub fn Vm.parse_page(mut self, source str, module bool) syntax.Program ! syntax.JsError
+    t0 := time.mono_ns()
+    p := self.boot.cache.script(source, module) else err
+        self.parse_ns += time.mono_ns() - t0
+        return err
+    self.parse_ns += time.mono_ns() - t0
+    p
+
+## How many page scripts and modules are cached, and how many times one
+## was parsed for the cache.
+pub fn Preludes.scripts_cached(self)(int, int)
+    c := self.scripts.get()
+    (c.classic.len() + c.modules.len(), c.parses)
+
+## Every prelude name, in the order an engine runs them.
+pub PRELUDE_NAMES := [
+    "esnext",
+    "net",
+    "web",
+    "streams",
+    "canvas",
+    "platform",
+    "media",
+    "clone",
+    "channel",
+    "worker",
+    "scope",
+    "webgl",
+]
+
+## The source of prelude `name`, "" for none.
+fn prelude_source(name str) str
+    match name
+        "esnext" => ESNEXT_PRELUDE
+        "net" => NET_PRELUDE
+        "web" => WEB_PRELUDE
+        "streams" => STREAMS_PRELUDE
+        "canvas" => CANVAS2D_PRELUDE
+        "webgl" => WEBGL_PRELUDE
+        "platform" => PLATFORM_PRELUDE
+        "media" => MEDIA_PRELUDE
+        "clone" => CLONE_PRELUDE
+        "channel" => CHANNEL_PRELUDE
+        "worker" => WORKER_PRELUDE
+        "scope" => SCOPE_PRELUDE
+        _ => ""
+
+## The tree of prelude `name`: parsed on the first ask in the process.
+## Two engines that ask at once may both parse it; either tree serves.
+pub fn Preludes.program(self, name str) syntax.Program ! syntax.JsError
+    with self.progs as mut m
+        if q := m.get(name)
+            return q
+    p := syntax.parse(prelude_source(name))?
+    with self.progs as mut m
+        m[name] = p
+    p
+
+## Parses every prelude not parsed yet (a pool thread does this at start,
+## so the first page finds them ready). It goes from the last an engine
+## runs to the first, so an engine that starts meanwhile parses the others
+## and the two meet in the middle; WebGL, run on first touch, comes last.
+pub fn Preludes.warm(self)
+    n := PRELUDE_NAMES.len()
+    for k in 1..n + 1
+        at := if k == n then n - 1 else n - 1 - k
+        _ := self.program(PRELUDE_NAMES[at]) else continue
+
+## How many preludes are parsed.
+pub fn Preludes.parsed(self) int
+    self.progs.get().len()
+
+## An engine's preludes: the shared trees, and the ones installed on first
+## touch (`defer_prelude`) by name.
+pub struct Boot
+    pub cache Preludes
+    ## Install WebGL on first touch; false runs it at once, as before.
+    pub lazy bool
+    pub groups Map[str, LazyGroup]
+
+## A prelude installed on first touch: the globals it defines, each an
+## accessor until then, and the method it wraps (`hook_key` on `hook_obj`),
+## replaced until then by a native that installs it and calls the wrapper.
+pub struct LazyGroup
+    pub globals List[str]
+    pub hook_obj Value
+    pub hook_key str
+    pub orig Prop
+    ## The method after the install: what the stand-in calls.
+    pub after Value
+    pub installed bool
+
+## An engine's preludes from `cache`, WebGL on first touch.
+pub fn new_boot(cache Preludes) ref Boot
+    ref Boot(cache: cache, lazy: true, groups: {})
+
+## Runs prelude `name` from its shared tree, as `run_script_text` runs a
+## script: its errors go to the console and its steps count.
+pub fn Vm.run_prelude(mut self, name str)
+    prog := self.boot.cache.program(name) else err
+        self.report("Uncaught SyntaxError: {err.msg}")
+        return
+    if v := run_program(prog)
+        v
+    else err
+        report_error(err)
+        if err.limit
+            stopped = true
+
+## Defines prelude `name`'s `globals` (in the order it assigns them) as
+## accessors that install it on first use, and stands in for method
+## `hook_key` of `hook_obj`, which it wraps. Each accessor is enumerable,
+## configurable and found by `in` and `typeof`, as the assigned property
+## is; only its descriptor tells it apart until the install.
+pub fn Vm.defer_prelude(mut self, name str, globals List[str], hook_obj Value, hook_key str)
+    o := obj_of(hook_obj) else return
+    orig := o.props.get(hook_key) else return
+    for g in globals
+        global_obj.props.set(g, Prop(
+            value: Undef,
+            get: native_fn("prelude.get.{name}.{g}", "get {g}", 0),
+            set: native_fn("prelude.set.{name}.{g}", "set {g}", 1),
+            accessor: true,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        ))
+    length := if f := obj_of(orig.value) then f.props.get("length") else none
+    stand_in := native_fn("prelude.hook.{name}", "", 0)
+    if l := length
+        if s := obj_of(stand_in)
+            s.props.set("length", l)
+    o.props.set(hook_key, Prop(
+        value: stand_in,
+        get: Undef,
+        set: Undef,
+        accessor: false,
+        enumerable: orig.enumerable,
+        writable: orig.writable,
+        configurable: orig.configurable,
+    ))
+    boot.groups[name] = LazyGroup(
+        globals: globals,
+        hook_obj: hook_obj,
+        hook_key: hook_key,
+        orig: orig,
+        after: Undef,
+        installed: false,
+    )
+
+## Whether `p` is still the accessor `defer_prelude` made for `g`.
+fn deferred_accessor(p Prop, name str, g str) bool
+    if not p.accessor
+        return false
+    f := obj_of(p.get) else return false
+    c := f.call else return false
+    match c
+        Native(n) => n == "prelude.get.{name}.{g}"
+        Closure | Bound => false
+
+## Whether `v` is the stand-in method of prelude `name`.
+fn is_stand_in(v Value, name str) bool
+    f := obj_of(v) else return false
+    c := f.call else return false
+    match c
+        Native(n) => n == "prelude.hook.{name}"
+        Closure | Bound => false
+
+## Runs deferred prelude `name` now, once, leaving what the page did in the
+## meantime in place: a global it assigned, deleted or redefined, and its
+## own wrapper of the hooked method. Each global the page left alone gets
+## the same place in key order an eager run gives it. The steps are not the
+## page's, its step limit does not cut the install short, and the script
+## that touched it keeps its strictness.
+pub fn Vm.install_prelude(mut self, name str)
+    grp := boot.groups.get(name) else return
+    if grp.installed
+        return
+    hook := obj_of(grp.hook_obj) else return
+    boot.groups[name].installed = true
+    steps := step_count
+    limit := step_limit
+    strict := global_env.strict
+    step_limit = 0
+    mut kept := Map[str, Prop?]()
+    for g in grp.globals
+        cur := global_obj.props.get(g)
+        if p := cur
+            if deferred_accessor(p, name, g)
+                global_obj.props.set(g, data(Undef))
+                continue
+        kept[g] = cur
+    page_hook := hook.props.get(grp.hook_key)
+    hook.props.set(grp.hook_key, grp.orig)
+    self.run_prelude(name)
+    boot.groups[name].after = if p := hook.props.get(grp.hook_key) then p.value else Value.Undef
+    if p := page_hook
+        if not is_stand_in(p.value, name)
+            hook.props.set(grp.hook_key, p)
+    else
+        hook.props.remove(grp.hook_key)
+    for g in grp.globals
+        if k := kept.get(g)
+            if p := k
+                global_obj.props.set(g, p)
+            else
+                global_obj.props.remove(g)
+        elif p := global_obj.props.get(g)
+            # The prelude failed before assigning it.
+            if not p.accessor and p.value == Value.Undef
+                global_obj.props.remove(g)
+    step_count = steps
+    step_limit = limit
+    global_env.strict = strict
+
+## The natives of deferred preludes: `get.NAME.GLOBAL`, `set.NAME.GLOBAL`
+## and `hook.NAME` (the stand-in method).
+pub fn Vm.prelude_native(mut self, m str, this_val Value, args List[Value]) Value ! Thrown
+    parts := m.split(".")
+    if parts.len() < 2
+        return Undef
+    name := parts[1]
+    self.install_prelude(name)
+    match parts[0]
+        "get" => get(Obj(global_obj), if parts.len() > 2 then parts[2] else "")
+        "set" =>
+            put(Obj(global_obj), if parts.len() > 2 then parts[2] else "", arg_at(args, 0))?
+            Undef
+        _ =>
+            after := if g := boot.groups.get(name) then g.after else Value.Undef
+            call(after, this_val, args)
+
+## The globals WEBGL_PRELUDE assigns, in its order.
+WEBGL_GLOBALS := [
+    "WebGLBuffer",
+    "WebGLTexture",
+    "WebGLProgram",
+    "WebGLShader",
+    "WebGLFramebuffer",
+    "WebGLRenderbuffer",
+    "WebGLVertexArrayObject",
+    "WebGLSampler",
+    "WebGLQuery",
+    "WebGLSync",
+    "WebGLTransformFeedback",
+    "WebGLUniformLocation",
+    "WebGLActiveInfo",
+    "WebGLShaderPrecisionFormat",
+    "WebGLContextEvent",
+    "WebGLRenderingContext",
+    "WebGL2RenderingContext",
+]
+
+## WebGL on first touch: its globals, or a canvas's `getContext` (any kind,
+## since the WebGL wrapper also records a 2D context's kind).
+fn Vm.defer_webgl(mut self)
+    canvas := get(Obj(global_obj), "HTMLCanvasElement") else return
+    if not is_obj(canvas)
+        return
+    proto := get(canvas, "prototype") else return
+    self.defer_prelude("webgl", WEBGL_GLOBALS, proto, "getContext")

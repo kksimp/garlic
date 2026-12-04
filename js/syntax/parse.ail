@@ -102,10 +102,17 @@ struct Ctx
 
 pub struct Parser
     lx Lexer
+    ## The whole script's source, and where this parser's text starts in it
+    ## (a lazily parsed body's), in bytes (`text_since`).
+    source ref Source
+    base int
     tok Token
     ## Where the last token consumed ends.
     last_end int
-    ahead List[Token]
+    ## The token after `tok`, when `has_ahead` (`look`): a field written in
+    ## place, as `tok` is, so looking ahead allocates no token.
+    ahead Token
+    has_ahead bool
     strict bool
     in_function bool
     labels List[Label]
@@ -122,13 +129,25 @@ pub struct Parser
     in_params bool
     ## `{a = 1}` shorthands not yet known to be patterns (§13.2.5.1).
     covers List[Pos]
+    ## The offsets of those `covers` that are a second `__proto__: v` in one
+    ## object literal: an error only if it stays a literal (§13.2.5.1); a
+    ## pattern may repeat it.
+    proto_dups Set[int]
     ## The next `assign` parses an element that may become part of a pattern.
     maybe_pattern bool
+    ## Open scopes are `scopes[0..depth]`; the ones above are kept, empty,
+    ## for reuse, so a block that declares nothing allocates nothing.
     scopes List[Scope]
+    depth int
     ## Parsing the Module goal (§16.2): strict, with `import` and `export`.
     module bool
+    ## Function bodies are skipped, to be parsed on their first call
+    ## (`parse_lazy`, `skip_body`).
+    lazy bool
     ## A module's top level has used `await` (top-level await).
     tla bool
+    ## The bodies `skip_body` skipped, for `parse_ahead`.
+    skipped List[ref FuncScope] = []
     ## The names a module exports, to catch a repeat.
     exported Set[str]
     ## Locals named by `export {x}`, which must be declared by the end.
@@ -142,9 +161,8 @@ struct ExportRef
 ## The names one scope declares (§8.2, §16.1.7, §14.2.1): an error names
 ## one twice where either is lexical (`let`, `const`, `class`).
 struct Scope
-    vars Set[str]
-    lexical Set[str]
-    functions Set[str]
+    ## Each name's kinds: `VAR`, `LEXICAL` and `FUNCTION` added up.
+    names Map[str, int]
     ## A function's or the script's top scope, where functions are like `var`.
     is_function bool
     ## `catch (e)`'s simple parameter, which a `var e` may redeclare (Annex B.3.4).
@@ -157,21 +175,86 @@ struct Body
 
 ## Parse a script (§16.1 Script).
 pub fn parse(source str) Program ! JsError
-    parse_goal(source, false)
+    parse_goal(source, false, false)
 
 ## Parse a module (§16.2 Module): strict code where `import` and `export`
 ## declarations stand and `await` is an operator at the top level.
 pub fn parse_module(source str) Program ! JsError
-    parse_goal(source, true)
+    parse_goal(source, true, false)
 
-fn parse_goal(source str, module bool) Program ! JsError
+## `parse` or `parse_module` with function bodies skipped (when `lazy`), each parsed on
+## the function's first call (`ready_body`), as a browser's pre-parser
+## does. A syntax error in a body is thrown by that call. If skipping
+## fails, the source is parsed in full, for the error it reports.
+pub fn parse_lazy(source str, module bool, lazy bool) Program ! JsError
+    if not lazy
+        return parse_goal(source, module, false)
+    if p := parse_goal(source, module, true)
+        return p
+    else _
+        return parse_goal(source, module, false)
+
+fn parse_goal(source str, module bool, lazy bool) Program ! JsError
+    mut p := new_parser(source, module, lazy)?
+    p.goal()
+
+fn Parser.goal(mut self) Program ! JsError
+    self.enter_scope(true)
+    self.next()?
+    body := self.statements_until_end("")?
+    for r in self.export_refs
+        if not self.scopes[0].names.contains(r.name)
+            return self.fail_at("Export '{r.name}' is not defined in module", r.pos)
+    Program(body: body.stmts, strict: body.strict, module: self.module, has_tla: self.tla)
+
+## A lazily parsed tree (`parse_lazy`) whose skipped bodies are parsed now
+## too and held for their first call (`FuncScope.pre`), and those bodies'
+## scopes, for `drop_ahead`. A thread that parses a script before the page
+## runs it takes the page's parse of the bodies it calls; unlike a whole
+## parse, a body the engine compiled is not kept by the tree, and the rest
+## can be let go.
+pub fn parse_ahead(source str, module bool) Ahead ! JsError
+    mut p := new_parser(source, module, true)?
+    prog := p.goal() else
+        return Ahead(prog: parse_goal(source, module, false)?, scopes: [])
+    for s in p.skipped
+        ## A body that does not parse is left to its call, which throws.
+        if body := parse_body(s)
+            s.body = body
+            s.pre = true
+        else _
+            continue
+    Ahead(prog, scopes: p.skipped)
+
+## What `parse_ahead` gives.
+pub struct Ahead
+    pub prog Program
+    pub scopes List[ref FuncScope]
+
+## Lets go of the bodies `parse_ahead` parsed for `scopes` that no call has
+## taken: a later first call parses its body as a lazy one's.
+pub fn drop_ahead(scopes List[ref FuncScope])
+    for s in scopes
+        if s.pre and not s.done
+            s.body = []
+            s.pre = false
+
+## A parser of `source`. Its lexer is made here, not passed in: a lexer
+## passed in is copied, source and tables, which cost a lazy function's
+## first call as much as its parse.
+fn new_parser(source str, module bool, lazy bool) Parser ! JsError
     mut empty := new_lexer("")
     first := empty.next(false)?
-    mut p := Parser(
-        lx: new_lexer(source),
+    lx := new_lexer(source)
+    utf8 := lx.utf8
+    Parser(
+        lx: lx,
+        source: ref Source(text: source, utf8: utf8),
+        base: 0,
         tok: first,
         last_end: 0,
-        ahead: [],
+        ahead: first,
+        has_ahead: false,
         strict: module,
         in_function: false,
         labels: [],
@@ -184,43 +267,56 @@ fn parse_goal(source str, module bool) Program ! JsError
         in_async: module,
         in_params: false,
         covers: [],
+        proto_dups: Set[int](),
         maybe_pattern: false,
         scopes: [],
+        depth: 0,
         module: module,
+        lazy: lazy,
         tla: false,
         exported: Set[str](),
         export_refs: [],
     )
-    p.enter_scope(true)
-    p.next()?
-    body := p.statements_until_end("")?
-    for r in p.export_refs
-        top := p.scopes[0]
-        if not (top.vars.contains(r.name) or top.lexical.contains(r.name) or top.functions.contains(r.name))
-            return p.fail_at("Export '{r.name}' is not defined in module", r.pos)
-    Program(body: body.stmts, strict: body.strict, module: module, has_tla: p.tla)
 
 # ---- Tokens ----
 
 fn Parser.next(mut self) ! JsError
     self.last_end = self.tok.end
-    if self.ahead.len() > 0
-        self.tok = self.ahead.remove_at(0)
+    if self.has_ahead
+        set_token(mut self.tok, self.ahead)
+        self.has_ahead = false
     else
-        self.tok = self.lx.next(false)?
+        self.lx.scan(false)?
+        set_token(mut self.tok, self.lx.t)
 
 ## The token after the current one.
 fn Parser.peek(mut self) Token ! JsError
-    if self.ahead.len() == 0
-        self.ahead.push(self.lx.next(false)?)
-    self.ahead[0]
+    self.look()?
+    self.ahead
 
-## The source from `p` to the last token consumed.
-fn Parser.source_since(self, p Pos) str
-    self.lx.src[p.offset..self.last_end].join("")
+## Read the token after the current one into `ahead`.
+fn Parser.look(mut self) ! JsError
+    if not self.has_ahead
+        self.lx.scan(false)?
+        set_token(mut self.ahead, self.lx.t)
+        self.has_ahead = true
+
+## The source from `p` to the last token consumed, as a place in the
+## script's source: nested functions share it, with no copy each.
+fn Parser.text_since(self, p Pos) SrcText
+    self.text_between(self.lx.offset_of(p), self.last_end)
+
+## Characters `from` to `to` of this parser's text, as a place in the
+## script's source.
+fn Parser.text_between(self, from int, to int) SrcText
+    SrcText(
+        src: self.source,
+        from: self.base + self.lx.byte_offset(from),
+        to: self.base + self.lx.byte_offset(to),
+    )
 
 fn Parser.pos(self) Pos
-    Pos(line: self.tok.line, col: self.tok.col, offset: self.tok.start)
+    at(self.tok.line, self.tok.col)
 
 fn Parser.is_p(self, s str) bool
     self.tok.kind == Punct and self.tok.text == s
@@ -240,7 +336,7 @@ fn Parser.expect(mut self, s str) ! JsError
         return self.unexpected()
 
 fn Parser.fail_at(self, msg str, p Pos) JsError
-    JsError(msg: msg, line: p.line, col: p.col)
+    JsError(msg: msg, line: line_of(p), col: col_of(p))
 
 fn Parser.fail(self, msg str) JsError
     self.fail_at(msg, self.pos())
@@ -348,41 +444,60 @@ fn Parser.enter(mut self, super_call_ok bool, super_prop_ok bool)
 # ---- Scopes ----
 
 fn Parser.enter_scope(mut self, is_function bool)
-    self.scopes.push(Scope(
-        vars: Set[str](),
-        lexical: Set[str](),
-        functions: Set[str](),
-        is_function: is_function,
-        catch_param: "",
-    ))
+    if self.depth < self.scopes.len()
+        self.scopes[self.depth].is_function = is_function
+        self.scopes[self.depth].catch_param = ""
+    else
+        self.scopes.push(Scope(names: Map[str, int](), is_function: is_function, catch_param: ""))
+    self.depth += 1
 
 fn Parser.leave_scope(mut self)
-    self.scopes.pop()
+    self.depth -= 1
+    # A fresh map, not one emptied by `remove`, whose probes would still
+    # walk the removed entries.
+    if self.scopes[self.depth].names.len() > 0
+        self.scopes[self.depth].names = Map[str, int]()
+
+## Kinds of declaration in `Scope.names`, one bit each.
+VAR := 1
+LEXICAL := 2
+FUNCTION := 4
+
+## The kinds `name` is declared as in scope `k`.
+fn Parser.kinds(self, k int, name str) int
+    self.scopes[k].names.get_or(name, 0)
+
+## Record `name` as declared with `kind` in scope `k`.
+fn Parser.add_name(mut self, k int, name str, kind int)
+    old := self.kinds(k, name)
+    if old.bit_and(kind) == 0
+        self.scopes[k].names[name] = old + kind
 
 ## Declare `name` as `kind`: "var", "lexical", "function" (a sloppy-mode
 ## function declaration) or "catch" (§14.2.1, §14.3.1.1, §15.2.1, Annex B.3.2-B.3.4).
 fn Parser.declare(mut self, name str, kind str, p Pos) ! JsError
-    top := self.scopes.len() - 1
-    s := self.scopes[top]
+    top := self.depth - 1
     mut clash := false
     if kind == "lexical"
-        clash = s.lexical.contains(name) or s.functions.contains(name) or s.vars.contains(name)
-        self.scopes[top].lexical.add(name)
+        clash = self.kinds(top, name) != 0
+        self.add_name(top, name, LEXICAL)
     elif kind == "catch"
-        self.scopes[top].lexical.add(name)
+        self.add_name(top, name, LEXICAL)
         self.scopes[top].catch_param = name
     elif kind == "function"
-        clash = s.lexical.contains(name) or not s.is_function and s.vars.contains(name)
-        self.scopes[top].functions.add(name)
+        has := self.kinds(top, name)
+        clash = has.bit_and(LEXICAL) != 0
+            or not self.scopes[top].is_function and has.bit_and(VAR) != 0
+        self.add_name(top, name, FUNCTION)
     else
         mut k := top
         while k >= 0
-            sc := self.scopes[k]
-            if sc.lexical.contains(name) and sc.catch_param != name
-                or not sc.is_function and sc.functions.contains(name)
+            has := self.kinds(k, name)
+            if has.bit_and(LEXICAL) != 0 and self.scopes[k].catch_param != name
+                or not self.scopes[k].is_function and has.bit_and(FUNCTION) != 0
                 clash = true
-            self.scopes[k].vars.add(name)
-            if sc.is_function
+            self.add_name(k, name, VAR)
+            if self.scopes[k].is_function
                 break
             k -= 1
     if clash
@@ -392,7 +507,7 @@ fn Parser.declare(mut self, name str, kind str, p Pos) ! JsError
 fn Parser.catch_clash(self, target Pat) ! JsError
     mut names := List[str]()
     collect_names(target, mut names)
-    mut k := self.scopes.len() - 1
+    mut k := self.depth - 1
     while k >= 0 and not self.scopes[k].is_function
         for n in names
             if self.scopes[k].catch_param == n
@@ -410,7 +525,7 @@ fn Parser.declare_pat(mut self, target Pat, kind str) ! JsError
 fn Parser.function_kind(self) str
     if not self.strict
         return "function"
-    if self.scopes[self.scopes.len() - 1].is_function then "var" else "lexical"
+    if self.scopes[self.depth - 1].is_function then "var" else "lexical"
 
 # ---- Modules (§16.2) ----
 
@@ -692,7 +807,7 @@ fn Parser.statements_until_end(mut self, close str) Body ! JsError
             prologue = false
             if first.kind == Str and is_string_statement(s)
                 prologue = true
-                raw := self.lx.src[first.start + 1..first.end - 1].join("")
+                raw := self.lx.text_of(first.start + 1, first.end - 1)
                 if raw == "use strict"
                     self.strict = true
                     if octal_directive.len() > 0
@@ -701,7 +816,7 @@ fn Parser.statements_until_end(mut self, close str) Body ! JsError
                             octal_directive[0],
                         )
                 elif first.octal
-                    octal_directive.push(Pos(line: first.line, col: first.col, offset: first.start))
+                    octal_directive.push(at(first.line, first.col))
         out.push(s)
     Body(stmts: out, strict: self.strict)
 
@@ -800,7 +915,7 @@ fn Parser.statement(mut self, decl bool) Stmt ! JsError
                         if self.tok.text == "import"
                             return self.fail("Cannot use import statement outside a module")
                         return self.unexpected()
-                    if not decl or self.scopes.len() != 1
+                    if not decl or self.depth != 1
                         return self.unexpected()
                     return self.module_item(p)
             _ => p = self.pos()
@@ -814,11 +929,12 @@ fn Parser.statement(mut self, decl bool) Stmt ! JsError
     Exp(e, p)
 
 ## `let` here starts a declaration: `let x`, `let [`, `let {` (§14.3.1).
+## `let of` does too, in a `for` head as well: a for-of's left side may not
+## start with `let` (§14.7.5), so `for (let of of xs)` declares `of`.
 fn Parser.let_starts_declaration(mut self) bool ! JsError
     n := self.peek()?
     if n.kind == Name
-        return not (n.text == "in" or n.text == "instanceof" or n.text == "of" and not n.nl_before)
-            or n.text == "let"
+        return not (n.text == "in" or n.text == "instanceof") or n.text == "let"
     n.kind == Punct and (n.text == "[" or n.text == "\{")
 
 ## `let` or `const` declarations (§14.3.1).
@@ -975,8 +1091,14 @@ fn Parser.for_in_scope(mut self) Stmt ! JsError
     else
         before := self.covers.len()
         starts_let := self.is_kw("let")
+        let_pos := self.pos()
         self.maybe_pattern = true
         e := self.expression(true)?
+        if starts_let and self.is_kw("of")
+            return self.fail_at(
+                "The left-hand side of a for-of loop may not start with 'let'.",
+                let_pos,
+            )
         if self.is_kw("of") and not starts_let or self.is_kw("in")
             of := self.is_kw("of")
             target := self.assign_target(e)?
@@ -1343,7 +1465,10 @@ fn Parser.drop_covers(mut self, before int)
 ## A `{a = 1}` shorthand that did not become a pattern is an error.
 fn Parser.check_covers(self, before int) ! JsError
     if self.covers.len() > before
-        return self.fail_at("Invalid shorthand property initializer", self.covers[before])
+        at := self.covers[before]
+        if self.proto_dups.contains(int(at))
+            return self.fail_at("Duplicate __proto__ fields are not allowed in object literals", at)
+        return self.fail_at("Invalid shorthand property initializer", at)
 
 # ---- Expressions ----
 
@@ -1366,8 +1491,8 @@ fn Parser.assign(mut self, no_in bool) Expr ! JsError
     before := self.covers.len()
     p := self.pos()
     if self.tok.kind == Name and not RESERVED.contains(self.tok.text)
-        n := self.peek()?
-        if n.kind == Punct and n.text == "=>" and not n.nl_before
+        self.look()?
+        if self.ahead.kind == Punct and self.ahead.text == "=>" and not self.ahead.nl_before
             if self.in_async and self.tok.text == "await"
                 or self.in_gen and self.tok.text == "yield"
                 return self.unexpected()
@@ -1447,11 +1572,19 @@ fn Parser.arrow(
         self.declare_pat(r, "var")?
     mut body := List[Stmt]()
     mut value := none
-    if self.is_p("\{")
+    mut skipped := none
+    mut strict := self.strict
+    if self.lazy and self.is_p("\{")
+        skipped = self.skip_body(p, self.lazy_ctx(false, is_async))?
+    if s := skipped
+        self.next()?
+        strict = strict or s.use_strict
+    elif self.is_p("\{")
         self.next()?
         b := self.statements_until_end("}")?
         self.next()?
         body = b.stmts
+        strict = b.strict
     else
         value = self.assign(no_in)?
     f := Func(
@@ -1463,9 +1596,10 @@ fn Parser.arrow(
         is_arrow: true,
         is_async: is_async,
         is_gen: false,
-        strict: self.strict,
+        strict: strict,
         pos: p,
-        text: self.source_since(p),
+        text: self.text_since(p),
+        scope: skipped else func_scope(params, body, strict),
     )
     self.check_params(f, true)?
     self.leave_scope()
@@ -1501,6 +1635,8 @@ fn Parser.check_params(self, f Func, distinct bool) ! JsError
 
 ## The function's own body starts with a "use strict" directive.
 fn has_use_strict(f Func) bool
+    if f.scope.lazy
+        return f.scope.use_strict
     for s in f.body
         if not is_string_statement(s)
             return false
@@ -1562,19 +1698,8 @@ fn Parser.precedence(self, no_in bool) int
         return 0
     if self.tok.kind != Punct
         return 0
-    match self.tok.text
-        "??" | "||" => 1
-        "&&" => 2
-        "|" => 3
-        "^" => 4
-        "&" => 5
-        "==" | "!=" | "===" | "!==" => 6
-        "<" | ">" | "<=" | ">=" => 7
-        "<<" | ">>" | ">>>" => 8
-        "+" | "-" => 9
-        "*" | "/" | "%" => 10
-        "**" => 11
-        _ => 0
+    # Set by the lexer (`binary_precedence`).
+    self.tok.prec
 
 ## Binary operators by precedence climbing (§13.6-13.13); `**` is right
 ## associative, and `??` doesn't mix with `&&` or `||` unparenthesised.
@@ -1873,7 +1998,7 @@ fn Parser.primary(mut self) Expr ! JsError
         Punct =>
             match self.tok.text
                 "/" | "/=" =>
-                    self.ahead.clear()
+                    self.has_ahead = false
                     self.tok = self.lx.regex_at(self.tok)?
                     pattern := self.tok.text
                     flags := self.tok.raw
@@ -2027,10 +2152,9 @@ fn Parser.object_literal(mut self) Expr ! JsError
             elif self.eat(":")?
                 if is_proto(key)
                     if has_proto
-                        return self.fail_at(
-                            "Duplicate __proto__ fields are not allowed in object literals",
-                            pp,
-                        )
+                        # Reported unless the literal becomes a pattern.
+                        self.covers.push(pp)
+                        self.proto_dups.add(int(pp))
                     has_proto = true
                 self.maybe_pattern = true
                 props.push(Init(key, self.assign(false)?, false, pp))
@@ -2124,7 +2248,7 @@ fn Parser.template(mut self, tagged bool) TemplateParts ! JsError
         exprs.push(self.expression(false)?)
         if not self.is_p("}")
             return self.unexpected()
-        self.ahead.clear()
+        self.has_ahead = false
         self.tok = self.lx.template_continue(self.tok)?
     TemplateParts(quasis: quasis, exprs: exprs)
 
@@ -2153,7 +2277,7 @@ fn Parser.function(mut self, is_stmt bool, is_async bool) Func ! JsError
             # Annex B.3.3's duplicates are for plain functions only.
             if (is_gen or is_async)
                 and kind == "function"
-                and not self.scopes[self.scopes.len() - 1].is_function
+                and not self.scopes[self.depth - 1].is_function
                 kind = "lexical"
             self.declare(n, kind, np)?
         name = n
@@ -2192,23 +2316,35 @@ fn Parser.function_rest(mut self, name str?, p Pos) Func ! JsError
         self.declare_pat(prm, "var")?
     if r := rest
         self.declare_pat(r, "var")?
-    self.expect("\{")?
-    b := self.statements_until_end("}")?
-    self.next()?
+    mut skipped := none
+    if self.lazy and self.is_p("\{")
+        skipped = self.skip_body(p, self.lazy_ctx(self.in_gen, self.in_async))?
+    mut body := List[Stmt]()
+    mut strict := self.strict
+    if s := skipped
+        self.next()?
+        strict = strict or s.use_strict
+    else
+        self.expect("\{")?
+        b := self.statements_until_end("}")?
+        self.next()?
+        body = b.stmts
+        strict = b.strict
     f := Func(
         name: name,
         params: params,
         rest: rest,
-        body: b.stmts,
+        body: body,
         expr: none,
         is_arrow: false,
         is_async: false,
         is_gen: false,
-        strict: b.strict,
+        strict: strict,
         pos: p,
-        text: self.source_since(p),
+        text: self.text_since(p),
+        scope: skipped else func_scope(params, body, strict),
     )
-    if b.strict
+    if strict
         if n := name
             if n == "eval" or n == "arguments"
                 return self.fail_at("Unexpected eval or arguments in strict mode", p)
@@ -2285,7 +2421,8 @@ fn Parser.class(mut self, is_stmt bool) Class ! JsError
                     is_gen: false,
                     strict: true,
                     pos: mp,
-                    text: "",
+                    text: no_text(),
+                    scope: func_scope([], body, true),
                 )
                 members.push(ClassMember(
                     kind: "static-block",
@@ -2359,4 +2496,4 @@ fn Parser.class(mut self, is_stmt bool) Class ! JsError
             ))
     self.next()?
     self.strict = old_strict
-    Class(name: name, superclass: superclass, members: members, pos: p, text: self.source_since(p))
+    Class(name: name, superclass: superclass, members: members, pos: p, text: self.text_since(p))

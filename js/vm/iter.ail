@@ -12,7 +12,7 @@ fn Vm.symbol_setup(mut self)
     proto := object("Object", object_proto)
     protos["Symbol"] = Obj(proto)
     c := obj_of(native_fn("Symbol", "Symbol", 0)) else return
-    c.props["prototype"] = Prop(
+    c.props.set("prototype", Prop(
         value: Obj(proto),
         get: Undef,
         set: Undef,
@@ -20,10 +20,10 @@ fn Vm.symbol_setup(mut self)
         enumerable: false,
         writable: false,
         configurable: false,
-    )
-    proto.props["constructor"] = hidden(Obj(c))
+    ))
+    proto.props.set("constructor", hidden(Obj(c)))
     ctors["Symbol"] = Obj(c)
-    global_obj.props["Symbol"] = hidden(Obj(c))
+    global_obj.props.set("Symbol", hidden(Obj(c)))
     methods(c, "Symbol", "for:1 keyFor:1")
     for name in [
         "iterator",
@@ -43,20 +43,53 @@ fn Vm.symbol_setup(mut self)
     methods(proto, "Symbol.prototype", "toString:0 valueOf:0")
     getter(proto, "description", "Symbol.prototype.description")
 
+    # %IteratorPrototype% (§27.1.2), the `Iterator.prototype` of the global
+    # `Iterator`, and under it the prototype of the list iterators (arrays,
+    # maps, sets, strings), which holds their `next`. Generators inherit from
+    # %IteratorPrototype% too (generator_setup).
     iter_proto := object("Object", object_proto)
     protos["Iterator"] = Obj(iter_proto)
-    methods(iter_proto, "Iterator.prototype", "next:0")
-    iter_proto.props[ITERATOR] = hidden(native_fn(
+    iter_proto.props.set(ITERATOR, hidden(native_fn(
         "Iterator.prototype.self",
         "[Symbol.iterator]",
         0,
+    )))
+    list_proto := object("Object", Obj(iter_proto))
+    protos["ListIterator"] = Obj(list_proto)
+    methods(list_proto, "Iterator.prototype", "next:0")
+    iter_ctor := obj_of(native_fn("Iterator", "Iterator", 0)) else return
+    iter_ctor.props.set("prototype", Prop(
+        value: Obj(iter_proto),
+        get: Undef,
+        set: Undef,
+        accessor: false,
+        enumerable: false,
+        writable: false,
+        configurable: false,
     ))
-    # Arrays, strings, maps and sets iterate with their own iterators.
-    for pair in ["Array:values", "String:chars", "Map:entries", "Set:values"]
+    iter_proto.props.set("constructor", hidden(Obj(iter_ctor)))
+    iter_proto.props.set(well_known("toStringTag"), hidden(Str("Iterator")))
+    global_obj.props.set("Iterator", hidden(Obj(iter_ctor)))
+    # An array's, typed array's or set's [Symbol.iterator] is its `values`
+    # function itself and a map's is its `entries` (§23.1.3.40, §23.2.3.37,
+    # §24.1.3.12, §24.2.4.17); a set's `keys` is `values` too (§24.2.4.10).
+    # Polyfills such as core-js compare them and wrap them when they differ.
+    for pair in ["Array:values", "Map:entries", "Set:values", "TypedArray:values"]
         parts := pair.split(":")
         p := obj_of(proto_of(parts[0])) else continue
-        p.props[ITERATOR] = hidden(native_fn("Iterator.of.{parts[1]}", "[Symbol.iterator]", 0))
-    object_ctor := obj_of(global_obj.props["Object"].value) else return
+        if f := p.props.get(parts[1])
+            p.props.set(ITERATOR, f)
+            if parts[0] == "Set"
+                p.props.set("keys", f)
+        else
+            p.props.set(ITERATOR, hidden(native_fn(
+                "Iterator.of.{parts[1]}",
+                "[Symbol.iterator]",
+                0,
+            )))
+    if p := obj_of(proto_of("String"))
+        p.props.set(ITERATOR, hidden(native_fn("Iterator.of.chars", "[Symbol.iterator]", 0)))
+    object_ctor := obj_of(global_obj.props.at("Object").value) else return
     methods(object_ctor, "Object", "getOwnPropertySymbols:1")
 
 pub fn Vm.symbol_native(
@@ -107,11 +140,19 @@ fn Vm.this_symbol(mut self, v Value) str ! Thrown
 
 ## An iterator over `items`; `tag` is what console.log calls it ("Array Iterator").
 pub fn Vm.list_iterator(mut self, items List[Value], tag str) Value
-    o := object("Iterator", proto_of("Iterator"))
+    o := object("Iterator", proto_of("ListIterator"))
     o.elems = items
     o.prim = Num(0.0)
-    o.props["{PRIVATE}tag"] = hidden(Str(tag))
+    o.props.set("{PRIVATE}tag", hidden(Str(tag)))
     Obj(o)
+
+## `new Iterator()` from a subclass (§27.1.3.1): `Iterator` itself is
+## abstract and is not called as a function.
+pub fn Vm.iterator_construct(mut self, f ref JsObject, new_target Value) Value ! Thrown
+    if not is_obj(new_target) or new_target == Value.Obj(f)
+        return type_error("Abstract class Iterator not directly constructable")
+    proto := get(new_target, "prototype")?
+    Value.Obj(object("Object", if is_obj(proto) then proto else proto_of("Iterator")))
 
 pub fn Vm.iterator_native(mut self, name str, this_val Value) Value ! Thrown
     match name
@@ -124,11 +165,11 @@ pub fn Vm.iterator_native(mut self, name str, this_val Value) Value ! Thrown
             r := plain()
             if i < o.elems.len()
                 o.prim = Num((i + 1).to_float())
-                r.props["value"] = data(o.elems[i])
-                r.props["done"] = data(Bool(false))
+                r.props.set("value", data(o.elems[i]))
+                r.props.set("done", data(Bool(false)))
             else
-                r.props["value"] = data(Undef)
-                r.props["done"] = data(Bool(true))
+                r.props.set("value", data(Undef))
+                r.props.set("done", data(Bool(true)))
             Value.Obj(r)
         "Iterator.of.chars" => self.list_iterator(
             iterate(Str(to_string(this_val)?))?,

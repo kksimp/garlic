@@ -1,0 +1,1270 @@
+## fonts: text metrics from the font files a page is drawn with
+## (docs/garlic-browser.md, "Fonts"). Reads TrueType and OpenType files
+## (TrueType or CFF outlines, collections) and WOFF and WOFF2 web fonts
+## (`woff.ail`) for what layout needs: advance widths (`cmap`, `hmtx`), pair
+## kerning (the GPOS `kern` feature, else the `kern` table), line metrics
+## (`hhea`, `OS/2`) and the family, weight and style (`name`, `OS/2`).
+## Written from the OpenType 1.9 specification; `font-family` lists resolve
+## to installed families by Chromium's table on Linux (`ALIASES`) and faces
+## within a family by CSS Fonts 4 §5.2. Every read is bounds-checked: a
+## broken file gives zeros, never a trap.
+
+use std.fs
+use std.env
+
+## One face: the tables metrics read, and caches filled as text is measured.
+pub struct Face
+    ## The typographic family (name ID 16, else 1), lower case.
+    pub family str
+    ## The family a host names it by (name ID 1, as written), or `web:ID`.
+    pub name str
+    pub weight int
+    ## The top of the weights a variable web face covers (`weight` when
+    ## one).
+    pub weight_hi int
+    pub italic bool
+    pub units int
+    ## Line metrics in font units, descent positive (OS/2 typo metrics when
+    ## the font asks for them, else `hhea`).
+    pub ascent int
+    pub descent int
+    pub gap int
+    ## The height of capital letters in font units (OS/2 `sCapHeight`,
+    ## 0.7 em in a font without it).
+    pub cap int
+    cmap bytes
+    sub int
+    fmt int
+    hmtx bytes
+    ## Where the advances start in `hmtx` and how far apart they are (4 in
+    ## a plain table, 2 in a WOFF2 transformed one), and how many there are.
+    adv_at int
+    adv_step int
+    metrics int
+    gpos bytes
+    gsub bytes
+    gdef bytes
+    kern_subs List[Pair]
+    kern bytes
+    ## Glyph by code point (a dense list below `DENSE`, -1 not looked up,
+    ## then a map), and pair adjustments by glyph pair and by character
+    ## pair. Only numbers: a cache of whole words would give the collector
+    ## thousands of strings to walk.
+    near List[int]
+    gids Map[int, int]
+    pairs Map[int, int]
+    cpairs Map[int, int]
+    ## A variable face's axes, `avar` and `HVAR`, the weight this instance
+    ## is measured at (0: the default), and its advances and coordinates by
+    ## optical size (`vary.ail`).
+    axes List[Axis]
+    avar bytes
+    hvar bytes
+    vweight float
+    vadv Map[int, int]
+    coords Map[int, List[float]]
+
+## A GPOS pair-adjustment subtable of the `kern` feature: its lookup, start
+## in `gpos` and format.
+struct Pair
+    lookup int
+    at int
+    fmt int
+
+## The tables of an sfnt by tag, as separate byte strings.
+pub struct Tables
+    pub tabs Map[str, bytes]
+
+fn byte_at(b bytes, at int) int
+    if at < 0 or at >= b.len()
+        return 0
+    b[at].to_int()
+
+fn u16(b bytes, at int) int
+    if at < 0 or at + 2 > b.len()
+        return 0
+    b.u16_be(at)
+
+fn i16(b bytes, at int) int
+    if at < 0 or at + 2 > b.len()
+        return 0
+    b.i16_be(at)
+
+fn u32(b bytes, at int) int
+    if at < 0 or at + 4 > b.len()
+        return 0
+    b.u32_be(at)
+
+fn tag_at(b bytes, at int) str
+    if at < 0 or at + 4 > b.len()
+        return ""
+    b[at..at + 4].text()
+
+fn cut(b bytes, at int, n int) bytes
+    if at < 0 or n <= 0 or at >= b.len()
+        return b""
+    b[at..(at + n).min(b.len())]
+
+## The tables of the font that starts at `start` in `data` (0, or a
+## collection's offset), or none when it is not an sfnt.
+pub fn sfnt_tables(data bytes, start int) Tables?
+    tag := u32(data, start)
+    if tag != 0x00010000 and tag != 0x74727565 and tag != 0x4f54544f
+        return none
+    mut tabs := Map[str, bytes]()
+    for i in 0..u16(data, start + 4)
+        r := start + 12 + i * 16
+        tabs[tag_at(data, r)] = cut(data, u32(data, r + 8), u32(data, r + 12))
+    Tables(tabs)
+
+## The start of each font in `data`: several for a collection (`ttcf`).
+pub fn font_starts(data bytes) List[int]
+    if tag_at(data, 0) != "ttcf"
+        return [0]
+    [u32(data, 12 + i * 4) for i in 0..u32(data, 8).min(64)]
+
+fn utf16(b bytes) str
+    mut cs := List[char]()
+    mut i := 0
+    while i + 1 < b.len()
+        cs.push(char.from_code(b.u16_be(i)) else '?')
+        i += 2
+    cs.join("")
+
+## Name `id` from a `name` table, Windows English first.
+fn name_of(t bytes, id int) str
+    count := u16(t, 2)
+    store := u16(t, 4)
+    mut best := ""
+    mut rank := 0
+    for i in 0..count.min(512)
+        r := 6 + i * 12
+        if u16(t, r + 6) != id
+            continue
+        pid := u16(t, r)
+        lang := u16(t, r + 4)
+        raw := cut(t, store + u16(t, r + 10), u16(t, r + 8))
+        mut k := 0
+        mut s := ""
+        if pid == 3 or pid == 0
+            s = utf16(raw)
+            k = if pid == 3 and lang == 0x409 then 3 else 2
+        elif pid == 1
+            s = raw.text()
+            k = 1
+        if k > rank and s.trim() != ""
+            best = s.trim()
+            rank = k
+    best
+
+## A face from an sfnt's tables, or none when it has no Unicode `cmap` or
+## no metrics.
+pub fn face_of(t Tables, name_override str) Face?
+    head := t.tabs.get("head")?
+    hhea := t.tabs.get("hhea")?
+    hmtx := t.tabs.get("hmtx")?
+    cmap := t.tabs.get("cmap")?
+    names := t.tabs.get("name") else b""
+    os2 := t.tabs.get("OS/2") else b""
+    mut sub := 0
+    mut fmt := 0
+    for i in 0..u16(cmap, 2)
+        r := 4 + i * 8
+        pid := u16(cmap, r)
+        eid := u16(cmap, r + 2)
+        at := u32(cmap, r + 4)
+        f := u16(cmap, at)
+        unicode := pid == 0 or (pid == 3 and (eid == 1 or eid == 10))
+        if unicode and (f == 12 or (f == 4 and fmt != 12))
+            sub = at
+            fmt = f
+    if fmt == 0
+        return none
+    units := u16(head, 18)
+    if units <= 0
+        return none
+    legacy := name_of(names, 1)
+    typo := name_of(names, 16)
+    mut weight := if os2.len() >= 6 then u16(os2, 4) else 400
+    if weight < 1 or weight > 1000
+        weight = 400
+    style := u16(head, 44)
+    sel := u16(os2, 62)
+    italic := sel.bit_and(1) != 0 or sel.bit_and(512) != 0 or style.bit_and(2) != 0
+    use_typo := sel.bit_and(128) != 0 and os2.len() >= 74
+    mut f := Face(
+        family: (if typo != "" then typo else legacy).to_lower(),
+        name: if name_override != "" then name_override else legacy,
+        weight,
+        weight_hi: weight,
+        italic,
+        units,
+        ascent: if use_typo then i16(os2, 68) else i16(hhea, 4),
+        descent: if use_typo then -i16(os2, 70) else -i16(hhea, 6),
+        gap: if use_typo then i16(os2, 72) else i16(hhea, 8),
+        cap: if os2.len() >= 90 and u16(os2, 0) >= 2 then i16(os2, 88) else units * 7 / 10,
+        cmap,
+        sub,
+        fmt,
+        hmtx,
+        adv_at: 0,
+        adv_step: 4,
+        metrics: u16(hhea, 34).max(1),
+        gpos: t.tabs.get("GPOS") else b"",
+        gsub: t.tabs.get("GSUB") else b"",
+        gdef: t.tabs.get("GDEF") else b"",
+        kern_subs: [],
+        kern: b"",
+        gids: {},
+        pairs: {},
+        cpairs: {},
+        near: [-1 for _ in 0..DENSE],
+        axes: axes_of(t.tabs.get("fvar") else b""),
+        avar: t.tabs.get("avar") else b"",
+        hvar: t.tabs.get("HVAR") else b"",
+        vweight: 0.0,
+        vadv: {},
+        coords: {},
+    )
+    if f.ascent == 0 and f.descent == 0
+        f.ascent = i16(hhea, 4)
+        f.descent = -i16(hhea, 6)
+        f.gap = i16(hhea, 8)
+    if f.hvar.len() > 0
+        for ax in f.axes
+            if ax.tag == "wght"
+                f.weight = ax.min.round().to_int()
+                f.weight_hi = ax.max.round().to_int()
+    ## Only Arabic shaping reads GSUB and GDEF: other faces drop them, so
+    ## the collector has less to walk.
+    if f.glyph(0x627) == 0
+        f.gsub = b""
+        f.gdef = b""
+    f.kern_subs = kern_lookups(f.gpos)
+    if f.kern_subs.len() == 0
+        f.kern = t.tabs.get("kern") else b""
+    f
+
+## The pair-adjustment subtables the GPOS `kern` feature uses, in lookup
+## order (extension lookups unwrapped).
+fn kern_lookups(g bytes) List[Pair]
+    mut out := List[Pair]()
+    if g.len() < 10
+        return out
+    feats := u16(g, 6)
+    lookups := u16(g, 8)
+    mut want := List[int]()
+    for i in 0..u16(g, feats).min(2000)
+        r := feats + 2 + i * 6
+        if tag_at(g, r) != "kern"
+            continue
+        ft := feats + u16(g, r + 4)
+        for k in 0..u16(g, ft + 2).min(500)
+            li := u16(g, ft + 4 + k * 2)
+            if not want.contains(li)
+                want.push(li)
+    want = want.sorted()
+    for li in want
+        lk := lookups + u16(g, lookups + 2 + li * 2)
+        kind := u16(g, lk)
+        for s in 0..u16(g, lk + 4).min(500)
+            mut at := lk + u16(g, lk + 6 + s * 2)
+            mut k := kind
+            if k == 9
+                k = u16(g, at + 2)
+                at = at + u32(g, at + 4)
+            if k == 2
+                out.push(Pair(lookup: li, at, fmt: u16(g, at)))
+    out
+
+## The coverage index of `gid` in the coverage table at `at`, or -1.
+fn coverage(g bytes, at int, gid int) int
+    fmt := u16(g, at)
+    n := u16(g, at + 2)
+    mut lo := 0
+    mut hi := n - 1
+    if fmt == 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            v := u16(g, at + 4 + mid * 2)
+            if v == gid
+                return mid
+            if v < gid
+                lo = mid + 1
+            else
+                hi = mid - 1
+        return -1
+    if fmt == 2
+        while lo <= hi
+            mid := (lo + hi) / 2
+            r := at + 4 + mid * 6
+            if gid < u16(g, r)
+                hi = mid - 1
+            elif gid > u16(g, r + 2)
+                lo = mid + 1
+            else
+                return u16(g, r + 4) + gid - u16(g, r)
+    -1
+
+## The class of `gid` in the class definition at `at` (0 when none).
+fn class_of(g bytes, at int, gid int) int
+    fmt := u16(g, at)
+    if fmt == 1
+        first := u16(g, at + 2)
+        if gid < first or gid >= first + u16(g, at + 4)
+            return 0
+        return u16(g, at + 6 + (gid - first) * 2)
+    if fmt == 2
+        mut lo := 0
+        mut hi := u16(g, at + 2) - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            r := at + 4 + mid * 6
+            if gid < u16(g, r)
+                hi = mid - 1
+            elif gid > u16(g, r + 2)
+                lo = mid + 1
+            else
+                return u16(g, r + 4)
+    0
+
+fn bits(v int) int
+    mut n := 0
+    for i in 0..16
+        if v.bit_and(1 << i) != 0
+            n += 1
+    n * 2
+
+## The x advance in a value record of format `vf` at `at` (0 without one).
+fn x_advance(g bytes, at int, vf int) int
+    if vf.bit_and(4) == 0
+        return 0
+    i16(g, at + bits(vf.bit_and(3)))
+
+## The advance adjustment subtable `p` gives the pair (`a`, `b`), or none
+## when it does not cover the pair.
+fn pair_value(g bytes, p Pair, a int, b int) int?
+    at := p.at
+    ci := coverage(g, at + u16(g, at + 2), a)
+    if ci < 0
+        return none
+    vf1 := u16(g, at + 4)
+    vf2 := u16(g, at + 6)
+    s1 := bits(vf1)
+    s2 := bits(vf2)
+    if p.fmt == 1
+        if ci >= u16(g, at + 8)
+            return none
+        set := at + u16(g, at + 10 + ci * 2)
+        rec := 2 + s1 + s2
+        mut lo := 0
+        mut hi := u16(g, set) - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            r := set + 2 + mid * rec
+            v := u16(g, r)
+            if v == b
+                return x_advance(g, r + 2, vf1) + x_advance(g, r + 2 + s1, vf2)
+            if v < b
+                lo = mid + 1
+            else
+                hi = mid - 1
+        return none
+    if p.fmt == 2
+        c1 := class_of(g, at + u16(g, at + 8), a)
+        c2 := class_of(g, at + u16(g, at + 10), b)
+        n1 := u16(g, at + 12)
+        n2 := u16(g, at + 14)
+        if c1 >= n1 or c2 >= n2
+            return none
+        r := at + 16 + (c1 * n2 + c2) * (s1 + s2)
+        return x_advance(g, r, vf1) + x_advance(g, r + s1, vf2)
+    none
+
+## The glyph of code point `code`, 0 when the font has none.
+pub fn Face.glyph(mut self, code int) int
+    if code >= 0 and code < DENSE
+        g := self.near[code]
+        if g >= 0
+            return g
+        found := cmap_glyph(self.cmap, self.sub, self.fmt, code)
+        self.near[code] = found
+        return found
+    if g := self.gids.get(code)
+        return g
+    g := cmap_glyph(self.cmap, self.sub, self.fmt, code)
+    self.gids[code] = g
+    g
+
+## Code points below this have their glyphs in a list.
+DENSE := 0x250
+
+fn cmap_glyph(d bytes, s int, fmt int, code int) int
+    if fmt == 12
+        mut lo := 0
+        mut hi := u32(d, s + 12) - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            g := s + 16 + mid * 12
+            if code < u32(d, g)
+                hi = mid - 1
+            elif code > u32(d, g + 4)
+                lo = mid + 1
+            else
+                return u32(d, g + 8) + code - u32(d, g)
+        return 0
+    if code > 0xffff
+        return 0
+    segs := u16(d, s + 6) / 2
+    ends := s + 14
+    starts := ends + segs * 2 + 2
+    deltas := starts + segs * 2
+    ranges := deltas + segs * 2
+    mut lo := 0
+    mut hi := segs - 1
+    while lo < hi
+        mid := (lo + hi) / 2
+        if u16(d, ends + mid * 2) < code
+            lo = mid + 1
+        else
+            hi = mid
+    i := lo
+    if segs == 0 or code > u16(d, ends + i * 2)
+        return 0
+    start := u16(d, starts + i * 2)
+    if code < start
+        return 0
+    delta := u16(d, deltas + i * 2)
+    ro := u16(d, ranges + i * 2)
+    if ro == 0
+        return (code + delta) % 65536
+    g := u16(d, ranges + i * 2 + ro + (code - start) * 2)
+    if g == 0 then 0 else (g + delta) % 65536
+
+## A glyph's advance in font units.
+pub fn Face.advance(self, gid int) int
+    i := gid.min(self.metrics - 1).max(0)
+    u16(self.hmtx, self.adv_at + i * self.adv_step)
+
+## Whether advances vary with the weight or size (`HVAR` and axes).
+pub fn Face.varies(self) bool
+    self.hvar.len() > 0 and self.axes.len() > 0
+
+## The optical size key of `size` pixels: a quarter pixel, clamped to the
+## `opsz` axis (0 without one).
+fn Face.opsz_key(self, size float) int
+    for a in self.axes
+        if a.tag == "opsz"
+            return (size.max(a.min).min(a.max) * 4.0).round().to_int()
+    0
+
+## A glyph's advance in font units at `size` pixels: `advance`, plus the
+## `HVAR` delta for this instance's weight and that optical size.
+pub fn Face.advance_at(mut self, gid int, size float) int
+    if not self.varies()
+        return self.advance(gid)
+    q := self.opsz_key(size)
+    key := q * 1048576 + gid
+    if v := self.vadv.get(key)
+        return v
+    mut cs := List[float]()
+    if c := self.coords.get(q)
+        cs = c
+    else
+        mut w := self.vweight
+        if w <= 0.0
+            for a in self.axes
+                if a.tag == "wght"
+                    w = a.def
+        cs = coords_of(self.axes, self.avar, w, q.to_float() / 4.0)
+        self.coords[q] = cs
+    v := self.advance(gid) + hvar_delta(self.hvar, gid, cs).round().to_int()
+    self.vadv[key] = v
+    v
+
+## The kerning between glyphs `a` and `b` in font units.
+pub fn Face.kerning(mut self, a int, b int) int
+    if self.kern_subs.len() == 0 and self.kern.len() == 0
+        return 0
+    key := a * 65536 + b
+    if v := self.pairs.get(key)
+        return v
+    mut total := 0
+    if self.kern_subs.len() > 0
+        mut done := -1
+        for p in self.kern_subs
+            if p.lookup == done
+                continue
+            if v := pair_value(self.gpos, p, a, b)
+                total += v
+                done = p.lookup
+    elif self.kern.len() > 0
+        total = old_kern(self.kern, a, b)
+    self.pairs[key] = total
+    total
+
+## The `kern` table's format 0 value for a pair (horizontal subtables).
+fn old_kern(k bytes, a int, b int) int
+    mut at := 4
+    mut total := 0
+    for _ in 0..u16(k, 2).min(16)
+        len := u16(k, at + 2)
+        cov := u16(k, at + 4)
+        if (cov >> 8) == 0 and cov.bit_and(1) != 0
+            want := a * 65536 + b
+            mut lo := 0
+            mut hi := u16(k, at + 6) - 1
+            while lo <= hi
+                mid := (lo + hi) / 2
+                r := at + 14 + mid * 6
+                v := u32(k, r)
+                if v == want
+                    total += i16(k, r + 4)
+                    break
+                if v < want
+                    lo = mid + 1
+                else
+                    hi = mid - 1
+        at += len.max(6)
+    total
+
+## Whether code point `c` takes no room at all (soft hyphen, zero-width
+## space and joiners, the byte-order mark).
+fn zero_width(c int) bool
+    c == 0xad
+        or (c >= 0x200b and c <= 0x200f)
+        or c == 0xfeff
+        or c == 0x2060
+        or (c >= 0xfe00 and c <= 0xfe0f)
+        or (c >= 0x1f3fb and c <= 0x1f3ff)
+
+## Whether a missing `c` would be drawn one em wide (CJK and kana).
+fn wide(c int) bool
+    (c >= 0x1100 and c <= 0x115f)
+        or (c >= 0x2e80 and c <= 0xa4cf)
+        or (c >= 0xac00 and c <= 0xd7a3)
+        or (c >= 0xf900 and c <= 0xfaff)
+        or (c >= 0xfe30 and c <= 0xfe4f)
+        or (c >= 0xff00 and c <= 0xff60)
+        or (c >= 0xffe0 and c <= 0xffe6)
+        or (c >= 0x20000 and c <= 0x3fffd)
+
+# ---- The book of faces -------------------------------------------------------
+
+## The faces Garlic measures with: the system's font files, found once and
+## read as families are asked for, and the page's web fonts. `on` is false
+## in a book with no files (tests, `GARLIC_FONTS=off`): then layout keeps
+## its estimate.
+pub struct Book
+    pub on bool
+    dirs List[str]
+    scanned bool
+    ## Every font file found, and the files by the normalised start of their
+    ## name (`stem`).
+    files List[str]
+    stems Map[str, List[str]]
+    pub faces List[Face]
+    ## Faces by family (typographic and legacy names, lower case), web
+    ## fonts by family, and the families already looked for on disk.
+    fams Map[str, List[int]]
+    web Map[str, List[int]]
+    ## Web font faces by the address they came from (-1: not a font).
+    web_urls Map[str, int]
+    tried Set[str]
+    resolved Map[str, int]
+    ## The last `face_for` question and answer: runs ask the same one again
+    ## and again.
+    last_list str
+    last_weight int
+    last_italic bool
+    last_face int
+    alias Map[str, List[str]]
+    ## Faces for characters a face lacks, found once.
+    fallback List[int]
+    fallback_done bool
+    ## The emoji face (`EMOJI_FACE`), -1 when there is none, -2 before it is looked up.
+    emoji_k int = -2
+    ## Each web font face's file as fetched, by its `web:ID` name, for the
+    ## window's host (`Book.host_font`).
+    web_raw Map[str, bytes] = {}
+    ## The page's web font families (lower case) its `@font-face` rules
+    ## declare, fetched or not (`declare`), each with whether one of its
+    ## faces draws Latin letters; and the faces `face_for` and `icon_face`
+    ## asked those families for, `family|weight|italic` in the order first
+    ## asked (`asks`), so the browser fetches only the faces a layout uses,
+    ## as Chromium does (CSS Fonts 4 §4.9).
+    declared Map[str, bool] = {}
+    asked List[str] = []
+    asked_set Set[str] = {}
+
+## Chromium's family choices on Linux (its default settings, then
+## fontconfig's metric aliases): generics and common names to the families
+## tried in order. A name not here is looked up as itself; a list that
+## matches nothing installed falls back to the standard font (serif).
+ALIASES := {
+    "sans-serif": ["arial", "liberation sans", "arimo", "helvetica", "dejavu sans"],
+    "arial": ["arial", "liberation sans", "arimo"],
+    "helvetica": ["helvetica", "liberation sans", "arimo", "arial"],
+    "serif": ["times new roman", "liberation serif", "tinos", "times", "dejavu serif"],
+    "times": ["times", "liberation serif", "tinos", "times new roman"],
+    "times new roman": ["times new roman", "liberation serif", "tinos"],
+    "monospace": ["dejavu sans mono", "liberation mono", "menlo", "courier new"],
+    "courier": ["courier", "liberation mono", "cousine", "courier new"],
+    "courier new": ["courier new", "liberation mono", "cousine"],
+    "system-ui": [
+        "inter",
+        "cantarell",
+        "ubuntu",
+        "noto sans",
+        "dejavu sans",
+        "liberation sans",
+        ".sf ns",
+        "segoe ui",
+    ],
+    "ui-sans-serif": ["inter", "cantarell", "ubuntu", "noto sans", "dejavu sans", "liberation sans"],
+    "-apple-system": [
+        "inter",
+        "cantarell",
+        "ubuntu",
+        "noto sans",
+        "dejavu sans",
+        "liberation sans",
+        ".sf ns",
+    ],
+    "blinkmacsystemfont": [
+        "inter",
+        "cantarell",
+        "ubuntu",
+        "noto sans",
+        "dejavu sans",
+        "liberation sans",
+        ".sf ns",
+    ],
+    "segoe ui": ["segoe ui", "inter", "cantarell", "ubuntu", "noto sans", "dejavu sans"],
+    "helvetica neue": ["helvetica neue", "inter", "cantarell", "ubuntu", "noto sans", "dejavu sans"],
+    "ui-monospace": ["sf mono"],
+    "ui-serif": ["new york"],
+    "cursive": ["comic sans ms", "dejavu sans"],
+    "fantasy": ["impact", "dejavu sans"],
+}
+
+## Faces tried, in order, for characters the chosen face lacks: the order
+## fontconfig gives Chromium on Linux for a sans-serif text (Hebrew and
+## Arabic from DejaVu Sans, CJK from the CJK faces, Thai from Loma,
+## Devanagari and Tamil from FreeSans, Ethiopic from FreeSerif, Myanmar,
+## Telugu and Khmer from Unifont, whose marks take no room).
+FALLBACK := [
+    "dejavu sans",
+    "noto sans",
+    "noto sans cjk sc",
+    "wenquanyi zen hei",
+    "droid sans fallback",
+    "ipagothic",
+    "loma",
+    "freesans",
+    "freeserif",
+    "unifont",
+]
+
+## The face Chromium draws emoji in (emoji presentation, UTS #51), before
+## any text face that has the character too.
+EMOJI_FACE := "noto color emoji"
+
+## Whether `c` is drawn as an emoji by default: the pictographs of planes
+## U+1F300-U+1FAFF and the regional indicators (flags).
+fn emoji(c int) bool
+    (c >= 0x1f300 and c <= 0x1faff) or (c >= 0x1f1e6 and c <= 0x1f1ff)
+
+## A book that measures nothing: layout keeps its estimate.
+pub fn off() Book
+    Book(
+        on: false,
+        dirs: [],
+        scanned: true,
+        files: [],
+        stems: {},
+        faces: [],
+        fams: {},
+        web: {},
+        web_urls: {},
+        tried: {},
+        resolved: {},
+        last_list: "",
+        last_weight: -1,
+        last_italic: false,
+        last_face: -1,
+        alias: ALIASES,
+        fallback: [],
+        fallback_done: true,
+    )
+
+## The system's book: the font directories of `GARLIC_FONT_DIRS` (separated
+## by `:`), else the platform's own; `GARLIC_FONTS=off` turns it off.
+## `GARLIC_FONT_ALIAS` adds to the family table: `system-ui=Cantarell,Ubuntu;
+## serif=DejaVu Serif`.
+pub fn system() Book
+    mut b := off()
+    if (env.get("GARLIC_FONTS") else "") == "off"
+        return b
+    b.on = true
+    b.scanned = false
+    b.fallback_done = false
+    if dirs := env.get("GARLIC_FONT_DIRS")
+        b.dirs = [d for d in dirs.split(":") if d != ""]
+    else
+        home := env.get("HOME") else ""
+        b.dirs = [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            "{home}/.local/share/fonts",
+            "{home}/.fonts",
+            "/System/Library/Fonts",
+            "/Library/Fonts",
+            "{home}/Library/Fonts",
+            "C:\\Windows\\Fonts",
+        ]
+    if extra := env.get("GARLIC_FONT_ALIAS")
+        for part in extra.split(";")
+            kv := part.split("=", 2)
+            if kv.len() == 2
+                b.alias[kv[0].trim().to_lower()] = [n.trim().to_lower() for n in kv[1].split(",")]
+    b
+
+## Letters and digits of `s`, lower case: how file names and family names
+## are compared.
+## The file names of fallback families that their family names do not
+## start: `wqy-zenhei.ttc`, `ipag.ttf` (stems as `Book.scan` files them).
+FILE_STEMS := {
+    "wenquanyi zen hei": "wqy",
+    "ipagothic": "ipag",
+    "droid sans fallback": "droidsansfallback",
+}
+
+fn norm(s str) str
+    mut out := List[char]()
+    for c in s.to_lower().chars()
+        if c.is_alpha() or c.is_digit()
+            out.push(c)
+    out.join("")
+
+fn Book.scan(mut self)
+    if self.scanned
+        return
+    self.scanned = true
+    for d in self.dirs
+        files := fs.walk(d) else continue
+        for f in files
+            low := f.to_lower()
+            if low.ends_with(".ttf") or low.ends_with(".otf") or low.ends_with(".ttc")
+                self.files.push(f)
+                base := f.replace("\\", "/").split("/").last() else f
+                head := base.split(".")[0].split("-")[0].split("[")[0]
+                self.stems.push(norm(head), f)
+
+## Reads font file `path` and files its faces under their families.
+pub fn Book.load_file(mut self, path str)
+    data := fs.read_bytes(path) else return
+    self.add_data(data)
+
+## Adds the faces in installed font data `data` (sfnt or collection) under
+## their families.
+pub fn Book.add_data(mut self, data bytes)
+    for start in font_starts(data)
+        t := sfnt_tables(data, start) else continue
+        f := face_of(t, "") else continue
+        k := self.faces.len()
+        legacy := f.name.to_lower()
+        fam := f.family
+        self.faces.push(f)
+        self.fams.push(fam, k)
+        if legacy != fam
+            self.fams.push(legacy, k)
+    self.forget()
+
+## Drops the resolved family lists (the faces changed).
+fn Book.forget(mut self)
+    self.resolved = {}
+    self.last_weight = -1
+
+## The faces of installed family `name` (lower case), reading its files the
+## first time it is asked for.
+fn Book.family(mut self, name str) List[int]
+    if not self.tried.contains(name)
+        self.tried.add(name)
+        self.scan()
+        key := norm(name)
+        if key != ""
+            mut paths := self.stems.get(key) else List[str]()
+            if paths.len() == 0
+                if hint := FILE_STEMS.get(name)
+                    paths = self.stems.get(hint) else List[str]()
+            if paths.len() == 0
+                for f in self.files
+                    base := f.replace("\\", "/").split("/").last() else f
+                    if norm(base.split(".")[0]).starts_with(key) and paths.len() < 24
+                        paths.push(f)
+            for p in paths
+                self.load_file(p)
+    self.fams.get(name) else []
+
+## The face of `faces` CSS Fonts 4 §5.2 picks for `weight` and `italic`.
+fn Book.pick(self, faces List[int], weight int, italic bool) int
+    mut styled := [k for k in faces if self.faces[k].italic == italic]
+    if styled.len() == 0
+        styled = faces
+    if styled.len() == 0
+        return -1
+    mut best := styled[0]
+    mut best_rank := 100000
+    for k in styled
+        w := weight.max(self.faces[k].weight).min(self.faces[k].weight_hi.max(self.faces[k].weight))
+        rank := weight_rank(w, weight)
+        if rank < best_rank
+            best_rank = rank
+            best = k
+    best
+
+## How far face weight `w` is from `want` in the order CSS tries them
+## (lower is tried first).
+pub fn weight_rank(w int, want int) int
+    if w == want
+        return 0
+    if want >= 400 and want <= 500
+        if w > want and w <= 500
+            return w - want
+        if w < want
+            return 1000 + want - w
+        return 2000 + w - want
+    if want < 400
+        if w < want then want - w else 1000 + w - want
+    else
+        if w > want then w - want else 1000 + want - w
+
+## The face that draws `font-family` list `list` at `weight` and `italic`, or
+## -1 when the book is off or nothing is installed. `web:ID` names a web
+## font by the host id it was given.
+pub fn Book.face_for(mut self, list str, weight int, italic bool) int
+    if not self.on
+        return -1
+    if weight == self.last_weight and italic == self.last_italic and list == self.last_list
+        return self.last_face
+    key := "{list}|{weight}|{italic}"
+    if k := self.resolved.get(key)
+        self.last_list = list
+        self.last_weight = weight
+        self.last_italic = italic
+        self.last_face = k
+        return k
+    if k := self.resolved.get(key)
+        return k
+    mut found := -1
+    mut asking := self.declared.len() > 0
+    for part in list.split(",")
+        name := part.replace("\"", "").replace("'", "").trim().to_lower()
+        if name == ""
+            continue
+        ## Each declared family up to the first with Latin letters is asked
+        ## for, loaded or not: a face of another weight may be needed.
+        if asking
+            if latin := self.declared.get(name)
+                self.ask(name, weight, italic)
+                asking = not latin
+        if ws := self.web.get(name)
+            found = self.pick(ws, weight, italic)
+            ## An icon font (no Latin letters) draws nothing of the text.
+            if found >= 0 and self.faces[found].glyph(0x61) == 0
+                found = -1
+        if found < 0 and name.starts_with("web:")
+            for k in 0..self.faces.len()
+                if self.faces[k].name.to_lower() == name
+                    found = k
+                    break
+            if found < 0 and name.contains("@")
+                parts := name.split("@", 2)
+                for k in 0..self.faces.len()
+                    if self.faces[k].name.to_lower() == parts[0]
+                        found = self.instance(k, parts[1].to_int() else weight)
+                        break
+        if found < 0
+            for cand in self.alias.get(name) else [name]
+                fs := self.family(cand)
+                if fs.len() > 0
+                    found = self.pick(fs, weight, italic)
+                    break
+        if found >= 0
+            break
+    if found < 0 and list != "serif"
+        found = self.face_for("serif", weight, italic)
+    if found >= 0
+        found = self.instance(found, weight)
+    self.resolved[key] = found
+    self.last_list = list
+    self.last_weight = weight
+    self.last_italic = italic
+    self.last_face = found
+    found
+
+## A web font of `list` with no Latin letters (an icon font, which
+## `face_for` passes over) that has a glyph for every character of `text`,
+## or -1: Apple's `SF Pro Icons` draws the private-use chevron of its
+## "Shop" links, which a fallback face shows as a box.
+pub fn Book.icon_face(mut self, list str, weight int, italic bool, text str) int
+    if not self.on
+        return -1
+    for part in list.split(",")
+        name := part.replace("\"", "").replace("'", "").trim().to_lower()
+        if self.declared.contains(name)
+            self.ask(name, weight, italic)
+        ws := self.web.get(name) else continue
+        k := self.pick(ws, weight, italic)
+        if k < 0 or self.faces[k].glyph(0x61) != 0
+            continue
+        mut all := true
+        for c in text.chars()
+            if c != ' ' and self.faces[k].glyph(c.code()) == 0
+                all = false
+                break
+        if all
+            return self.instance(k, weight)
+    -1
+
+## Notes that text asked web family `name` for a face at `weight` and
+## `italic` (`asks`).
+fn Book.ask(mut self, name str, weight int, italic bool)
+    key := "{name}|{weight}|{italic}"
+    if self.asked_set.add(key)
+        self.asked.push(key)
+
+## Declares web family `family` (`@font-face`), `latin` when one of its
+## faces draws Latin letters: text set in it asks for its faces.
+pub fn Book.declare(mut self, family str, latin bool)
+    name := family.to_lower()
+    self.declared[name] = latin or (self.declared.get(name) else false)
+    self.forget()
+
+## The faces text asked declared web families for since the book's asks
+## were cleared, each `family|weight|italic`, in the order first asked.
+pub fn Book.asks(self) List[str]
+    self.asked
+
+## Forgets the asks and the declared families (a new page).
+pub fn Book.clear_asks(mut self)
+    self.declared = {}
+    self.asked = []
+    self.asked_set = {}
+    self.forget()
+
+## Face `k` at `weight` when it is a variable face with a weight axis (a
+## copy, measured at that weight and named `NAME@WEIGHT`), else `k`.
+fn Book.instance(mut self, k int, weight int) int
+    f := self.faces[k]
+    if not f.varies() or f.name.contains("@")
+        return k
+    mut axis := false
+    for a in f.axes
+        if a.tag == "wght"
+            axis = true
+    if not axis
+        return k
+    w := weight.max(f.weight).min(f.weight_hi.max(f.weight))
+    name := "{f.name}@{w}"
+    for i in 0..self.faces.len()
+        if self.faces[i].name == name
+            return i
+    mut copy := f
+    copy.name = name
+    copy.vweight = w.to_float()
+    copy.vadv = {}
+    copy.coords = {}
+    self.faces.push(copy)
+    self.faces.len() - 1
+
+fn Book.fallbacks(mut self) List[int]
+    if not self.fallback_done
+        self.fallback_done = true
+        for name in FALLBACK
+            fs := self.family(name)
+            if fs.len() > 0
+                self.fallback.push(self.pick(fs, 400, false))
+    self.fallback
+
+## The width of `text` in face `k` in ems: advances plus pair kerning,
+## characters the face lacks from the fallback faces (else 0.6 em, one em
+## for CJK).
+pub fn Book.ems(mut self, k int, text str, size float) float
+    ## The common case without Arabic, with no list of codes.
+    varies := self.faces[k].varies()
+    mut units := 0
+    mut other := 0.0
+    mut prev := -1
+    ## An emoji after a zero width joiner is one glyph with the one before.
+    mut joined := false
+    for ch in text.chars()
+        c := ch.code()
+        if joined and emoji(c)
+            joined = false
+            continue
+        joined = c == 0x200d
+        if zero_width(c)
+            continue
+        if arabic(c)
+            return self.shaped_ems(k, text, size)
+        g := self.faces[k].glyph(c)
+        if (g == 0 and c > 32) or (emoji(c) and self.emoji_face() >= 0)
+            prev = -1
+            other += self.fallback_ems(k, c)
+            continue
+        units += if varies then self.faces[k].advance_at(g, size) else self.faces[k].advance(g)
+        if prev >= 0
+            units += self.faces[k].kerning(prev, g)
+        prev = g
+    units.to_float() / self.faces[k].units.to_float() + other
+
+## The emoji face of the book, or -1.
+fn Book.emoji_face(mut self) int
+    if self.emoji_k == -2
+        fs := self.family(EMOJI_FACE)
+        self.emoji_k = if fs.len() > 0 then self.pick(fs, 400, false) else -1
+    self.emoji_k
+
+## The face the characters `c` that face `k` lacks (or an emoji) are
+## drawn from, as `fallback_ems` picks it, or -1.
+fn Book.fallback_face(mut self, k int, c int) int
+    if emoji(c)
+        e := self.emoji_face()
+        if e >= 0 and self.faces[e].glyph(c) != 0
+            return e
+    for f in self.fallbacks()
+        if f != k and self.faces[f].glyph(c) != 0
+            return f
+    -1
+
+## The room above and below the baseline that the fallback faces drawing
+## `text`'s characters missing from face `k` take at `size`: each face's
+## rounded ascent and descent with half its rounded line gap, the most of
+## them, as Chromium unites a line's used fonts for `line-height: normal`;
+## (-1, -1) when face `k` has them all.
+pub fn Book.fallback_line(mut self, k int, text str, size float)(float, float)
+    mut above := -1.0
+    mut below := -1.0
+    mut seen := List[int]()
+    for ch in text.chars()
+        c := ch.code()
+        if c < 0x300 or zero_width(c)
+            continue
+        if self.faces[k].glyph(c) != 0 and not (emoji(c) and self.emoji_face() >= 0)
+            continue
+        f := self.fallback_face(k, c)
+        if f < 0 or seen.contains(f)
+            continue
+        seen.push(f)
+        room := self.line_room(f, size)
+        above = above.max(room.0)
+        below = below.max(room.1)
+    (above, below)
+
+## Face `k`'s room above and below the baseline at `size` with its line
+## gap: rounded ascent and descent, the gap's lower half above, the rest
+## below, as Chromium splits it (`FontHeight::AddLeading`).
+pub fn Book.line_room(self, k int, size float)(float, float)
+    a := self.ascent(k, size)
+    d := self.descent(k, size)
+    g := (self.faces[k].gap.to_float() * size / self.faces[k].units.to_float()).round()
+    half := (g / 2.0).floor()
+    (a + half, d + g - half)
+
+## The width in ems of `c`, which face `k` lacks (or an emoji), in the
+## first fallback face that has it, or an estimate.
+fn Book.fallback_ems(mut self, k int, c int) float
+    if emoji(c)
+        e := self.emoji_face()
+        if e >= 0
+            eg := self.faces[e].glyph(c)
+            if eg != 0
+                return self.faces[e].advance(eg).to_float() / self.faces[e].units.to_float()
+    for f in self.fallbacks()
+        if f != k
+            fg := self.faces[f].glyph(c)
+            if fg != 0
+                return self.faces[f].advance(fg).to_float() / self.faces[f].units.to_float()
+    if wide(c) then 1.0 else 0.6
+
+## `ems` for text with Arabic runs, which are shaped.
+fn Book.shaped_ems(mut self, k int, text str, size float) float
+    varies := self.faces[k].varies()
+    upm := self.faces[k].units.to_float()
+    mut units := 0
+    mut other := 0.0
+    mut prev := -1
+    codes := [ch.code() for ch in text.chars()]
+    mut i := 0
+    while i < codes.len()
+        c := codes[i]
+        i += 1
+        if zero_width(c)
+            continue
+        if arabic(c)
+            ## The whole Arabic run, shaped in the first face that has it.
+            mut j := i
+            while j < codes.len() and arabic(codes[j])
+                j += 1
+            run := codes[i - 1..j]
+            i = j
+            prev = -1
+            mut f := if self.faces[k].glyph(c) != 0 then k else -1
+            if f < 0
+                for fb in self.fallbacks()
+                    if self.faces[fb].glyph(c) != 0
+                        f = fb
+                        break
+            if f >= 0
+                other += self.arabic_units(f, run).to_float() / self.faces[f].units.to_float()
+            else
+                other += 0.5 * run.len().to_float()
+            continue
+        g := self.faces[k].glyph(c)
+        if g == 0 and c > 32
+            prev = -1
+            other += self.fallback_ems(k, c)
+            continue
+        units += if varies then self.faces[k].advance_at(g, size) else self.faces[k].advance(g)
+        if prev >= 0
+            units += self.faces[k].kerning(prev, g)
+        prev = g
+    units.to_float() / upm + other
+
+## The kerning between characters `a` and `b` at `size` pixels in face `k`.
+pub fn Book.pair(mut self, k int, a char, b char, size float) float
+    key := a.code() * 2097152 + b.code()
+    if u := self.faces[k].cpairs.get(key)
+        return u.to_float() * size / self.faces[k].units.to_float()
+    ga := self.faces[k].glyph(a.code())
+    gb := self.faces[k].glyph(b.code())
+    u := if ga == 0 or gb == 0 then 0 else self.faces[k].kerning(ga, gb)
+    self.faces[k].cpairs[key] = u
+    u.to_float() * size / self.faces[k].units.to_float()
+
+## The width of `text` at `size` pixels in face `k`.
+pub fn Book.width(mut self, k int, text str, size float) float
+    self.ems(k, text, size) * size
+
+## `line-height: normal` at `size` for face `k`: ascent, descent and line
+## gap each rounded to whole pixels, as Chromium does.
+pub fn Book.line(self, k int, size float) float
+    s := size / self.faces[k].units.to_float()
+    (self.faces[k].ascent.to_float() * s).round()
+        + (self.faces[k].descent.to_float() * s).round()
+        + (self.faces[k].gap.to_float() * s).round()
+
+## The rounded ascent and descent at `size` for face `k`.
+pub fn Book.ascent(self, k int, size float) float
+    (self.faces[k].ascent.to_float() * size / self.faces[k].units.to_float()).round()
+
+pub fn Book.descent(self, k int, size float) float
+    (self.faces[k].descent.to_float() * size / self.faces[k].units.to_float()).round()
+
+## The cap height at `size` for face `k` (CSS Inline 3 `text-box-edge: cap`).
+pub fn Book.cap(self, k int, size float) float
+    self.faces[k].cap.to_float() * size / self.faces[k].units.to_float()
+
+## The family name a host draws face `k` with.
+pub fn Book.host_name(self, k int) str
+    self.faces[k].name
+
+# ---- Tests -------------------------------------------------------------------
+
+fn test_book() Book
+    mut b := system()
+    b.dirs = [
+        "/usr/share/fonts/truetype/liberation",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/opentype/inter",
+    ]
+    b
+
+fn near(a float, b float, tol float) bool
+    (a - b).abs() <= tol
+
+## Chromium's widths of one test line on this machine (data/r2-harness): a
+## machine without these fonts skips.
+@needs(fs) @test fn widths_match_chromium_for_the_installed_faces()
+    mut b := test_book()
+    s := "Hamburgefonstiv 0123 AV To"
+    cases := [
+        ("sans-serif", 400, "liberation sans", 205.77, 18.0),
+        ("Arial", 700, "liberation sans", 219.31, 18.0),
+        ("serif", 400, "liberation serif", 191.94, 18.0),
+        ("Courier New", 400, "liberation mono", 249.64, 18.0),
+        ("monospace", 400, "dejavu sans mono", 250.45, 19.0),
+        ("system-ui", 400, "inter", 219.50, 20.0),
+    ]
+    for c in cases
+        k := b.face_for(c.0, c.1, false)
+        if k < 0 or b.faces[k].family != c.2
+            continue
+        w := b.width(k, s, 16.0)
+        assert(near(w, c.3, 0.5), "{c.0} {c.1}: {w} not {c.3}")
+        assert_eq(b.line(k, 16.0), c.4)
+
+@test fn weights_pick_the_nearest_face_the_css_way()
+    assert(weight_rank(500, 400) < weight_rank(300, 400))
+    assert(weight_rank(300, 400) < weight_rank(600, 400))
+    assert(weight_rank(700, 600) < weight_rank(500, 600))
+    assert(weight_rank(300, 350) < weight_rank(400, 350))
+
+@needs(fs) @test fn an_unknown_family_falls_back_to_serif_and_a_broken_font_gives_nothing()
+    mut b := test_book()
+    k := b.face_for("no such family", 400, false)
+    s := b.face_for("serif", 400, false)
+    assert_eq(k, s)
+    assert(sfnt_tables(b"\x00\x01\x00\x00\x00\x09", 0) != none)
+    assert(face_of(sfnt_tables(b"\x00\x01\x00\x00\x00\x09", 0) else Tables(tabs: {}), "") == none)
+    assert(sfnt_tables(b"junk", 0) == none)
+    mut none_on := off()
+    assert_eq(none_on.face_for("serif", 400, false), -1)
+
+@needs(fs) @test fn an_icon_font_draws_its_private_use_characters() !
+    ## Passed over for text (no Latin letters), it still draws the
+    ## characters it has: Apple's "Shop" chevron in `SF Pro Icons`.
+    mut b := test_book()
+    k := b.add_web(
+        fs.read_bytes("fonts/testdata/icon.ttf")?,
+        "Test Icons",
+        "web:f0",
+        400,
+        400,
+        false,
+    )
+    assert(k >= 0)
+    assert(b.face_for("\"Test Icons\"", 400, false) != k)
+    assert_eq(b.icon_face("\"Test Icons\"", 400, false, "\u{f501}"), k)
+    assert_eq(b.icon_face("\"Test Icons\"", 400, false, "a\u{f501}"), -1)
+    assert_eq(b.icon_face("serif", 400, false, "\u{f501}"), -1)
+
+## Chromium's widths of other scripts on this machine (fontconfig's
+## fallback order; tools/parity/fixtures/scripts.html): a machine without
+## the faces skips.
+@needs(fs) @test fn other_scripts_fall_back_in_chromiums_order()
+    mut b := system()
+    b.dirs = [
+        "/usr/share/fonts/truetype/liberation",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/truetype/freefont",
+        "/usr/share/fonts/opentype/unifont",
+        "/usr/share/fonts/opentype/tlwg",
+        "/usr/share/fonts/truetype/noto",
+    ]
+    k := b.face_for("sans-serif", 400, false)
+    if k < 0 or b.family("unifont").len() == 0 or b.family("noto color emoji").len() == 0
+        return
+    cases := [
+        ("\u{1019}\u{103c}\u{1014}\u{103a}\u{1019}\u{102c}\u{1018}\u{102c}\u{101e}\u{102c}", 80.0),
+        ("\u{0c24}\u{0c46}\u{0c32}\u{0c41}\u{0c17}\u{0c41}", 48.0),
+        ("\u{1f600}", 19.9),
+        ("\u{1f44d}\u{1f3fd}", 19.9),
+        ("\u{1f468}\u{200d}\u{1f469}", 19.9),
+        ("\u{12a0}\u{121b}\u{122d}\u{129b}", 43.8),
+    ]
+    for c in cases
+        w := b.width(k, c.0, 16.0)
+        assert(near(w, c.1, 0.5), "{c.0}: {w} not {c.1}")

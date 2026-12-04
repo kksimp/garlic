@@ -5,6 +5,9 @@
 ## and records a `Box` for each perceivable element: its role, accessible
 ## name and the cells it was drawn in.
 
+use std.unicode
+use std.validate
+use std.net.psl
 use html
 use css
 
@@ -222,6 +225,10 @@ struct Flow
     links List[int]
     base str
     sheet css.Sheet
+    ## The document's selector-matching facts (`css.prepare`).
+    prep css.Matcher
+    ## Cascades shared between elements matching the same rules of `sheet`.
+    shared ref css.Shared
     ## Whether the current element lays its children out as flex or grid
     ## items, which are set apart by a space.
     flex bool
@@ -351,16 +358,44 @@ fn Flow.text(mut self, raw str)
                 self.put(lines[k].replace("\t", "    "))
         return
     mut buf := List[char]()
+    mut plain := true
     for c in s.chars()
         if html.is_space(c) or c == '\u{a0}'
             if buf.len() > 0
-                self.word(buf.join(""))
+                self.pieces(buf.join(""), plain)
                 buf.clear()
+                plain = true
             self.space = true
         else
             buf.push(c)
+            if plain and not plain_char(c)
+                plain = false
     if buf.len() > 0
-        self.word(buf.join(""))
+        self.pieces(buf.join(""), plain)
+
+## Flows a run without white space as the pieces UAX #14 may break between
+## (`line_pieces`); a `plain` run is one piece.
+fn Flow.pieces(mut self, w str, plain bool)
+    if plain
+        self.word(w)
+        return
+    for p in line_pieces(w)
+        self.word(p)
+
+## Whether `c` is an ASCII letter or digit or one of `.,:;'"`: UAX #14
+## classes AL, NU, IS and QU, between which a line never breaks, so a run of
+## them is one piece and skips the line-breaking tables.
+pub fn plain_char(c char) bool
+    k := c.code()
+    if k >= 128
+        return false
+    c.is_alnum() or c == '.' or c == ',' or c == ':' or c == ';' or c == '\'' or c == '"'
+
+## A run of text without white space cut where a line may break by UAX #14
+## (`unicode.line_segments`): after a hyphen or a slash, between ideographs
+## and kana, but not before closing punctuation such as `。` or `)`.
+pub fn line_pieces(w str) List[str]
+    unicode.line_segments(w)
 
 ## Opens a box for element `id` if it has a role.
 fn Flow.open_box(mut self, id int, tag str) int?
@@ -459,22 +494,49 @@ pub fn label_of(d html.Doc, id int) str
 
 HEADINGS_LEVEL := {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 
-## Whether element `id` is hidden by its tag or `hidden`.
+## Whether element `id` is hidden by its tag, `hidden`, `popover` (a popover
+## script opened is not known here), as a `dialog` that is not `open`, or as
+## content of a closed `details` other than its first `summary` (HTML
+## §4.11.1, §4.11.4, §6.12).
 fn Flow.hidden(self, id int, tag str) bool
-    HIDDEN.contains(tag) or self.d.attr(id, "hidden") != none
+    if HIDDEN.contains(tag) or self.d.attr(id, "hidden") != none or self.d.attr(
+        id,
+        "popover",
+    ) != none
+        return true
+    if tag == "dialog" and self.d.attr(id, "open") == none
+        return true
+    closed_child(self.d, id)
+
+## Whether node `id` is inside a closed `details` and is not its first
+## `summary`.
+pub fn closed_child(d html.Doc, id int) bool
+    if id == 0
+        return false
+    p := d.nodes[id].parent
+    if p <= 0 or d.nodes[p].tag != "details" or d.attr(p, "open") != none
+        return false
+    if d.nodes[id].kind == html.Kind.Element and d.nodes[id].tag == "summary"
+        for c in d.nodes[p].children
+            if d.nodes[c].kind == html.Kind.Element and d.nodes[c].tag == "summary"
+                return c != id
+    true
 
 ## Display values that start a block; `none` and the inline ones don't.
 BLOCK_DISPLAY := {"block", "flex", "grid", "list-item", "table", "table-row", "flow-root"}
 
 fn Flow.node(mut self, id int)
-    n := self.d.nodes[id]
-    match n.kind
-        Text => self.text(n.text)
+    match self.d.nodes[id].kind
+        Text =>
+            if not closed_child(self.d, id)
+                self.text(self.d.nodes[id].text)
         Comment => return
         Document | Element => self.element(id)
 
+## The children in the flat tree: a shadow host shows its shadow tree,
+## with the host's children in its slots (`html.Doc.kids`).
 fn Flow.children(mut self, id int)
-    for c in self.d.nodes[id].children
+    for c in self.d.kids(id)
         self.node(c)
 
 ## Whether `font-style: v` is italic: `italic` and `oblique` (with or without an angle); `inherit` and `unset`
@@ -528,7 +590,12 @@ fn Flow.element(mut self, id int)
     tag := self.d.nodes[id].tag
     if tag != "#document" and self.hidden(id, tag)
         return
-    cs := if tag == "#document" then Map[str, str]() else css.cascade(self.d, id, self.sheet)
+    cs := if tag == "#document" then Map[str, str]() else self.sheet.cascade_shared(
+        self.d,
+        id,
+        self.prep,
+        self.shared,
+    )
     display := cs.get("display") else ""
     if display == "none" or cs.get("visibility") == "hidden"
         return
@@ -845,11 +912,124 @@ pub fn referrer(from str, to str) str
     st := scheme(to)
     if sf == "https" and st != "https"
         return ""
-    base := from.split("#")[0]
+    mut base := from.split("#")[0]
     origin := base.split("/")[0..3].join("/")
+    ## A page address with no path is sent as the URL serializes it, with
+    ## the path "/" (some servers refuse a Referer without it).
+    if base == origin
+        base = "{origin}/"
     if to.starts_with("{origin}/") or to == origin
         return base
-    origin
+    # Another origin gets the origin as a URL, with its path "/".
+    "{origin}/"
+
+## Fetch Metadata (W3C Fetch Metadata Request Headers §2.4): the
+## `Sec-Fetch-Site` of the hop to `to` of a request from the page `from`,
+## `prev` being the value of the hops before it ("" for the first). A
+## request the user asked for (`from` "", a typed address) is `none` through
+## all its redirects; otherwise the least related hop decides: `same-origin`,
+## `same-site` (scheme and site, the registrable domain by the Public
+## Suffix List, as in std.net.jar) or `cross-site`.
+pub fn fetch_site(prev str, from str, to str) str
+    if from == "" or prev == "none"
+        return "none"
+    if prev == "cross-site"
+        return prev
+    fo := origin_part(from)
+    if fo == origin_part(to)
+        return if prev == "" then "same-origin" else prev
+    if scheme(from) == scheme(to) and same_site(from, to)
+        return "same-site"
+    "cross-site"
+
+## The `Sec-Fetch-*` headers of a hop to `to` with site `site` (from
+## `fetch_site`), mode `mode` (`navigate`, `cors`, `no-cors`), destination
+## `dest` (`document`, `script`, `style`, `image`, `font`, `empty`), and
+## `user` for a navigation the user asked for (`Sec-Fetch-User`). None for a
+## URL that is not potentially trustworthy (plain `http` to another host),
+## as browsers send them (§2: "If r's url is not potentially trustworthy,
+## return").
+pub fn fetch_meta(site str, mode str, dest str, user bool, to str) Map[str, str]
+    if not trustworthy(to)
+        return {}
+    mut out := {"sec-fetch-site": site, "sec-fetch-mode": mode, "sec-fetch-dest": dest}
+    if user and mode == "navigate"
+        out["sec-fetch-user"] = "?1"
+    out
+
+## `headers` for a request from `from` to `to` that std.net sends whole
+## (pictures, fonts): when they carry a `sec-fetch-mode` and `sec-fetch-dest`
+## (`image_options`), the `Sec-Fetch-*` set of `fetch_meta` for that hop.
+pub fn with_fetch_meta(headers Map[str, str], from str, to str) Map[str, str]
+    mode := headers.get("sec-fetch-mode") else return headers
+    dest := headers.get("sec-fetch-dest") else return headers
+    mut out := headers
+    out.remove("sec-fetch-mode")
+    out.remove("sec-fetch-dest")
+    meta := fetch_meta(fetch_site("", from, to), mode, dest, false, to)
+    for k in meta.keys()
+        out[k] = meta[k]
+    out
+
+## Secure Contexts §3.1: `https`, `wss`, and the loopback hosts.
+fn trustworthy(u str) bool
+    s := scheme(u)
+    if s == "https" or s == "wss"
+        return true
+    host := host_part(u)
+    host == "localhost"
+        or host.ends_with(".localhost")
+        or host.starts_with("127.")
+        or host == "[::1]"
+
+## `scheme://host:port` of `u`, lowercase ("" without an authority).
+fn origin_part(u str) str
+    parts := u.split("/")
+    if parts.len() < 3 or not parts[0].ends_with(":") or parts[1] != ""
+        return ""
+    parts[0..3].join("/").to_lower()
+
+## The host of `u` without user info or port, lowercase.
+pub fn host_part(u str) str
+    o := origin_part(u)
+    if o == ""
+        return ""
+    mut hp := o.split("/")[2]
+    if k := hp.rfind("@")
+        hp = hp.slice(k + 1, hp.chars().len())
+    if hp.starts_with("[")
+        return "{hp.split("]")[0]}]"
+    hp.split(":")[0]
+
+## Whether `a` and `b` have one site (`site_part`), not empty. A site is a
+## whole-label suffix of its host, so two different hosts that share fewer
+## than two trailing labels have different sites, found with no Public Suffix
+## List lookup (each one a scan of the list, ail#1991): most hops to another
+## site (`youtube.com` to `gstatic.com`) end here.
+pub fn same_site(a str, b str) bool
+    ha := host_part(a)
+    hb := host_part(b)
+    if ha == "" or hb == ""
+        return false
+    if ha != hb
+        la := (ha.to_lower().strip_suffix(".") else ha.to_lower()).split(".")
+        lb := (hb.to_lower().strip_suffix(".") else hb.to_lower()).split(".")
+        mut k := 0
+        while k < la.len() and k < lb.len() and la[la.len() - 1 - k] == lb[lb.len() - 1 - k]
+            k += 1
+        if k < 2
+            return false
+    sa := site_part(a)
+    sa != "" and sa == site_part(b)
+
+## The site of `u`'s host: its registrable domain by the Public Suffix List
+## (`psl.site_of`, std.net.94: `bbc.co.uk` for `www.bbc.co.uk`), an IP
+## address whole.
+fn site_part(u str) str
+    host := host_part(u)
+    if host == ""
+        return host
+    psl.site_of(host)
 
 ## Where relative addresses in `d` start from: its first `<base href>`
 ## (HTML 4.2.3) resolved against the page's own address, else `url`.
@@ -866,6 +1046,27 @@ PX_PER_CELL := 8
 
 ## Lays `d` out with `sheet` (its linked style sheets) before its own.
 pub fn layout_with(d html.Doc, url str, width int, sheet css.Sheet) Page
+    layout_prepared(d, url, width, page_sheet(d, sheet, width))
+
+## The style sheet `layout_prepared` takes for `d` in `width` cells: the
+## linked sheets in `sheet`, then the document's `<style>` elements, with the
+## rules whose media queries match the cells' width in CSS pixels. A caller
+## that lays the same document out again keeps it (review-speed 3.6).
+pub fn page_sheet(d html.Doc, sheet css.Sheet, width int) css.Sheet
+    mut all := sheet
+    css.append_document(mut all, d)
+    css.select_width(mut all, width.max(10) * PX_PER_CELL)
+    all
+
+## The rules of `all` (linked and document rules, as `page_sheet` joins
+## them) whose media queries match `width` cells in CSS pixels.
+pub fn for_cells(all css.Sheet, width int) css.Sheet
+    mut out := all
+    css.select_width(mut out, width.max(10) * PX_PER_CELL)
+    out
+
+## `layout_with` with the sheet already built by `page_sheet`.
+pub fn layout_prepared(d html.Doc, url str, width int, all css.Sheet) Page
     plain := Style(
         bold: false,
         italic: false,
@@ -892,7 +1093,9 @@ pub fn layout_with(d html.Doc, url str, width int, sheet css.Sheet) Page
         open: [],
         links: [],
         base: base_of(d, url),
-        sheet: css.for_width(css.concat(sheet, css.document_sheet(d)), width.max(10) * PX_PER_CELL),
+        sheet: all,
+        prep: css.prepare(d),
+        shared: css.no_shared(),
         flex: false,
         grid: [],
         grid_left: 0,
@@ -1059,21 +1262,26 @@ pub fn Page.where_json(self, q str) str
                 out.push(text)
     "\{\"matches\":[{out.join(",")}]}"
 
-## `s` as a JSON string.
+## `s` as a JSON string. The runs between the characters it escapes (`"`,
+## `\\`, controls: all ASCII, so never inside a UTF-8 sequence) are copied
+## whole: a string per character was 1% of youtube's load (`reply_of`).
 pub fn quote(s str) str
+    b := s.to_bytes()
     mut out := List[str]()
-    for c in s.chars()
-        k := c.code()
-        if c == '"'
-            out.push("\\\"")
-        elif c == '\\'
-            out.push("\\\\")
-        elif c == '\n'
-            out.push("\\n")
-        elif k < 32
-            out.push("\\u{k:0>4x}")
-        else
-            out.push("{c}")
+    mut from := 0
+    for i in 0..b.len()
+        x := b[i]
+        if x != 34 and x != 92 and x >= 32
+            continue
+        if i > from
+            out.push(b[from..i].to_str() else "")
+        k := x.to_int()
+        out.push(if x == 34 then "\\\"" elif x == 92 then "\\\\" elif x == 10 then "\\n" else "\\u{k:0>4x}")
+        from = i + 1
+    if out.len() == 0
+        return "\"{s}\""
+    if from < b.len()
+        out.push(b[from..b.len()].to_str() else "")
     "\"{out.join("")}\""
 
 ## The scheme of `u` (`https`), or "" when it has none (RFC 3986 3.1).
@@ -1098,8 +1306,48 @@ pub fn file_path(url str) str
 
 ## `rel` resolved against `base` (RFC 3986 5.2): absolute URLs as they are,
 ## `//host`, `/path`, `?query`, `#fragment` and relative paths merged with
-## dot segments removed. A `base` without a scheme is a file path.
+## dot segments removed. A `base` without a scheme is a file path. A
+## non-ASCII host name comes back in its ASCII form (`ascii_host`).
 pub fn resolve(base str, rel str) str
+    ascii_host(resolve_raw(base, rel))
+
+## `url` with a non-ASCII host name in its ASCII form (WHATWG URL "domain to
+## ASCII"): compatibility-mapped (NFKC, ideographic full stops as `.`), then
+## `validate.to_ascii`, so `http://bücher.example/` is
+## `http://xn--bcher-kva.example/`. A URL without an authority, and a host
+## that is not a valid domain name, are kept as they are.
+pub fn ascii_host(url str) str
+    if url.len() == url.byte_len()
+        return url
+    s := scheme(url)
+    n := url.chars().len()
+    at := s.chars().len() + 1
+    if s == "" or url.slice(at, (at + 2).min(n)) != "//"
+        return url
+    after := url.slice(at + 2, n)
+    cut := first_of(after, ["/", "?", "#", "\\"]) else after.chars().len()
+    authority := after.slice(0, cut)
+    mut user_end := 0
+    if k := authority.rfind("@")
+        user_end = k + 1
+    host_port := authority.slice(user_end, authority.chars().len())
+    if host_port.starts_with("[")
+        return url
+    colon := host_port.find(":") else host_port.chars().len()
+    host := host_port.slice(0, colon)
+    if host.len() == host.byte_len()
+        return url
+    mapped := unicode
+        .nfkc(host.to_lower())
+        .replace("\u{3002}", ".")
+        .replace("\u{ff0e}", ".")
+        .replace("\u{ff61}", ".")
+    ascii := validate.to_ascii(mapped) else return url
+    head := url.slice(0, at + 2 + user_end)
+    tail := url.slice(at + 2 + user_end + colon, n)
+    "{head}{ascii}{tail}"
+
+fn resolve_raw(base str, rel str) str
     r := rel.trim()
     if scheme(r) != ""
         return r
@@ -1171,3 +1419,9 @@ pub fn remove_dots(p str) str
         else
             out.push(seg)
     "{out.join("/")}{tail}"
+
+@test fn quote_escapes_quotes_backslashes_and_controls_around_whole_runs()
+    assert_eq(quote("plain caf\u{e9} \u{1f600}"), "\"plain caf\u{e9} \u{1f600}\"")
+    assert_eq(quote("\"a\\b\"\n\u{1}\u{e9}"), "\"\\\"a\\\\b\\\"\\n\\u0001\u{e9}\"")
+    assert_eq(quote(""), "\"\"")
+    assert_eq(quote("\t"), "\"\\u0009\"")

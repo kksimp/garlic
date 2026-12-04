@@ -2,8 +2,11 @@
 ## (js, docs/design/garlic-js.md) and replays every change
 ## they make to the tree into Garlic's `html.Doc`, so the page model shows
 ## what the scripts did.
+use std.time
 use html
+use css
 use garlicjs.vm
+use garlicjs.syntax
 
 ## What running a page's scripts left for the browser to do.
 pub struct Outcome
@@ -11,10 +14,14 @@ pub struct Outcome
     pub url str
     pub method str
     pub body str
+    ## Whether that navigation is `location.reload()`: the same address,
+    ## loaded again.
+    pub reload bool
     ## Console lines and uncaught errors, in order.
     pub console List[str]
-    ## External scripts the page wanted that weren't in `scripts`.
-    pub missing List[str]
+    ## Classic scripts the page wanted that weren't in `scripts` (most often
+    ## ones a script inserted); answer each with `Session.script`.
+    pub missing List[ScriptAsk]
     ## How many changes were replayed.
     pub changes int
     ## What scripts assigned to `document.cookie`, in order.
@@ -31,6 +38,12 @@ pub struct Outcome
     pub sockets List[SockOp]
     ## The `fetch` and XMLHttpRequest requests the browser made for the page, as `METHOD url`.
     pub net List[str]
+
+## A classic script element (`node`) whose source at `url` (the address the
+## engine uses) the browser fetches and hands to `Session.script`.
+pub struct ScriptAsk
+    pub node int
+    pub url str
 
 ## A request from `fetch` or XMLHttpRequest, numbered `id`: `packed` is the
 ## content type, a newline and the body. The browser makes it and hands the
@@ -65,6 +78,53 @@ pub struct Session
     live Map[int, int]
     ## Whether the last `click` or `key` was cancelled by a listener.
     pub prevented bool
+    ## The page load in pieces (`load_some`): which part it is in
+    ## (`PHASE_*`), the script elements in document order and the held-back
+    ## ones, the next of either to run (`cursor`), the virtual time the
+    ## load's timers run to, and the timer tasks run so far.
+    phase int
+    order List[int]
+    held List[int]
+    cursor int
+    budget float
+    until float
+    tasks int
+    ## The load's timer goal when its timers stopped to wait for answers
+    ## to the page's requests (`Vm.net_hold`), 0 when they did not: the
+    ## answers' turns run the timers on to it.
+    waited float
+    ## The scripts the page inserted that are still to come (`fetch-script`
+    ## requests up to `owed_seen`): each delays the `load` event (HTML
+    ## §4.12.1.1, "delay the load event"), which `load_owed` says is waiting.
+    owed Set[int] = Set[int]()
+    owed_seen int = 0
+    load_owed bool = false
+    ## The beacons the page sent (`navigator.sendBeacon`), each asked for
+    ## with id `0 - n` so that its answer goes to no listener.
+    beacons int = 0
+    ## Sources the browser is still fetching, by engine address
+    ## (`hold_for`): a script that needs one waits for it. While
+    ## `more_coming`, a module whose graph reaches a source not at hand
+    ## waits too (the browser is still finding its imports).
+    pending Set[str] = Set[str]()
+    more_coming bool = false
+    ## Async scripts passed over because their source was pending: each
+    ## runs once it is in, before `load` (HTML §4.12.1.1).
+    asyncs List[int] = []
+    ## Whether the last piece waited for a source instead of running
+    ## (`blocked`), and the static imports of each module seen, by address.
+    stalled bool = false
+    imports Map[str, List[str]] = {}
+
+## `Session.phase`: the parser's scripts; the held-back (`defer`, module)
+## scripts; the load's timers; done.
+PHASE_PARSER := 0
+PHASE_HELD := 1
+PHASE_TIMERS := 2
+PHASE_DONE := 3
+
+## The most timer tasks the load runs (as `Vm.load_page`).
+LOAD_TASKS := 10000
 
 ## Run the scripts of `d` (the page at `url`): inline ones, and external ones
 ## whose source is in `scripts` by resolved URL. `cookies` are the page's
@@ -96,23 +156,72 @@ pub fn start(
     max_steps int,
     pool Pool,
 )(Session, Outcome)
-    mut machine := vm.new_vm()
+    mut s := begin(d, url, scripts, cookies, now_ms, zone, budget_ms, max_steps, pool)
+    mut out := s.load_some(mut d, 0, 0)
+    while s.loading()
+        out.absorb(s.load_some(mut d, 0, 0))
+    (s, out)
+
+## The seed of a page's `Math.random` (ECMA-262 §21.3.2.27): a new one for
+## every load, as browsers do, so a page that samples (Wikipedia's
+## CentralNotice shows its banner to a random quarter of loads) sees what
+## other browsers see. A recorded or replayed load (`GARLIC_RECORD`,
+## `GARLIC_REPLAY`) keeps the fixed seed so it repeats exactly.
+pub fn random_seed() int
+    fixed := 88172645463325252
+    if (env.get("GARLIC_RECORD") else "") != "" or (env.get("GARLIC_REPLAY") else "") != ""
+        return fixed
+    ## splitmix64 over the wall clock and the monotonic clock.
+    mut z := time.now_ms().bit_xor(time.mono_ns()).wrapping_add(-7046029254386353131)
+    z = z.bit_xor(z.shr(30).bit_and(0x3FFFFFFFF)).wrapping_mul(-4658895280553007687)
+    z = z.bit_xor(z.shr(27).bit_and(0x1FFFFFFFFF)).wrapping_mul(-7723592293110705685)
+    z = z.bit_xor(z.shr(31).bit_and(0x1FFFFFFFF))
+    if z == 0 then fixed else z
+
+## `start` without running anything yet: the engine is set up for the page
+## and `load_some` runs its load, a slice at a time, in the order `start`
+## runs it whole (`Vm.load_page`).
+pub fn begin(
+    d html.Doc,
+    url str,
+    scripts Map[str, str],
+    cookies Map[str, str],
+    now_ms float,
+    zone str,
+    budget_ms float,
+    max_steps int,
+    pool Pool,
+) Session
+    mut machine := vm.new_vm_with(pool.preludes)
     machine.trace = true
     machine.step_limit = max_steps
     machine.clock_ms = now_ms
+    machine.rand_state = random_seed()
     machine.zone = zone
     machine.cookies = cookies
+    ## `matchMedia` answers as the page's `@media` rules do.
+    machine.media = |q, w, h, dark| css.media_matches_env(q, w, h, dark)
     machine.dom_setup()
     machine.net_setup()
     machine.worker_setup()
     machine.dom = mirror(d)
+    ## A new tree: the `getElementById` index is made again.
+    machine.dom_gen += 1
+    machine.tree_gen += 1
+    machine.html_parser = [PageParser(scripting: true)]
     for id in 0..machine.dom.len()
         for a in machine.dom[id].attrs
             if a.name.starts_with("on")
                 machine.handler_set(id, a.name)
+    ## Declarative shadow roots the parser attached.
+    if d.shadows > 0
+        for id in 0..d.nodes.len()
+            if d.nodes[id].shadow >= 0
+                machine.adopt_shadow(id, d.nodes[id].shadow)
     machine.external_scripts = scripts
-    machine.load_page(url, budget_ms)
-    mut s := Session(
+    machine.load_begin(url)
+    order := machine.descendants_by_tag(0, "script")
+    Session(
         machine: machine,
         changes: 0,
         requests: 0,
@@ -121,9 +230,274 @@ pub fn start(
         pool: pool,
         live: {},
         prevented: false,
+        phase: PHASE_PARSER,
+        order: order,
+        held: [],
+        cursor: 0,
+        budget: budget_ms,
+        until: 0.0,
+        tasks: 0,
+        waited: 0.0,
     )
-    out := s.collect(mut d)
-    (s, out)
+
+## Whether the page's load (`begin`) still has pieces to run.
+pub fn Session.loading(self) bool
+    self.phase != PHASE_DONE
+
+## Whether the page's load has run its scripts, deferred ones and `load`,
+## and has only timers left, or is done.
+pub fn Session.scripts_ran(self) bool
+    self.phase == PHASE_TIMERS or self.phase == PHASE_DONE
+
+## Adds the scripts the page asked the browser for since the last call to
+## those `load` waits for.
+fn Session.note_owed(mut self)
+    reqs := self.machine.host_requests
+    for i in self.owed_seen..reqs.len()
+        if reqs[i].kind == "fetch-script" and reqs[i].node >= 0
+            self.owed.add(reqs[i].node)
+    self.owed_seen = reqs.len()
+
+## Whether the `load` event waits for scripts the page inserted.
+pub fn Session.load_waits(self) bool
+    self.load_owed
+
+## Fires the `load` event that waited for inserted scripts, when none is
+## left to come, or at once when `now` (the browser gave up on them).
+pub fn Session.finish_load(mut self, mut d html.Doc, now bool) Outcome
+    self.owed_load(now)
+    self.collect(mut d)
+
+fn Session.owed_load(mut self, now bool)
+    self.note_owed()
+    if self.load_owed and (now or self.owed.len() == 0) and not self.machine.stopped
+        self.load_owed = false
+        self.machine.load_complete()
+        self.machine.run_microtasks()
+
+## Ends the load's timers (`PHASE_TIMERS`) before they are due: the
+## scripts the page inserted are fetched and run first, as a browser runs
+## each when it arrives while timers wait their turn, and the timers run
+## later (`run_timers`). The load event has fired by then.
+pub fn Session.skip_load_timers(mut self)
+    if self.phase == PHASE_TIMERS
+        self.phase = PHASE_DONE
+
+## Whether a timer is due within `budget_ms` of the page's clock, and
+## before the page's requests may answer (`Vm.net_hold`).
+pub fn Session.timers_waiting(self, budget_ms float) bool
+    self.machine.timer_due(self.machine.net_hold(self.machine.now_ms() + budget_ms))
+
+## Runs the timers and microtasks due within `budget_ms` of the page's
+## clock and before its requests may answer, and replays what they changed.
+pub fn Session.run_timers(mut self, mut d html.Doc, budget_ms float) Outcome
+    self.machine.run_event_loop(self.machine.net_hold(self.machine.now_ms() + budget_ms), 10000)
+    self.collect(mut d)
+
+## Tells the load which script sources the browser is still fetching
+## (`pending`, by engine address) and whether it may still find more
+## (`more`: the imports of the page's modules not looked for yet). The
+## load runs what it has and waits for the rest (`load_piece`).
+pub fn Session.hold_for(mut self, pending Set[str], more bool)
+    self.pending = pending
+    self.more_coming = more
+
+## Hands the load script sources that came (by engine address).
+pub fn Session.add_sources(mut self, more Map[str, str])
+    for k in more.keys()
+        self.machine.external_scripts[k] = more[k]
+        self.pending.remove(k)
+
+## Whether the load stopped to wait for a source (`hold_for`).
+pub fn Session.blocked(self) bool
+    self.stalled
+
+## The address of parser script `s`'s source when it is still on its
+## way and the parser must not run `s` yet: a classic script with `src`
+## and no `defer` (a module or a deferred one is held back by
+## `Vm.load_script` and waits in `held_waits`).
+fn Session.parser_wait(self, s int) str?
+    if self.pending.len() == 0
+        return none
+    src := self.machine.attr_of(s, "src") else return none
+    if (self.machine.attr_of(s, "type") else "").to_lower().trim() == "module"
+        return none
+    if self.machine.attr_of(s, "defer") != none
+        return none
+    u := self.machine.resolve_url(src)
+    if self.pending.contains(u) then u else none
+
+## Runs the first async script passed over whose source came; whether
+## one ran.
+fn Session.async_ready(mut self) bool
+    for k in 0..self.asyncs.len()
+        s := self.asyncs[k]
+        src := self.machine.attr_of(s, "src") else ""
+        if not self.pending.contains(self.machine.resolve_url(src))
+            self.asyncs.remove_at(k)
+            if not self.machine.stopped
+                self.machine.load_deferred(s)
+            return true
+    false
+
+## Whether held-back script `h` waits for a source: a deferred classic
+## script whose source is pending, or a module whose graph reaches a
+## pending source, or, while more may come (`more_coming`), one not at
+## hand (HTML §8.1.4.2: a module runs once its whole graph is fetched).
+fn Session.held_waits(mut self, h int) bool
+    if self.pending.len() == 0 and not self.more_coming
+        return false
+    src := self.machine.attr_of(h, "src")
+    if (self.machine.attr_of(h, "type") else "").to_lower().trim() != "module"
+        u := src else return false
+        return self.pending.contains(self.machine.resolve_url(u))
+    base := self.machine.location_href.split("#")[0]
+    mut queue := List[str]()
+    if u := src
+        queue.push(self.machine.resolve_url(u))
+    else
+        queue.extend(self.imports_of("", self.machine.text_content(h), base))
+    mut seen := Set[str]()
+    while queue.len() > 0
+        u := queue.pop() else break
+        if u == "" or not seen.add(u)
+            continue
+        if self.pending.contains(u)
+            return true
+        text := self.machine.external_scripts.get(u) else
+            if self.more_coming
+                return true
+            continue
+        queue.extend(self.imports_of(u, text, u))
+    false
+
+## The static imports of module `key` (source `text`), resolved from
+## `base` through the page's import map, kept by `key` ("" keeps none).
+fn Session.imports_of(mut self, key str, text str, base str) List[str]
+    if key != ""
+        if got := self.imports.get(key)
+            return got
+    mut out := List[str]()
+    for spec in import_specifiers(text)
+        u := self.machine.module_specifier(spec, base)
+        if u != "" and not out.contains(u)
+            out.push(u)
+    if key != ""
+        self.imports[key] = out
+    out
+
+## Runs the next pieces of the page's load (`begin`) and replays what they
+## changed into `d`: at least one piece, then more until `slice_ms` of wall
+## time has passed or `max_pieces` have run (0 for no limit on either), and
+## not past the end of the load (the `load` event, or where it waits for
+## inserted scripts: `load_waits`): the caller sees it before the load's
+## timers run (`skip_load_timers`). A piece is one script, the end of
+## parsing, the end of the load, or one timer task with its microtasks; a
+## single script is never cut, since the interpreter walks its syntax tree
+## and keeps no resumable state.
+pub fn Session.load_some(mut self, mut d html.Doc, slice_ms int, max_pieces int) Outcome
+    t0 := time.now_ms()
+    mut pieces := 0
+    while self.phase != PHASE_DONE
+        if pieces > 0 and slice_ms > 0 and time.now_ms() - t0 >= slice_ms
+            break
+        if max_pieces > 0 and pieces >= max_pieces
+            break
+        was := self.phase
+        self.load_piece()
+        if self.stalled
+            break
+        pieces += 1
+        ## The caller hears of the `load` event before any timer runs.
+        if was == PHASE_HELD and self.phase == PHASE_TIMERS
+            break
+    self.collect(mut d)
+
+## One piece of the load, in `Vm.load_page`'s order. A script whose
+## source the browser is still fetching (`hold_for`) is not run: the
+## piece stalls (`blocked`) until it comes, except an async one, which
+## the parser passes over and which runs when it comes, before `load`.
+fn Session.load_piece(mut self)
+    self.stalled = false
+    if self.phase != PHASE_TIMERS and self.phase != PHASE_DONE and self.async_ready()
+        return
+    if self.phase == PHASE_PARSER
+        if self.cursor >= self.order.len()
+            self.machine.load_parsed()
+            self.phase = PHASE_HELD
+            self.cursor = 0
+            return
+        if self.machine.stopped
+            self.phase = PHASE_DONE
+            return
+        s := self.order[self.cursor]
+        if self.parser_wait(s) != none
+            if self.machine.attr_of(s, "async") != none
+                self.asyncs.push(s)
+                self.cursor += 1
+            else
+                self.stalled = true
+            return
+        self.cursor += 1
+        if self.machine.load_script(s)
+            self.held.push(s)
+        return
+    if self.phase == PHASE_HELD
+        if self.cursor >= self.held.len() and self.asyncs.len() > 0
+            ## `load` waits for the async scripts still to come.
+            self.stalled = true
+            return
+        if self.cursor < self.held.len() and self.held_waits(self.held[self.cursor])
+            self.stalled = true
+            return
+        if self.cursor >= self.held.len()
+            self.machine.load_dom_ready()
+            self.note_owed()
+            if self.owed.len() > 0
+                ## `load` waits for the scripts the page inserted
+                ## (`script`); the browser fetches them meanwhile.
+                self.load_owed = true
+                self.phase = PHASE_DONE
+                return
+            self.machine.load_complete()
+            ## `run_event_loop` begins with the microtasks `load` queued.
+            self.machine.run_microtasks()
+            self.until = self.machine.clock_ms + self.budget
+            self.phase = PHASE_TIMERS
+            return
+        if self.machine.stopped
+            self.phase = PHASE_DONE
+            return
+        h := self.held[self.cursor]
+        self.cursor += 1
+        self.machine.load_deferred(h)
+        return
+    to := self.machine.net_hold(self.until)
+    if self.tasks >= LOAD_TASKS or not self.machine.timer_due(to)
+        if to < self.until and self.tasks < LOAD_TASKS and self.machine.timer_due(self.until)
+            self.waited = self.until
+        self.phase = PHASE_DONE
+        return
+    self.machine.run_event_loop(to, 1)
+    self.tasks += 1
+
+## Adds what a later call reported to `self`, as one call reporting both
+## would have: lists in order, the first navigation kept.
+pub fn Outcome.absorb(mut self, more Outcome)
+    if self.url == ""
+        self.url = more.url
+        self.method = more.method
+        self.body = more.body
+        self.reload = more.reload
+    self.console.extend(more.console)
+    self.missing.extend(more.missing)
+    self.changes += more.changes
+    self.cookies.extend(more.cookies)
+    self.clips.extend(more.clips)
+    self.mods.extend(more.mods)
+    self.asks.extend(more.asks)
+    self.sockets.extend(more.sockets)
+    self.net.extend(more.net)
 
 ## What the engine did since the last call, replayed into `d`.
 fn Session.collect(mut self, mut d html.Doc) Outcome
@@ -131,6 +505,7 @@ fn Session.collect(mut self, mut d html.Doc) Outcome
         url: "",
         method: "",
         body: "",
+        reload: false,
         console: self.machine.console_out[self.console..],
         missing: [],
         mods: [],
@@ -145,17 +520,27 @@ fn Session.collect(mut self, mut d html.Doc) Outcome
     self.machine.canvas_flush()
     out.changes = replay(mut d, self.machine.mutations[self.changes..])
     self.changes = self.machine.mutations.len()
+    d.focused = self.machine.active
     for r in self.machine.host_requests[self.requests..]
         if r.kind == "navigate" and out.url == ""
             out.url = r.url
             out.method = r.method
-            out.body = r.text
+            out.reload = r.text == "reload"
+            out.body = if out.reload then "" else r.text
         if r.kind == "fetch-script"
-            out.missing.push(r.url)
+            out.missing.push(ScriptAsk(node: r.node, url: r.url))
         if r.kind == "fetch-module"
             out.mods.push(r.url)
         if r.kind == "fetch"
             out.asks.push(Ask(id: r.node, method: r.method, url: r.url, packed: r.text))
+        if r.kind == "beacon"
+            self.beacons += 1
+            out.asks.push(Ask(
+                id: 0 - self.beacons,
+                method: "POST",
+                url: r.url,
+                packed: "text/plain;charset=UTF-8\n\n\n{r.text}",
+            ))
         if r.kind == "ws"
             out.sockets.push(SockOp(op: r.method, id: r.node, url: r.url, text: r.text))
         if r.kind == "cookie"
@@ -239,21 +624,324 @@ pub fn Session.workers_poll(mut self, mut d html.Doc, budget_ms float) Outcome
 ## callbacks run, then timers and microtasks that became due.
 pub fn Session.reply(mut self, mut d html.Doc, id int, json str, budget_ms float) Outcome
     self.machine.net_deliver(id, json)
-    self.machine.run_event_loop(self.machine.clock_ms + budget_ms, 10000)
+    self.answered_timers(budget_ms)
     self.collect(mut d)
+
+## The timers after an answer: those due within `budget_ms`, or, when the
+## load's stopped to wait for answers, on to the load's goal; none due
+## after the next request still waiting may answer (`Vm.net_hold`).
+fn Session.answered_timers(mut self, budget_ms float)
+    mut to := self.machine.now_ms() + budget_ms
+    if self.waited > to
+        to = self.waited
+    self.machine.run_event_loop(self.machine.net_hold(to), 10000)
+    if self.machine.net_sent.len() == 0
+        self.waited = 0.0
 
 ## The browser's answer for module `url` (see `Outcome.mods`): its source
 ## `text`, or `ok` false when it could not be fetched. The imports waiting
 ## for it go on, then timers and microtasks that became due.
 pub fn Session.module(mut self, mut d html.Doc, url str, text str, ok bool, budget_ms float) Outcome
     self.machine.module_arrived(url, text, ok)
-    self.machine.run_event_loop(self.machine.clock_ms + budget_ms, 10000)
+    self.answered_timers(budget_ms)
     self.collect(mut d)
+
+## The browser's answer for classic script `url` that element `node` asked
+## for (see `Outcome.missing`): when `ok`, `text` runs as that script (HTML
+## §4.12.1.1, "execute the script element"), then `load` fires on the
+## element; when not, `error` fires. Then timers and microtasks that became
+## due run. `document.currentScript` is the element while it runs
+## (`Vm.script_arrived`).
+## Has the engine tell `ch` of each module it asks for, tagged `tag`, the
+## moment it asks (`vm.Vm.early_asks`).
+pub fn Session.ask_early(mut self, ch Channel[vm.EarlyAsk], tag int)
+    self.machine.early_asks = [ch]
+    self.machine.early_tag = tag
+
+pub fn Session.script(
+    mut self,
+    mut d html.Doc,
+    node int,
+    url str,
+    text str,
+    ok bool,
+    budget_ms float,
+) Outcome
+    if ok and not self.machine.stopped
+        if node >= 0 and node < self.machine.dom.len()
+            self.machine.script_arrived(node, url, text)
+        else
+            self.machine.cur_url = url
+            self.machine.run_script_text(text)
+            self.machine.run_microtasks()
+    if node >= 0 and node < self.machine.dom.len()
+        self.fire_plain(node, if ok then "load" else "error")
+    self.note_owed()
+    self.owed.remove(node)
+    self.owed_load(false)
+    self.answered_timers(budget_ms)
+    self.collect(mut d)
+
+## Fires a `type_name` event that does not bubble at node `id`, as a
+## script element's `load` and `error` are (HTML §4.12.1.1).
+fn Session.fire_plain(mut self, id int, type_name str)
+    if self.machine.stopped
+        return
+    ev := self.machine.make_event_as("Event", type_name, vm.Value.Undef) else return
+    _ := self.machine.dispatch(id, ev) else false
+
+## How many statements the page's scripts have run (`--timings`).
+pub fn Session.steps(self) int
+    self.machine.step_count
+
+## The ms the page's engine spent parsing its scripts (lazy function bodies
+## too) and compiling them to bytecode (`--timings` `script.parse`,
+## `script.compile`; both inside `script.run`).
+pub fn Session.parse_ms(self) int
+    self.machine.parse_ns / 1000000
+
+pub fn Session.compile_ms(self) int
+    self.machine.compile_ns / 1000000
+
+## Samples of where the page's scripts spend their statements, by
+## "URL FUNCTION", one per 4096 statements (`profile`).
+pub fn Session.prof(self) Map[str, int]
+    # GARLIC_TREE_COUNT: the tree walker's statements by why it ran them.
+    for k in self.machine.bc.tree_steps.keys()
+        io.eprint("jstree: {self.machine.bc.tree_steps[k]} {k}")
+    self.machine.prof
+
+## Starts sampling where the page's scripts run (`prof`).
+pub fn Session.profile(mut self)
+    self.machine.prof_on = true
+
+## Whether the step limit or the time limit stopped the page's scripts for good.
+pub fn Session.stopped(self) bool
+    self.machine.stopped
+
+## Stop the page's scripts for good, as the step limit does, once the wall
+## clock (`time.now_ms()`) passes `at_ms`; 0 lifts the limit. Read every few
+## thousand statements, so a script that runs too long ends within
+## milliseconds of it.
+pub fn Session.limit_time(mut self, at_ms int)
+    self.machine.deadline = at_ms
+
+## Whether the time limit (`limit_time`) stopped the page's scripts.
+pub fn Session.timed_out(self) bool
+    self.machine.timed_out
 
 ## The modules a module's source imports statically, as engine addresses
 ## resolved against `base`, for the browser to fetch before the page runs.
+## Found by `import_specifiers`, a scan, not a parse: the engine parses each
+## module once, when it runs it (js/vm/modules.ail). A specifier the scan
+## misses is still asked for by the engine (`Outcome.mods`), and one it
+## takes wrongly is only fetched in vain.
 pub fn module_deps(source str, base str) List[str]
-    vm.module_dep_urls(source, base)
+    mut out := List[str]()
+    for spec in import_specifiers(source)
+        u := vm.specifier_url(spec, base)
+        if u != "" and not out.contains(u)
+            out.push(u)
+    out
+
+## What the scan in `import_specifiers` is inside: no statement that can
+## name a module, an `import` clause, or an `export` that may end `from "m"`.
+enum Clause
+    Free
+    Importing
+    Exporting
+
+## The module specifiers of `source`'s static imports, in order: `import
+## "m"`, `import x, { y } from "m"`, `import * as n from "m"` and `export
+## ... from "m"`; not `import("m")` or `import.meta`. Comments, strings,
+## template literals and regular expressions are skipped; a `/` is taken as
+## a regular expression where the previous token can't end an operand.
+## The scan reads UTF-8 bytes and makes no string per word: GitHub's 5 MB
+## of modules cost the window's thread up to 300 ms as characters.
+pub fn import_specifiers(source str) List[str]
+    cs := source.to_bytes()
+    n := cs.len()
+    mut out := List[str]()
+    mut i := 0
+    ## The last byte of the previous token (' ' at the start, 'a' for a
+    ## word, 'f' for a word a specifier may follow), for telling a regular
+    ## expression from a division.
+    mut prev := B_SPACE
+    mut clause := Clause.Free
+    while i < n
+        c := cs[i]
+        if c == B_SLASH and i + 1 < n and cs[i + 1] == B_SLASH
+            while i < n and cs[i] != B_NL
+                i += 1
+            continue
+        if c == B_SLASH and i + 1 < n and cs[i + 1] == B_STAR
+            i = comment_after(cs, i + 2)
+            continue
+        if c == B_DQ or c == B_SQ
+            end := quote_end(cs, i)
+            ## `from "m"` ends a clause; a bare string ends it too.
+            if clause != Clause.Free and prev == B_F and end < n
+                out.push(cs[i + 1..end].to_str() else "")
+            clause = Clause.Free
+            i = end + 1
+            prev = B_DQ
+            continue
+        if c == B_BQ
+            i = quote_end(cs, i) + 1
+            prev = B_DQ
+            clause = Clause.Free
+            continue
+        if c == B_SLASH and regex_can_start(prev)
+            i = regex_end(cs, i) + 1
+            prev = B_DQ
+            continue
+        if word_start(c)
+            mut j := i
+            while j < n and word_part(cs[j])
+                j += 1
+            after := next_token(cs, j)
+            mut mark := B_A
+            if prev != B_DOT and is_word(cs, i, j, "import")
+                if after == B_DQ or after == B_SQ
+                    clause = Clause.Importing
+                    mark = B_F
+                elif after != B_LP and after != B_DOT
+                    clause = Clause.Importing
+            elif prev != B_DOT and is_word(cs, i, j, "export")
+                clause = Clause.Exporting
+            elif clause != Clause.Free and (after == B_DQ or after == B_SQ) and is_word(
+                cs,
+                i,
+                j,
+                "from",
+            )
+                mark = B_F
+            i = j
+            prev = mark
+            continue
+        if not space_byte(c)
+            ## Only names, `*`, braces and commas come between `import` or
+            ## `export` and `from`; anything else ends the clause.
+            if c != B_LB and c != B_RB and c != B_COMMA and c != B_STAR
+                clause = Clause.Free
+            prev = c
+        i += 1
+    out
+
+B_SPACE := 32.to_u8()
+B_NL := 10.to_u8()
+B_SLASH := 47.to_u8()
+B_STAR := 42.to_u8()
+B_DQ := 34.to_u8()
+B_SQ := 39.to_u8()
+B_BQ := 96.to_u8()
+B_BACK := 92.to_u8()
+B_DOT := 46.to_u8()
+B_LP := 40.to_u8()
+B_LB := 123.to_u8()
+B_RB := 125.to_u8()
+B_COMMA := 44.to_u8()
+B_LSQ := 91.to_u8()
+B_RSQ := 93.to_u8()
+B_A := 97.to_u8()
+B_F := 102.to_u8()
+
+## Whether byte `c` can start a name: a letter, `_`, `$`, or a byte of a
+## non-ASCII character.
+fn word_start(c u8) bool
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 36 or c >= 128
+
+## Whether byte `c` can go on a name: `word_start` or a digit.
+fn word_part(c u8) bool
+    word_start(c) or (c >= 48 and c <= 57)
+
+## Whether byte `c` is ASCII white space.
+fn space_byte(c u8) bool
+    c == 32 or (c >= 9 and c <= 13)
+
+## Whether bytes `i..j` of `cs` are the ASCII word `w`.
+fn is_word(cs bytes, i int, j int, w str) bool
+    wb := w.to_bytes()
+    if j - i != wb.len()
+        return false
+    for k in 0..wb.len()
+        if cs[i + k] != wb[k]
+            return false
+    true
+
+## The index just after the `*/` that ends a comment whose body starts at `at`.
+fn comment_after(cs bytes, at int) int
+    mut i := at
+    while i + 1 < cs.len()
+        if cs[i] == B_STAR and cs[i + 1] == B_SLASH
+            return i + 2
+        i += 1
+    cs.len()
+
+## The index of the quote that closes the string or template literal opened
+## at `open`, past backslash escapes; `cs.len()` when it is not closed.
+fn quote_end(cs bytes, open int) int
+    q := cs[open]
+    mut i := open + 1
+    while i < cs.len()
+        if cs[i] == B_BACK
+            i += 2
+            continue
+        if cs[i] == q
+            return i
+        if q != B_BQ and cs[i] == B_NL
+            return cs.len()
+        i += 1
+    cs.len()
+
+## The index of the `/` that closes the regular expression opened at `open`
+## (a `/` inside `[...]` doesn't close it).
+fn regex_end(cs bytes, open int) int
+    mut i := open + 1
+    mut in_class := false
+    while i < cs.len()
+        c := cs[i]
+        if c == B_BACK
+            i += 2
+            continue
+        if c == B_NL
+            return i
+        if c == B_LSQ
+            in_class = true
+        elif c == B_RSQ
+            in_class = false
+        elif c == B_SLASH and not in_class
+            return i
+        i += 1
+    cs.len() - 1
+
+## Whether a `/` after a token ending in byte `prev` starts a regular
+## expression rather than dividing: after an operator, an opening bracket or
+## the start.
+fn regex_can_start(prev u8) bool
+    for c in REGEX_AFTER
+        if c == prev
+            return true
+    false
+
+## The bytes after which a `/` starts a regular expression (`regex_can_start`).
+REGEX_AFTER := "(,=:[!&|?\{};+-*%<>~^ ".to_bytes()
+
+## The first byte from `at` that is not white space or inside a comment,
+## ' ' at the end.
+fn next_token(cs bytes, at int) u8
+    mut i := at
+    while i < cs.len()
+        if space_byte(cs[i])
+            i += 1
+        elif cs[i] == B_SLASH and i + 1 < cs.len() and cs[i + 1] == B_STAR
+            i = comment_after(cs, i + 2)
+        elif cs[i] == B_SLASH and i + 1 < cs.len() and cs[i + 1] == B_SLASH
+            while i < cs.len() and cs[i] != B_NL
+                i += 1
+        else
+            return cs[i]
+    B_SPACE
 
 ## Lets the page's timers and microtasks run for `budget_ms` of its own clock
 ## (`wait:idle`), and replays what they changed.
@@ -261,8 +949,9 @@ pub fn Session.idle(mut self, mut d html.Doc, budget_ms float) Outcome
     until := self.machine.clock_ms + budget_ms
     self.machine.run_event_loop(until, 10000)
     ## The clock only moves to timers that ran; a quiet second still passes.
+    self.machine.sync_clock()
     if self.machine.clock_ms < until
-        self.machine.clock_ms = until
+        self.machine.set_clock(until)
     self.collect(mut d)
 
 ## Hands the page's scripts the browser's layout: each box is a node id
@@ -271,6 +960,33 @@ pub fn Session.idle(mut self, mut d html.Doc, budget_ms float) Outcome
 ## them.
 pub fn Session.measure(mut self, boxes List[List[float]], scroll float)
     self.machine.measure(boxes, scroll)
+
+## Tells the page's scripts that the browser lays the page out while it
+## loads and hands them each layout (`measure`): IntersectionObserver then
+## answers from those boxes, its first report after the first layout.
+pub fn Session.await_layout(mut self)
+    self.machine.layout_driven = true
+
+## Whether the page's scripts use the layout since the last `measure`
+## (`Vm.wants_layout`).
+pub fn Session.wants_layout(self) bool
+    self.machine.wants_layout()
+
+## How deep the page's IntersectionObservers look (`Vm.io_reach`).
+pub fn Session.io_reach(mut self) float
+    self.machine.io_reach()
+
+## Whether an observer of the page took a target since the last `measure`
+## (`Vm.observed_new`).
+pub fn Session.observed_new(self) bool
+    self.machine.observed_new
+
+## How many IntersectionObserver reports the layouts handed over since the
+## last call queued (each runs as a task: `idle` runs it).
+pub fn Session.take_io_queued(mut self) int
+    n := self.machine.io_queued
+    self.machine.io_queued = 0
+    n
 
 ## Tells the page's scripts the window's page area in CSS pixels, its device
 ## pixel ratio and the page's laid-out height (`Vm.viewport`); `resize` fires
@@ -285,6 +1001,22 @@ pub fn Session.viewport(
     screen_h float,
 )
     self.machine.viewport(w, h, dpr, page_height, screen_w, screen_h)
+
+## Tells the page's scripts whether the system colour scheme is dark
+## (`matchMedia("(prefers-color-scheme: dark)")`).
+## Gives the page's scripts computed styles (`getComputedStyle`): `look`
+## answers an element's values by node and tag, given the engine's tree
+## changes since its last answer (`replay` them into its own copy).
+pub fn Session.styles(mut self, look fn(int, str, List[vm.Mutation]) Map[str, str])
+    self.machine.computed = look
+
+## Gives the page's scripts the custom properties of computed styles
+## (`getPropertyValue("--x")`) by node and name.
+pub fn Session.custom_styles(mut self, look fn(int, str) str)
+    self.machine.custom_style = look
+
+pub fn Session.scheme(mut self, dark bool)
+    self.machine.scheme(dark)
 
 ## How many timers the page still has waiting.
 pub fn Session.pending(self) int
@@ -369,8 +1101,33 @@ fn mirror(d html.Doc) List[vm.DomNode]
     # Garlic's document node has parent -1, as the engine's does.
     nodes
 
+## Garlic's HTML parser as the engine's (`vm.HtmlParser`): DOMParser
+## documents (scripting off, HTML §8.5.1) and fragments for `innerHTML` and
+## its kin, in a document with scripting on.
+struct PageParser
+    scripting bool
+
+impl vm.HtmlParser for PageParser
+    fn parse_html(self, src str, context str, ns int) vm.ParsedHtml
+        d := if context == "" then html.parse(src) else html.parse_fragment(
+            src,
+            context,
+            ns,
+            self.scripting,
+        )
+        top := if context == "" then d.nodes[0].children else d.nodes[d.fragment_root()].children
+        vm.ParsedHtml(
+            nodes: mirror(d),
+            ns: [n.ns for n in d.nodes],
+            top,
+            doctype: d.doctype,
+            public_id: d.doctype_public else "",
+            system_id: d.doctype_system else "",
+            doctype_at: d.doctype_at,
+        )
+
 ## Apply the engine's log to `d`; new nodes get the same ids in both trees.
-fn replay(mut d html.Doc, log List[vm.Mutation]) int
+pub fn replay(mut d html.Doc, log List[vm.Mutation]) int
     for m in log
         match m.op
             "create" => d.create(m.name)
@@ -379,9 +1136,14 @@ fn replay(mut d html.Doc, log List[vm.Mutation]) int
             "append" => d.append(m.parent, m.node)
             "insert_before" => d.insert_before(m.parent, m.node, m.before)
             "detach" => d.detach(m.node)
+            "attach_shadow" => d.attach_shadow(m.parent, m.node)
+            "define" => d.defined.add(m.name)
             "set_text" => d.set_text(m.node, m.value)
             "set_attr" => d.set_attr(m.node, m.name, m.value)
             "remove_attr" => d.remove_attr(m.node, m.name)
+            "adopt_sheets" =>
+                d.set_attr(m.node, "data-garlic-adopted-key", m.name)
+                d.set_attr(m.node, "data-garlic-adopted", m.value)
             "set_value" =>
                 if m.name == "checked"
                     if m.value == "on"
@@ -392,3 +1154,483 @@ fn replay(mut d html.Doc, log List[vm.Mutation]) int
                     d.set_attr(m.node, "value", m.value)
             _ => d.mark(m.node)
     log.len()
+
+# ---- Tests -----------------------------------------------------------------
+
+@test fn the_import_scan_finds_static_imports_only()
+    lines := [
+        "import \"./a.js\";",
+        "import x, \{ y as z } from './b.js'",
+        "import * as ns from \"/c.js\" with \{ type: \"json\" };",
+        "// import \"./no-comment.js\"",
+        "/* import \"./no-block.js\" */",
+        "export \{ q } from \"./d.js\";",
+        "export * from './e.js';",
+        "export const s = \"./no-const.js\";",
+        "const t = `import \"./no-template.js\"`;",
+        "const r = /\"[/]/; const from = \"./no-name.js\";",
+        "import(\"./no-dynamic.js\"); import.meta.url;",
+        "obj.import(\"./no-member.js\");",
+        "export default function f() \{ return \"./no-body.js\" }",
+    ]
+    assert_eq(import_specifiers(lines.join("\n")), [
+        "./a.js",
+        "./b.js",
+        "/c.js",
+        "./d.js",
+        "./e.js",
+    ])
+    assert_eq(
+        module_deps(
+            "import \"./a.js\"; import \"https://x.test/m.js\"; import \"bare\"",
+            "https://p.test/dir/main.js",
+        ),
+        ["https://p.test/dir/a.js", "https://x.test/m.js"],
+    )
+    assert_eq(import_specifiers("import \"unclosed"), List[str]())
+
+@test fn a_script_whose_source_is_on_its_way_waits_and_an_async_one_runs_when_it_comes()
+    page := [
+        "<script>var log = ['a']</script><script async src=/x.js></script>",
+        "<script src=/b.js></script><script>log.push('c')</script>",
+        "<script type=module src=/m.js></script>",
+        "<script>addEventListener('load', function () \{ console.log(log.join()) })</script>",
+    ].join("")
+    mut d := html.parse(page)
+    mut s := begin(d, "https://p.test/", {}, {}, 0.0, "UTC", 0.0, 0, no_pool())
+    mut wait := Set[str]()
+    for u in [
+        "https://p.test/x.js",
+        "https://p.test/b.js",
+        "https://p.test/m.js",
+        "https://p.test/dep.js",
+    ]
+        wait.add(u)
+    s.hold_for(wait, true)
+    mut out := s.load_some(mut d, 0, 0)
+    assert(s.blocked())
+    s.add_sources({"https://p.test/b.js": "log.push('b')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    ## The module waits for its own source, then for the import it names.
+    assert(s.blocked())
+    s.add_sources({"https://p.test/m.js": "import './dep.js'; log.push('m')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    assert(s.blocked())
+    s.add_sources({"https://p.test/dep.js": "log.push('d')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    ## `load` waits for the async script.
+    assert(s.blocked())
+    assert_eq(out.console, List[str]())
+    s.add_sources({"https://p.test/x.js": "log.push('x')"})
+    out.absorb(s.load_some(mut d, 0, 0))
+    assert(not s.blocked())
+    assert_eq(out.console, ["a,b,c,d,m,x"])
+
+@test fn an_import_whose_source_is_at_hand_runs_after_load_as_its_fetch_would_end()
+    page := [
+        "<script>var log = []; import('/i.js').then(function () \{ log.push('i') });",
+        "addEventListener('load', function () \{ log.push('load') });",
+        "setTimeout(function () \{ console.log(log.join()) }, 10)</script>",
+    ].join("")
+    mut d := html.parse(page)
+    mut s := begin(
+        d,
+        "https://p.test/",
+        {"https://p.test/i.js": "export const x = 1"},
+        {},
+        0.0,
+        "UTC",
+        0.0,
+        0,
+        no_pool(),
+    )
+    mut out := s.load_some(mut d, 0, 0)
+    out.absorb(s.load_some(mut d, 0, 0))
+    out.absorb(s.run_timers(mut d, 1000.0))
+    assert_eq(out.console, ["load,i"])
+
+## The console of `script` in a page engine whose preludes come from
+## `cache`, with WebGL installed on first touch (`lazy`) or at once.
+fn probe(cache vm.Preludes, lazy bool, script str) List[str]
+    mut m := vm.new_vm_with(cache)
+    m.boot.lazy = lazy
+    m.dom_setup()
+    m.net_setup()
+    m.worker_setup()
+    m.parse_into(0, "<html><head></head><body><p>x</p></body></html>")
+    m.run_script_text(script)
+    m.console_out
+
+PROBE_PAGE := r"""
+<html><body><p id=p>a</p><script>
+var c = document.createElement('canvas');
+console.log(typeof fetch, typeof ReadableStream, typeof Worker, typeof AudioContext, typeof structuredClone);
+console.log(!!c.getContext('2d'), typeof WebGLRenderingContext);
+console.log([1, 2].findLast(function (x) { return x < 2; }), typeof Object.groupBy);
+document.getElementById('p').textContent = 'b';
+</script></body></html>"""
+
+## A long script is parsed lazily, then whole off the page's thread
+## (`run_whole`): an engine that takes it afterwards finds every function
+## body parsed and runs it the same.
+@test fn a_lazy_script_is_parsed_whole_for_later_engines()
+    mut lines := ["function f(a) \{ return a + 1; }"]
+    while lines.join("\n").byte_len() < vm.LAZY_MIN
+        lines.push("var pad_{lines.len()} = \"0123456789abcdef0123456789abcdef\";")
+    lines.push("console.log(f(41));")
+    src := lines.join("\n")
+    cache := vm.with_whole_parse(vm.new_preludes())
+    lazy := cache.script(src, false) else return
+    assert(first_func_lazy(lazy))
+    assert(cache.whole_one())
+    assert(not cache.whole_one())
+    whole := cache.script(src, false) else return
+    assert(not first_func_lazy(whole))
+    mut d := html.parse("<script>{src}</script>")
+    mut pool := no_pool()
+    pool.preludes = cache
+    out := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+    assert_eq(out.1.console, ["42"])
+
+fn first_func_lazy(p syntax.Program) bool
+    match p.body[0]
+        FuncDecl(f) => f.scope.lazy and not f.scope.done
+        _ => false
+
+@test fn two_sessions_from_one_parsed_set_behave_alike()
+    cache := vm.new_preludes()
+    cache.warm()
+    assert_eq(cache.parsed(), vm.PRELUDE_NAMES.len())
+    mut runs := List[List[str]]()
+    for k in 0..3
+        mut d := html.parse(PROBE_PAGE)
+        mut pool := no_pool()
+        if k < 2
+            pool.preludes = cache
+        s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+        mut out := s.1.console
+        out.push("{s.1.changes} changes")
+        runs.push(out)
+        assert_eq(s.0.steps() < 4000, true)
+    assert_eq(runs[0], [
+        "function function function function function",
+        "true function",
+        "1 function",
+        "4 changes",
+    ])
+    assert_eq(runs[1], runs[0])
+    assert_eq(runs[2], runs[0])
+    assert_eq(cache.parsed(), vm.PRELUDE_NAMES.len())
+
+## A page script long enough to be cached (vm `Preludes.script`): it counts
+## its runs on the page, so a cached tree must still run each time.
+CACHED_SCRIPT := r"""
+// A bundle that two script elements, or two tabs, load.
+var runs = (window.runs || 0) + 1; window.runs = runs;
+function pad(s, n) { while (s.length < n) s = ' ' + s; return s; }
+var parts = []; for (var i = 0; i < 3; i++) parts.push(pad(String(i * runs), 3));
+console.log('run ' + runs + ':' + parts.join(''));
+"""
+
+@test fn a_page_script_seen_again_is_parsed_once()
+    cache := vm.new_preludes()
+    mut src := CACHED_SCRIPT
+    while src.byte_len() < 600
+        src = "{src}// padding to pass the cache's minimum size\n"
+    page := "<html><body><script>{src}</script><script>{src}</script></body></html>"
+    for k in 0..2
+        mut d := html.parse(page)
+        mut pool := no_pool()
+        pool.preludes = cache
+        s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, pool)
+        assert_eq(s.1.console, ["run 1:  0  1  2", "run 2:  0  2  4"])
+    assert_eq(cache.scripts_cached(), (1, 1))
+    ## Short scripts and engine-made events are not kept.
+    _ := probe(cache, true, "console.log(1)")
+    assert_eq(cache.scripts_cached(), (1, 1))
+
+## Scripts that look at WebGL's globals and the canvas's `getContext`
+## before and after WebGL is installed (one script per part between `//--` lines).
+WEBGL_PROBES := r"""
+console.log(Object.getOwnPropertyNames(window).join()); console.log(Object.keys(window).join());
+var ks = []; for (var k in window) ks.push(k); console.log(ks.join());
+console.log(typeof WebGLRenderingContext, 'WebGLBuffer' in window, window.hasOwnProperty('WebGL2RenderingContext'));
+var gl = document.createElement('canvas').getContext('webgl');
+console.log(gl instanceof WebGLRenderingContext, gl.getParameter(gl.VERSION), gl.getError());
+console.log(Object.getOwnPropertyNames(window).join()); console.log(Object.keys(window).join());
+//--
+delete window.WebGLBuffer; window.WebGLQuery = 5;
+console.log('WebGLBuffer' in window, WebGLQuery, typeof WebGLSync, typeof WebGLBuffer, Object.keys(window).join());
+//--
+var c = document.createElement('canvas');
+console.log(!!c.getContext('2d'), c.getContext('webgl'), c.getContext('2d') !== null);
+//--
+var P = HTMLCanvasElement.prototype, o = P.getContext;
+var mine = function (k) { console.log('wrap ' + k); return o.apply(this, arguments); };
+P.getContext = mine; var gl2 = document.createElement('canvas').getContext('webgl2');
+console.log(gl2 instanceof WebGL2RenderingContext, P.getContext === mine, typeof WebGLShader);
+//--
+WebGLContextEvent = 1; console.log(WebGLContextEvent, typeof WebGLRenderingContext, Object.keys(window).join());
+//--
+"use strict";
+console.log(typeof WebGLBuffer);
+try { undeclaredName = 1; console.log("assigned"); } catch (e) { console.log(e.name); }
+"""
+
+@test fn webgl_installed_on_first_touch_looks_the_same()
+    cache := vm.new_preludes()
+    for s in WEBGL_PROBES.split("//--")
+        lazy := probe(cache, true, s)
+        assert_eq(lazy, probe(cache, false, s))
+        assert_eq(lazy.len() > 0, true)
+        for line in lazy
+            assert_eq(line.contains("Uncaught"), false)
+    ## Only the descriptor tells them apart, until the install.
+    d := "console.log(typeof Object.getOwnPropertyDescriptor(window, 'WebGLBuffer').get)"
+    assert_eq(probe(cache, true, d), ["function"])
+    assert_eq(probe(cache, false, d), ["undefined"])
+
+@test fn the_clone_code_is_not_a_page_global()
+    # The worker preludes keep it; a page may declare its own `__sc`.
+    out := probe(
+        vm.new_preludes(),
+        true,
+        "\"use strict\"; console.log(typeof __sc); var __sc = 2; __sc = 3; console.log(__sc); var mc = new MessageChannel(); mc.port1.postMessage(\{a: [1]}); console.log(typeof structuredClone(\{a: 1}))",
+    )
+    assert_eq(out, ["undefined", "3", "object"])
+
+@test fn the_time_limit_stops_an_endless_script()
+    mut d := html.parse_scripting("<p>a</p><script>for (;;) \{}</script><script>document.querySelector('p').textContent = 'b'</script>")
+    mut s := begin(d, "https://t.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    t0 := time.now_ms()
+    s.limit_time(t0 + 50)
+    _ := s.load_some(mut d, 0, 0)
+    assert(time.now_ms() - t0 < 2000)
+    assert(s.stopped())
+    assert(s.timed_out())
+    assert_eq(d.text(d.first("p") else -1), "a")
+
+## A module the page imports is told to the browser while the script that
+## imports it is still running, not only in the outcome after it returns.
+@test fn an_import_is_told_early_while_the_script_runs()
+    mut d := html.parse_scripting("<script>import('./a.js'); import('./b.js'); import('./a.js'); var n = 0; for (var i = 0; i < 1000; i++) n += i; console.log(n)</script>")
+    mut s := begin(d, "https://t.test/p/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    ch := Channel[vm.EarlyAsk](8)
+    s.ask_early(ch, 9)
+    out := s.load_some(mut d, 0, 0)
+    assert_eq(out.console, ["499500"])
+    mut told := List[str]()
+    while true
+        a := ch.try_recv() else break
+        assert_eq(a.tag, 9)
+        told.push(a.url)
+    assert_eq(told, ["https://t.test/p/a.js", "https://t.test/p/b.js"])
+    assert_eq(out.mods, told)
+
+## YouTube's icon loader keeps an icon's own `viewBox` only when
+## `getAttribute("viewBox")` finds the one the parser kept in SVG case.
+@test fn svg_attribute_names_keep_their_case_in_dom_calls()
+    mut d := html.parse_scripting("<div id=h viewBox=1></div><svg id=s viewBox=\"0 0 93 20\"></svg><script>var s = document.getElementById('s'), h = document.getElementById('h'); console.log(s.getAttribute('viewBox') + '|' + s.getAttribute('viewbox') + '|' + h.getAttribute('viewBox') + '|' + h.getAttributeNames().join()); var q = document.createElement('div'); q.innerHTML = '<svg viewBox=\"0 0 1 2\"></svg>'; console.log(q.firstChild.getAttribute('viewBox') + '|' + q.firstChild.hasAttribute('viewBox')); s.setAttribute('viewBox', '0 0 3 4'); console.log(s.getAttributeNames().join() + '|' + s.getAttribute('viewBox'))</script>")
+    mut s := begin(d, "https://t.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    out := s.load_some(mut d, 0, 0)
+    assert_eq(out.console, ["0 0 93 20|null|1|id,viewbox", "0 0 1 2|true", "id,viewBox|0 0 3 4"])
+
+## A script of one function declaring `n` variables.
+fn many_declarations(n int) str
+    mut lines := ["function f() \{"]
+    for i in 0..n
+        lines.push("  var v{i} = {i};")
+    lines.push("}")
+    lines.join("\n")
+
+# The parser's cost per declaration doesn't grow with the scope (js/syntax/parse.ail, `Parser.declare`).
+@test fn a_function_with_20000_declarations_parses_in_300_ms()
+    src := many_declarations(20000)
+    started := time.now_ms()
+    prog := syntax.parse(src) else
+        assert(false)
+        return
+    took := time.now_ms() - started
+    assert_eq(prog.body.len(), 1)
+    assert(took < 300)
+
+fn parses(src str, module bool) bool
+    if module
+        _ := syntax.parse_module(src) else return false
+    else
+        _ := syntax.parse(src) else return false
+    true
+
+# `let of` declares `of`, in a `for` head too (ECMA-262 §14.3.1, §14.7.5).
+@test fn let_of_declares_a_variable_named_of()
+    for src in [
+        "let of = 1;",
+        "\"use strict\"; let of = 1;",
+        "for (let of of []) ;",
+        "for (let of = 0;;) break;",
+    ]
+        assert(parses(src, false))
+    assert(parses("let of = 1; export \{ of };", true))
+    assert(not parses("for (let of x) ;", false))
+
+## `location.reload()` asks for the page's own address, marked as a reload
+## (a plain assignment of the same address is not one); and `fetch` sends a
+## FormData as multipart/form-data and a Blob with its type (Fetch §5).
+@test fn reload_is_a_navigation_and_bodies_carry_their_type()
+    src := "<script>location.reload()</script>"
+    mut d := html.parse_scripting(src)
+    s := start(mut d, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s.1.url, "https://r.test/p")
+    assert(s.1.reload)
+    mut d2 := html.parse_scripting("<script>location.href = 'https://r.test/q'</script>")
+    s2 := start(mut d2, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s2.1.reload, false)
+    page := "<script>var f = new FormData(); f.append('a', '1'); fetch('/x', \{method: 'POST', body: f}); fetch('/y', \{method: 'POST', body: new Blob(['\{}'], \{type: 'application/json'})});</script>"
+    mut d3 := html.parse_scripting(page)
+    s3 := start(mut d3, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s3.1.asks.len(), 2)
+    form := s3.1.asks[0].packed
+    assert(form.starts_with("multipart/form-data; boundary="))
+    assert(form.contains("Content-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n"))
+    assert_eq(s3.1.asks[1].packed, "application/json\n\nb64\ne30=")
+    # fetch(Request): its method, headers and body; forbidden names dropped.
+    page4 := "<script>fetch(new Request('/z', \{method: 'POST', headers: \{'X-A': '1', 'Cookie': 'no', 'Content-Type': 'application/json'}, body: '\{\"a\":1}'}));</script>"
+    mut d4 := html.parse_scripting(page4)
+    s4 := start(mut d4, "https://r.test/p", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s4.1.asks.len(), 1)
+    assert_eq(s4.1.asks[0].method, "POST")
+    assert_eq(s4.1.asks[0].packed, "application/json\nx-a\u{1}1\n\n\{\"a\":1}")
+
+@test fn match_media_answers_as_the_sheets_media_rules_do()
+    ## x.com's landing renders its sign-in form only when
+    ## `matchMedia("(width >= 768px)")` holds; the window is 1280 x 800.
+    src := "<p id=o></p><script>document.getElementById('o').textContent = ['(width >= 768px)', '(min-width: 1400px)', 'screen and (max-width: 1280px)', '(prefers-color-scheme: dark)', 'not (orientation: portrait)'].map(function (q) \{ return matchMedia(q).matches }).join(' ')</script>"
+    mut d := html.parse_scripting(src)
+    start(mut d, "https://m.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(d.text(d.all("p")[0]), "true false true false true")
+
+@test fn a_binary_reply_reaches_array_buffer_byte_for_byte()
+    ## The host sends a body that is not UTF-8 in base64 (`b64`); both
+    ## `fetch` and XHR `arraybuffer` hand the page its bytes.
+    src := "<p id=o></p><p id=x></p><script>fetch('/b').then(function (r) \{ return r.arrayBuffer() }).then(function (b) \{ document.getElementById('o').textContent = Array.from(new Uint8Array(b)).join(',') }); var q = new XMLHttpRequest(); q.open('GET', '/b'); q.responseType = 'arraybuffer'; q.onload = function () \{ document.getElementById('x').textContent = new Uint8Array(q.response).length }; q.send()</script>"
+    mut d := html.parse_scripting(src)
+    s := start(mut d, "https://m.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    mut live := s.0
+    assert_eq(s.1.asks.len(), 2)
+    ## Bytes 0x3d 0xd9 0xc4 0xff: "PdnE/w==".
+    reply := "\{\"status\":200,\"statusText\":\"\",\"url\":\"https://m.test/b\",\"headers\":\{},\"body\":\"x\",\"b64\":\"PdnE/w==\"}"
+    live.reply(mut d, s.1.asks[0].id, reply, 1000.0)
+    live.reply(mut d, s.1.asks[1].id, reply, 1000.0)
+    assert_eq(d.text(d.all("p")[0]), "61,217,196,255")
+    assert_eq(d.text(d.all("p")[1]), "4")
+
+fn hex_of(bs List[int]) str
+    [b.to_hex().pad_left(2, '0') for b in bs].join("")
+
+fn ascii_of(s str) List[int]
+    bs := s.to_bytes()
+    [bs[i].to_int() for i in 0..bs.len()]
+
+## The engine's AES-GCM and HMAC (js/vm/aesgcm.ail) against SP 800-38D
+## test case 2, FIPS 197 C.3 and RFC 4231 test case 2.
+@test fn aes_gcm_and_hmac_match_their_test_vectors()
+    zero := [0 for _ in 0..16]
+    iv := [0 for _ in 0..12]
+    out := vm.gcm_encrypt(zero, iv, [], zero, 16) else []
+    assert_eq(hex_of(out), "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+    assert_eq(vm.gcm_decrypt(zero, iv, [], out, 16) else [], zero)
+    mut bad := out
+    bad[3] = bad[3].bit_xor(1)
+    assert_eq(vm.gcm_decrypt(zero, iv, [], bad, 16), none)
+    k := vm.aes_expand([i for i in 0..32]) else return
+    assert_eq(hex_of(vm.aes_block(k, [i * 17 for i in 0..16])), "8ea2b7ca516745bfeafc49904b496089")
+    mac := vm.hmac("SHA-256", ascii_of("Jefe"), ascii_of("what do ya want for nothing?"))
+    assert_eq(hex_of(mac), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+
+@test fn a_resize_observer_reports_again_when_a_layout_changes_the_size()
+    ## BBC's navigation shows its row once its section is wider than the
+    ## links: the first report, before any layout, is an estimate.
+    src := "<section id=s><nav id=w>Home News</nav></section><script>new ResizeObserver(function () \{ console.log('ro ' + document.getElementById('s').clientWidth) }).observe(document.getElementById('s'))</script>"
+    mut d := html.parse_scripting(src)
+    mut s := start(mut d, "https://m.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    sec := d.first("section") else
+        assert(false)
+        return
+    s.0.measure([[sec.to_float(), 0.0, 0.0, 1280.0, 42.0]], 0.0)
+    first := s.0.idle(mut d, 100.0)
+    assert_eq(first.console, ["ro 1280"])
+    s.0.measure([[sec.to_float(), 0.0, 0.0, 1280.0, 42.0]], 0.0)
+    assert_eq(s.0.idle(mut d, 100.0).console, List[str]())
+
+## The load's timers wait for the answers to the page's requests: a
+## timeout set after a request fires after its answer, as a browser's
+## network answers before a 15 s timer, and the timers the wait held back
+## run once the answer came.
+## `window.postMessage` and `MessagePort.postMessage` with ports in the
+## transfer list (HTML 9.3.3, 9.4.4), as Chromium runs this page: bbc's ad
+## scripts hand a port to the window this way.
+@test fn messages_carry_the_ports_they_transfer()
+    page := [
+        "<script>",
+        "const out = [];\n",
+        "window.addEventListener(\"message\", e => \{\n",
+        "  out.push(\"win \" + JSON.stringify(e.data) + \" \" + (e.source === window) + \" \" + (e.origin === location.origin) + \" \" + e.ports.length);\n",
+        "  if (e.data.reply) e.ports[0].postMessage(\"pong \" + e.data.reply);\n",
+        "});\n",
+        "const ch = new MessageChannel();\n",
+        "ch.port1.onmessage = e => \{ out.push(\"port1 \" + e.data); };\n",
+        "window.postMessage(\{ reply: 1 }, \"*\", [ch.port2]);\n",
+        "window.postMessage(\{ plain: 2 }, \{ targetOrigin: \"/\" });\n",
+        "window.postMessage(\{ lost: 3 }, \"https://elsewhere.test\");\n",
+        "try \{ ch.port2.postMessage(1); out.push(\"neutered post ok\"); } catch (e) \{ out.push(\"neutered \" + e.name); }\n",
+        "try \{ window.postMessage(ch.port1); } catch (e) \{ out.push(e.name + \": \" + e.message); }\n",
+        "try \{ window.postMessage(1, \"nonsense\"); } catch (e) \{ out.push(e.name); }\n",
+        "const c2 = new MessageChannel();\n",
+        "c2.port1.onmessage = e => \{ out.push(\"c2 \" + e.data.n + \" \" + (e.data.p instanceof MessagePort) + \" \" + (e.data.p === e.ports[0]) + \" \" + (e.data.p === c3.port2)); e.ports[0].postMessage(\"via moved\"); };\n",
+        "const c3 = new MessageChannel();\n",
+        "c3.port1.onmessage = e => out.push(\"c3 \" + e.data);\n",
+        "c2.port2.postMessage(\{ n: 5, p: c3.port2 }, [c3.port2]);\n",
+        "console.log(postMessage.length, MessagePort.prototype.postMessage.length);\n",
+        "setTimeout(() => setTimeout(() => setTimeout(() => console.log(out.join(\" | \")), 0), 0), 50);\n",
+        "</script>",
+    ].join("")
+    mut d := html.parse(page)
+    s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s.1.console, [
+        "1 1",
+        "Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('https://elsewhere.test') does not match the recipient window's origin ('https://example.test').",
+        "neutered post ok | DataCloneError: Failed to execute 'postMessage' on 'Window': A MessagePort could not be cloned because it was not transferred. | SyntaxError | win \{\"reply\":1} true true 1 | win \{\"plain\":2} true true 0 | c2 5 true true false | port1 pong 1 | c3 via moved",
+    ])
+
+## Each message on a port is a task of its own (HTML 9.4.4): microtasks
+## run between two, and one a handler posts waits for the next task, as
+## React's scheduler expects when it yields (Chromium: "m1 p1 m2 p2 m3 p3").
+@test fn a_port_delivers_one_message_a_task()
+    page := [
+        "<script>",
+        "const log = []; const ch = new MessageChannel();",
+        "ch.port1.onmessage = e => \{ log.push('m' + e.data); Promise.resolve().then(() => log.push('p' + e.data));",
+        " if (e.data === 2) ch.port2.postMessage(3); if (e.data === 3) setTimeout(() => console.log(log.join(' ')), 0); };",
+        "ch.port2.postMessage(1); ch.port2.postMessage(2);",
+        "</script>",
+    ].join("")
+    mut d := html.parse(page)
+    s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 1000.0, 0, no_pool())
+    assert_eq(s.1.console, ["m1 p1 m2 p2 m3 p3"])
+
+@test fn timers_wait_for_the_answers_to_the_pages_requests()
+    page := [
+        "<script>",
+        "const t0 = Date.now();",
+        "fetch('/data').then(r => r.text()).then(t => console.log('answer', t, Date.now() - t0 < 1000));",
+        "setTimeout(() => console.log('timer 50'), 50);",
+        "setTimeout(() => console.log('timer 15000'), 15000);",
+        "</script>",
+    ].join("")
+    mut d := html.parse(page)
+    mut s := start(mut d, "https://example.test/", {}, {}, 0.0, "UTC", 30000.0, 0, no_pool())
+    assert_eq(s.1.console, ["timer 50"])
+    assert_eq(s.1.asks.len(), 1)
+    json := "\{\"status\":200,\"statusText\":\"OK\",\"headers\":\{},\"url\":\"https://example.test/data\",\"body\":\"hi\"}"
+    out := s.0.reply(mut d, s.1.asks[0].id, json, 1000.0)
+    assert_eq(out.console, ["answer hi true", "timer 15000"])

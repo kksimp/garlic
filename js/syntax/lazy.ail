@@ -1,0 +1,293 @@
+# Lazy function bodies (`parse_lazy`): the parser skips a body's tokens and
+# the body is parsed on the function's first call (`ready_body`), as a
+# browser's pre-parser does. See docs/garlic-js.md, "Lazy bodies".
+
+## The context bits a skipped body is parsed with (`FuncScope.ctx`).
+LZ_STRICT := 1
+LZ_SUPER_CALL := 2
+LZ_SUPER_PROP := 4
+LZ_NEW_TARGET := 8
+LZ_GEN := 16
+LZ_ASYNC := 32
+LZ_MODULE := 64
+## Not a context bit: the scope's `vars` and `slots` are made, by the first
+## parse of its body; a later parse keeps them (`set_scope`).
+LZ_SCOPED := 128
+
+## Words after which a `/` starts a regular expression, not a division.
+REGEX_AFTER := {
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "do",
+    "else",
+    "yield",
+    "await",
+    "extends",
+}
+
+## Words after which a `{` starts an object literal, not a block.
+BRACE_EXPR_AFTER := {
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "yield",
+    "await",
+    "extends",
+}
+
+## Punctuators after which a `{` starts a block.
+BRACE_BLOCK_AFTER := {")", "]", "}", "\{", ";", "=>"}
+
+# What each open bracket of a skipped body is.
+OPEN_BLOCK := 0
+OPEN_OBJECT := 1
+OPEN_TEMPLATE := 2
+OPEN_HEAD := 3
+OPEN_PAREN := 4
+OPEN_SQUARE := 5
+
+fn Parser.lazy_ctx(self, in_gen bool, in_async bool) int
+    mut c := 0
+    if self.strict
+        c += LZ_STRICT
+    if self.super_call
+        c += LZ_SUPER_CALL
+    if self.super_prop
+        c += LZ_SUPER_PROP
+    if self.new_target
+        c += LZ_NEW_TARGET
+    if in_gen
+        c += LZ_GEN
+    if in_async
+        c += LZ_ASYNC
+    if self.module
+        c += LZ_MODULE
+    c
+
+## Skip the body of the function at `start` from its `{` (the current
+## token) to the matching `}`, which is left as the current token. Only
+## tokens are read: a `/` is a division or a regular expression by the
+## token before it, and a bracket that closes the wrong opener fails, so
+## that `parse_lazy` parses the source in full. None when a token is
+## already looked ahead, or the function is likely called at once: one in
+## parentheses that are not a call's, or after `!`: `(function () {...})()`,
+## as browsers guess.
+fn Parser.skip_body(mut self, start Pos, ctx int) ref FuncScope? ! JsError
+    if self.has_ahead
+        return none
+    i := self.lx.index_before(self.lx.offset_of(start))
+    before := self.lx.char_at(i)
+    if before == '!'
+        return none
+    if before == '('
+        # A call's argument, `f(function () {...})`, is not called at once.
+        d := self.lx.char_at(self.lx.index_before(i))
+        if not (id_part(d) or d == ')' or d == ']')
+            return none
+    open := self.tok
+    mut names := Set[str]()
+    mut stack := [OPEN_BLOCK]
+    mut prev_kind := Kind.Punct
+    mut prev_text := "\{"
+    mut prev_tail := false
+    # The opener the last `)` or `}` closed.
+    mut closed := OPEN_BLOCK
+    mut after_dot := false
+    mut name_after_dot := false
+    # The directive prologue (§11.2.1): 0 a directive may start, 1 after a
+    # directive's string, 2 over.
+    mut prologue := 0
+    mut pending := false
+    mut use_strict := false
+    while true
+        regex := match prev_kind
+            Name => not name_after_dot and REGEX_AFTER.contains(prev_text)
+            Punct =>
+                if prev_text == ")"
+                    closed == OPEN_HEAD
+                elif prev_text == "}"
+                    closed == OPEN_BLOCK
+                else
+                    prev_text != "]" and prev_text != "++" and prev_text != "--"
+            Template => not prev_tail
+            Priv | Num | Str | Regex | Eof => false
+        self.lx.scan(regex)?
+        t := self.lx.t
+        if stack.len() == 1 and prologue < 2
+            if prologue == 1
+                ends := t.kind == Punct and (t.text == ";" or t.text == "}")
+                    or t.nl_before and t.kind != Punct
+                if ends and pending
+                    use_strict = true
+                prologue = if ends then 0 else 2
+                if t.kind == Punct and t.text == ";"
+                    prev_kind = Kind.Punct
+                    prev_text = ";"
+                    after_dot = false
+                    continue
+            if prologue == 0
+                if t.kind == Str
+                    prologue = 1
+                    pending = self.lx.text_of(t.start + 1, t.end - 1) == "use strict"
+                else
+                    prologue = 2
+        match t.kind
+            Eof => return self.fail("Unexpected end of input")
+            Name =>
+                if not after_dot
+                    names.add(t.text)
+            Template =>
+                if not t.tail
+                    stack.push(OPEN_TEMPLATE)
+            Punct =>
+                p := t.text
+                if p == "\{"
+                    block := match prev_kind
+                        Name => name_after_dot or not BRACE_EXPR_AFTER.contains(prev_text)
+                        Punct => BRACE_BLOCK_AFTER.contains(prev_text)
+                        Template => prev_tail
+                        Priv | Num | Str | Regex | Eof => true
+                    stack.push(if block then OPEN_BLOCK else OPEN_OBJECT)
+                elif p == "("
+                    head := prev_kind == Kind.Name
+                        and not name_after_dot
+                        and (prev_text == "if" or prev_text == "while" or prev_text == "for" or prev_text == "with")
+                    stack.push(if head then OPEN_HEAD else OPEN_PAREN)
+                elif p == "["
+                    stack.push(OPEN_SQUARE)
+                elif p == "}" or p == ")" or p == "]"
+                    top := stack.pop() else OPEN_SQUARE
+                    fits := if p
+                        == "}" then top
+                        <= OPEN_TEMPLATE elif p
+                        == ")" then top
+                        == OPEN_HEAD
+                        or top == OPEN_PAREN else top == OPEN_SQUARE
+                    if not fits
+                        return self.fail("Unexpected token '{p}'")
+                    if stack.len() == 0
+                        set_token(mut self.tok, t)
+                        break
+                    if top == OPEN_TEMPLATE
+                        chunk := self.lx.template_continue(t)?
+                        if not chunk.tail
+                            stack.push(OPEN_TEMPLATE)
+                        prev_kind = Kind.Template
+                        prev_tail = chunk.tail
+                        after_dot = false
+                        name_after_dot = false
+                        continue
+                    closed = top
+            Priv | Num | Str | Regex => _ := 0
+        name_after_dot = t.kind == Name and after_dot
+        after_dot = t.kind == Punct and (t.text == "." or t.text == "?.")
+        prev_kind = t.kind
+        prev_text = t.text
+        prev_tail = t.tail
+    sc := ref FuncScope(
+        vars: [],
+        slots: name_list([]),
+        lazy: true,
+        done: false,
+        src: self.text_between(open.start, self.tok.end),
+        line: open.line,
+        col: open.col,
+        ctx: ctx,
+        use_strict: use_strict,
+        names: set_list(names),
+        body: [],
+    )
+    self.skipped.push(sc)
+    sc
+
+## The names of `s`, in the order they were added.
+fn set_list(s Set[str]) List[str]
+    mut out := List[str]()
+    for n in s
+        out.push(n)
+    out
+
+## The statements of a skipped body, parsed in the context it was skipped
+## in. Its nested functions are parsed now too: skipping them again would
+## read their tokens once more for each function around them.
+fn parse_body(scope ref FuncScope) List[Stmt] ! JsError
+    c := scope.ctx
+    mut p := new_parser(scope.src.get(), (c & LZ_MODULE) != 0, false)?
+    p.source = scope.src.src
+    p.base = scope.src.from
+    p.lx.start_at(scope.line, scope.col)
+    p.strict = (c & LZ_STRICT) != 0
+    p.in_function = true
+    p.super_call = (c & LZ_SUPER_CALL) != 0
+    p.super_prop = (c & LZ_SUPER_PROP) != 0
+    p.new_target = (c & LZ_NEW_TARGET) != 0
+    p.in_gen = (c & LZ_GEN) != 0
+    p.in_async = (c & LZ_ASYNC) != 0
+    p.enter_scope(true)
+    p.next()?
+    p.expect("\{")?
+    b := p.statements_until_end("}")?
+    b.stmts
+
+## `f` with its body, parsed now if `parse_lazy` skipped it and this is
+## its first call. The parse is kept for every copy of `f`.
+pub fn ready_body(f Func) Func ! JsError
+    if not f.scope.lazy
+        return f
+    if not f.scope.done
+        body := if f.scope.pre then f.scope.body else parse_body(f.scope)?
+        set_scope(f, body)
+        f.scope.body = body
+        f.scope.pre = false
+        f.scope.done = true
+    mut g := f
+    g.body = f.scope.body
+    g
+
+## As `ready_body`, but a body parsed now is not kept in the shared scope:
+## for the bytecode compiler, after which the tree is not needed, so it
+## does not stay live as long as the script (a call on the tree walker
+## parses it again and keeps it).
+pub fn parsed_body(f Func) Func ! JsError
+    if not f.scope.lazy or f.scope.done
+        return ready_body(f)?
+    body := if f.scope.pre then f.scope.body else parse_body(f.scope)?
+    ## A body `parse_ahead` held goes with its first compile.
+    f.scope.body = []
+    f.scope.pre = false
+    set_scope(f, body)
+    mut g := f
+    g.body = body
+    g
+
+## Keep `g`'s body, from `parsed_body`, in its shared scope after all: the
+## compiler refused it, so the tree walker runs it.
+pub fn keep_body(g Func)
+    if g.scope.lazy and not g.scope.done
+        g.scope.body = g.body
+        g.scope.done = true
+
+## The scope's `vars` and `slots`, from the first parse of its body only:
+## code compiled from that parse holds them.
+fn set_scope(f Func, body List[Stmt])
+    if (f.scope.ctx & LZ_SCOPED) != 0
+        return
+    fs := func_scope(f.params, body, f.strict)
+    f.scope.vars = fs.vars
+    f.scope.slots = fs.slots
+    f.scope.ctx += LZ_SCOPED

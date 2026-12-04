@@ -8,13 +8,29 @@ pub fn Vm.object(mut self, class str, proto Value) ref JsObject
     ref JsObject(
         class: class,
         proto: proto,
-        props: {},
+        props: no_props(),
         elems: [],
-        extensible: true,
         call: none,
         prim: Undef,
         id: next_id,
-        frozen: false,
+        extra: none,
+        lazy_proto: false,
+    )
+
+## A new object holding `elems` (an array is made with its items, not
+## with an empty list replaced).
+fn Vm.object_of(mut self, class str, proto Value, move elems List[Value]) ref JsObject
+    next_id += 1
+    ref JsObject(
+        class: class,
+        proto: proto,
+        props: no_props(),
+        elems: elems,
+        call: none,
+        prim: Undef,
+        id: next_id,
+        extra: none,
+        lazy_proto: false,
     )
 
 ## A plain object: `{}`.
@@ -22,20 +38,154 @@ pub fn Vm.plain(mut self) ref JsObject
     self.object("Object", self.proto_of("Object"))
 
 ## An array of the values.
-pub fn Vm.array(mut self, items List[Value]) Value
-    mut a := self.object("Array", self.proto_of("Array"))
-    a.elems = items
+pub fn Vm.array(mut self, move items List[Value]) Value
+    # Built here, not through `object_of`, as in `holey_array`: passing a
+    # `move` parameter on to another copies the list.
+    next_id += 1
+    Obj(ref JsObject(
+        class: "Array",
+        proto: self.proto_of("Array"),
+        props: no_props(),
+        elems: items,
+        call: none,
+        prim: Undef,
+        id: next_id,
+        extra: none,
+        lazy_proto: false,
+    ))
+
+## An array of a copy of the values, for a list the caller keeps.
+pub fn Vm.array_of(mut self, items List[Value]) Value
+    mut own := items
+    self.array(move own)
+
+## An array of the values, which may hold holes when `holey`.
+pub fn Vm.holey_array(mut self, move items List[Value], holey bool) Value
+    next_id += 1
+    a := ref JsObject(
+        class: "Array",
+        proto: self.proto_of("Array"),
+        props: no_props(),
+        elems: items,
+        call: none,
+        prim: Undef,
+        id: next_id,
+        extra: none,
+        lazy_proto: false,
+    )
+    set_holey(a, holey)
     Obj(a)
+
+## An array of the values, holey when `may` and one of them is a hole. The
+## list is scanned once stored: a list read before it is moved is copied.
+pub fn Vm.scanned_array(mut self, move items List[Value], may bool) Value
+    next_id += 1
+    a := ref JsObject(
+        class: "Array",
+        proto: self.proto_of("Array"),
+        props: no_props(),
+        elems: items,
+        call: none,
+        prim: Undef,
+        id: next_id,
+        extra: none,
+        lazy_proto: false,
+    )
+    if may and has_hole(a.elems)
+        set_holey(a, true)
+    Obj(a)
+
+## An array's elements as a script reads them, holes as undefined.
+pub fn dense_elems(o ref JsObject) List[Value]
+    if not is_holey(o)
+        return o.elems
+    mut out := List[Value]()
+    out.reserve(o.elems.len())
+    for i in 0..o.elems.len()
+        out.push(unhole(o.elems[i]))
+    out
+
+## Items 0 to `length` of an array-like (§7.3.18 CreateListFromArrayLike).
+fn Vm.array_like_items(mut self, v Value) List[Value] ! Thrown
+    n := as_index(to_number(self.get(v, "length")?)?) else 0
+    mut out := List[Value]()
+    for i in 0..n
+        out.push(self.get(v, "{i}")?)
+    out
 
 ## The built-in prototype for `name` ("Object", "Array", ...).
 pub fn Vm.proto_of(self, name str) Value
     protos.get(name) else Null
 
+## The class of an `arguments` object whose `length` no longer follows its
+## elements: a write of `length`, a new index past it, or `length` deleted.
+## Its `length` and indexes are then ordinary properties (§10.4.4.6
+## CreateUnmappedArgumentsObject: `length` is a data property of its own).
+pub ARGS_PLAIN := "PlainArguments"
+
+## Whether writing `key` would part an `arguments` object's `length` from
+## its elements.
+fn args_break(o ref JsObject, key str) bool
+    if key == "length"
+        return true
+    if not starts_with_digit(key)
+        return false
+    i := index_of_key(key) else return false
+    i >= o.elems.len()
+
+## Makes `o`'s elements and `length` ordinary properties (`ARGS_PLAIN`).
+fn Vm.plain_arguments(mut self, o ref JsObject)
+    n := o.elems.len()
+    for i in 0..n
+        if not is_holey(o) or not is_hole(o.elems[i])
+            o.props.put("{i}", data(o.elems[i]), self.root_shape)
+    o.props.put("length", hidden(Num(n.to_float())), self.root_shape)
+    o.elems = []
+    set_holey(o, false)
+    o.class = ARGS_PLAIN
+
 fn is_array_like(o ref JsObject) bool
     o.class == "Array" or o.class == "Arguments"
 
+## Makes the `prototype` of a function that put it off (`lazy_proto`): a
+## plain object whose `constructor` is the function, writable only
+## (§10.2.5 MakeConstructor), after `length` and `name`, as if it had been
+## made with the function.
+pub fn Vm.made_prototype(self, o ref JsObject)
+    if not o.lazy_proto
+        return
+    o.lazy_proto = false
+    if o.props.find("prototype") >= 0
+        return
+    proto := ref JsObject(
+        class: "Object",
+        proto: self.proto_of("Object"),
+        props: props_of(root_shape, ["constructor"], [WRITABLE + CONFIGURABLE], [Obj(o)]),
+        elems: [],
+        call: none,
+        prim: Undef,
+        id: o.id + 1,
+        extra: none,
+        lazy_proto: false,
+    )
+    o.props.put(
+        "prototype",
+        Prop(
+            value: Obj(proto),
+            get: Undef,
+            set: Undef,
+            accessor: false,
+            enumerable: false,
+            writable: true,
+            configurable: false,
+        ),
+        root_shape,
+    )
+
 ## The property `key` of `o` itself, as a Prop, if it has one.
 pub fn Vm.own(self, o ref JsObject, key str) Prop?
+    if o.lazy_proto
+        self.made_prototype(o)
     if o.class == "Proxy"
         return self.own(obj_of(o.prim) else o, key)
     if o.class == "Module"
@@ -45,14 +195,16 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
+                if is_holey(o) and is_hole(o.elems[i])
+                    return none
                 return Prop(
                     value: o.elems[i],
                     get: Undef,
                     set: Undef,
                     accessor: false,
                     enumerable: true,
-                    writable: not o.frozen,
-                    configurable: not o.frozen,
+                    writable: not is_frozen(o),
+                    configurable: not is_frozen(o),
                 )
             return none
         if key == "length"
@@ -62,7 +214,7 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
                 set: Undef,
                 accessor: false,
                 enumerable: false,
-                writable: not o.frozen,
+                writable: not is_frozen(o),
                 configurable: false,
             )
     if o.class == "String"
@@ -72,6 +224,18 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
         if key == "length"
             return hidden(Num(unit_len(s).to_float()))
         if i := index_of_key(key)
+            if is_ascii_text(s)
+                if i < s.len()
+                    return Prop(
+                        value: Str(s.slice(i, i + 1)),
+                        get: Undef,
+                        set: Undef,
+                        accessor: false,
+                        enumerable: true,
+                        writable: false,
+                        configurable: false,
+                    )
+                return o.props.get(key)
             us := units(s)
             if i < us.len()
                 return Prop(
@@ -85,14 +249,53 @@ pub fn Vm.own(self, o ref JsObject, key str) Prop?
                 )
     o.props.get(key)
 
+## Whether `own(o, key)` is `o.props.get(key)`: not a proxy or module
+## namespace, and not an index or `length` of an array, `arguments`, typed
+## array or string wrapper. Such a property is read in place, with no
+## `Prop` copied.
+fn props_only(o ref JsObject, key str) bool
+    if o.class == "Object" or o.class == "Function"
+        return true
+    if o.class == "Proxy" or o.class == "Module"
+        return false
+    if is_array_like(o) or o.class == "String" or is_view(o)
+        return not starts_with_digit(key) and key != "length"
+    true
+
+## Whether making `proto` the prototype of `o` would close a cycle
+## (§10.1.2.1 OrdinarySetPrototypeOf step 8); a proxy ends the walk.
+pub fn proto_cycle(o ref JsObject, proto Value) bool
+    mut p := proto
+    while true
+        match p
+            Obj(x) =>
+                if x.id == o.id
+                    return true
+                if x.class == "Proxy"
+                    return false
+                p = x.proto
+            Undef | Null | Bool | Num | Str | Big | Sym => return false
+    false
+
 ## [[Get]] (§10.1.8): from `o` or its prototypes, with `receiver` as the
 ## `this` of a getter.
 pub fn Vm.get_from(mut self, start ref JsObject, key str, receiver Value) Value ! Thrown
     mut o := start
     while true
+        if o.lazy_proto and key == "prototype"
+            self.made_prototype(o)
         if o.class == "Proxy"
             return proxy_get(o, key, receiver)
-        if p := self.own(o, key)
+        if props_only(o, key)
+            i := o.props.find(key)
+            if i >= 0
+                if o.props.is_accessor_at(i)
+                    getter := o.props.getter_at(i)
+                    if is_callable(getter)
+                        return self.call(getter, receiver, [])
+                    return Undef
+                return o.props.value_at(i)
+        elif p := self.own(o, key)
             if p.accessor
                 if is_callable(p.get)
                     return call(p.get, receiver, [])
@@ -112,11 +315,13 @@ pub fn Vm.get(mut self, base Value, key str) Value ! Thrown
         Sym(_) => self.proto_get("Symbol", key, base)
         Str(s) =>
             if key == "length"
-                return Num(unit_len(s).to_float())
+                return Num(self.unit_count(s).to_float())
             if i := index_of_key(key)
-                us := units(s)
-                if i < us.len()
-                    return Str(from_units([us[i]]))
+                if is_ascii_text(s)
+                    return if i < s.len() then Value.Str(s.slice(i, i + 1)) else Value.Undef
+                c := self.unit_at(s, i)
+                if c >= 0
+                    return Str(from_units([c]))
                 return Undef
             self.proto_get("String", key, base)
         Num(_) => self.proto_get("Number", key, base)
@@ -143,9 +348,22 @@ pub fn Vm.put_obj(mut self, target ref JsObject, key str, v Value, receiver Valu
     # A setter or a read-only property on the prototype chain wins.
     mut o := target
     while true
+        if o.lazy_proto and key == "prototype"
+            self.made_prototype(o)
         if o.class == "Proxy"
             return proxy_set(o, key, v, receiver)
-        if p := self.own(o, key)
+        if props_only(o, key)
+            i := o.props.find(key)
+            if i >= 0
+                if o.props.is_accessor_at(i)
+                    setter := o.props.setter_at(i)
+                    if is_callable(setter)
+                        self.call(setter, receiver, [v])?
+                    return
+                if not o.props.writable_at(i)
+                    return
+                break
+        elif p := self.own(o, key)
             if p.accessor
                 if is_callable(p.set)
                     call(p.set, receiver, [v])?
@@ -160,7 +378,10 @@ pub fn Vm.put_obj(mut self, target ref JsObject, key str, v Value, receiver Valu
 
 ## Write an own data property, keeping its attributes if it exists.
 pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
-    if o.frozen
+    # Keys added after `prototype`, in the order an eager one gives.
+    if o.lazy_proto
+        self.made_prototype(o)
+    if is_frozen(o)
         return
     if o.class == "CSSStyle"
         return style_write(o, key, v)
@@ -169,7 +390,7 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
     if o.class == "DataSet"
         id := int_of(num_of(o.prim) else -1.0)
         text := if is_nullish(v) then "null" else to_string(v)?
-        o.props[key] = data(Str(text))
+        o.props.set(key, data(Str(text)))
         if id >= 0
             set_attr(id, "data-{camel_to_css(key)}", text)
         return
@@ -178,43 +399,61 @@ pub fn Vm.set_own(mut self, o ref JsObject, key str, v Value) ! Thrown
         and dom.len() > 0
         and is_event_handler_name(key)
         handler_set(if o.class == "Node" then (node_id(Obj(o)) else -1) else -1, key)
+    if o.class == "Arguments" and args_break(o, key)
+        self.plain_arguments(o)
     if is_array_like(o)
         if i := index_of_key(key)
+            if i >= MAX_DENSE
+                return range_error("Invalid array length")
+            if o.elems.len() < i
+                set_holey(o, true)
             while o.elems.len() <= i
-                o.elems.push(Undef)
+                o.elems.push(hole())
             o.elems[i] = v
             return
         if key == "length"
             n := to_number(v)?
             len := as_index(n) else return range_error("Invalid array length")
+            if len > MAX_DENSE
+                return range_error("Invalid array length")
             while o.elems.len() > len
                 o.elems.pop()
+            if o.elems.len() < len
+                set_holey(o, true)
             while o.elems.len() < len
-                o.elems.push(Undef)
+                o.elems.push(hole())
             return
-    if p := o.props.get(key)
-        if p.accessor or not p.writable
+    i := o.props.find(key)
+    if i >= 0
+        if o.props.is_accessor_at(i) or not o.props.writable_at(i)
             return
-        mut q := p
-        q.value = v
-        o.props[key] = q
+        o.props.set_value_at(i, v)
         return
-    if o.extensible
-        o.props[key] = data(v)
+    if is_extensible(o)
+        o.props.put(key, data(v), root_shape)
 
 ## Define a property outright (§10.1.6, simplified: no validation).
 pub fn Vm.define(mut self, o ref JsObject, key str, p Prop) ! Thrown
+    if o.lazy_proto
+        self.made_prototype(o)
+    if o.class == "Arguments" and args_break(o, key)
+        self.plain_arguments(o)
     if is_array_like(o) and not p.accessor
         if index_of_key(key) != none or key == "length"
             self.set_own(o, key, p.value)?
             return
-    o.props[key] = p
+    o.props.put(key, p, root_shape)
 
 ## `key in o` (§7.3.12 HasProperty).
 pub fn Vm.has_property(self, start ref JsObject, key str) bool
     mut o := start
     while true
-        if self.own(o, key) != none
+        if o.lazy_proto and key == "prototype"
+            self.made_prototype(o)
+        if props_only(o, key)
+            if o.props.contains(key)
+                return true
+        elif self.own(o, key) != none
             return true
         match o.proto
             Obj(next) => o = next
@@ -223,12 +462,17 @@ pub fn Vm.has_property(self, start ref JsObject, key str) bool
 
 ## `delete o[key]` (§10.1.10).
 pub fn Vm.delete(mut self, o ref JsObject, key str) bool
-    if o.frozen
+    if o.lazy_proto
+        self.made_prototype(o)
+    if is_frozen(o)
         return false
+    if o.class == "Arguments" and key == "length"
+        self.plain_arguments(o)
     if is_array_like(o)
         if i := index_of_key(key)
             if i < o.elems.len()
-                o.elems[i] = Undef
+                o.elems[i] = hole()
+                set_holey(o, true)
             return true
         if key == "length"
             return false
@@ -241,26 +485,34 @@ pub fn Vm.delete(mut self, o ref JsObject, key str) bool
 ## Own property keys in the order §10.1.11.1 gives: array indexes ascending,
 ## then the other keys in creation order.
 pub fn Vm.own_keys(self, o ref JsObject) List[str]
+    if o.lazy_proto
+        self.made_prototype(o)
     if o.class == "Proxy"
         return self.own_keys(obj_of(o.prim) else o)
     mut out := view_keys(o)
     if is_array_like(o)
         for i in 0..o.elems.len()
-            out.push("{i}")
+            if not is_holey(o) or not is_hole(o.elems[i])
+                out.push("{i}")
     if o.class == "String"
         s := match o.prim
             Str(t) => t
             Undef | Null | Bool | Num | Big | Sym | Obj => ""
         for i in 0..unit_len(s)
             out.push("{i}")
+    t := o.props.t else return out
+    # The table's keys read in place: `Props.keys` copies the list.
+    n := t.shape.keys.len()
     mut indexes := List[int]()
-    for k in o.props.keys()
-        if i := index_of_key(k)
-            indexes.push(i)
-    for i in indexes.sorted()
-        out.push("{i}")
-    for k in o.props.keys()
-        if index_of_key(k) == none and not k.starts_with("\u{0}")
+    for i in 0..n
+        if starts_with_digit(t.shape.keys[i])
+            if x := index_of_key(t.shape.keys[i])
+                indexes.push(x)
+    for x in indexes.sorted()
+        out.push("{x}")
+    for i in 0..n
+        k := t.shape.keys[i]
+        if not k.starts_with("\u{0}") and (indexes.len() == 0 or index_of_key(k) == none)
             out.push(k)
     out
 
@@ -271,23 +523,83 @@ pub fn Vm.own_symbols(self, o ref JsObject) List[str]
 ## Own enumerable keys (§7.3.23 EnumerableOwnProperties): `Object.keys`.
 pub fn Vm.enum_keys(self, o ref JsObject) List[str]
     mut out := List[str]()
-    for k in self.own_keys(o)
-        if p := self.own(o, k)
-            if p.enumerable
-                out.push(k)
+    mut keys := List[str]()
+    mut en := List[bool]()
+    self.keys_flags(o, mut keys, mut en)
+    for i in 0..keys.len()
+        if en[i]
+            out.push(keys[i])
     out
 
+## `own_keys(o)` into `keys` and whether `own` calls each enumerable into
+## `en`. An ordinary object or array is read off its table and elements,
+## with no key list copied and no `Prop` made per key.
+fn Vm.keys_flags(self, o ref JsObject, mut keys List[str], mut en List[bool])
+    if o.lazy_proto
+        self.made_prototype(o)
+    array := is_array_like(o)
+    if o.class == "Proxy" or o.class == "Module" or o.class == "String" or not array and is_view(o)
+        for k in self.own_keys(o)
+            keys.push(k)
+            en.push(if p := self.own(o, k) then p.enumerable else false)
+        return
+    if array
+        holey := is_holey(o)
+        for i in 0..o.elems.len()
+            if not holey or not is_hole(o.elems[i])
+                keys.push("{i}")
+                en.push(true)
+    t := o.props.t else return
+    n := t.shape.keys.len()
+    mut indexes := List[int]()
+    for i in 0..n
+        if starts_with_digit(t.shape.keys[i])
+            if x := index_of_key(t.shape.keys[i])
+                indexes.push(x)
+    if indexes.len() > 0
+        for x in indexes.sorted()
+            k := "{x}"
+            keys.push(k)
+            # An array's index past its elements is not its own (`own`).
+            en.push(not array and has_flag(t.shape.flags[shape_find(t.shape, k)], ENUMERABLE))
+    for i in 0..n
+        k := t.shape.keys[i]
+        if k.starts_with("\u{0}") or indexes.len() > 0 and index_of_key(k) != none
+            continue
+        keys.push(k)
+        en.push(not (array and k == "length") and has_flag(t.shape.flags[i], ENUMERABLE))
+
 ## The keys `for (k in o)` visits: own, then inherited, each once (§14.7.5.9).
+## The keys of the objects before one are checked only when it has an
+## enumerable key: most prototypes (`Object.prototype`) have none.
 pub fn Vm.for_in_keys(self, start ref JsObject) List[str]
     mut out := List[str]()
     mut seen := Set[str]()
+    # The objects whose keys are not in `seen` yet.
+    mut unseen := List[ref JsObject]()
     mut o := start
     while true
-        for k in self.own_keys(o)
-            if seen.add(k)
-                if p := self.own(o, k)
-                    if p.enumerable
-                        out.push(k)
+        mut keys := List[str]()
+        mut en := List[bool]()
+        self.keys_flags(o, mut keys, mut en)
+        if unseen.len() == 0 and seen.len() == 0
+            for i in 0..keys.len()
+                if en[i]
+                    out.push(keys[i])
+            unseen.push(o)
+        elif en.contains(true)
+            for u in unseen
+                mut uk := List[str]()
+                mut ue := List[bool]()
+                self.keys_flags(u, mut uk, mut ue)
+                for k in uk
+                    seen.add(k)
+            unseen = []
+            for i in 0..keys.len()
+                if seen.add(keys[i]) and en[i]
+                    out.push(keys[i])
+        else
+            unseen.push(o)
         match o.proto
             Obj(next) => o = next
             Undef | Null | Bool | Num | Str | Big | Sym => return out
@@ -306,7 +618,9 @@ pub fn Vm.iterate(mut self, v Value) List[Value] ! Thrown
         Big | Sym => type_error("{self.describe(v)} is not iterable")
         Obj(o) =>
             if is_array_like(o)
-                return o.elems
+                return dense_elems(o)
+            if o.class == ARGS_PLAIN
+                return self.array_like_items(v)
             if o.class == "Set"
                 return o.elems
             if o.class == "Map"
@@ -317,14 +631,12 @@ pub fn Vm.iterate(mut self, v Value) List[Value] ! Thrown
                 return o.elems[i.min(o.elems.len())..]
             if items := drain_iterator(v)?
                 return items
-            len := self.get(v, "length")?
-            if len == Undef
+            if self.get(v, "length")? == Undef
                 return type_error("{self.describe(v)} is not iterable")
-            n := as_index(to_number(len)?) else 0
-            mut out := List[Value]()
-            for i in 0..n
-                out.push(self.get(v, "{i}")?)
-            out
+            # `?`, not the bare call: as the last value of a `match` whose
+            # other arm ends in a local list, a failed call's result was
+            # copied before the failure was seen (a segfault; ail issue).
+            self.array_like_items(v)?
         Undef | Null | Bool | Num => type_error("{self.describe(v)} is not iterable")
 
 ## A short description of a value for error messages.

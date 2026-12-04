@@ -51,6 +51,11 @@ pub struct BtProg
     multi bool
     dotall bool
     failed str
+    ## Which code units can start a match (`lead_any`: any can, so every
+    ## position is tried): ASCII by table, others by the leading instructions.
+    lead_any bool
+    lead_tab List[bool]
+    lead List[int]
 
 struct BtParse
     cs List[int]
@@ -71,14 +76,16 @@ pub struct BtCaps
     groups List[str?]
     named Map[str, str]
 
+## A backtrack point: where to resume, and how long the undo trail was.
 struct BtFrame
     pc int
     pos int
-    caps List[int]
-    regs List[int]
+    tl int
 
-struct BtState
+## Steps taken, and whether they passed `limit` (the search is then given up).
+pub struct BtState
     steps int
+    limit int
     over bool
 
 # ------------------------------------------------------------ parsing
@@ -576,7 +583,7 @@ pub fn bt_compile(pattern str, flags str) BtProg
     if p.failed == ""
         bt_emit(mut p, root)
         bt_op(mut p, OP_MATCH, 0, 0)
-    BtProg(
+    mut prog := BtProg(
         code: p.code,
         classes: p.classes,
         ncap: p.ncap + 1,
@@ -586,7 +593,65 @@ pub fn bt_compile(pattern str, flags str) BtProg
         multi: flags.contains('m'),
         dotall: flags.contains('s'),
         failed: p.failed,
+        lead_any: true,
+        lead_tab: [],
+        lead: [],
     )
+    if p.failed == ""
+        bt_leads(mut prog)
+    prog
+
+## The consuming instructions a match can begin with: those reached from the
+## start without consuming. A path that can match empty or begins with a
+## backreference or `.` leaves `lead_any` set. Assertions and lookarounds
+## are passed over, which can only add starts, never lose one.
+fn bt_leads(mut prog BtProg)
+    mut seen := List[bool]()
+    for _ in 0..prog.code.len()
+        seen.push(false)
+    mut work := [0]
+    mut lead := List[int]()
+    while work.len() > 0
+        pc := work.pop() else break
+        if pc < 0 or pc >= prog.code.len() or seen[pc]
+            continue
+        seen[pc] = true
+        op := prog.code[pc].op
+        if op == OP_CHAR or op == OP_CLASS
+            lead.push(pc)
+        elif op == OP_SPLIT
+            work.push(prog.code[pc].a)
+            work.push(prog.code[pc].b)
+        elif op == OP_JMP
+            work.push(prog.code[pc].a)
+        elif op == OP_SAVE or op == OP_MARK or op == OP_CHK or op == OP_ASSERT
+            work.push(pc + 1)
+        elif op == OP_LOOK
+            work.push(pc + 1 + prog.code[pc].b)
+        else
+            return
+    mut tab := List[bool]()
+    for c in 0..128
+        tab.push(bt_leads_take(prog, lead, c))
+    prog.lead = lead
+    prog.lead_tab = tab
+    prog.lead_any = false
+
+fn bt_leads_take(prog BtProg, lead List[int], c int) bool
+    for pc in lead
+        if prog.code[pc].op == OP_CHAR
+            if bt_same(prog, c, prog.code[pc].a)
+                return true
+        elif bt_class_match(prog, prog.code[pc].a, c)
+            return true
+    false
+
+## Whether a match can start with code unit `c`.
+fn bt_can_start(prog BtProg, c int) bool
+    if c < 128
+        return prog.lead_tab[c]
+    # Case folding beyond ASCII (the Kelvin sign is a `k`) is left to the match.
+    prog.icase or bt_leads_take(prog, prog.lead, c)
 
 # ------------------------------------------------------------ matching
 
@@ -647,13 +712,12 @@ fn bt_class_has(cl BtClass, c int) bool
     false
 
 fn bt_class_match(prog BtProg, ci int, c int) bool
-    cl := prog.classes[ci]
-    mut hit := bt_class_has(cl, c)
+    mut hit := bt_class_has(prog.classes[ci], c)
     if not hit and prog.icase
-        hit = bt_class_has(cl, bt_fold(c))
+        hit = bt_class_has(prog.classes[ci], bt_fold(c))
         if not hit and c >= 97 and c <= 122
-            hit = bt_class_has(cl, c - 32)
-    if cl.neg
+            hit = bt_class_has(prog.classes[ci], c - 32)
+    if prog.classes[ci].neg
         return not hit
     hit
 
@@ -672,7 +736,9 @@ fn bt_assert(prog BtProg, s List[int], pos int, kind int) bool
     before == after
 
 ## Run the program from `pc0` at `pos0`. With `target` >= 0 the match must
-## end there (lookbehind). Gives the capture slots, or none.
+## end there (lookbehind). Gives the capture slots, or none. A backtrack
+## point keeps the length of an undo trail of (slot, old value) pairs, not
+## copies of the slots: slot `k` >= 0 is capture `k`, `-1 - k` register `k`.
 fn bt_run(
     prog BtProg,
     s List[int],
@@ -683,52 +749,56 @@ fn bt_run(
     mut st BtState,
 ) List[int]?
     mut stack := List[BtFrame]()
+    mut trail := List[int]()
     mut pc := pc0
     mut pos := pos0
     mut caps := caps0
     mut regs := List[int]()
     for _ in 0..prog.nregs
         regs.push(-1)
+    n := s.len()
     while true
         st.steps += 1
-        if st.steps > 30000000
+        if st.steps > st.limit
             st.over = true
             return none
         mut ok := true
         inst := prog.code[pc]
         op := inst.op
-        if op == OP_MATCH
-            if target < 0 or pos == target
-                mut done := caps
-                done[1] = pos
-                return done
-            ok = false
-        elif op == OP_CHAR
-            if pos < s.len() and bt_same(prog, s[pos], inst.a)
-                pos += 1
-                pc += 1
-            else
-                ok = false
-        elif op == OP_ANY
-            if pos < s.len() and (prog.dotall or not bt_newline(s[pos]))
+        if op == OP_CHAR
+            if pos < n and (s[pos] == inst.a or (prog.icase and bt_same(prog, s[pos], inst.a)))
                 pos += 1
                 pc += 1
             else
                 ok = false
         elif op == OP_CLASS
-            if pos < s.len() and bt_class_match(prog, inst.a, s[pos])
+            if pos < n and bt_class_match(prog, inst.a, s[pos])
                 pos += 1
                 pc += 1
             else
                 ok = false
         elif op == OP_SPLIT
-            stack.push(BtFrame(pc: inst.b, pos: pos, caps: caps, regs: regs))
+            stack.push(BtFrame(pc: inst.b, pos: pos, tl: trail.len()))
             pc = inst.a
         elif op == OP_JMP
             pc = inst.a
         elif op == OP_SAVE
+            trail.push(inst.a)
+            trail.push(caps[inst.a])
             caps[inst.a] = pos
             pc += 1
+        elif op == OP_MATCH
+            if target < 0 or pos == target
+                mut done := caps
+                done[1] = pos
+                return done
+            ok = false
+        elif op == OP_ANY
+            if pos < n and (prog.dotall or not bt_newline(s[pos]))
+                pos += 1
+                pc += 1
+            else
+                ok = false
         elif op == OP_ASSERT
             if bt_assert(prog, s, pos, inst.a)
                 pc += 1
@@ -741,7 +811,7 @@ fn bt_run(
                 pc += 1
             else
                 glen := ge - gs
-                mut same := pos + glen <= s.len()
+                mut same := pos + glen <= n
                 if same
                     for k in 0..glen
                         if not bt_same(prog, s[gs + k], s[pos + k])
@@ -760,7 +830,7 @@ fn bt_run(
                     return none
                 if inst.a == 0
                     if got := ra
-                        caps = got
+                        bt_take(mut caps, got, mut trail)
                         pc = after_sub
                     else
                         ok = false
@@ -779,13 +849,15 @@ fn bt_run(
                     if got2 := rb
                         found = true
                         if inst.a == 2
-                            caps = got2
+                            bt_take(mut caps, got2, mut trail)
                     start -= 1
                 if (inst.a == 2) == found
                     pc = after_sub
                 else
                     ok = false
         elif op == OP_MARK
+            trail.push(-1 - inst.a)
+            trail.push(regs[inst.a])
             regs[inst.a] = pos
             pc += 1
         elif op == OP_CHK
@@ -799,19 +871,45 @@ fn bt_run(
             fr := stack.pop() else return none
             pc = fr.pc
             pos = fr.pos
-            caps = fr.caps
-            regs = fr.regs
+            while trail.len() > fr.tl
+                old := trail.pop() else break
+                slot := trail.pop() else break
+                if slot >= 0
+                    caps[slot] = old
+                else
+                    regs[-1 - slot] = old
     none
+
+## Set `caps` to a lookaround's captures `got`, each change on the trail.
+fn bt_take(mut caps List[int], got List[int], mut trail List[int])
+    for k in 0..caps.len()
+        if caps[k] != got[k]
+            trail.push(k)
+            trail.push(caps[k])
+            caps[k] = got[k]
 
 ## The first match at or after code unit `from`, with offsets in code units.
 pub fn bt_find(prog BtProg, text str, from int) BtCaps?
-    s := units(text)
-    mut st := BtState(steps: 0, over: false)
+    bt_find_units(prog, units(text), from)
+
+## `bt_find` on text already in code units `s`.
+pub fn bt_find_units(prog BtProg, s List[int], from int) BtCaps?
+    mut st := BtState(steps: 0, limit: 30000000, over: false)
+    bt_search(prog, s, from, mut st)
+
+## `bt_find_units` within `st.limit` steps; `st.over` says it gave up.
+pub fn bt_search(prog BtProg, s List[int], from int, mut st BtState) BtCaps?
     mut start := from
-    while start <= s.len()
-        mut caps0 := List[int]()
-        for _ in 0..(2 * prog.ncap)
-            caps0.push(-1)
+    mut caps0 := List[int]()
+    for _ in 0..(2 * prog.ncap)
+        caps0.push(-1)
+    n := s.len()
+    while start <= n
+        if not prog.lead_any
+            while start < n and not bt_can_start(prog, s[start])
+                start += 1
+            if start >= n
+                return none
         got := bt_run(prog, s, 0, start, -1, caps0, mut st)
         if st.over
             return none

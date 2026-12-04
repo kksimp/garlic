@@ -1,12 +1,24 @@
 ## `crypto` (Web Crypto API §10, WebCrypto Level 2): getRandomValues,
-## randomUUID, and `crypto.subtle.digest` for SHA-1 and SHA-256. Every other
-## SubtleCrypto method rejects with NotSupportedError. Random bytes come
+## randomUUID, `crypto.subtle.digest` for SHA-1 and SHA-256, and secret
+## keys (`importKey`/`generateKey`/`exportKey` as "raw") for AES-GCM
+## `encrypt`/`decrypt` and HMAC `sign`/`verify`. Every other SubtleCrypto
+## operation rejects with NotSupportedError. Random bytes come
 ## from the operating system (`/dev/urandom` through `sh`, .NET's generator
 ## through PowerShell on Windows), one process per call; if that fails the
 ## call throws OperationError rather than fall back to a seeded generator.
 
 fn os_random(n int) List[int]
     mut out := List[int]()
+    if (env.get("GARLIC_RECORD") else "") != "" or (env.get("GARLIC_REPLAY") else "") != ""
+        ## A recorded or replayed load (Garlic's `tools/jsbench.sh`) repeats
+        ## exactly: a fixed sequence instead of the operating system's.
+        mut x := 88172645463325252
+        for _ in 0..n
+            x = x.bit_xor(x.shr(12).bit_and(0xFFFFFFFFFFFFF))
+            x = x.bit_xor(x.shl(25))
+            x = x.bit_xor(x.shr(27).bit_and(0x1FFFFFFFFF))
+            out.push(x.shr(8).bit_and(255))
+        return out
     windows := (env.get("OS") else "") == "Windows_NT"
     cmd := if windows then "powershell" else "sh"
     args := if windows then [
@@ -22,11 +34,24 @@ fn os_random(n int) List[int]
         out.push(w.to_int() else 0)
     out
 
+## Bytes the operating system gave, read 4 KiB at a time and kept in the
+## engine (`rand_pool`, from `rand_at` on): one process per call cost pages
+## that make many ids about 2 ms each.
+RANDOM_POOL := 4096
+
 fn Vm.random_bytes(mut self, n int) List[int] ! Thrown
-    bs := os_random(n)
-    if bs.len() != n
-        return dom_exception("OperationError", "No secure random source is available")
-    bs
+    if self.rand_pool.len() - self.rand_at < n
+        want := if n > RANDOM_POOL then n else RANDOM_POOL
+        more := os_random(want)
+        if more.len() != want
+            return dom_exception("OperationError", "No secure random source is available")
+        mut have := self.rand_pool[self.rand_at..]
+        have.extend(more)
+        self.rand_pool = have
+        self.rand_at = 0
+    out := self.rand_pool[self.rand_at..self.rand_at + n]
+    self.rand_at += n
+    out
 
 fn Vm.rejected(mut self, name str, msg str) Value
     p := new_promise()
@@ -86,9 +111,132 @@ fn Vm.crypto_native(mut self, m str, this_val Value, args List[Value]) Value ! T
             buf.elems[i] = Value.Num(digest[i].to_float())
         p := promise_resolve(Value.Obj(buf))
         return Value.Obj(p)
-    if m.starts_with("SubtleCrypto.prototype.")
+    if op := m.strip_prefix("SubtleCrypto.prototype.")
+        if r := self.subtle_keyed(op, args)?
+            return r
         return self.rejected("NotSupportedError", "The operation is not supported.")
     type_error("{m} is not supported yet")
+
+## An algorithm argument's name, upper-cased: a string or an object's `name`.
+fn Vm.algo_name(mut self, a Value) str ! Thrown
+    if is_obj(a)
+        return to_string(get(a, "name")?)?.to_upper()
+    to_string(a)?.to_upper()
+
+## A CryptoKey (WebCrypto §13) for secret `raw` bytes.
+fn Vm.secret_key(mut self, raw List[int], algo str, hash str, extractable bool, usages Value) Value
+    k := object("CryptoKey", proto_of("CryptoKey"))
+    a := plain()
+    a.props.set("name", data(Value.Str(algo)))
+    if algo == "HMAC"
+        h := plain()
+        h.props.set("name", data(Value.Str(hash)))
+        a.props.set("hash", data(Value.Obj(h)))
+    a.props.set("length", data(Value.Num((raw.len() * 8).to_float())))
+    k.props.set("type", hidden(Value.Str("secret")))
+    k.props.set("extractable", hidden(self.vbool(extractable)))
+    k.props.set("algorithm", hidden(Value.Obj(a)))
+    k.props.set("usages", hidden(if is_obj(usages) then usages else array(move [])))
+    k.props.set("{PRIVATE}raw", hidden(array(move [Value.Num(b.to_float()) for b in raw])))
+    k.props.set("{PRIVATE}hash", hidden(Value.Str(hash)))
+    Value.Obj(k)
+
+## A CryptoKey's raw bytes and algorithm name, or none for another value.
+fn Vm.key_raw(mut self, k Value) List[int]? ! Thrown
+    o := obj_of(k) else return none
+    if o.class != "CryptoKey"
+        return none
+    raw := o.props.get("{PRIVATE}raw") else return none
+    ro := obj_of(raw.value) else return none
+    [(num_of(x) else 0.0).to_int() for x in ro.elems]
+
+fn Vm.key_algo(mut self, k Value) str ! Thrown
+    self.algo_name(get(k, "algorithm")?)
+
+fn Vm.buffer_promise(mut self, out List[int]) Value ! Thrown
+    buf := new_buffer(out.len(), proto_of("ArrayBuffer"))?
+    for i in 0..out.len()
+        buf.elems[i] = Value.Num(out[i].to_float())
+    Value.Obj(promise_resolve(Value.Obj(buf)))
+
+## importKey, generateKey, exportKey, encrypt, decrypt, sign and verify for
+## the secret-key algorithms; none for any other operation or algorithm.
+fn Vm.subtle_keyed(mut self, op str, args List[Value]) Value? ! Thrown
+    a0 := arg_at(args, 0)
+    if op == "importKey" or op == "generateKey"
+        spec := if op == "importKey" then arg_at(args, 2) else a0
+        algo := self.algo_name(spec)?
+        if algo != "AES-GCM" and algo != "HMAC"
+            return none
+        mut hash := ""
+        if algo == "HMAC"
+            hash = self.algo_name(get(spec, "hash")?)?
+            if hash != "SHA-256" and hash != "SHA-1"
+                return none
+        mut raw := List[int]()
+        if op == "importKey"
+            if to_string(a0)? != "raw"
+                return none
+            raw = bytes_of(arg_at(args, 1)) else err
+                return self.rejected(
+                    "TypeError",
+                    "Failed to execute 'importKey' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.",
+                )
+        else
+            n := if algo
+                == "HMAC" then 64 else (num_of(get(spec, "length")?) else 256.0).to_int() / 8
+            raw = self.random_bytes(n)?
+        if algo == "AES-GCM" and raw.len() != 16 and raw.len() != 24 and raw.len() != 32
+            return self.rejected("DataError", "AES key data must be 128 or 256 bits")
+        ext := truthy(arg_at(args, if op == "importKey" then 3 else 1))
+        uses := arg_at(args, if op == "importKey" then 4 else 2)
+        return Value.Obj(promise_resolve(self.secret_key(raw, algo, hash, ext, uses)))
+    if op == "exportKey"
+        raw := self.key_raw(arg_at(args, 1))? else return none
+        if to_string(a0)? != "raw"
+            return none
+        if not truthy(get(arg_at(args, 1), "extractable")?)
+            return self.rejected("InvalidAccessError", "key is not extractable")
+        return self.buffer_promise(raw)?
+    if op != "encrypt" and op != "decrypt" and op != "sign" and op != "verify"
+        return none
+    algo := self.algo_name(a0)?
+    key := arg_at(args, 1)
+    raw := self.key_raw(key)? else return self.rejected(
+        "TypeError",
+        "Failed to execute '{op}' on 'SubtleCrypto': parameter 2 is not of type 'CryptoKey'.",
+    )
+    if self.key_algo(key)? != algo
+        return self.rejected(
+            "InvalidAccessError",
+            "The requested operation is not valid for the provided key.",
+        )
+    if algo == "AES-GCM" and (op == "encrypt" or op == "decrypt")
+        input := bytes_of(arg_at(args, 2))?
+        iv := bytes_of(get(a0, "iv")?)?
+        ad := get(a0, "additionalData")?
+        aad := if ad == Undef then List[int]() else bytes_of(ad)?
+        tl := get(a0, "tagLength")?
+        tag := if tl == Undef then 16 else (num_of(tl) else 128.0).to_int() / 8
+        if op == "encrypt"
+            out := gcm_encrypt(
+                raw,
+                iv,
+                aad,
+                input,
+                tag,
+            ) else return self.rejected("OperationError", "")
+            return self.buffer_promise(out)?
+        out := gcm_decrypt(raw, iv, aad, input, tag) else return self.rejected("OperationError", "")
+        return self.buffer_promise(out)?
+    if algo == "HMAC" and (op == "sign" or op == "verify")
+        o := obj_of(key) else return none
+        hash := to_string((o.props.get("{PRIVATE}hash") else hidden(Value.Str("SHA-256"))).value)?
+        if op == "sign"
+            return self.buffer_promise(hmac(hash, raw, bytes_of(arg_at(args, 2))?))?
+        mac := hmac(hash, raw, bytes_of(arg_at(args, 3))?)
+        return Value.Obj(promise_resolve(self.vbool(mac == bytes_of(arg_at(args, 2))?)))
+    none
 
 fn Vm.crypto_setup(mut self)
     bin_ctor("Crypto", 0)
@@ -103,6 +251,9 @@ fn Vm.crypto_setup(mut self)
         "digest:2 encrypt:3 decrypt:3 sign:3 verify:4 generateKey:3 deriveKey:5 deriveBits:3 importKey:5 exportKey:2 wrapKey:4 unwrapKey:7",
     )
     bin_tag(sp, "SubtleCrypto")
+    bin_ctor("CryptoKey", 0)
+    kp := obj_of(proto_of("CryptoKey")) else return
+    bin_tag(kp, "CryptoKey")
     c := object("Crypto", Value.Obj(cp))
-    c.props["subtle"] = hidden(Value.Obj(object("SubtleCrypto", Value.Obj(sp))))
-    global_obj.props["crypto"] = hidden(Value.Obj(c))
+    c.props.set("subtle", hidden(Value.Obj(object("SubtleCrypto", Value.Obj(sp)))))
+    global_obj.props.set("crypto", hidden(Value.Obj(c)))

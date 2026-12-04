@@ -1,0 +1,730 @@
+## Property and binding tables: an object's own properties (`Props`) and a
+## scope's bindings (`Vars`), both in insertion order. A `Map[str, ...]`
+## costs about 700 bytes even for two keys, and most objects and scopes
+## hold a few, so a table is made on the first key and searched in order
+## while small, with a hash index of positions past `SMALL_TABLE` keys.
+##
+## An object's keys and attributes are its `Shape` (a hidden class): objects
+## that gain the same keys in the same order through `Props.put` (scripts'
+## assignments and literals) share one, reached by transitions from the
+## Vm's root shape, and keep only their values. A shape that is shared never
+## changes; an object that changes an attribute, deletes a key, or adds keys
+## through `Props.set` (built-ins) has a shape of its own, changed in place.
+
+use syntax
+
+## Keys a table searches in order before it builds an index.
+SMALL_TABLE := 8
+
+## The most keys a shared shape has, and the most transitions one keeps:
+## past them an object gets a shape of its own, so objects used as
+## dictionaries do not grow the shape tree.
+MAX_SHARED_KEYS := 32
+MAX_TRANSITIONS := 64
+## The root's: every object literal and constructed object starts there, so
+## its first keys are as many as the page's kinds of object (BBC: 60,000
+## objects past 64 first keys got shapes of their own, which inline caches
+## do not keep).
+MAX_ROOT_TRANSITIONS := 4096
+## The most shared shapes one engine makes: past it, objects that reach a
+## new key set get shapes of their own, so the tree cannot grow without end.
+MAX_SHAPES := 50000
+
+## A removed key, until its table is compacted: a symbol-like key (theirs
+## are "\u{0}@ID:DESC") no script can make.
+DEAD_KEY := "\u{0}@dead"
+
+## Attribute bits of a shape's key.
+ENUMERABLE := 1
+WRITABLE := 2
+CONFIGURABLE := 4
+ACCESSOR := 8
+
+pub struct Props
+    t ref PropTable?
+
+## An object's values, or getters for accessors, by position: the first
+## `SLOTS` in the table itself, the next `HI_SLOTS` in `hi`, the rest in
+## its `more`. Most objects have a few properties, so they take one 64-byte
+## block, not a table and a list of two.
+pub struct PropTable
+    shape ref Shape
+    n int
+    s0 Value
+    s1 Value
+    s2 Value
+    s3 Value
+    hi ref PropHi?
+
+## A table's values past `SLOTS`, and accessors' setters by position (made
+## with the first accessor).
+pub struct PropHi
+    s4 Value
+    s5 Value
+    s6 Value
+    s7 Value
+    s8 Value
+    more ref Setters?
+    sets ref Setters?
+
+SLOTS := 4
+HI_SLOTS := 5
+
+## A table on shape `sh` with no values yet (`push` them).
+pub fn prop_table0(sh ref Shape) ref PropTable
+    ref PropTable(shape: sh, n: 0, s0: Undef, s1: Undef, s2: Undef, s3: Undef, hi: none)
+
+## A table on shape `sh` holding `vals`.
+pub fn prop_table(sh ref Shape, vals List[Value]) ref PropTable
+    t := prop_table0(sh)
+    for v in vals
+        t.push(v)
+    t
+
+## A table on shape `sh` holding the one value `v`.
+pub fn prop_table1(sh ref Shape, v Value) ref PropTable
+    ref PropTable(shape: sh, n: 1, s0: v, s1: Undef, s2: Undef, s3: Undef, hi: none)
+
+## A table on shape `sh` holding the two values `a` and `b`.
+pub fn prop_table2(sh ref Shape, a Value, b Value) ref PropTable
+    ref PropTable(shape: sh, n: 2, s0: a, s1: b, s2: Undef, s3: Undef, hi: none)
+
+## The table's `hi` block, made now if it has none.
+fn PropTable.hi_block(mut self) ref PropHi
+    if h := self.hi
+        return h
+    h := ref PropHi(s4: Undef, s5: Undef, s6: Undef, s7: Undef, s8: Undef, more: none, sets: none)
+    self.hi = h
+    h
+
+## The accessors' setters, none before the first accessor.
+fn PropTable.setters(self) ref Setters?
+    h := self.hi else return none
+    h.sets
+
+## The value at position `i` (< `n`).
+pub fn PropTable.val(self, i int) Value
+    if i < SLOTS
+        if i < 2
+            return if i == 0 then self.s0 else self.s1
+        return if i == 2 then self.s2 else self.s3
+    h := self.hi else return Undef
+    h.val(i)
+
+fn PropHi.val(self, i int) Value
+    if i < 6
+        return if i == 4 then self.s4 else self.s5
+    if i < SLOTS + HI_SLOTS
+        if i == 6
+            return self.s6
+        return if i == 7 then self.s7 else self.s8
+    m := self.more else return Undef
+    m.xs[i - SLOTS - HI_SLOTS]
+
+pub fn PropTable.set_val(mut self, i int, v Value)
+    if i < SLOTS
+        if i < 2
+            if i == 0
+                self.s0 = v
+            else
+                self.s1 = v
+        elif i == 2
+            self.s2 = v
+        else
+            self.s3 = v
+    else
+        self.hi_block().set_val(i, v)
+
+fn PropHi.set_val(mut self, i int, v Value)
+    if i < 6
+        if i == 4
+            self.s4 = v
+        else
+            self.s5 = v
+    elif i < SLOTS + HI_SLOTS
+        if i == 6
+            self.s6 = v
+        elif i == 7
+            self.s7 = v
+        else
+            self.s8 = v
+    elif m := self.more
+        m.xs[i - SLOTS - HI_SLOTS] = v
+
+## Add a value at position `n`.
+pub fn PropTable.push(mut self, v Value)
+    i := self.n
+    self.n = i + 1
+    if i < SLOTS + HI_SLOTS
+        self.set_val(i, v)
+        return
+    h := self.hi_block()
+    if m := h.more
+        m.xs.push(v)
+    else
+        h.more = ref Setters(xs: [v])
+
+## Every value in order.
+pub fn PropTable.vals(self) List[Value]
+    [self.val(i) for i in 0..self.n]
+
+## Replace every value with `vs`.
+fn PropTable.set_vals(mut self, vs List[Value])
+    self.n = 0
+    for k in 0..SLOTS
+        self.set_val(k, Undef)
+    if h := self.hi
+        h.more = none
+        for k in SLOTS..SLOTS + HI_SLOTS
+            h.set_val(k, Undef)
+    for v in vs
+        self.push(v)
+
+## Values by position: accessors' setters, or a table's values past `SLOTS`.
+pub struct Setters
+    xs List[Value]
+
+pub struct Shape
+    keys List[str]
+    flags List[int]
+    ## Each live key's position, once there are more than `SMALL_TABLE`.
+    index ref KeyIndex?
+    ## The shapes one more key leads to (shared shapes only).
+    next ref Transitions?
+    shared bool
+    ## The tree a shared shape is in, which counts its shapes.
+    tree ref ShapeTree?
+    ## Removed keys still in the lists (unshared, indexed shapes only).
+    dead int
+
+pub struct ShapeTree
+    made int
+
+pub struct KeyIndex
+    at Map[str, int]
+
+pub struct Transitions
+    to Map[str, ref Shape]
+
+## The shape every object that `put` builds starts from.
+pub fn root_shape() ref Shape
+    ref Shape(
+        keys: [],
+        flags: [],
+        index: none,
+        next: none,
+        shared: true,
+        tree: ref ShapeTree(made: 0),
+        dead: 0,
+    )
+
+## An object with no properties yet.
+pub fn no_props() Props
+    Props(t: none)
+
+fn index_of_keys(keys List[str]) ref KeyIndex
+    mut at := Map[str, int]()
+    for i in 0..keys.len()
+        if keys[i] != DEAD_KEY
+            at[keys[i]] = i
+    ref KeyIndex(at: at)
+
+fn flags_of(p Prop) int
+    mut f := 0
+    if p.enumerable
+        f += ENUMERABLE
+    if p.writable
+        f += WRITABLE
+    if p.configurable
+        f += CONFIGURABLE
+    if p.accessor
+        f += ACCESSOR
+    f
+
+fn new_shape(k str, f int) ref Shape
+    ref Shape(keys: [k], flags: [f], index: none, next: none, shared: false, tree: none, dead: 0)
+
+fn has_flag(f int, bit int) bool
+    f.bit_and(bit) != 0
+
+fn shape_find(sh ref Shape, k str) int
+    if ix := sh.index
+        return ix.at.get(k) else -1
+    for i in 0..sh.keys.len()
+        if sh.keys[i] == k
+            return i
+    -1
+
+## The shape `sh` (shared) leads to with `k` added, made on first use.
+fn shape_child(sh ref Shape, k str, f int) ref Shape
+    # A key with other attributes than a script's assignment gives (a
+    # function's `length`) is a transition of its own, so `{length: 1}`
+    # and a function each find theirs.
+    tk := if f == ENUMERABLE + WRITABLE + CONFIGURABLE then k else "{k}\u{0}{f}"
+    mut taken := false
+    if tr := sh.next
+        if c := tr.to.get(tk)
+            n := c.keys.len() - 1
+            if c.keys[n] == k and c.flags[n] == f
+                return c
+            # A script's key spelled as another's transition ("length\u{0}5").
+            taken = true
+    keys := sh.keys.concat([k])
+    c := ref Shape(
+        keys: keys,
+        flags: sh.flags.concat([f]),
+        index: if keys.len() > SMALL_TABLE then index_of_keys(keys) else none,
+        next: none,
+        shared: true,
+        tree: sh.tree,
+        dead: 0,
+    )
+    tree := sh.tree else
+        c.shared = false
+        return c
+    if keys.len() > MAX_SHARED_KEYS or tree.made >= MAX_SHAPES
+        c.shared = false
+        c.tree = none
+        return c
+    if tr := sh.next
+        cap := if sh.keys.len() == 0 then MAX_ROOT_TRANSITIONS else MAX_TRANSITIONS
+        if tr.to.len() >= cap or taken
+            c.shared = false
+            c.tree = none
+            return c
+        tr.to[tk] = c
+        tree.made += 1
+        return c
+    sh.next = ref Transitions(to: {tk: c})
+    tree.made += 1
+    c
+
+## A table of `keys` (none repeated) with attribute bits `flags` and data
+## values `vals`, on the shared shapes from `root`: what `put` of each in
+## turn makes, with no table grown key by key.
+pub fn props_of(root ref Shape, keys List[str], flags List[int], vals List[Value]) Props
+    mut sh := root
+    for i in 0..keys.len()
+        sh = shape_child(sh, keys[i], flags[i])
+    Props(t: prop_table(sh, vals))
+
+## Give the table a shape of its own before changing its keys or attributes.
+fn own_shape(t ref PropTable)
+    sh := t.shape
+    if not sh.shared
+        return
+    t.shape = ref Shape(
+        keys: sh.keys,
+        flags: sh.flags,
+        index: if sh.keys.len() > SMALL_TABLE then index_of_keys(sh.keys) else none,
+        next: none,
+        shared: false,
+        tree: none,
+        dead: 0,
+    )
+
+fn set_setter(t ref PropTable, i int, s Value)
+    if t.setters() == none
+        if s == Value.Undef
+            return
+        h := t.hi_block()
+        h.sets = ref Setters(xs: [])
+    ss := t.setters() else return
+    while ss.xs.len() <= i
+        ss.xs.push(Undef)
+    ss.xs[i] = s
+
+## The position of `k`, or -1.
+pub fn Props.find(self, k str) int
+    t := self.t else return -1
+    shape_find(t.shape, k)
+
+pub fn Props.contains(self, k str) bool
+    self.find(k) >= 0
+
+## The property at position `i` (from `find`).
+pub fn Props.prop_at(self, i int) Prop
+    t := self.t else return data(Undef)
+    f := t.shape.flags[i]
+    acc := has_flag(f, ACCESSOR)
+    Prop(
+        value: if acc then Value.Undef else t.val(i),
+        get: if acc then t.val(i) else Value.Undef,
+        set: if acc then self.setter_at(i) else Value.Undef,
+        accessor: acc,
+        enumerable: has_flag(f, ENUMERABLE),
+        writable: has_flag(f, WRITABLE),
+        configurable: has_flag(f, CONFIGURABLE),
+    )
+
+pub fn Props.get(self, k str) Prop?
+    i := self.find(k)
+    if i < 0
+        return none
+    self.prop_at(i)
+
+## The property `k`, or an undefined data property when there is none.
+pub fn Props.at(self, k str) Prop
+    self.get(k) else data(Undef)
+
+## A data property's value at position `i` (undefined for an accessor).
+pub fn Props.value_at(self, i int) Value
+    t := self.t else return Undef
+    if has_flag(t.shape.flags[i], ACCESSOR)
+        return Undef
+    t.val(i)
+
+pub fn Props.is_accessor_at(self, i int) bool
+    t := self.t else return false
+    has_flag(t.shape.flags[i], ACCESSOR)
+
+pub fn Props.getter_at(self, i int) Value
+    t := self.t else return Undef
+    if has_flag(t.shape.flags[i], ACCESSOR) then t.val(i) else Value.Undef
+
+pub fn Props.setter_at(self, i int) Value
+    t := self.t else return Undef
+    if not has_flag(t.shape.flags[i], ACCESSOR)
+        return Undef
+    ss := t.setters() else return Undef
+    if i < ss.xs.len() then ss.xs[i] else Value.Undef
+
+pub fn Props.writable_at(self, i int) bool
+    t := self.t else return false
+    has_flag(t.shape.flags[i], WRITABLE)
+
+## Replace the value at position `i`, keeping its attributes.
+pub fn Props.set_value_at(self, i int, v Value)
+    t := self.t else return
+    t.set_val(i, v)
+
+## Add `k` or replace its property, keeping its position. The object gets
+## a shape of its own: built-ins set up this way are few.
+pub fn Props.set(mut self, k str, p Prop)
+    self.add(k, p, none)
+
+## As `set`, but an object that gains a new key moves to the shared shape
+## for it, starting from `root`: what scripts' objects do.
+pub fn Props.put(mut self, k str, p Prop, root ref Shape)
+    self.add(k, p, root)
+
+fn Props.add(mut self, k str, p Prop, root ref Shape?)
+    f := flags_of(p)
+    v := if p.accessor then p.get else p.value
+    t := self.t else
+        sh := if r := root then shape_child(r, k, f) else new_shape(k, f)
+        tab := prop_table1(sh, v)
+        if p.accessor
+            set_setter(tab, 0, p.set)
+        self.t = tab
+        return
+    i := shape_find(t.shape, k)
+    if i >= 0
+        if t.shape.flags[i] != f
+            own_shape(t)
+            t.shape.flags[i] = f
+        t.set_val(i, v)
+        if p.accessor or t.setters() != none
+            set_setter(t, i, if p.accessor then p.set else Value.Undef)
+        return
+    n := t.n
+    if t.shape.shared
+        t.shape = shape_child(t.shape, k, f)
+    else
+        sh := t.shape
+        if n < SMALL_TABLE
+            # Exactly sized while small: a push would reserve 16 slots.
+            sh.keys = sh.keys.concat([k])
+            sh.flags = sh.flags.concat([f])
+        else
+            sh.keys.push(k)
+            sh.flags.push(f)
+            if ix := sh.index
+                ix.at[k] = n
+            else
+                sh.index = index_of_keys(sh.keys)
+    t.push(v)
+    if p.accessor
+        set_setter(t, n, p.set)
+
+## Replace the value of `k`'s data property, keeping its attributes.
+pub fn Props.set_value(mut self, k str, v Value)
+    i := self.find(k)
+    if i < 0
+        self.set(k, data(v))
+        return
+    self.set_value_at(i, v)
+
+pub fn Props.remove(mut self, k str)
+    i := self.find(k)
+    if i < 0
+        return
+    t := self.t else return
+    own_shape(t)
+    sh := t.shape
+    if ss := t.setters()
+        while ss.xs.len() < t.n
+            ss.xs.push(Undef)
+    if ix := sh.index
+        ix.at.remove(k)
+        sh.keys[i] = DEAD_KEY
+        sh.flags[i] = 0
+        t.set_val(i, Undef)
+        sh.dead += 1
+        if sh.dead * 2 <= sh.keys.len()
+            return
+    else
+        sh.keys[i] = DEAD_KEY
+    # Drop the removed entries.
+    mut ks := List[str]()
+    mut fs := List[int]()
+    mut vs := List[Value]()
+    mut xs := List[Value]()
+    for j in 0..sh.keys.len()
+        if sh.keys[j] != DEAD_KEY
+            ks.push(sh.keys[j])
+            fs.push(sh.flags[j])
+            vs.push(t.val(j))
+            if ss := t.setters()
+                xs.push(ss.xs[j])
+    sh.index = if ks.len() > SMALL_TABLE then index_of_keys(ks) else none
+    sh.keys = ks
+    sh.flags = fs
+    sh.dead = 0
+    t.set_vals(vs)
+    if ss := t.setters()
+        ss.xs = xs
+
+## The number of properties.
+pub fn Props.len(self) int
+    t := self.t else return 0
+    t.shape.keys.len() - t.shape.dead
+
+pub fn Props.is_empty(self) bool
+    self.len() == 0
+
+## The keys in insertion order.
+pub fn Props.keys(self) List[str]
+    t := self.t else return []
+    if t.shape.dead == 0
+        return t.shape.keys
+    [k for k in t.shape.keys if k != DEAD_KEY]
+
+## The properties in insertion order.
+pub fn Props.values(self) List[Prop]
+    t := self.t else return []
+    [self.prop_at(i) for i in 0..t.shape.keys.len() if t.shape.keys[i] != DEAD_KEY]
+
+## An independent copy.
+pub fn Props.copy(self) Props
+    mut out := no_props()
+    for k in self.keys()
+        out.set(k, self.at(k))
+    out
+
+## A scope's bindings, as `Props` keeps properties: names, values and
+## flags in lists of their own (a list of `Binding` structs is copied struct
+## by struct whenever it is stored); bindings are never removed. A function
+## call's table starts on the function's own list of names
+## (`syntax.FuncScope.slots`), shared until a name is added, and a
+## per-iteration copy shares its loop scope's names the same way.
+pub struct VarTable
+    names ref syntax.NameList
+    ## Whether `names` is this table's alone; a shared list is copied before
+    ## a name is added (`own_names`).
+    own bool
+    vals List[Value]
+    ## READY and MUTABLE bits by position; a binding past the list's end is
+    ## both (`DEFAULT_FLAGS`), so a call's table needs no list of them, and
+    ## none is no list at all (a list is a block of its own even when
+    ## empty). A table's flags are its own: a copy copies them.
+    flags ref VarFlags?
+    ## Counts writes of `WATCHED` bindings: a switch's case index keeps it
+    ## to see that none it read changed (exec.ail `CaseIndex`).
+    ver int = 0
+
+pub struct VarFlags
+    xs List[int]
+
+READY := 1
+MUTABLE := 2
+DEFAULT_FLAGS := 3
+## A switch's case index read the binding: a write of it counts in `ver`.
+WATCHED := 4
+
+fn binding_flags(b Binding) int
+    (if b.ready then READY else 0) + (if b.mutable then MUTABLE else 0)
+
+fn flag_at(t ref VarTable, i int) int
+    fl := t.flags else return DEFAULT_FLAGS
+    if i < fl.xs.len() then fl.xs[i] else DEFAULT_FLAGS
+
+fn set_flag(t ref VarTable, i int, f int)
+    if fl := t.flags
+        if i < fl.xs.len()
+            fl.xs[i] = f
+            return
+    if f == DEFAULT_FLAGS
+        return
+    if t.flags == none
+        t.flags = ref VarFlags(xs: [])
+    fl := t.flags else return
+    while fl.xs.len() < i
+        fl.xs.push(DEFAULT_FLAGS)
+    fl.xs.push(f)
+
+## A table's own copy of flags `f` (none stays none).
+pub fn copy_flags(f ref VarFlags?) ref VarFlags?
+    fl := f else return none
+    ref VarFlags(xs: fl.xs)
+
+## Gives the table a list of names of its own before one is added.
+fn own_names(t ref VarTable)
+    if t.own
+        return
+    xs := t.names.xs
+    t.names = ref syntax.NameList(
+        xs: xs,
+        index: if xs.len() > SMALL_TABLE then name_index(xs) else none,
+    )
+    t.own = true
+
+fn name_index(xs List[str]) ref syntax.NameIndex
+    mut at := Map[str, int]()
+    for i in 0..xs.len()
+        at[xs[i]] = i
+    ref syntax.NameIndex(at: at)
+
+## A scope's bindings are its `Env.vt`, a table or none (no names yet),
+## read and changed through these: a struct held in a scope would be a
+## block of its own beside the table.
+
+## The position of `name` in the table's lists, or -1.
+pub fn vt_find(vt ref VarTable?, name str) int
+    t := vt else return -1
+    nl := t.names
+    if ix := nl.index
+        return ix.at.get(name) else -1
+    for i in 0..nl.xs.len()
+        if nl.xs[i] == name
+            return i
+    -1
+
+pub fn vt_contains(vt ref VarTable?, name str) bool
+    vt_find(vt, name) >= 0
+
+pub fn vt_get(vt ref VarTable?, name str) Binding?
+    i := vt_find(vt, name)
+    if i < 0
+        return none
+    t := vt else return none
+    f := flag_at(t, i)
+    Binding(value: t.vals[i], mutable: has_flag(f, MUTABLE), ready: has_flag(f, READY))
+
+## The binding at position `i` (from `vt_find`), read in place.
+pub fn vt_value_at(vt ref VarTable?, i int) Value
+    t := vt else return Undef
+    t.vals[i]
+
+pub fn vt_ready_at(vt ref VarTable?, i int) bool
+    t := vt else return false
+    fl := t.flags else return true
+    i >= fl.xs.len() or has_flag(fl.xs[i], READY)
+
+pub fn vt_mutable_at(vt ref VarTable?, i int) bool
+    t := vt else return false
+    fl := t.flags else return true
+    i >= fl.xs.len() or has_flag(fl.xs[i], MUTABLE)
+
+## Marks the binding at position `i` initialised (out of its dead zone).
+pub fn vt_set_ready_at(vt ref VarTable?, i int)
+    t := vt else return
+    fl := t.flags else return
+    if i < fl.xs.len()
+        fl.xs[i] = fl.xs[i].bit_or(READY)
+
+pub fn vt_set_value_at(vt ref VarTable?, i int, v Value)
+    t := vt else return
+    t.vals[i] = v
+    vt_wrote(t, i)
+
+## Count a write of binding `i` when a case index watches it.
+pub fn vt_wrote(t ref VarTable, i int)
+    fl := t.flags else return
+    if i < fl.xs.len() and fl.xs[i].bit_and(WATCHED) != 0
+        t.ver += 1
+
+## Have writes of binding `i` counted (`vt_wrote`).
+pub fn vt_watch(t ref VarTable, i int)
+    f := flag_at(t, i)
+    if f.bit_and(WATCHED) == 0
+        set_flag(t, i, f + WATCHED)
+
+## Add `name` to `e`'s bindings or replace its binding.
+pub fn env_set(e ref Env, name str, b Binding)
+    e.vt = vt_set(e.vt, name, b)
+
+## `vt` with `name` added or its binding replaced: the same table, or a new
+## one when there was none.
+pub fn vt_set(vt ref VarTable?, name str, b Binding) ref VarTable?
+    f := binding_flags(b)
+    t := vt else
+        return ref VarTable(
+            names: ref syntax.NameList(xs: [name], index: none),
+            own: true,
+            vals: [b.value],
+            flags: if f == DEFAULT_FLAGS then none else ref VarFlags(xs: [f]),
+        )
+    i := vt_find(vt, name)
+    if i >= 0
+        t.vals[i] = b.value
+        vt_wrote(t, i)
+        set_flag(t, i, f)
+        return t
+    own_names(t)
+    nl := t.names
+    n := nl.xs.len()
+    if n < SMALL_TABLE
+        # Exactly sized while small: a push would reserve 16 slots.
+        nl.xs = nl.xs.concat([name])
+        t.vals = t.vals.concat([b.value])
+    else
+        nl.xs.push(name)
+        t.vals.push(b.value)
+    if ix := nl.index
+        ix.at[name] = n
+    elif n + 1 > SMALL_TABLE
+        nl.index = name_index(nl.xs)
+    set_flag(t, n, f)
+    t
+
+## A function call's table on `names` (`syntax.FuncScope.slots`, shared):
+## the first `n` bound to `args` (undefined past their end), the rest
+## undefined; all ready and mutable.
+pub fn slot_vars(names ref syntax.NameList, n int, args List[Value]) ref VarTable?
+    k := names.xs.len()
+    m := if n < args.len() then n else args.len()
+    vals := if m == k then args[0..k] else [if i < m then args[i] else Value.Undef for i in 0..k]
+    ref VarTable(names: names, own: false, vals: vals, flags: none)
+
+pub fn vt_len(vt ref VarTable?) int
+    t := vt else return 0
+    t.names.xs.len()
+
+## An independent copy (a per-iteration scope, §14.7.4.4); both tables then
+## share the names until either adds one.
+pub fn vt_copy(vt ref VarTable?) ref VarTable?
+    t := vt else return none
+    t.own = false
+    ref VarTable(names: t.names, own: false, vals: t.vals, flags: copy_flags(t.flags))
+
+@test fn shared_names_are_copied_before_a_name_is_added()
+    a := vt_set(none, "x", Binding(value: Value.Num(1.0), mutable: true, ready: true))
+    mut b := vt_copy(a)
+    b = vt_set(b, "y", Binding(value: Value.Num(2.0), mutable: false, ready: false))
+    assert(vt_find(a, "y") < 0)
+    assert(vt_find(b, "x") == 0 and vt_find(b, "y") == 1)
+    assert(not vt_mutable_at(b, 1) and not vt_ready_at(b, 1) and vt_ready_at(b, 0))
+    for i in 0..20
+        b = vt_set(b, "v{i}", Binding(value: Value.Undef, mutable: true, ready: true))
+    assert(vt_find(b, "v19") == 21 and vt_len(a) == 1)

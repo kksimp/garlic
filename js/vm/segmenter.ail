@@ -1,0 +1,120 @@
+## Intl.Segmenter (ECMA-402 §18). Graphemes and words are UAX #29 from
+## std.unicode (extended grapheme clusters; word boundaries, each Han or kana
+## character a word of its own since there is no dictionary). A word segment
+## is word-like when it holds a letter or a digit. Sentences end after `.`,
+## `?` or `!`, the closing marks and spaces after them, and at a line break;
+## a `.` before a lower-case letter does not end one.
+use std.unicode
+use syntax
+
+## One segment: its text, its start in UTF-16 units, and whether it is a
+## word (letters or digits) for the word granularity.
+struct Seg
+    text str
+    index int
+    word_like bool
+
+## Whether a word segment holds a letter or a digit (`isWordLike`).
+fn word_like(seg str) bool
+    for c in seg.chars()
+        if c.is_alnum() or (c.code() > 127 and syntax.id_part(c))
+            return true
+    false
+
+fn is_close(c char) bool
+    match c
+        '"' | '\'' | ')' | ']' | '}' | '\u{201d}' | '\u{2019}' | '\u{bb}' => true
+        _ => false
+
+fn is_terminator(c char) bool
+    c == '.' or c == '?' or c == '!'
+
+## The sentences of `cs`.
+fn sentence_segments(cs List[char]) List[Seg]
+    mut out := List[Seg]()
+    mut unit := 0
+    mut i := 0
+    mut start := 0
+    while i < cs.len()
+        c := cs[i]
+        mut cut := -1
+        if c == '\n' or c == '\u{2029}'
+            cut = i + 1
+        elif c == '\r'
+            cut = if i + 1 < cs.len() and cs[i + 1] == '\n' then i + 2 else i + 1
+        elif is_terminator(c)
+            mut j := i
+            while j < cs.len() and is_terminator(cs[j])
+                j += 1
+            while j < cs.len() and is_close(cs[j])
+                j += 1
+            mut k := j
+            while k < cs.len() and (cs[k] == ' ' or cs[k] == '\t')
+                k += 1
+            if k < cs.len() and cs[k] == '\r'
+                k += 1
+            if k < cs.len() and (cs[k] == '\n' or cs[k] == '\u{2029}')
+                k += 1
+            mut breaks := k > j or j == cs.len()
+            if breaks and c == '.' and k < cs.len() and cs[k].is_lower()
+                breaks = false
+            if not breaks
+                i = j
+                continue
+            cut = k
+        if cut < 0
+            i += 1
+            continue
+        text := cs[start..cut].join("")
+        out.push(Seg(text: text, index: unit, word_like: false))
+        unit += unit_len(text)
+        start = cut
+        i = cut
+    if start < cs.len()
+        out.push(Seg(text: cs[start..].join(""), index: unit, word_like: false))
+    out
+
+## The segments of `s` for granularity "grapheme", "word" or "sentence".
+fn segments_of(s str, granularity str) List[Seg]
+    if granularity == "sentence"
+        return sentence_segments(s.chars())
+    pieces := if granularity == "word" then unicode.word_segments(s) else unicode.graphemes(s)
+    mut out := List[Seg]()
+    mut unit := 0
+    for text in pieces
+        like := granularity == "word" and word_like(text)
+        out.push(Seg(text: text, index: unit, word_like: like))
+        unit += unit_len(text)
+    out
+
+## `segmenter.segment(input)`: a Segments object holding the segment data
+## objects (§18.5.1), in `elems`.
+fn Vm.segment_text(mut self, r ref JsObject, input str) Value
+    granularity := resolved_str(r, "granularity")
+    o := object("Segments", proto_of("Intl.Segments"))
+    o.prim = Str(input)
+    for seg in segments_of(input, granularity)
+        d := plain()
+        d.props.set("segment", data(Value.Str(seg.text)))
+        d.props.set("index", data(Value.Num(seg.index.to_float())))
+        d.props.set("input", data(Value.Str(input)))
+        if granularity == "word"
+            d.props.set("isWordLike", data(self.vbool(seg.word_like)))
+        o.elems.push(Value.Obj(d))
+    Value.Obj(o)
+
+## `segments.containing(index)` and `segments[Symbol.iterator]()`.
+fn Vm.segments_method(mut self, m str, this_val Value, a0 Value) Value ! Thrown
+    o := obj_of(this_val) else return type_error("Illegal invocation")
+    if o.class != "Segments"
+        return type_error("Illegal invocation")
+    if m == "iterator"
+        return list_iterator(o.elems, "Segmenter String Iterator")
+    n := to_number(a0)?
+    at := if is_nan(n) then 0.0 else trunc(n)
+    for d in o.elems
+        start := num_of(get(d, "index")?) else 0.0
+        len := unit_len(str_of(get(d, "segment")?) else "").to_float()
+        if at >= start and at < start + len
+            return d
+    Undef

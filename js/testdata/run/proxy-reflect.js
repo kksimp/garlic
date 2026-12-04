@@ -28,3 +28,16 @@ console.log(Reflect.set({}, "m", 1), Reflect.isExtensible(frozen), Reflect.getOw
 try { new Proxy(1, {}); } catch (e) { console.log(e.name); }
 try { Proxy({}, {}); } catch (e) { console.log(e.name); }
 console.log(Object.prototype.toString.call(Reflect));
+// Reflect.set writes to the receiver, never the target (§10.1.9.2): core-js's test.
+const ro = Object.defineProperty({}, "a", { configurable: true });
+console.log(Reflect.set(Object.getPrototypeOf(ro), "a", 1, ro), Object.prototype.hasOwnProperty("a"), ({}).a);
+const into = {};
+console.log(Reflect.set({}, "y", 5, into), into.y, Reflect.set(Object.freeze({ f: 1 }), "f", 2), Reflect.set({}, "z", 1, 3));
+const seen = [];
+const withSetter = { set s(v) { seen.push(this === into, v); } };
+console.log(Reflect.set(withSetter, "s", 7, into), seen.join(" "), Reflect.set({ get g() { return 1; } }, "g", 2));
+// A trap sees a symbol key as the Symbol: spreading through a forwarding get trap.
+const gen = { *[Symbol.iterator]() { yield 7; yield 8; } };
+const keys = [];
+const fwd = new Proxy(gen, { get(t, k, r) { keys.push(typeof k); return Reflect.get(t, k, r); }, has(t, k) { keys.push(typeof k); return k in t; } });
+console.log([...fwd].join(","), keys[0], Symbol.iterator in fwd, keys[keys.length - 1]);
